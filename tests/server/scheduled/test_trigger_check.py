@@ -698,6 +698,19 @@ async def test_a_long_template_body_still_checks_but_an_oversized_header_does_no
     assert parse_trigger_config(oversized) is None
     assert await check(_task(store, seed="oversized-header", prompt=oversized), NOW) is False
 
+    # A header version with thousands of digits fits the header bound but no
+    # integer conversion: it is a version mismatch, never an exception, and the
+    # poll is sent.
+    enormous_version = "9" * 5000
+    assert len(enormous_version) < 8192
+    versioned = (
+        f"<!-- omnigent-trigger v{enormous_version} "
+        f"{json.dumps({'source': 'fake', 'event': 'new'})} -->\n" + TRIGGER_BODY
+    )
+    assert parse_trigger_config(versioned) == {"source": "fake", "event": "new"}
+    assert trigger_prompt_certifiable(versioned) == "prompt_version_unsupported"
+    assert await check(_task(store, seed="enormous-version", prompt=versioned), NOW) is False
+
     # A body longer than the certification bound is never hashed: the check is
     # inconclusive with its own reason and the poll is sent, before any
     # certification work runs.
@@ -1948,6 +1961,7 @@ async def test_a_revoked_fire_identity_is_refused_before_any_runner_call(
         "scope-edited",
         "session-rebound",
         "version-unsupported",
+        "enormous-version",
         "body-edited",
         "fingerprint-missing",
     ],
@@ -1987,6 +2001,12 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
     elif change == "version-unsupported":
         # A header version this code does not read: the form's newer release.
         store.update(task.id, prompt=TRIGGER_PROMPT.replace("v1 ", "v2 ", 1))
+        expected_second = SESSION_ID
+        expected_reason = "prompt_version_unsupported"
+    elif change == "enormous-version":
+        # A header version with thousands of digits: no unbounded integer
+        # conversion, just a version this code does not read.
+        store.update(task.id, prompt=TRIGGER_PROMPT.replace("v1 ", "v" + "9" * 5000 + " ", 1))
         expected_second = SESSION_ID
         expected_reason = "prompt_version_unsupported"
     elif change == "body-edited":
@@ -2058,7 +2078,8 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
         assert len(first) == len(second) and len(first) > 2048
         old_fp = trigger_config_fingerprint({**FAKE_CONFIG, "scope": first})
         new_prompt = _generated_prompt({**FAKE_CONFIG, "scope": second})
-        new_fp = trigger_config_fingerprint(parse_trigger_config(new_prompt))
+        store.update(task.id, prompt=new_prompt)
+        new_fp = trigger_config_fingerprint(parse_trigger_config(store.get(task.id).prompt))
         assert new_fp != old_fp
         run_id = uuid.uuid4().hex
         store.create_run(
@@ -2330,14 +2351,24 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
     _record_poll(store, task_id, NOW + 180, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
 
-    assert {k: v for k, v in conversations.labels.items() if k != ACCEPTED_LABEL} == state
+    later = {k: v for k, v in conversations.labels.items() if k != ACCEPTED_LABEL}
     queries = [call["params"]["arguments"]["query"] for call in runner.calls[1::2]]
     # The first query had no stored boundary; after the state is set, every query
-    # shares it: an incomplete page moves no state and no window.
+    # shares it: an incomplete page moves no window.
     assert len(queries) == 3 and len(set(queries[1:])) == 1
     assert queries[1].endswith(
         datetime.fromtimestamp(NOW - 300, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
+    if already_seen:
+        # A recorded debt stands; the incomplete page changes nothing.
+        assert later == state
+    else:
+        # Without a recorded state the incomplete search leaves the unresolved
+        # marker: the since label stands, and the marker carries the window the
+        # search covered — no key is claimed, and no acceptance covers it.
+        assert set(later) - set(state) == {SEEN_LABEL}
+        parsed = parse_seen(later[SEEN_LABEL], GITHUB_FP)
+        assert parsed is not None and parsed[1] == frozenset() and parsed[2] == 0
 
 
 @pytest.mark.parametrize("feature", [True, False], ids=["feature-on", "feature-off"])
@@ -2807,15 +2838,25 @@ async def test_two_empty_scopes_are_nothing_new(store, monkeypatch) -> None:
     assert SINCE_LABEL in conversations.labels
 
 
-async def test_an_incomplete_scope_moves_no_state(store, monkeypatch) -> None:
+async def test_an_incomplete_scope_leaves_the_unresolved_marker(store, monkeypatch) -> None:
     runner = _ScriptedRunner({"a": _scope_reply(()), "b": _scope_reply(("b#1",), complete=False)})
     _connect(monkeypatch, runner)
     register_trigger_check_adapter("fake", _ScopedAdapter())
     conversations = _Conversations()
     task = _task(store, prompt=_scoped_prompt("a, b"))
 
-    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
-    assert conversations.writes == []
+    assert await build_trigger_check(_deps(conversations, task_store=store))(task, NOW) is False
+    # The stateless incomplete search leaves the unresolved marker: no keys are
+    # claimed handled, and the window keeps the bound the search started at.
+    fingerprint = trigger_config_fingerprint(parse_trigger_config(task.prompt))
+    seen_key = trigger_check_label_keys(task.id)[1]
+    marker = conversations.labels.get(seen_key)
+    parsed = parse_seen(marker, fingerprint)
+    assert parsed is not None and parsed[1] == frozenset() and parsed[2] == 0
+    assert (
+        parsed[4]
+        == datetime.fromtimestamp(store.get(task.id).last_run_at, tz=UTC) - TRIGGER_CHECK_OVERLAP
+    )
 
 
 async def test_a_failed_call_makes_the_whole_check_inconclusive_and_records_nothing(
@@ -2921,6 +2962,7 @@ async def test_combined_keys_over_the_label_capacity_send_without_state(
     task = store.get(task.id)
 
     assert await build_trigger_check(_deps(conversations, task_store=store))(task, NOW) is False
+    # The seeded debt stands unchanged; the marker is only for a stateless search.
     assert conversations.writes == []
 
 
@@ -3659,3 +3701,104 @@ def test_one_check_reads_the_agent_row_once() -> None:
         conv, capabilities=(), component="runner", agent_store=store, agent_cache=_Cache()
     )
     assert reads == ["agent-1", "agent-1", "agent-1"]
+
+
+async def test_an_unrecordable_result_keeps_its_search_window(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The review's two window-loss sequences, with a real stored state and a
+    # source fake that filters by the requested window. A new answer that
+    # cannot be recorded — a complete result larger than the label holds, or an
+    # incomplete page — leaves the unresolved marker carrying the bound the
+    # search started at. A later poll's run time, accepted or not, cannot move
+    # the window past it, and no answer skips while the marker stands.
+    def marker_of(conversation_id, task_id):
+        seen_key = trigger_check_label_keys(task_id)[1]
+        saved = conversation_store.get_conversation(conversation_id, label_keys=(seen_key,)).labels
+        return parse_seen(saved.get(seen_key), GITHUB_FP)
+
+    # Sequence one: eighteen items created after the last poll — more than the
+    # label's hash room — then one accepted poll.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    burst = tuple((f"https://example.test/owner/repo/issues/{n}", NOW - 480) for n in range(18))
+    runner = _WindowRunner(list(burst), conversation_id, now=NOW)
+    _connect(monkeypatch, runner)
+    task_id = _task(
+        store, prompt=GITHUB_PROMPT, session_id=conversation_id, seed="burst-capacity"
+    ).id
+
+    assert (
+        await build_trigger_check(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW
+        )
+        is False
+    )
+    marker = marker_of(conversation_id, task_id)
+    assert marker is not None
+    assert marker[1] == frozenset(), "no key is claimed handled"
+    assert marker[2] == 0, "no acceptance count ever covers the marker"
+    assert (
+        marker[4]
+        == datetime.fromtimestamp(store.get(task_id).last_run_at, tz=UTC) - TRIGGER_CHECK_OVERLAP
+    )
+
+    # One accepted poll handles at most ten items and advances the run time.
+    await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
+    runner.now = NOW + 120
+    # The next search still starts at the marker's bound: all eighteen items
+    # are inside it, and the check answers "new" — never a skip.
+    assert (
+        await build_trigger_check(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW + 120
+        )
+        is False
+    )
+    query = runner.calls[-1]["params"]["arguments"]["query"]
+    bound = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=UTC
+    )
+    assert bound <= datetime.fromtimestamp(NOW - 480, tz=UTC)
+    assert marker_of(conversation_id, task_id)[2] == 0, "the marker still stands"
+
+    # Sequence two: an incomplete first result, then a refused poll. The marker
+    # keeps the window, and the refused prompt — no acceptance, but the run time
+    # advances — cannot drop the unrecorded items either.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    partial = json.dumps({"total_count": 30, "items": [{"html_url": burst[0][0]}]})
+    runner = _WindowRunner(list(burst), conversation_id, now=NOW)
+    runner.reply = {"result": {"output": partial}}
+    _connect(monkeypatch, runner)
+    task_id = _task(
+        store, prompt=GITHUB_PROMPT, session_id=conversation_id, seed="incomplete-first"
+    ).id
+
+    assert (
+        await build_trigger_check(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW
+        )
+        is False
+    )
+    marker = marker_of(conversation_id, task_id)
+    assert marker is not None and marker[1] == frozenset() and marker[2] == 0
+
+    # The refused prompt records a failed run and advances the run time.
+    await _deliver_accepted_prompt(
+        store, conversation_store, conversation_id, task_id, refused=True
+    )
+    runner.now = NOW + 120
+    runner.reply = {"result": {"output": '{"total_count": 0, "items": []}'}}
+    # Even a complete empty answer over the clamped window does not skip.
+    assert (
+        await build_trigger_check(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW + 120
+        )
+        is False
+    )
+    assert marker_of(conversation_id, task_id) is not None, "the marker still stands"
+    # The empty answer's search still started at the marker's bound, not at the
+    # refused run's later time.
+    query = runner.calls[-1]["params"]["arguments"]["query"]
+    bound = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=UTC
+    )
+    assert bound <= datetime.fromtimestamp(NOW - 480, tz=UTC)

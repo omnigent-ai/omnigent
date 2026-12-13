@@ -1116,6 +1116,57 @@ def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
     return resolver.resolve(task, int(time.time())).check_enabled
 
 
+def _result_recordable(result: Any, handled: frozenset[str], fingerprint: str, since: Any) -> bool:
+    """Whether a new-result state can be written for this answer."""
+    if not result.complete:
+        return False
+    hashes = {item_key_hash(key) for key in result.keys}
+    if not hashes - handled:
+        return False
+    return len(hashes) <= seen_label_room(fingerprint, searched_from=int(since.timestamp()))
+
+
+async def _record_unresolved(
+    deps: FireDeps,
+    conversation: Any,
+    task: ScheduledTask,
+    labels: Any,
+    since: Any,
+    now: int,
+    fingerprint: str,
+) -> None:
+    """Mark a search whose new result could not be recorded as unresolved.
+
+    The marker carries the bound the search started at and needs no accepted
+    polls, so no acceptance count ever covers it: the window keeps starting at
+    that bound — never at the task's run time, which a refused or failed fire
+    also advances — and no answer may skip while it stands. An existing state is
+    left alone; only a stateless search needs the marker, and a recordable answer
+    replaces it.
+    """
+    _since_key, seen_key = trigger_check_label_keys(task.id)
+    if parse_seen(labels.get(seen_key), fingerprint) is not None:
+        return
+    accepted = parse_accepted(labels.get(trigger_check_accepted_key(task.id)), fingerprint)
+    try:
+        await asyncio.to_thread(
+            deps.conversation_store.set_labels,
+            conversation.id,
+            {
+                seen_key: format_seen(
+                    now,
+                    (),
+                    fingerprint,
+                    polls_needed=0,
+                    accepted_base=accepted[2] if accepted is not None else 0,
+                    searched_from=int(since.timestamp()),
+                )
+            },
+        )
+    except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
+        return
+
+
 async def _run_trigger_check(
     deps: FireDeps, task: ScheduledTask, now: int, resolver: TriggerPollResolver
 ) -> bool:
@@ -1277,10 +1328,14 @@ async def _run_trigger_check_once(
         return _inconclusive(task, "result_unknown")
     handled = seen_keys(labels.get(seen_key), accepted_label, fingerprint)
     prior = parse_seen(labels.get(seen_key), fingerprint)
-    if prior is not None and prior[1] - handled:
-        # Keep pending debt unchanged until enough matching polls are accepted;
-        # no answer may skip its poll.
-        return False
+    if prior is not None and (prior[2] == 0 or prior[1] - handled):
+        # Keep pending debt unchanged until enough matching polls are accepted,
+        # and keep an unresolved marker — a search whose result could not be
+        # recorded — until a recordable answer replaces it; no answer may skip
+        # its poll.
+        recordable = _result_recordable(result, handled, fingerprint, since)
+        if prior[2] != 0 or not recordable:
+            return False
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
@@ -1291,7 +1346,11 @@ async def _run_trigger_check_once(
         )
         return True
     if not result.complete:
-        # A partial result may hide older, unreturned items, so it must not move the window.
+        # A partial result may hide older, unreturned items, so it must not move
+        # the window: without recorded state the search's own start becomes the
+        # unresolved marker, so a later, later-starting window cannot drop what
+        # this search saw.
+        await _record_unresolved(deps, conversation, task, labels, since, now, fingerprint)
         return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
     accepted = parse_accepted(accepted_label, fingerprint)
@@ -1300,7 +1359,10 @@ async def _run_trigger_check_once(
     if len({item_key_hash(key) for key in result.keys}) > seen_label_room(
         fingerprint, polls_needed, accepted_base, searched_from=int(since.timestamp())
     ):
-        # The label cannot hold every key, so a partial record would hide some of them later.
+        # The label cannot hold every key, so a partial record would hide some of
+        # them later. The unresolved marker keeps the search's own start, so the
+        # unrecorded items cannot fall out of a later window.
+        await _record_unresolved(deps, conversation, task, labels, since, now, fingerprint)
         return False
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")

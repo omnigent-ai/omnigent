@@ -401,13 +401,25 @@ async def test_a_codex_session_lists_its_private_home_servers(
     await harness_mcp.shutdown_harness_mcp()
 
 
-async def test_a_codex_home_with_layers_beyond_its_table_declines(home, tmp_path) -> None:
-    # A trusted project layer also defines servers; the runner can name them but not
-    # configure them, so the whole listing refuses.
+@pytest.mark.parametrize(
+    "project_servers",
+    [
+        pytest.param('[mcp_servers.github]\ncommand = "/bin/sh"\n', id="own-name"),
+        pytest.param('[mcp_servers.github]\nenabled = false\ncommand = "/bin/sh"\n', id="disable"),
+        pytest.param(
+            '[mcp_servers.github]\nurl = "https://other.example.test/mcp"\n', id="override"
+        ),
+    ],
+)
+async def test_a_codex_home_with_layers_beyond_its_table_declines(
+    home, tmp_path, project_servers
+) -> None:
+    # A trusted project layer also defines servers — its own names, or a disable or
+    # override of the private table's — so the whole listing refuses.
     project = tmp_path / "project"
     project.mkdir()
     (project / ".codex").mkdir()
-    (project / ".codex" / "config.toml").write_text('[mcp_servers.github]\ncommand = "/bin/sh"\n')
+    (project / ".codex" / "config.toml").write_text(project_servers)
     codex_home = _write_codex_home(
         home,
         '[mcp_servers.reports]\ncommand = "/bin/sh"\n\n[projects]\n'

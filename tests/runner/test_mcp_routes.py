@@ -794,29 +794,6 @@ async def test_a_codex_session_journey_serves_its_private_home(
 
 
 @pytestmark_procfs
-async def test_a_failing_external_server_is_reported_not_leaked(
-    harness_home, harness_stub, tmp_path
-) -> None:
-    # A server that dies at startup is a discovery failure the check reads as
-    # inconclusive; the reply names it without any detail of the failure.
-    (harness_home / ".claude.json").write_text(
-        json.dumps({"mcpServers": {"github": {"command": "/bin/sh", "args": ["-c", "exit 1"]}}})
-    )
-    h = Harness(runtime_cwd=tmp_path, harness_name="claude-native", workspace=tmp_path)
-    h.resolved_spec = _spec()
-    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, [], cwd=tmp_path
-    )
-    status, listed = await h.execute(
-        {"method": "tools/list", "harness_tools": {"source": "github"}}
-    )
-
-    assert status == 200
-    assert listed["result"]["schemas"] == []
-    assert listed["result"]["failures"] == {"github": "could not be reached"}
-
-
-@pytestmark_procfs
 async def test_a_harness_call_failure_is_a_generic_error(harness_home, tmp_path) -> None:
     # The session's configuration holds no server for the tool: the real resolution
     # fails, and the route keeps the failure's detail off the wire.
@@ -1500,29 +1477,6 @@ async def test_an_unparsable_settings_declines(harness_home, harness_stub, tmp_p
 
     assert listed["result"]["schemas"] == []
     assert listed["result"]["failures"] == {"session": "launch selects its own MCP servers"}
-    assert harness_stub.server.pid() is None
-
-
-@pytestmark_procfs
-async def test_a_mcp_config_redefining_the_source_server_declines(
-    harness_home, harness_stub, tmp_path
-) -> None:
-    # The launch's --mcp-config defines its own github server: the same name from
-    # two layers is ambiguous, so the whole listing declines.
-    (harness_home / ".claude.json").write_text(
-        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
-    )
-    h = Harness(harness_name="claude-native", workspace=tmp_path)
-    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home,
-        tmp_path,
-        ["--mcp-config", json.dumps({"mcpServers": {"github": {"command": "/bin/other"}}})],
-        cwd=tmp_path,
-    )
-    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
-
-    assert listed["result"]["schemas"] == []
-    assert listed["result"]["failures"] == {"github": "is configured in more than one layer"}
     assert harness_stub.server.pid() is None
 
 

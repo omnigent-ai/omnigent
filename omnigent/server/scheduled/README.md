@@ -450,7 +450,9 @@ asks the session's runner for one coarse search. Checks run each time a trigger'
 comes due — after a skip or a normal poll that is every `TRIGGER_POLL_SECONDS` (two
 minutes by default), on the saved schedule otherwise. Per eligible poll the cost is the
 admission reads the fire itself takes (a projected conversation read of the routing,
-admission and trigger labels, and the agent read admission performs), one `tools/list` to
+admission and trigger labels, the agent read admission performs, and the
+owner-registration and host-placement reads the candidate pass and routing already
+make), one `tools/list` to
 the runner for the session's own tools and,
 only when that listing serves no usable search tool, a second `tools/list` for the MCP
 servers the session's harness itself is configured with; then at most five `tools/call`s

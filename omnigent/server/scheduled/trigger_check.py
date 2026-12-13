@@ -41,8 +41,7 @@ TRIGGER_CHECK_PAGE_SIZE = 20
 # Queries start this long before the later of the stored check times. It matches the manager
 # template's search overlap, so an item indexed a few minutes late is still in the next window.
 TRIGGER_CHECK_OVERLAP = timedelta(seconds=300)
-# The manager handles at most this many unseen items in one run. A check with more than this
-# many unseen items does not record them, so the next check still answers "new".
+# Each accepted poll covers at most ten items; larger results retain poll debt.
 TRIGGER_CHECK_MAX_HANDLED_PER_POLL = 10
 # The window with no valid check time, matching the lookback the trigger prompt names.
 TRIGGER_CHECK_LOOKBACK = timedelta(hours=1)
@@ -302,7 +301,7 @@ TRIGGER_HEADER_VERSION = 1
 TRIGGER_CERTIFIABLE_BODY_MAX_BYTES = 128 * 1024
 
 
-def _match_trigger_header(prompt: str) -> tuple[int, str, int] | None:
+def _match_trigger_header(prompt: str) -> tuple[str, str, int] | None:
     """The prompt's trigger header as (version, payload, body), or ``None``.
 
     Only the opening header line is bounded, not the prompt: rendered template bodies
@@ -319,8 +318,10 @@ def _match_trigger_header(prompt: str) -> tuple[int, str, int] | None:
     match = _TRIGGER_HEADER.match(prompt)
     if match is None:
         return None
+    # The version stays a literal: a malformed or enormous digit string is a
+    # mismatch, never an unbounded integer conversion.
     payload: str = match[2]
-    return int(match[1]), payload, match.end()
+    return match[1], payload, match.end()
 
 
 def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
@@ -368,7 +369,7 @@ def trigger_prompt_certifiable(prompt: str) -> str | None:
     if match is None:
         return "prompt_unreadable"
     version, payload, body_start = match
-    if version != TRIGGER_HEADER_VERSION:
+    if version != str(TRIGGER_HEADER_VERSION):
         return "prompt_version_unsupported"
     try:
         config = json.loads(payload)
@@ -651,7 +652,9 @@ def valid_seen(
         return None
     checked_at, hashes, polls_needed, accepted_base, _searched_from = parsed
     _run_id, _started_at, count = accepted
-    if count - accepted_base < polls_needed:
+    # A zero-poll state is the unresolved marker: a search whose result could not
+    # be recorded. No acceptance count ever covers it.
+    if polls_needed == 0 or count - accepted_base < polls_needed:
         return None
     return checked_at, hashes
 
