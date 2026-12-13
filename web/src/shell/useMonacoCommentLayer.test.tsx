@@ -116,6 +116,7 @@ interface HookProps {
   pendingBodyRef?: React.RefObject<string>;
   mounted?: boolean;
   path?: string;
+  attachToAgent?: boolean;
 }
 
 // Host component: calls the hook and renders its returned ReactNode (the
@@ -132,6 +133,7 @@ function Host(props: HookProps & { editorRef: React.RefObject<CodeEditorInstance
     canMessageAgent: props.canMessageAgent ?? true,
     pendingBodyRef: props.pendingBodyRef,
     path: props.path,
+    attachToAgent: props.attachToAgent,
   }) as React.ReactElement | null;
 }
 
@@ -209,10 +211,14 @@ describe("useMonacoCommentLayer — attach-to-agent button", () => {
   afterEach(() => useChatStore.setState({ sessionHarness: null }));
 
   it("offers Attach to agent beside Add comment for editors on a native coding agent", () => {
-    useChatStore.setState({ sessionHarness: "claude-native" });
     const fake = makeFakeEditor(CONTENT);
     fake.setSelection(1, 3);
-    renderLayer(fake, { canComment: true, canMessageAgent: true, path: "a.ts" });
+    renderLayer(fake, {
+      canComment: true,
+      canMessageAgent: true,
+      path: "a.ts",
+      attachToAgent: true,
+    });
     act(() => fake.fire("selection"));
     expect(document.querySelector("[data-add-comment-btn]")).not.toBeNull();
     expect(document.querySelector("[data-attach-agent-btn]")).not.toBeNull();
@@ -220,10 +226,14 @@ describe("useMonacoCommentLayer — attach-to-agent button", () => {
 
   it("lets a comment-only collaborator comment without attaching to the agent", () => {
     // WHY: comment access must never become a path to message the agent.
-    useChatStore.setState({ sessionHarness: "claude-native" });
     const fake = makeFakeEditor(CONTENT);
     fake.setSelection(1, 3);
-    renderLayer(fake, { canComment: true, canMessageAgent: false, path: "a.ts" });
+    renderLayer(fake, {
+      canComment: true,
+      canMessageAgent: false,
+      path: "a.ts",
+      attachToAgent: true,
+    });
     act(() => fake.fire("selection"));
     expect(document.querySelector("[data-add-comment-btn]")).not.toBeNull();
     expect(document.querySelector("[data-attach-agent-btn]")).toBeNull();

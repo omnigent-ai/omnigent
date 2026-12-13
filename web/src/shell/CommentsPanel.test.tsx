@@ -202,7 +202,7 @@ const FRESH_SELECTION: ActiveSelection = {
 };
 
 function renderGated(opts: {
-  canComment: boolean;
+  canComment?: boolean;
   canEdit?: boolean;
   comments?: Comment[];
   activeSelection?: ActiveSelection | null;
@@ -224,7 +224,7 @@ function renderGated(opts: {
       onClickComment={vi.fn()}
       canAddress={false}
       addressPending={false}
-      canComment={opts.canComment}
+      canComment={opts.canComment ?? opts.canEdit}
       canEdit={opts.canEdit}
       onCopyCommentLink={vi.fn()}
     />,

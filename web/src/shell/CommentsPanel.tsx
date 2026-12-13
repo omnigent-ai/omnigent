@@ -541,9 +541,7 @@ export function CommentsPanel({
                     cardRef={isSelected ? selectedCardRef : undefined}
                     onClick={() => onClickComment(c)}
                     onDelete={
-                      canModify(c) || canDeleteAnyComment
-                        ? () => onDeleteComment(c.id)
-                        : undefined
+                      canModify(c) || canDeleteAnyComment ? () => onDeleteComment(c.id) : undefined
                     }
                     onEdit={canModify(c) ? (newBody) => onEditComment(c.id, newBody) : undefined}
                     onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
@@ -575,9 +573,7 @@ export function CommentsPanel({
                   cardRef={isSelected ? selectedCardRef : undefined}
                   onClick={() => onClickComment(c)}
                   onDelete={
-                    canModify(c) || canDeleteAnyComment
-                      ? () => onDeleteComment(c.id)
-                      : undefined
+                    canModify(c) || canDeleteAnyComment ? () => onDeleteComment(c.id) : undefined
                   }
                   onEdit={
                     projectOptions && canModify(c)
