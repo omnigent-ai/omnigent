@@ -20,8 +20,8 @@ import itertools
 import json
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -251,6 +251,8 @@ class _OwnerDecision:
     watched: SpaceCache | None = None
     # Ownership is unknown: reads go uncached, and writes are refused until it is known again.
     unknown: bool = False
+    # For an uncached request: counts it until the release it returns is awaited.
+    track: Callable[[str], Callable[[], Awaitable[None]]] | None = None
     # The space was just acquired and is inside its grace period: served uncached.
     warming: bool = False
     # The grace period is over: the space's cache is reset and caught up before this request.
@@ -319,6 +321,12 @@ class _SpaceRoute(APIRoute):
                     )
                 request.state.space_owner_cache = cache_for_request
                 request.state.space_owner_unknown = decision.unknown
+                # An uncached request may commit without invalidating the cache until it ends.
+                release = (
+                    decision.track(space_id)
+                    if decision.track is not None and space_id is not None
+                    else None
+                )
                 try:
                     response = await original(request)
                 finally:
@@ -333,6 +341,8 @@ class _SpaceRoute(APIRoute):
                     ):
                         cleanup = asyncio.ensure_future(_settle_then_drop(work, watched, space_id))
                         await asyncio.shield(cleanup)
+                    if release is not None:
+                        await release()
             except _SPACE_ERRORS as exc:
                 return space_failure(exc, getattr(request.state, "space_request_id", None))
             except OmnigentError as exc:
@@ -352,6 +362,11 @@ class _SpaceRoute(APIRoute):
             return response
 
         return guarded
+
+
+def _drop_if_held(cache: SpaceCache, space_id: str) -> None:
+    if cache.holds_or_filling(space_id):
+        cache.drop_space(space_id)
 
 
 def _space_route_class(owner_gate: Callable[[Request, str | None], _OwnerDecision]) -> type:
@@ -445,9 +460,9 @@ def create_spaces_router(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     space_ownership: SpaceOwnership | None = None,
-    owner_grace_seconds: float = SPACE_OWNER_GRACE_SECONDS,
+    owner_grace_seconds: float | None = None,
     flag_warmup_seconds: float | None = None,
-    write_deadline_seconds: float = SPACE_WRITE_DEADLINE_SECONDS,
+    write_deadline_seconds: float | None = None,
     drain_seconds: float = SPACE_OWNER_DRAIN_SECONDS,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
@@ -464,6 +479,10 @@ def create_spaces_router(
     :param flag_warmup_seconds: How long the feature must have been on in this process before
         the cache is filled or served.
     """
+    if owner_grace_seconds is None:
+        owner_grace_seconds = SPACE_OWNER_GRACE_SECONDS
+    if write_deadline_seconds is None:
+        write_deadline_seconds = SPACE_WRITE_DEADLINE_SECONDS
     if owner_grace_seconds <= write_deadline_seconds + WRITE_DEADLINE_MARGIN_SECONDS:
         # A write accepted by a former owner must stop before the new owner's grace ends.
         raise ValueError(
@@ -493,6 +512,35 @@ def create_spaces_router(
 
     ownership.on_lost(_forget_acquisition)
     ownership.on_lost(owner_cache.drop_space)
+    # Spaces with an uncached request in flight. Only the event loop reads or changes this count.
+    uncached_requests: dict[str, int] = {}
+
+    def _track_uncached(space_id: str) -> Callable[[], Awaitable[None]]:
+        """Count an uncached request on *space_id* until its release runs: the cache then drops
+        what the request may have replaced, and cached serving may resume."""
+        uncached_requests[space_id] = uncached_requests.get(space_id, 0) + 1
+
+        async def release() -> None:
+            try:
+                await asyncio.to_thread(_drop_if_held, owner_cache, space_id)
+            finally:
+                _uncount(space_id)
+
+        return release
+
+    def _write_fenced(state: Any) -> bool:
+        """Whether a write runs under the deadline and ownership fence now: with the feature on,
+        or while the feature's cache drains after it was turned off."""
+        if space_owner_cache_enabled(state):
+            return True
+        return drain_until[0] is not None and clock() < drain_until[0]
+
+    def _uncount(space_id: str) -> None:
+        remaining = uncached_requests.get(space_id, 0) - 1
+        if remaining > 0:
+            uncached_requests[space_id] = remaining
+        else:
+            uncached_requests.pop(space_id, None)
 
     def _effective_epoch(enabled: bool) -> int | None:
         """The cache epoch this request should serve under: 0 while the feature is off, and
@@ -524,11 +572,15 @@ def create_spaces_router(
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
         if enabled and drain_until[0] is not None:
-            # The feature came back during a drain: nothing cached before it may be served.
+            # The feature came back during a drain: nothing cached before it may be served, and
+            # ownership is decided as for any uncached request.
             drain_until[0] = None
             flag_on_since[0] = clock()
-            return _OwnerDecision(
-                drop=lambda _space_id: owner_cache.drop_all(), watched=owner_cache, warming=True
+            return replace(
+                _uncached_decision(space_id),
+                drop=lambda _space_id: owner_cache.drop_all(),
+                watched=owner_cache,
+                warming=True,
             )
         if not enabled:
             if owner_cache.epoch_value > 0 and drain_until[0] is None:
@@ -577,6 +629,9 @@ def create_spaces_router(
             # The flag was just seen on. Other processes may not have it yet, so nothing is
             # filled or served from the cache until it has been on for the whole warm-up.
             return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
+        if uncached_requests.get(space_id):
+            # An uncached request may have a commit this cache has not yet dropped: admit nothing.
+            return _OwnerDecision(drop=dropping, watched=owner_cache)
         acquired = acquired_at.get(space_id)
         if acquired is None:
             return _OwnerDecision(cache=owner_cache)
@@ -590,7 +645,10 @@ def create_spaces_router(
         )
 
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
-        return _decide(space_owner_cache_enabled(request.app.state), space_id)
+        decision = _decide(space_owner_cache_enabled(request.app.state), space_id)
+        if decision.cache is None and decision.routing_key is None and space_id is not None:
+            return replace(decision, track=_track_uncached)
+        return decision
 
     def _catch_up(space_id: str, generation: int) -> bool:
         """Reset a newly owned space's cache and read its change log once to catch late writes.
@@ -718,15 +776,13 @@ def create_spaces_router(
                 on_repair=owner_cache.drop_space,
                 on_gone=owner_cache.drop_space,
             )
-            if not space_owner_cache_enabled(request.app.state):
-                # With the feature off there is no deadline and no fence: the write runs as it
-                # did before the feature.
+            if not _write_fenced(request.app.state):
+                # With the feature fully off there is no deadline and no fence: the write runs as
+                # it did before the feature.
                 return operation(service)
             app_id = request.path_params.get("app_id")
             still_owned = (
-                (lambda: ownership.owns(app_id) is not False)
-                if app_id is not None and space_owner_cache_enabled(request.app.state)
-                else None
+                (lambda: ownership.owns(app_id) is not False) if app_id is not None else None
             )
             try:
                 with write_fence(write_deadline_seconds, still_owned):

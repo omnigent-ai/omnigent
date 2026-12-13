@@ -347,38 +347,59 @@ def test_a_malformed_space_id_never_reaches_the_ownership_provider(
 async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_passes(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.stores.space_store import cache as cache_module
-
     real_monotonic = time.monotonic
     offset = [0.0]
     # The router reads the clock when it is built, so the offset applies from here on.
     monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
     owner = _Ownership(True)
-    transport = httpx.ASGITransport(
-        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    )
-    cached_spaces: list[str] = []
-    original = cache_module.SpaceCache.files
-
-    def spy(self, inner, space_id, scope):  # type: ignore[no-untyped-def]
-        cached_spaces.append(space_id)
-        return original(self, inner, space_id, scope)
-
-    monkeypatch.setattr(cache_module.SpaceCache, "files", spy)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    other_app = _app(stores, tmp_path, features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
         space = await _published(client)
-        owner.notify_acquired(space["id"])
-        cached_spaces.clear()
-        await client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
         )
-        assert cached_spaces == []  # inside the grace period: uncached
+        record = created.json()["result"]
+        await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )  # warm
+
+        owner.notify_acquired(space["id"])
+        replaced = await other.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r2",
+            ),
+            headers=_as(ALICE),
+        )
+        assert replaced.status_code == 200, replaced.text
+
+        # Inside the grace period the warm v1 in the owner's cache is not served.
+        during = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert during.json()["result"]["value"] == {"title": "v2"}
 
         offset[0] += 46
-        await client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        after = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
-        assert cached_spaces and set(cached_spaces) == {space["id"]}  # grace over: cached
+        assert after.json()["result"]["value"] == {"title": "v2"}
 
 
 async def test_a_warm_list_and_get_read_no_setup_or_data_files(
@@ -473,31 +494,52 @@ async def test_a_publish_is_seen_at_once_through_the_owner_cache(
 
 
 async def test_losing_ownership_drops_the_space_from_the_owner_cache(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    from omnigent.stores.space_store import cache as cache_module
-
-    dropped: list[str] = []
-    original = cache_module.SpaceCache.drop_space
-
-    def spy(self, space_id):  # type: ignore[no-untyped-def]
-        dropped.append(space_id)
-        return original(self, space_id)
-
-    monkeypatch.setattr(cache_module.SpaceCache, "drop_space", spy)
     owner = _Ownership(True)
-    transport = httpx.ASGITransport(
-        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    other_app = _app(stores, tmp_path, features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
         space = await _published(client)
-        await client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
         )
-        dropped.clear()
-        owner.notify_lost(space["id"])
+        record = created.json()["result"]
+        await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )  # warm
 
-    assert dropped == [space["id"]]
+        # Another replica changes the record while this one is not the owner.
+        owner.notify_lost(space["id"])
+        replaced = await other.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r2",
+            ),
+            headers=_as(ALICE),
+        )
+        assert replaced.status_code == 200, replaced.text
+
+        owner.notify_acquired(space["id"])
+        fetched = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+    assert fetched.json()["result"]["value"] == {"title": "v2"}
 
 
 async def test_a_conditionally_deleted_draft_is_not_served_from_the_owner_cache(
@@ -651,8 +693,35 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         fetched = await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
+        assert fetched.json()["result"]["value"] == {"title": "v2"}
 
-    assert fetched.json()["result"]["value"] == {"title": "v2"}
+        # Re-enabled during the drain: the first request gets the ownership decision too.
+        app.state.feature_flags = off
+        await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        app.state.feature_flags = on
+        owner.answer = None
+        unknown_write = await client.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=fetched.json()["result"]["version"],
+                value={"title": "v3"},
+                operation_id="r3",
+            ),
+            headers=_as(ALICE),
+        )
+        assert unknown_write.status_code == 503, unknown_write.text
+        assert unknown_write.json()["error"]["details"]["retryable"] is True
+
+        owner.answer = False
+        refused_read = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert refused_read.status_code == 400, refused_read.text
+        assert refused_read.json()["error"]["code"] == "wrong_replica"
+        owner.answer = True
 
 
 async def test_a_replica_that_never_saw_the_off_period_drops_its_cache_at_the_next_epoch(
@@ -750,24 +819,23 @@ async def test_an_unchanged_epoch_keeps_the_cache(
     assert reads == []  # the same epoch: served from the cache
 
 
-async def test_a_settings_repair_by_a_list_is_seen_by_the_next_rename(
+async def test_a_list_repairs_settings_left_behind_by_a_failed_rename(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A rename whose settings write fails leaves the settings behind the metadata. A list
-    # request repairs them through an uncached service; the next rename must not reuse the
-    # stale settings head the owner cache still holds.
+    # A rename writes its settings, then fails writing the metadata: the settings name runs ahead.
+    # A list repairs the settings, and the next rename must then succeed through the owner cache.
     from omnigent.stores.space_store import local as local_module
 
-    original_create = local_module.LocalSpaceFiles.create_json
+    original_rename = local_module.LocalSpaceStore.rename
     armed = {"on": False}
 
-    def fail_one_settings_write(self, path, value):  # type: ignore[no-untyped-def]
-        if armed["on"] and "settings" in path:
+    def fail_one_rename(self, space_id, name):  # type: ignore[no-untyped-def]
+        if armed["on"]:
             armed["on"] = False
-            raise OSError("settings write failed")
-        return original_create(self, path, value)
+            raise OSError("metadata write failed after the settings commit")
+        return original_rename(self, space_id, name)
 
-    monkeypatch.setattr(local_module.LocalSpaceFiles, "create_json", fail_one_settings_write)
+    monkeypatch.setattr(local_module.LocalSpaceStore, "rename", fail_one_rename)
     transport = httpx.ASGITransport(
         app=_app(stores, tmp_path, features="spaces,space_owner_cache")
     )
@@ -783,6 +851,7 @@ async def test_a_settings_repair_by_a_list_is_seen_by_the_next_rename(
 
         listed = await client.get("/v1/spaces", headers=_as(ALICE))
         assert listed.status_code == 200, listed.text
+        assert (await client.get(base, headers=_as(ALICE))).json()["name"] == "Board"
 
         renamed = await client.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
         assert renamed.status_code == 200, renamed.text
@@ -840,21 +909,21 @@ async def test_a_multi_process_owner_without_an_epoch_never_serves_a_cached_valu
 async def test_a_repair_by_another_replica_does_not_leave_the_owner_on_a_stale_settings_head(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The owner's rename commits the record and fails its settings write. Another replica's
+    # The owner's rename writes its settings, then fails writing the metadata. Another replica's
     # list repairs the settings; the owner's next rename must then succeed, not conflict on a
     # stale cached head.
     from omnigent.stores.space_store import local as local_module
 
-    original_create = local_module.LocalSpaceFiles.create_json
+    original_rename = local_module.LocalSpaceStore.rename
     armed = {"on": False}
 
-    def fail_one_settings_write(self, path, value):  # type: ignore[no-untyped-def]
-        if armed["on"] and "settings" in path:
+    def fail_one_rename(self, space_id, name):  # type: ignore[no-untyped-def]
+        if armed["on"]:
             armed["on"] = False
-            raise OSError("settings write failed")
-        return original_create(self, path, value)
+            raise OSError("metadata write failed after the settings commit")
+        return original_rename(self, space_id, name)
 
-    monkeypatch.setattr(local_module.LocalSpaceFiles, "create_json", fail_one_settings_write)
+    monkeypatch.setattr(local_module.LocalSpaceStore, "rename", fail_one_rename)
     owner_app = _app(stores, tmp_path / "owner", features="spaces,space_owner_cache")
     other_app = _app(stores, tmp_path / "other", features="spaces")
     async with (
@@ -1006,3 +1075,125 @@ async def test_deleting_a_space_drops_its_owner_cache(
         gone = await client.get(base, headers=_as(ALICE))
 
     assert gone.status_code == 404
+
+
+async def test_a_cached_read_never_admits_a_value_an_uncached_rename_is_still_replacing(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A rename runs uncached during the grace period and stalls after its commit. Reads during
+    # the stall must see the committed name, not a record the cache filled before the commit.
+    from omnigent.server import spaces as spaces_routes
+    from omnigent.stores.space_store import local as local_module
+
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    # Only the router's clock moves; the write deadline keeps real time.
+    monkeypatch.setattr(
+        spaces_routes,
+        "time",
+        SimpleNamespace(monotonic=lambda: real_monotonic() + offset[0]),
+    )
+    started = threading.Event()
+    commit_gate = threading.Event()
+    committed = threading.Event()
+    finish_gate = threading.Event()
+    original_rename = local_module.LocalSpaceStore.rename
+
+    def rename_in_steps(self, space_id, name):  # type: ignore[no-untyped-def]
+        started.set()
+        commit_gate.wait(10)
+        renamed = original_rename(self, space_id, name)
+        committed.set()
+        finish_gate.wait(10)
+        return renamed
+
+    monkeypatch.setattr(local_module.LocalSpaceStore, "rename", rename_in_steps)
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}"
+        owner.notify_acquired(space["id"])
+
+        rename = asyncio.create_task(
+            client.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
+        )
+        await asyncio.to_thread(started.wait, 10)
+        offset[0] += 46  # the grace period is over while the rename is still in flight
+        before_commit = await client.get(base, headers=_as(ALICE))
+        assert before_commit.json()["name"] == "Board"
+
+        commit_gate.set()
+        await asyncio.to_thread(committed.wait, 10)
+        after_commit = await client.get(base, headers=_as(ALICE))
+        assert after_commit.json()["name"] == "Gamma"
+
+        finish_gate.set()
+        renamed = await rename
+        assert renamed.status_code == 200, renamed.text
+        assert (await client.get(base, headers=_as(ALICE))).json()["name"] == "Gamma"
+
+
+async def test_an_ownership_loss_during_a_drain_refuses_the_accepted_write(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # While the cache drains, a write still runs under the ownership fence: ownership lost during
+    # the write refuses it, so the successor cannot be left serving a value this write replaced.
+    from omnigent.server import spaces as spaces_routes
+
+    owner = _Ownership(True)
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+    real_fence = spaces_routes.write_fence
+    losing = {"armed": False}
+
+    def fence_that_loses_ownership(seconds, still_owned=None):  # type: ignore[no-untyped-def]
+        def lost() -> bool:
+            if losing["armed"]:
+                owner.answer = False
+                return False
+            return True
+
+        return real_fence(seconds, lost)
+
+    monkeypatch.setattr(spaces_routes, "write_fence", fence_that_loses_ownership)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+
+        app.state.feature_flags = off
+        await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        losing["armed"] = True
+        refused = await client.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r1",
+            ),
+            headers=_as(ALICE),
+        )
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["error"]["code"] == "WRITE_DEADLINE"
+        losing["armed"] = False
+        owner.answer = True
+        app.state.feature_flags = on
+        readback = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+
+    assert readback.json()["result"]["value"] == {"title": "v1"}
