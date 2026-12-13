@@ -68,3 +68,28 @@ def test_ownerless_fallback_ranks_comment_between_read_and_edit(
     conversations, conv_id = _session_with(db_uri, grants)
     assert conversations.get_session_owner(conv_id) == expected_owner
     assert conversations.get_session_owner(conv_id, owner_only=True) is None
+
+
+@pytest.mark.parametrize(
+    "existing,requested,stored",
+    [
+        (LEVEL_EDIT, LEVEL_COMMENT, LEVEL_EDIT),
+        (LEVEL_MANAGE, LEVEL_COMMENT, LEVEL_MANAGE),
+        (LEVEL_COMMENT, LEVEL_EDIT, LEVEL_EDIT),
+        (LEVEL_READ, LEVEL_COMMENT, LEVEL_COMMENT),
+    ],
+)
+def test_ensure_minimum_keeps_the_higher_level_by_rank(
+    db_uri: str, existing: int, requested: int, stored: int
+) -> None:
+    # A raw SQL compare would treat Comment (5) as above Edit and Manage.
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversation = conversations.create_conversation(workspace="/tmp")
+    permissions.grant("owner@example.com", conversation.id, LEVEL_OWNER)
+    permissions.grant("grantee@example.com", conversation.id, existing)
+
+    permissions.grant("grantee@example.com", conversation.id, requested, ensure_minimum=True)
+
+    granted = permissions.get("grantee@example.com", conversation.id)
+    assert granted is not None and granted.level == stored

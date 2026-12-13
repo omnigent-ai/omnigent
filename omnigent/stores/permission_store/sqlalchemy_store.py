@@ -55,6 +55,7 @@ from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_OWNER,
+    LEVEL_RANKS,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
     effective_admin,
@@ -210,7 +211,12 @@ def _upsert_grant(
             .values(**key, level=level)
             .on_conflict_do_nothing(index_elements=key_columns)
         )
-    next_level = case((model.level < level, level), else_=model.level) if ensure_minimum else level
+    if ensure_minimum:
+        # Rank in SQL too: a raw compare would treat Comment (5) as above Edit and Manage.
+        stored_rank = case(LEVEL_RANKS, value=model.level, else_=0)
+        next_level = case((stored_rank < level_rank(level), level), else_=model.level)
+    else:
+        next_level = level
     if dialect == "sqlite":
         return (
             sqlite_insert(model)
