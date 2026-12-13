@@ -588,9 +588,7 @@ def _prune_event_runs(
         candidates = []
     kept = {original_trigger_key(key) for key in unfinished if key is not None}
     stale = [
-        row.id
-        for row in candidates
-        if original_trigger_key(row.trigger_key or "") not in kept
+        row.id for row in candidates if original_trigger_key(row.trigger_key or "") not in kept
     ]
     if stale:
         session.execute(
