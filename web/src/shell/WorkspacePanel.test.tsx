@@ -888,6 +888,19 @@ describe("WorkspacePanel surface presentation", () => {
     expect(input).toHaveFocus();
     expect(frames).toEqual([]);
 
+    // Focus the user moves elsewhere before the next frame stays where they put it.
+    input.blur();
+    const other = document.createElement("input");
+    document.body.append(other);
+    const refuseOnce = vi.spyOn(input, "focus").mockImplementationOnce(() => {});
+    fireEvent.keyDown(window, chord);
+    other.focus();
+    act(() => frames.shift()?.(0));
+    expect(other).toHaveFocus();
+    expect(frames).toEqual([]);
+    refuseOnce.mockRestore();
+    other.remove();
+
     // An input that never takes focus stops retrying after a bounded number of frames.
     input.blur();
     vi.spyOn(input, "focus").mockImplementation(() => {});

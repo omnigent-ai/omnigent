@@ -1797,8 +1797,15 @@ function WorkspacePanelImpl({
     // A reopening rail may not take focus on its first frame, so retry for a few frames.
     let frame = 0;
     let attempts = 0;
+    const origin = document.activeElement;
     const focusSearch = () => {
       const input = contentSearchInputRef.current;
+      const active = document.activeElement;
+      // A click or Tab since the last try moved focus on purpose; don't pull it back.
+      if (attempts > 0 && active !== origin && active !== document.body && active !== input) {
+        setContentSearchFocusSession(null);
+        return;
+      }
       input?.focus();
       attempts += 1;
       if ((input !== null && document.activeElement === input) || attempts >= SEARCH_FOCUS_FRAMES) {
