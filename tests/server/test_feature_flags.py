@@ -31,6 +31,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.CLAUDE_OSC_STATUS,
             Feature.CODEX_PLAN_AT_LAUNCH,
             Feature.COMPARISON_PATCH_DIFFS,
+            Feature.GITHUB_READ_BUDGET,
             Feature.GRID_SESSIONS_DISPLAY_UI,
             Feature.HOST_SAVED_INPUT_SCAN,
             Feature.PEER_SESSION_MESSAGING,
@@ -87,6 +88,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
+        "github_read_budget": True,
     }
 
 
@@ -101,6 +103,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
+        "github_read_budget",
         "grid_sessions_display_ui",
         "harness_install",
         "host_saved_input_scan",
@@ -160,6 +163,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
+        "github_read_budget",
         "grid_sessions_display_ui",
         "host_saved_input_scan",
         "peer_session_messaging",
@@ -188,6 +192,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
+        "github_read_budget",
         "grid_sessions_display_ui",
         "host_saved_input_scan",
         "peer_session_messaging",
@@ -254,6 +259,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
+        "github_read_budget",
         "grid_sessions_display_ui",
         "host_saved_input_scan",
         "peer_session_messaging",
@@ -356,30 +362,24 @@ def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
 
 
 @pytest.mark.parametrize(
-    ("override", "enabled", "intent", "page_sees_equal"),
+    ("override", "enabled", "intent"),
     [
-        ("", False, FeatureIntent.AUTOMATIC, True),
-        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC, True),
-        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, False),
-        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF, False),
-        ("floating_panes", True, FeatureIntent.ON, False),
-        ("floating_panes,-floating_panes", False, FeatureIntent.OFF, True),
-        ("-workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, True),
-        ("workspace_sidebar_v2,floating_panes", True, FeatureIntent.ON, True),
+        ("", False, FeatureIntent.AUTOMATIC),
+        ("workspace_sidebar_v2", False, FeatureIntent.AUTOMATIC),
+        ("floating_panes", True, FeatureIntent.ON),
+        ("workspace_sidebar_v2,floating_panes", True, FeatureIntent.ON),
+        ("floating_panes,-floating_panes", False, FeatureIntent.OFF),
     ],
 )
-def test_floating_panes_follows_workspace_sidebar_v2_unless_named(
-    override: str, enabled: bool, intent: FeatureIntent, page_sees_equal: bool
+def test_floating_panes_is_off_unless_named_even_with_workspace_sidebar_v2(
+    override: str, enabled: bool, intent: FeatureIntent
 ) -> None:
+    """Sidebar v2 keeps sharp corners; a deployment that wants floating panes names them."""
     flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
 
     assert flags.enabled(Feature.FLOATING_PANES) is enabled
     assert flags.frontend_dict()["floating_panes"] is enabled
     assert flags.intent(Feature.FLOATING_PANES) is intent
-    # The page sees only resolved values: equal ones take a device's sidebar override, an
-    # explicit value equal to the sidebar's too; only a difference shows an explicit one.
-    page = flags.frontend_dict()
-    assert (page["floating_panes"] == page["workspace_sidebar_v2"]) is page_sees_equal
 
 
 @pytest.mark.parametrize(
@@ -422,16 +422,18 @@ def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
     # The followed feature turning on by default carries Automatic along, but not an explicit off.
     ramped = tuple(
         dataclasses.replace(definition, default_enabled=True)
-        if definition.feature is Feature.WORKSPACE_SIDEBAR_V2
+        if definition.feature is Feature.PULL_REQUESTS_V2
         else definition
         for definition in FEATURE_DEFINITIONS
     )
 
-    assert Feature.FLOATING_PANES in resolve_effective_features(ramped, {})
-    assert Feature.FLOATING_PANES not in resolve_effective_features(
-        ramped, {Feature.FLOATING_PANES: FeatureIntent.OFF}
+    assert Feature.PULL_REQUEST_OPEN_IN_OMNIGENT in resolve_effective_features(ramped, {})
+    assert Feature.PULL_REQUEST_OPEN_IN_OMNIGENT not in resolve_effective_features(
+        ramped, {Feature.PULL_REQUEST_OPEN_IN_OMNIGENT: FeatureIntent.OFF}
     )
-    assert Feature.FLOATING_PANES not in resolve_effective_features(FEATURE_DEFINITIONS, {})
+    assert Feature.PULL_REQUEST_OPEN_IN_OMNIGENT not in resolve_effective_features(
+        FEATURE_DEFINITIONS, {}
+    )
 
 
 def test_a_followed_feature_needs_a_definition_and_no_cycle() -> None:
@@ -635,3 +637,22 @@ def test_space_sharing_is_on_by_default_and_backend_only() -> None:
     disabled = resolve_feature_flags({FEATURES_ENV_VAR: "-space_sharing"})
     assert not disabled.enabled(Feature.SPACE_SHARING)
     assert "space_sharing" not in disabled.frontend_dict()
+
+
+def test_the_read_budget_stamp_follows_the_flag_the_server_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+
+    # Outside a server there is nothing to stamp, so a runner or host takes the default.
+    assert feature_flags.github_read_budget_stamp() is None
+    for environ, stamp in [({}, True), ({FEATURES_ENV_VAR: "-github_read_budget"}, False)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.github_read_budget_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.github_read_budget_stamp() is True

@@ -115,12 +115,19 @@ from omnigent.runner.background_titles import (
 )
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.bounded_queue import (
+    EVENT_QUEUE_CAP,
+    bounded_put,
+    forget_bounded_queue_drops,
+    retire_bounded_queue,
+)
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
     invalidate_server_features,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.launch_failure import (
@@ -1645,7 +1652,7 @@ def create_runner_app(
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
     # effort only from the forwarded turn body, which is built field by field.
     _session_reasoning_effort: dict[str, str] = {}
-    _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool]] = {}
+    _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool, bool]] = {}
     _session_workspace_cache: dict[str, str | None] = {}  # session_id → workspace path
     _session_cursor_model_names: dict[str, dict[str, str]] = {}
     _session_claude_launch_configs: dict[str, ClaudeNativeUcodeConfig | None] = {}
@@ -1913,6 +1920,7 @@ def create_runner_app(
 
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
+    app.state.session_async_tasks = _session_async_tasks
 
     def _native_pane_shows_live_work(
         terminals: Any, session_id: str, terminal_name: str, *, include_pane_activity: bool = True
@@ -1973,7 +1981,13 @@ def create_runner_app(
         for session_id in list(_undelivered_input_reports):
             queue = _session_event_queues.get(session_id)
             if queue is not None:
-                queue.put_nowait(_INPUT_REPORTS_READY)
+                bounded_put(
+                    queue,
+                    _INPUT_REPORTS_READY,
+                    cap=EVENT_QUEUE_CAP,
+                    what="event queue",
+                    session_id=session_id,
+                )
 
     def _record_native_pane_status(
         session_id: str, status: str, blocked_on: object = None, *, inferred: object = False
@@ -2183,12 +2197,18 @@ def create_runner_app(
         return is_native_harness(_session_harness_name(session_id))
 
     app.state.has_active_work = _has_active_work
+    # A turn the server would fail if the runner stayed away past its grace.
+    app.state.turn_in_flight = lambda: (
+        bool(_active_turns)
+        or any(_native_turn_in_flight(session_id) for session_id in list(_native_pane_status))
+    )
     # Agent work only, for keeping a managed sandbox awake: a native pane's recent
     # input or output also comes from someone just viewing it. A prompt typed into
     # the pane still counts once the harness reports its turn in flight.
     app.state.has_sandbox_work = lambda: _has_active_work(include_pane_activity=False)
 
     def _drain_session_streams() -> None:
+        # Close sentinels are plain puts: the cap must never drop one.
         for queue in list(_session_event_queues.values()):
             queue.put_nowait(None)
 
@@ -2209,7 +2229,9 @@ def create_runner_app(
         if queue is None:
             queue = asyncio.Queue()
             _session_event_queues[session_id] = queue
-        queue.put_nowait(event_body)
+        bounded_put(
+            queue, event_body, cap=EVENT_QUEUE_CAP, what="event queue", session_id=session_id
+        )
         if event_body.get("type") == "session.status":
             _status_value = event_body.get("status")
             if isinstance(_status_value, str):
@@ -3775,6 +3797,9 @@ def create_runner_app(
                             bundle_dir,
                             spec,
                             workflows_enabled=await server_workflows_enabled(server_client),
+                            session_triggers_enabled=await server_session_triggers_enabled(
+                                server_client
+                            ),
                         )
                     return dataclasses.replace(
                         ctx,
@@ -3840,6 +3865,9 @@ def create_runner_app(
                             bundle_dir,
                             spec,
                             workflows_enabled=await server_workflows_enabled(server_client),
+                            session_triggers_enabled=await server_session_triggers_enabled(
+                                server_client
+                            ),
                         )
                     # Preserve the inline arm's use of the outer spec_entry (not the
                     # locally-resolved spec) as agent_spec.
@@ -4323,7 +4351,13 @@ def create_runner_app(
                 try:
                     yield frame.encode("utf-8")
                 except (GeneratorExit, asyncio.CancelledError):
-                    queue.put_nowait(event)
+                    bounded_put(
+                        queue,
+                        event,
+                        cap=EVENT_QUEUE_CAP,
+                        what="event queue",
+                        session_id=session_id,
+                    )
                     return
             yield b"data: [DONE]\n\n"
 
@@ -4560,8 +4594,13 @@ def create_runner_app(
             _binding.relay.close()
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
-        _session_event_queues.pop(session_id, None)
-        _session_inboxes.pop(session_id, None)
+        if torn_down_event_queue := _session_event_queues.pop(session_id, None):
+            # A suspended event stream may still re-put its event on cancellation.
+            retire_bounded_queue(torn_down_event_queue)
+        if torn_down_inbox := _session_inboxes.pop(session_id, None):
+            # Late async-tool cancellations still hold this queue and report into it.
+            retire_bounded_queue(torn_down_inbox)
+        forget_bounded_queue_drops(session_id)
         _subagent_recovery_done.discard(session_id)
         _subagent_recovery_locks.pop(session_id, None)
         _subagent_wake_pending.discard(session_id)
@@ -4827,7 +4866,7 @@ def create_runner_app(
         )
 
     codex_goal_runner = CodexGoalRunner(
-        bridge_state_for_session=_codex_native_bridge_state_for_session,
+        bridge_state_and_dir_for_session=_codex_native_bridge_state_and_dir_for_session,
         client_safe_error_detail=_client_safe_error_detail,
         logger=_logger,
         bridge_is_inactive=_codex_goal_bridge_is_inactive,
@@ -9597,10 +9636,15 @@ def create_runner_app(
 
     async def _resolve_session_skills(session_id: str) -> list[SkillSpec]:
         workflows_enabled = await server_workflows_enabled(server_client)
+        session_triggers_enabled = await server_session_triggers_enabled(server_client)
         cached = _session_skills_cache.get(session_id)
         if cached is not None:
-            expires_at, cached_skills, cached_workflows_enabled = cached
-            if time.monotonic() < expires_at and cached_workflows_enabled == workflows_enabled:
+            expires_at, cached_skills, cached_workflows_enabled, cached_triggers_enabled = cached
+            if (
+                time.monotonic() < expires_at
+                and cached_workflows_enabled == workflows_enabled
+                and cached_triggers_enabled == session_triggers_enabled
+            ):
                 return cached_skills
         entry = await _resolve_session_spec_entry(session_id)
         spec = _unwrap_resolved_spec(entry) if entry is not None else None
@@ -9629,11 +9673,13 @@ def create_runner_app(
             tuple(roots),
             _resolved_spec_workdir(entry),
             workflows_enabled=workflows_enabled,
+            session_triggers_enabled=session_triggers_enabled,
         )
         _session_skills_cache[session_id] = (
             time.monotonic() + _SESSION_SKILLS_CACHE_TTL_SECONDS,
             skills,
             workflows_enabled,
+            session_triggers_enabled,
         )
         return skills
 

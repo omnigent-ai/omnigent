@@ -41,7 +41,11 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.module import gate
 from omnigent.factory.notifications import TurnActor, turn_level
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
-from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
+from omnigent.factory.session_overlay import (
+    identity_start_key,
+    uses_sandbox_placement,
+    with_project_defaults,
+)
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.planes.api import (
     RoleSessionAuthority,
@@ -567,17 +571,38 @@ async def _start_identity_session(
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
+    from omnigent.server.routes._session_create_validation import (
+        saved_managed_repository,
+        server_sandbox_providers,
+    )
+
+    sandbox_providers = server_sandbox_providers(request)
 
     def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
+        # A role in a sandbox project gets its own sandbox, as a person's session there does.
+        managed = bool(sandbox_providers) and uses_sandbox_placement(
+            identity.session_overrides, project.config
+        )
         start, agent = factory.identity_session_settings(
             project,
             identity.id,
             explicit={"project_id", "project_identity_id", "title"},
             source_session_id=caller.source_session_id,
+            managed=managed,
             identity=identity,
             check_live=False,
         )
         fields = dict(start.fields)
+        if managed:
+            # A sandbox clones the project's repository; it has no host path or worktree.
+            for field in ("workspace", "git"):
+                fields.pop(field, None)
+            fields["host_type"] = "managed"
+            if (repository := saved_managed_repository(project.config)) is not None:
+                fields["workspaces"] = [repository]
+            provider = project.config.get("sandbox_provider")
+            if isinstance(provider, str) and provider in sandbox_providers:
+                fields["sandbox_provider"] = provider
         configured = fields.get("agent_id") or project.config.get("agent_id")
         if not configured:
             if identity.agent_id is not None:
@@ -683,7 +708,8 @@ async def _start_identity_session(
         ):
             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
         fields = dict(validated[0].fields)
-        for field in ("agent_id", "workspace", "git"):
+        placement = () if fields.get("host_type") == "managed" else ("workspace", "git")
+        for field in ("agent_id", *placement):
             if field not in fields and field in project.config:
                 fields[field] = project.config[field]
         if not fields.get("agent_id"):
@@ -706,9 +732,10 @@ async def _start_identity_session(
                     **fields,
                     "agent_revision": (agent.bundle_location, agent.version) if agent else None,
                 },
-                generated_worktree=with_project_defaults(
-                    identity.session_overrides, project.config
-                ).get("use_worktree")
+                generated_worktree="git" in fields
+                and with_project_defaults(identity.session_overrides, project.config).get(
+                    "use_worktree"
+                )
                 is True,
             ),
             user_id=caller.principal_id,

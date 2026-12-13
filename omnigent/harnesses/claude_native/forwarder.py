@@ -27,6 +27,7 @@ from omnigent.harnesses.claude_native.bridge import (
     AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
     BRIDGE_ID_LABEL_KEY,
     OBSERVER_HOOK_STDERR_FILE,
+    TRANSCRIPT_TIMESTAMP_RESOLUTION_S,
     ApiRetry,
     BtwOverlay,
     ClaudeHookRecord,
@@ -54,6 +55,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    stop_hook_feedback_cancels,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -886,6 +888,9 @@ class TranscriptForwardState:
         already advanced past the Stop edge and won't re-read it.
     :param pending_settled_at: Hook timestamp distinguishing later peer input
         from delayed observations of the stopped turn's input.
+    :param settled_at: Stop-edge timestamp of ``settled_response_id``.
+    :param stop_hook_feedback_at: Time of the latest Stop hook feedback prompt;
+        Stop edges recorded before it were blocked and must not settle a turn.
     :param api_error_context: Latest explicit API error, kept while the next turn
         has no output yet. Cleared by subsequent output and persisted for retries.
     :param api_error_response_id: Response that produced the retained API error.
@@ -901,6 +906,8 @@ class TranscriptForwardState:
     settled_response_id: str | None = None
     pending_settled_response_id: str | None = None
     pending_settled_at: float | None = None
+    settled_at: float | None = None
+    stop_hook_feedback_at: float | None = None
     api_error_context: FailureContext | None = None
     api_error_response_id: str | None = None
 
@@ -1024,6 +1031,9 @@ class _ForwardDedupeState:
     pending_settled_response_id: str | None = None
     pending_settled_at: float | None = None
     settled_response_id: str | None = None
+    settled_at: float | None = None
+    # Time of the latest Stop hook feedback prompt, i.e. of the latest blocked Stop.
+    stop_hook_feedback_at: float | None = None
     # Failed cost posts are retried by this long-running poll loop. Without a
     # retry gate, an edge 429 turns the poll interval into a request storm and
     # prevents the limiter from recovering.
@@ -5305,7 +5315,7 @@ async def _forward_available_status_events(
                 extra={"session_id": session_id},
             )
         retry_tracker.clear(retry_key)
-        if status_response_id is not None:
+        if status_response_id is not None and not _is_blocked_stop_edge(record, dedupe):
             # The turn ended — record its id as a pending settle so a later
             # assistant entry still inheriting it is marked as a scheduled
             # wake (see _promote_pending_settle and the bridge parser).
@@ -5433,6 +5443,26 @@ async def _cancel_subagent_forward_task(
         _logger.exception("Claude child-history worker failed during cleanup")
 
 
+def _is_blocked_stop_edge(record: ClaudeHookRecord, dedupe: _ForwardDedupeState) -> bool:
+    """
+    Whether a Stop edge belongs to a stop that a Stop hook blocked.
+
+    Claude writes the feedback prompt only after every Stop hook, including
+    Omnigent's, has exited, so a blocked Stop's edge is recorded before it.
+
+    :param record: Hook record being forwarded.
+    :param dedupe: Per-session state holding the latest feedback time.
+    :returns: ``True`` when the edge must not settle its turn.
+    """
+    feedback_at = dedupe.stop_hook_feedback_at
+    return (
+        record.event_name == "Stop"
+        and record.recorded_at is not None
+        and feedback_at is not None
+        and record.recorded_at < feedback_at + TRANSCRIPT_TIMESTAMP_RESOLUTION_S
+    )
+
+
 def _promote_pending_settle(
     dedupe: _ForwardDedupeState,
     items: list[ClaudeTranscriptItem],
@@ -5467,6 +5497,7 @@ def _promote_pending_settle(
     except FileNotFoundError:
         return False
     dedupe.settled_response_id = pending
+    dedupe.settled_at = dedupe.pending_settled_at
     dedupe.pending_settled_response_id = None
     dedupe.pending_settled_at = None
     return True
@@ -5487,6 +5518,8 @@ def _with_settle_latch(
         settled_response_id=dedupe.settled_response_id,
         pending_settled_response_id=dedupe.pending_settled_response_id,
         pending_settled_at=dedupe.pending_settled_at,
+        settled_at=dedupe.settled_at,
+        stop_hook_feedback_at=dedupe.stop_hook_feedback_at,
     )
 
 
@@ -5725,6 +5758,9 @@ async def _forward_available_items(
         # Restart recovery: adopt the persisted settle so a forwarder
         # restart inside a scheduled-wake gap still marks the wake.
         dedupe.settled_response_id = state.settled_response_id
+        dedupe.settled_at = state.settled_at
+    if dedupe.stop_hook_feedback_at is None:
+        dedupe.stop_hook_feedback_at = state.stop_hook_feedback_at
     if (
         dedupe.pending_settled_response_id is None
         and state.pending_settled_response_id is not None
@@ -5733,7 +5769,7 @@ async def _forward_available_items(
         dedupe.pending_settled_at = state.pending_settled_at
     result = await asyncio.to_thread(
         _read_transcript_items_for_state,
-        state,
+        replace(state, settled_at=dedupe.settled_at),
         agent_name,
         dedupe.settled_response_id,
         dedupe.pending_settled_response_id,
@@ -6104,6 +6140,40 @@ async def _forward_available_items(
         _transcript_end_offset(state.transcript_path) <= result.byte_offset
     ):
         retry_tracker.draining = False
+    feedback_at = result.stop_hook_feedback_at
+    if feedback_at is not None:
+        # Omnigent's Stop hook runs beside the blocking one, so its edge did not end
+        # the turn. The hook phase runs after this one and, if that edge is not
+        # forwarded yet, still posts its idle but arms no settle (_is_blocked_stop_edge).
+        dedupe.stop_hook_feedback_at = max(
+            feedback_at, dedupe.stop_hook_feedback_at or feedback_at
+        )
+        # Each settle answers its own Stop edge; a later pending one can coexist.
+        cancel_pending = (
+            dedupe.pending_settled_response_id is not None
+            and stop_hook_feedback_cancels(feedback_at, dedupe.pending_settled_at)
+        )
+        cancel_active = dedupe.settled_response_id is not None and stop_hook_feedback_cancels(
+            feedback_at, dedupe.settled_at
+        )
+        if cancel_pending or cancel_active:
+            with contextlib.suppress(Exception):
+                _logger.info(
+                    "Claude native Stop hook feedback kept the turn open: session=%s "
+                    "feedback_at=%s pending=%s pending_stop_at=%s active=%s active_stop_at=%s",
+                    session_id,
+                    feedback_at,
+                    dedupe.pending_settled_response_id if cancel_pending else None,
+                    dedupe.pending_settled_at if cancel_pending else None,
+                    dedupe.settled_response_id if cancel_active else None,
+                    dedupe.settled_at if cancel_active else None,
+                    extra={"session_id": session_id},
+                )
+        if cancel_pending:
+            dedupe.pending_settled_response_id = None
+            dedupe.pending_settled_at = None
+        if cancel_active:
+            dedupe.settled_response_id = None
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(
@@ -6136,6 +6206,8 @@ async def _forward_available_items(
         settled_response_id=dedupe.settled_response_id,
         pending_settled_response_id=dedupe.pending_settled_response_id,
         pending_settled_at=dedupe.pending_settled_at,
+        settled_at=dedupe.settled_at,
+        stop_hook_feedback_at=dedupe.stop_hook_feedback_at,
     )
     await _write_forward_state_async(bridge_dir, updated)
     # POST usage AFTER items so the ring never leads the transcript.
@@ -6379,6 +6451,7 @@ def _read_transcript_items_for_state(
             settled_response_id=settled_response_id,
             pending_settled_response_id=pending_settled_response_id,
             pending_settled_at=pending_settled_at,
+            settled_at=state.settled_at,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -6389,6 +6462,7 @@ def _read_transcript_items_for_state(
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
+        settled_at=state.settled_at,
     )
 
 
@@ -8750,6 +8824,8 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
     settled_response_id = raw.get("settled_response_id")
     pending_settled_response_id = raw.get("pending_settled_response_id")
     pending_settled_at = raw.get("pending_settled_at")
+    settled_at = raw.get("settled_at")
+    stop_hook_feedback_at = raw.get("stop_hook_feedback_at")
     cursor_fingerprint = raw.get("cursor_fingerprint")
     seen_source_ids = raw.get("seen_source_ids", [])
     if not isinstance(transcript_path, str) or not isinstance(line_cursor, int):
@@ -8770,6 +8846,10 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
         pending_settled_response_id = None
     if pending_settled_response_id is None or type(pending_settled_at) not in (int, float):
         pending_settled_at = None
+    if settled_response_id is None or type(settled_at) not in (int, float):
+        settled_at = None
+    if type(stop_hook_feedback_at) not in (int, float):
+        stop_hook_feedback_at = None
     if cursor_fingerprint is not None and not isinstance(cursor_fingerprint, str):
         return None
     if not isinstance(seen_source_ids, list) or not all(
@@ -8786,6 +8866,8 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
+        settled_at=settled_at,
+        stop_hook_feedback_at=stop_hook_feedback_at,
         api_error_context=normalize_failure_context(raw.get("api_error_context")) or None,
         api_error_response_id=api_error_response_id,
     )
@@ -8807,6 +8889,8 @@ def _write_forward_state(bridge_dir: Path, state: TranscriptForwardState) -> Non
         "settled_response_id": state.settled_response_id,
         "pending_settled_response_id": state.pending_settled_response_id,
         "pending_settled_at": state.pending_settled_at,
+        "settled_at": state.settled_at,
+        "stop_hook_feedback_at": state.stop_hook_feedback_at,
         "seen_source_ids": list(state.seen_source_ids),
         "updated_at": time.time(),
     }
