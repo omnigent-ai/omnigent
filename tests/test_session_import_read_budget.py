@@ -229,6 +229,48 @@ class ReadBudgetTest(HomeTestCase):
     def test_pi(self) -> None:
         self._assert_budgeted("pi", "pi-1", self.pi("pi-1", 200), "pi")
 
+    def test_pi_header_does_not_use_up_the_budget(self) -> None:
+        path = self.pi("pi-header", 1)
+        header_length = len(path.read_bytes().split(b"\n", 1)[0])
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", header_length):
+            session = load_local_session("pi", "pi-header")
+        assert _texts(session) == ["pi 0"]
+        assert session.later_history_omitted is False
+
+    def test_pi_budget_ended_by_a_first_record_with_no_items_is_not_empty(self) -> None:
+        # The first importable record yields no item, so the budget can end the read
+        # before any message; that is a long session, not an empty one.
+        records: list[dict[str, Any]] = [
+            {"type": "session", "version": 3, "id": "pi-quiet", "cwd": "/w"},
+            {
+                "type": "message",
+                "id": "e-quiet",
+                "parentId": None,
+                "message": {"role": "assistant", "content": []},
+            },
+        ]
+        parent = "e-quiet"
+        for n in range(200):
+            records.append(
+                {
+                    "type": "message",
+                    "id": f"e{n}",
+                    "parentId": parent,
+                    "message": {"role": "user", "content": [{"type": "text", "text": f"pi {n}"}]},
+                }
+            )
+            parent = f"e{n}"
+        self.jsonl(self.home / ".pi" / "agent" / "sessions" / "p" / "pi-quiet.jsonl", records)
+        # Room for the header and the quiet record, not for the first message after them.
+        header, quiet = (json.dumps(record).encode() for record in records[:2])
+        with mock.patch.object(
+            local_module, "IMPORT_READ_BUDGET_BYTES", len(header) + len(quiet) + 2
+        ):
+            session = load_local_session("pi", "pi-quiet")
+        assert _texts(session)[0] == "pi 0"
+        assert len(_texts(session)) == 200
+        assert session.later_history_omitted is False
+
     def test_kiro(self) -> None:
         self._assert_budgeted("kiro", "k1", self.kiro("k1", 200), "kiro")
 

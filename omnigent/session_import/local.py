@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import AsyncIterator, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping, Sequence
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
@@ -201,16 +201,27 @@ def _next_budgeted_line(handle: BinaryIO, *, used: int, have_items: bool) -> byt
     return None if len(raw) > remaining else raw
 
 
-def _read_transcript_lines(path: Path) -> tuple[list[str], bool]:
+def _nonblank_line(raw: bytes) -> bool:
+    """Whether a raw transcript line holds a record, as opposed to a blank line."""
+    return bool(raw.strip())
+
+
+def _read_transcript_lines(
+    path: Path,
+    *,
+    first_record: Callable[[bytes], bool] = _nonblank_line,
+    budgeted: bool = True,
+) -> tuple[list[str], bool]:
     """A JSONL transcript's lines, read no further than the byte budget.
 
     Returns ``(lines, stopped_early)``. A file within
-    :data:`IMPORT_READ_BUDGET_BYTES` is read whole; a larger one stops before
-    the line that would pass the budget (the first non-empty line is always
-    read whole), so time and memory don't grow with the file. Invalid UTF-8 is
-    replaced rather than failing the session.
+    :data:`IMPORT_READ_BUDGET_BYTES` is read whole, as is any file with
+    ``budgeted=False``; a larger one stops before the line that would pass the
+    budget. Lines are read whole until the first one ``first_record`` accepts,
+    so a giant first record still imports, and time and memory don't grow with
+    the file. Invalid UTF-8 is replaced rather than failing the session.
     """
-    if _size_over_read_budget(path) is None:
+    if not budgeted or _size_over_read_budget(path) is None:
         with path.open(encoding="utf-8", errors="replace") as handle:
             return list(handle), False
     lines: list[str] = []
@@ -224,7 +235,7 @@ def _read_transcript_lines(path: Path) -> tuple[list[str], bool]:
             if not raw:
                 return lines, False
             used += len(raw)
-            have_record = have_record or bool(raw.strip())
+            have_record = have_record or first_record(raw)
             lines.append(raw.decode("utf-8", errors="replace"))
 
 
@@ -2463,6 +2474,46 @@ def _pi_compaction_item(
     )
 
 
+# Pi records that produce history items; the session header and metadata do not.
+_PI_IMPORTABLE_RECORD_TYPES = frozenset({"message", "branch_summary", "compaction"})
+
+
+def _pi_imports_line(raw: bytes) -> bool:
+    """Whether a raw Pi transcript line is a record that can produce a history item."""
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(record, dict) and record.get("type") in _PI_IMPORTABLE_RECORD_TYPES
+
+
+def _pi_records(lines: Iterable[str]) -> list[dict[str, object]]:
+    """The JSON object lines of a Pi transcript; undecodable lines are skipped."""
+    records: list[dict[str, object]] = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _pi_branch_items(records: list[dict[str, object]]) -> tuple[NewConversationItem, ...]:
+    """The history items of a Pi transcript's active branch, in order."""
+    branch = _pi_active_branch(records)
+    return tuple(
+        item
+        for index, record in enumerate(branch)
+        for item in (
+            _pi_compaction_item(branch, index)
+            if record.get("type") == "compaction"
+            else _pi_message_items(record)
+        )
+    )
+
+
 def load_pi_session(
     session_id: str,
     *,
@@ -2484,15 +2535,15 @@ def load_pi_session(
     if len(matches) > 1:
         raise SessionImportNotFoundError(f"Pi session {session_id!r} is ambiguous across projects")
     transcript_path = matches[0]
-    lines, stopped_early = _read_transcript_lines(transcript_path)
-    records: list[dict[str, object]] = []
-    for line in lines:
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(record, dict):
-            records.append(record)
+    lines, stopped_early = _read_transcript_lines(transcript_path, first_record=_pi_imports_line)
+    records = _pi_records(lines)
+    items = _pi_branch_items(records)
+    if not items and stopped_early:
+        # The budget ended the read before the active branch's history, which can
+        # sit beyond it; only the whole transcript shows whether the session is empty.
+        lines, stopped_early = _read_transcript_lines(transcript_path, budgeted=False)
+        records = _pi_records(lines)
+        items = _pi_branch_items(records)
     header = next((record for record in records if record.get("type") == "session"), {})
     if header.get("id") != session_id:
         raise SessionImportNotFoundError(
@@ -2500,16 +2551,6 @@ def load_pi_session(
         )
     workspace_value = header.get("cwd")
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
-    branch = _pi_active_branch(records)
-    items = tuple(
-        item
-        for index, record in enumerate(branch)
-        for item in (
-            _pi_compaction_item(branch, index)
-            if record.get("type") == "compaction"
-            else _pi_message_items(record)
-        )
-    )
     if not items:
         raise SessionImportEmptyError(f"Pi session {session_id!r} has no importable history")
     session = LocalSessionImport(
