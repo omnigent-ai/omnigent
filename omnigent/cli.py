@@ -7417,6 +7417,9 @@ def resume(
 
 
 _IMPORT_BATCH_MAX_WORKERS = 8
+# Per-request timeout for one ``POST /v1/imports``. A deployment whose server
+# streams longer saves can raise it.
+_IMPORT_REQUEST_TIMEOUT_S = 120.0
 
 
 @dataclass
@@ -7433,9 +7436,173 @@ class _SessionImportResult:
     link: str | None = None
     message: str | None = None
     raw_exc: BaseException | None = None
+    # Stable import code from the server (``ImportErrorCode``), when it sent one.
+    code: str | None = None
+    retryable: bool = True
+    # "label: command" lines that fix the failure, printed indented under it.
+    fix_commands: tuple[str, ...] = ()
+    # HTTP status of a failed import request, when the server answered.
+    http_status: int | None = None
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
+
+
+@dataclass(frozen=True)
+class _ImportErrorBody:
+    """What a failed ``POST /v1/imports`` response says, across server versions."""
+
+    message: str
+    import_code: str | None = None
+    retryable: bool = True
+    fix_commands: tuple[str, ...] = ()
+    # The existing session a duplicate (409) import points at.
+    session_id: str | None = None
+    # Server log correlation id for an ``internal`` failure.
+    error_id: str | None = None
+
+
+def _fix_command_lines(value: object) -> tuple[str, ...]:
+    """``fix_commands`` as printable lines.
+
+    Newer servers send ``{"label", "command"}`` entries (printed
+    ``label: command``); older ones plain strings (printed as-is).
+    """
+    if not isinstance(value, list):
+        return ()
+    lines: list[str] = []
+    for entry in value:
+        if isinstance(entry, str) and entry.strip():
+            lines.append(entry)
+        elif isinstance(entry, dict):
+            command = entry.get("command")
+            label = entry.get("label")
+            if not isinstance(command, str) or not command.strip():
+                continue
+            lines.append(f"{label}: {command}" if isinstance(label, str) and label else command)
+    return tuple(lines)
+
+
+def _import_cli_error(message: str, *, host_related: bool = False) -> click.ClickException:
+    """A ClickException for ``omnigent import`` that names only the real cause.
+
+    The top-level stale-host hint (``omnigent stop``) is advice for runner
+    tunnel rejections; an import failure (an oversized session, a storage
+    error, a bad transcript) gets it only when the failure is the host's tunnel.
+    """
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+
+    exc = click.ClickException(message)
+    if not host_related:
+        setattr(exc, SUPPRESS_RECOVERY_HINT_ATTR, True)
+    return exc
+
+
+def _is_host_related_import_failure(code: str | None, status: int | None) -> bool:
+    """Whether a failed import is about the host tunnel (or a 401 rejection).
+
+    Only those failures can be helped by the stale-host ``omnigent stop`` hint.
+    """
+    from omnigent.session_import.errors import ImportErrorCode
+
+    host_tunnel_codes = (
+        ImportErrorCode.HOST_OFFLINE,
+        ImportErrorCode.HOST_UNREACHABLE,
+        ImportErrorCode.HOST_DISCONNECTED,
+        ImportErrorCode.HOST_UNRESPONSIVE,
+    )
+    return code in host_tunnel_codes or status == 401
+
+
+# Older servers name the existing session only in the 409 message.
+_EXISTING_SESSION_RE = re.compile(r"already exists as (\S+?)\.?$")
+
+
+def _parse_import_error(response: Any) -> _ImportErrorBody:  # type: ignore[explicit-any]
+    """Extract a readable failure from an import error response.
+
+    Newer servers send ``{"error": {"message", "import_code", "retryable",
+    ...}}``; older ones only ``message`` (or FastAPI's ``detail``). Falls back
+    to the raw body so nothing is ever reported blank.
+    """
+    from omnigent.session_import.errors import ImportErrorCode, import_code_is_retryable
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        message = error.get("message")
+        import_code = error.get("import_code")
+        code = import_code if isinstance(import_code, str) and import_code else None
+        retryable = error.get("retryable")
+        fixes = error.get("fix_commands")
+        error_id = error.get("error_id")
+        session_id = error.get("session_id")
+        if not isinstance(session_id, str) and isinstance(message, str):
+            match = _EXISTING_SESSION_RE.search(message)
+            session_id = match.group(1) if match else None
+        return _ImportErrorBody(
+            session_id=session_id if isinstance(session_id, str) and session_id else None,
+            message=message if isinstance(message, str) and message else response.text,
+            import_code=code,
+            retryable=(
+                retryable
+                if isinstance(retryable, bool)
+                else (import_code_is_retryable(code) if code else True)
+            ),
+            fix_commands=_fix_command_lines(fixes),
+            error_id=error_id if isinstance(error_id, str) and error_id else None,
+        )
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, str) and detail:
+        return _ImportErrorBody(message=detail)
+    if isinstance(detail, list):
+        readable = _first_validation_message(detail)
+        if readable is not None:
+            return _ImportErrorBody(
+                message=readable,
+                import_code=ImportErrorCode.INVALID_REQUEST,
+                retryable=False,
+            )
+    return _ImportErrorBody(message=response.text or f"HTTP {response.status_code}")
+
+
+# A field path longer than this reads worse than the bare message.
+_MAX_VALIDATION_PATH_CHARS = 40
+
+
+def _first_validation_message(detail: list[object]) -> str | None:
+    """The first readable message of a FastAPI 422 ``detail`` list.
+
+    E.g. ``items.0.response_id: String should have at most 64 characters``
+    rather than the raw pydantic error list.
+    """
+    for entry in detail:
+        if not isinstance(entry, dict):
+            continue
+        msg = entry.get("msg")
+        if not isinstance(msg, str) or not msg:
+            continue
+        msg = msg.removeprefix("Value error, ")
+        loc = entry.get("loc")
+        # FastAPI prefixes body fields with "body"; a field named "body" stays.
+        if isinstance(loc, list) and loc[:1] == ["body"]:
+            loc = loc[1:]
+        parts = [str(part) for part in loc] if isinstance(loc, list) else []
+        path = ".".join(parts)
+        if path and len(path) <= _MAX_VALIDATION_PATH_CHARS:
+            return f"{path}: {msg}"
+        return msg
+    return None
+
+
+def _echo_import_failure(prefix: str, outcome: _SessionImportResult) -> None:
+    """Print one failed session: the reason, then any fix commands indented."""
+    click.echo(f"{prefix}{outcome.message}", err=True)
+    for command in outcome.fix_commands:
+        click.echo(f"    {command}", err=True)
 
 
 _IMPORT_TRIMMED_NOTE = (
@@ -7561,6 +7728,7 @@ def import_session_command(
         from_last_compaction,
         import_item_payload,
     )
+    from omnigent.session_import.errors import ImportErrorCode
     from omnigent.session_import.local import (
         list_recent_local_session_ids,
         list_recent_sessions_across_harnesses,
@@ -7596,11 +7764,11 @@ def import_session_command(
             try:
                 recent_ids = list_recent_local_session_ids(src, limit=recent_session_count)
             except SessionImportNotFoundError as exc:
-                raise click.ClickException(str(exc)) from exc
+                raise _import_cli_error(str(exc)) from exc
             import_targets = [(src, sid) for sid in reversed(recent_ids)]
         if not import_targets:
             scope = "any harness" if all_harnesses else harness
-            raise click.ClickException(f"No local {scope} parent sessions were found")
+            raise _import_cli_error(f"No local {scope} parent sessions were found")
     else:
         assert source_session_id is not None
         import_targets = [(cast(ImportSource, harness), source_session_id)]
@@ -7630,9 +7798,18 @@ def import_session_command(
         try:
             imported = load_local_session(current_source, sid, full_history=full_history)
         except SessionImportNotFoundError as exc:
-            return _SessionImportResult(sid, "load_error", message=str(exc), raw_exc=exc)
+            return _SessionImportResult(
+                sid, "load_error", message=str(exc), raw_exc=exc, retryable=False
+            )
         except (OSError, TypeError, ValueError) as exc:
-            return _SessionImportResult(sid, "load_error", message=str(exc), raw_exc=exc)
+            # A read fault may be transient; a parse fault won't change on retry.
+            return _SessionImportResult(
+                sid,
+                "load_error",
+                message=str(exc),
+                raw_exc=exc,
+                retryable=isinstance(exc, OSError) and not isinstance(exc, UnicodeDecodeError),
+            )
 
         payload: dict[str, object] = {
             "source": imported.source,
@@ -7655,7 +7832,7 @@ def import_session_command(
                     f"{base_url}/v1/imports",
                     json=request_body,
                     headers=_remote_headers(server_url=base_url, host_id=None),
-                    timeout=120.0,
+                    timeout=_IMPORT_REQUEST_TIMEOUT_S,
                 ),
                 stop=stop,
             )
@@ -7686,14 +7863,31 @@ def import_session_command(
                 # A limit the import couldn't wait out, or the ban.
                 error = ServerRejectionError(rejection)
                 return _SessionImportResult(sid, "failed", message=error.message, raw_exc=error)
-            try:
-                body = response.json()
-                detail = body.get("error", {}).get("message") or body.get("detail")
-            except (ValueError, AttributeError):
-                detail = None
-            message = f"Import failed ({response.status_code}): {detail or response.text}"
-            status = "already" if response.status_code == 409 else "failed"
-            return _SessionImportResult(sid, status, message=message)
+            error = _parse_import_error(response)
+            message = f"Import failed ({response.status_code}): {error.message}"
+            if error.error_id is not None and error.error_id not in message:
+                message += f" (error ID: {error.error_id})"
+            # A 409 is a duplicate unless a newer server classified it as
+            # something else (e.g. the host's Python lacks SQLite).
+            duplicate = response.status_code == 409 and error.import_code in (
+                None,
+                ImportErrorCode.ALREADY_IMPORTED,
+            )
+            status = "already" if duplicate else "failed"
+            return _SessionImportResult(
+                sid,
+                status,
+                link=(
+                    conversation_url(base_url, error.session_id)
+                    if duplicate and error.session_id
+                    else None
+                ),
+                message=message,
+                code=error.import_code,
+                retryable=error.retryable,
+                fix_commands=error.fix_commands,
+                http_status=response.status_code,
+            )
 
         try:
             result = response.json()
@@ -7724,16 +7918,27 @@ def import_session_command(
             if result.trimmed:
                 click.echo(_IMPORT_TRIMMED_NOTE)
             return
+        if result.status == "already":
+            # Re-running an import is the common case (and the batch path
+            # already treats it as a skip), so it is not an error.
+            where = f" as {result.link}" if result.link else ""
+            click.echo(f"Already imported{where} (use --force to replace)")
+            return
         if result.status == "load_error":
-            # A missing session is a clean CLI error; a corrupt transcript keeps
-            # its original exception so the traceback points at the parse fault.
+            # A missing session is a clean CLI error (a local fault, never a stale
+            # host); a corrupt transcript keeps its original exception so the
+            # traceback points at the parse fault.
             if isinstance(result.raw_exc, SessionImportNotFoundError):
-                raise click.ClickException(str(result.raw_exc)) from result.raw_exc
+                raise _import_cli_error(str(result.raw_exc)) from result.raw_exc
             assert result.raw_exc is not None
             raise result.raw_exc
         if isinstance(result.raw_exc, ServerRejectionError):
             raise result.raw_exc
-        raise click.ClickException(result.message or "Import failed")
+        fixes = "".join(f"\n    {command}" for command in result.fix_commands)
+        raise _import_cli_error(
+            f"{result.message or 'Import failed'}{fixes}",
+            host_related=_is_host_related_import_failure(result.code, result.http_status),
+        )
 
     # Distinct sessions are independent conversations on the server (their own
     # ids, row locks, and position counters), so importing them concurrently
@@ -7748,7 +7953,15 @@ def import_session_command(
         try:
             for future in concurrent.futures.as_completed(futures):
                 target = futures[future]
-                results[target] = future.result()
+                try:
+                    results[target] = future.result()
+                except Exception as exc:  # noqa: BLE001 - keep the batch summary
+                    results[target] = _SessionImportResult(
+                        target[1],
+                        "failed",
+                        message=f"Import failed unexpectedly ({type(exc).__name__}).",
+                        raw_exc=exc,
+                    )
         except BaseException:
             # Ctrl-C: start no queued import, and end the running ones' rate-limit waits.
             stop.set()
@@ -7761,6 +7974,8 @@ def import_session_command(
     imported_count = 0
     already_imported_count = 0
     failed_count = 0
+    retryable_count = 0
+    host_related = False
     # Report in the caller's requested order, not worker completion order.
     for target in import_targets:
         sid = target[1]
@@ -7772,10 +7987,16 @@ def import_session_command(
                 click.echo(f"  {_IMPORT_TRIMMED_NOTE}")
         elif outcome.status == "already":
             already_imported_count += 1
-            click.echo(f"Already imported {sid}; skipped.")
+            where = f" as {outcome.link}" if outcome.link else ""
+            click.echo(f"Already imported {sid}{where}; skipped.")
         else:
             failed_count += 1
-            click.echo(f"Failed {sid}: {outcome.message}", err=True)
+            if outcome.retryable:
+                retryable_count += 1
+            host_related = host_related or _is_host_related_import_failure(
+                outcome.code, outcome.http_status
+            )
+            _echo_import_failure(f"Failed {sid}: ", outcome)
 
     click.echo(f"\nImported: {imported_count}")
     click.echo(f"Already imported: {already_imported_count}")
@@ -7790,7 +8011,14 @@ def import_session_command(
             raise ServerRejectionError(
                 rejections[-1].rejection, context=f"{failed_count} session(s) failed to import: "
             )
-        raise click.ClickException(f"{failed_count} session(s) failed to import")
+        if retryable_count:
+            click.echo(
+                "Run the same command again to retry; sessions already imported are skipped.",
+                err=True,
+            )
+        raise _import_cli_error(
+            f"{failed_count} session(s) failed to import", host_related=host_related
+        )
 
 
 def _render_usage(report: dict[str, Any], limit: int) -> None:  # type: ignore[explicit-any]
