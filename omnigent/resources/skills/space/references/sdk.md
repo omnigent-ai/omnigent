@@ -543,10 +543,11 @@ async function addIdea(title) {
   and drop the entry when the call fails, when the watched `version` differs from the one this write started
   from, or when the watch no longer has the record.
 - A saved entry the watch has not shown is dropped at the first `live` snapshot without the `cached` flag after
-  the resolve, or when the watch shows the record, whichever comes first; the snapshot is guaranteed, since the
-  SDK re-reads the collection once its own write resolves. A read already under way at the resolve can predate the
-  record, so the row can disappear for one read until the SDK's follow-up read shows it; it never stays on screen
-  for a record that is gone or outside the watched first page (at most 100 records).
+  the resolve, or when the watch shows the record, whichever comes first. The SDK re-reads the collection once its
+  own write resolves, so that snapshot follows unless the read fails (`reconnecting` or `stale`) or the watch has
+  stopped; until then the row stays. A read already under way at the resolve can predate the record, so the row
+  can disappear for one read until the SDK's follow-up read shows it. Once that snapshot arrives, the row does not
+  stay for a record that is gone or outside the watched first page (at most 100 records).
 - On rejection, drop the entry and show the error (with a retry), so the page never shows a write that was not
   saved. To retry a write whose outcome is unknown, retry the same call (the original `id` and value) with
   `idempotencyKey: error.operationId`; the replay is looked up per record, so a different `id` targets another

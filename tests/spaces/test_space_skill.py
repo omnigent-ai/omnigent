@@ -265,9 +265,9 @@ const sandbox = {
 };
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
 const item = (id) => ({ id, value: { title: "T" }, version: "v1" });
-const push = (items, cached) =>
+const push = (items, cached, status = "live") =>
   listeners.forEach((listener) =>
-    listener({ status: "live", items, nextCursor: null, updatedAt: null, error: null,
+    listener({ status, items, nextCursor: null, updatedAt: null, error: null,
       ...(cached ? { cached: true } : {}) }));
 const last = () => drawn[drawn.length - 1];
 const rows = (key) => last().filter((row) => row.id === key);
@@ -320,6 +320,10 @@ const expect = (ok, message) => {
   await pe;
   await flush();
   expect(rows(ke).length === 1 && rows(ke)[0].saving === false, "e: saved row first");
+  push([item(ka)], true); // a cached page does not settle the entry
+  expect(rows(ke).length === 1, "e: kept through a cached snapshot");
+  push([item(ka)], false, "reconnecting"); // nor does a failed read
+  expect(rows(ke).length === 1, "e: kept through a failed read");
   push([item(ka)]); // a live snapshot without ke; no further snapshot is needed
   expect(rows(ke).length === 0, "e: dropped at the first live snapshot");
   const ids = last().map((row) => row.id);
