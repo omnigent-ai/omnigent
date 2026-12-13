@@ -59,6 +59,7 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) => {
   };
 });
 
+import { refreshSessionPullRequests } from "@/hooks/refreshSessionPullRequests";
 import { chooseBranchPullRequest, resetBranchChoicesForTests } from "@/lib/branchPullRequest";
 import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
 import { type PullRequestInfo, usePullRequestInfo } from "./usePullRequests";
@@ -235,5 +236,29 @@ describe("a polled branch lookup with the read budget", () => {
     await act(() => vi.advanceTimersByTimeAsync(60_000));
 
     expect(host.listBranch.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("asks again on the panel's Refresh once it stopped, and shows the new answer", async () => {
+    vi.useFakeTimers();
+    budget.on = true;
+    stubSessionInfo();
+    const client = renderProbe({ poll: true });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(urls()).toEqual([FOUND]);
+    expect(host.listBranch).toHaveBeenCalledTimes(1);
+
+    // The found PR merged, and the branch now has two open ones.
+    host.listBranch.mockResolvedValue({
+      data: [row(`${FOUND}0`, 70), row(`${FOUND}1`, 71)],
+      has_more: false,
+    });
+    await act(async () => {
+      await refreshSessionPullRequests(client, "conv_1");
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(host.listBranch).toHaveBeenCalledTimes(2);
+    expect(seen.info?.branch_discovery?.status).toBe("ambiguous");
   });
 });
