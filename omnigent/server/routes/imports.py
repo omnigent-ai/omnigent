@@ -62,7 +62,7 @@ _LOCAL_IMPORT_STREAM_ERROR_MESSAGE = (
 def _local_import_error_event(error: LocalImportError) -> dict[str, object]:
     """The stream's ``error`` fields for a classified import failure.
 
-    The message is already user-safe by construction, so it is sent as is.
+    The message is written for the user already, so it is sent as is.
     """
     fields: dict[str, object] = {
         "code": error.import_code,
@@ -1005,7 +1005,7 @@ def create_imports_router(
                         {"event": "session", "session_id": ref.session_id, "title": ref.title}
                     )
             except LocalImportError as exc:
-                # A classified failure (dropped or stalled host) has a user-safe
+                # A classified failure (dropped or stalled host) has a clear
                 # message and a code the client can act on.
                 error = _local_import_error_event(exc)
             except OmnigentError as exc:

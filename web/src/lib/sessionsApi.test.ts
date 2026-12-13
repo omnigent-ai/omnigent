@@ -3503,7 +3503,7 @@ describe("importErrorFromException", () => {
     expect(importErrorFromException("nope").message).toBe("Import failed. Try again.");
   });
 
-  it("knows each contract code's retry semantics", () => {
+  it("knows each import error code's retry semantics", () => {
     expect(importCodeIsRetryable("session_too_large")).toBe(false);
     expect(importCodeIsRetryable("already_imported")).toBe(false);
     expect(importCodeIsRetryable("stream_interrupted")).toBe(true);
