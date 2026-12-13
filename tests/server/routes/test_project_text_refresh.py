@@ -1,4 +1,4 @@
-# Guards project-text edits: live sessions get new text, or one reset on an old runner.
+# Guards project-text edits: live sessions on capable runners get new text; others are untouched.
 """A Factory mandate or persona edit reaches the live sessions it changes; the flag gates it."""
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from omnigent.db.utils import generate_agent_id
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
-from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runtime import get_artifact_store
 from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 from omnigent.server.bundles import bundle_location
@@ -94,19 +93,6 @@ def _runner(requests: list[httpx.Request]) -> httpx.AsyncClient:
 
     def record(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"status": "ok"})
-
-    return httpx.AsyncClient(transport=httpx.MockTransport(record), base_url="http://runner")
-
-
-def _flaky_runner(requests: list[httpx.Request]) -> httpx.AsyncClient:
-    """A runner whose first reset fails and whose later requests succeed."""
-
-    def record(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        resets = [item for item in requests if item.url.path.endswith("/reset-state")]
-        if request.url.path.endswith("/reset-state") and len(resets) == 1:
-            return httpx.Response(500, json={"error": "reset refused"})
         return httpx.Response(200, json={"status": "ok"})
 
     return httpx.AsyncClient(transport=httpx.MockTransport(record), base_url="http://runner")
@@ -203,15 +189,6 @@ async def _initialize(app: Any, db_uri: str, session_id: str) -> None:
     assert response.status_code == 200, response.text
 
 
-def _resets(requests: list[httpx.Request]) -> list[str]:
-    """The session ids the runner was asked to reset, in order."""
-    return [
-        request.url.path.split("/")[3]
-        for request in requests
-        if request.method == "POST" and request.url.path.endswith("/reset-state")
-    ]
-
-
 async def _settle() -> None:
     """Wait until the background refresh work started so far has finished."""
 
@@ -273,7 +250,6 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     assert set(latest) == {first, second}
     assert all("Ship daily." in text and "Ship weekly." not in text for text in latest.values())
     assert elsewhere not in {session_id for session_id, _ in pushed}
-    assert _resets(requests) == []
     assert _init_bodies(requests) == []
 
 
@@ -320,9 +296,10 @@ async def test_the_flag_gates_all_edit_time_work(
     """With the flag off the edit does no database or runner work; on, the same call does."""
     client, app = await make_app(features)
     requests: list[httpx.Request] = []
-    _attach_runner(app, requests, capabilities=[])
+    _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
     project_id = await _project(client, db_uri)
-    _live_session(db_uri, project_id)
+    await _initialize(app, db_uri, _live_session(db_uri, project_id))
+    requests.clear()
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
 
@@ -331,104 +308,34 @@ async def test_the_flag_gates_all_edit_time_work(
         await _settle()
 
     assert bool(statements) is expect_work
-    assert bool(requests) is expect_work
+    if not expect_work:
+        assert requests == []
 
 
 @pytest.mark.asyncio
-async def test_an_idle_session_on_an_old_runner_is_reset_once_and_a_repeat_edit_adds_no_reset(
-    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
+@pytest.mark.parametrize(
+    ("capabilities", "harness"),
+    [([], "claude-native"), ([CAP_PROJECT_INSTRUCTION_REFRESH], "opencode-native")],
+    ids=["older_runner", "opencode_native"],
+)
+async def test_a_session_without_a_push_path_is_left_exactly_as_it_is(
+    factory_app: tuple[httpx.AsyncClient, Any],
+    db_uri: str,
+    capabilities: list[str],
+    harness: str,
 ) -> None:
+    """It gets the current text at its next launch, with no reset, relaunch or other request."""
     client, app = factory_app
     requests: list[httpx.Request] = []
-    _attach_runner(app, requests, capabilities=[])
+    _attach_runner(app, requests, capabilities=capabilities)
     project_id = await _project(client, db_uri)
-    session_id = _live_session(db_uri, project_id)
-
-    with _status(session_id, "idle"):
-        await _edit_mandate(client, project_id, "Ship weekly.")
-        assert _resets(requests) == [session_id]
-        await _edit_mandate(client, project_id, "Ship daily.")
-        assert _resets(requests) == [session_id]
-        # It relaunches, then its tunnel is replaced and keeps the terminal: an edit resets again.
-        await _initialize(app, db_uri, session_id)
-        register_test_runner(app, RUNNER_ID, capabilities=[])
-        await _edit_mandate(client, project_id, "Ship hourly.")
-        assert _resets(requests) == [session_id, session_id]
-    # An old runner never gets the text pushed into the session.
-    assert _pushed(requests) == []
-
-
-@pytest.mark.asyncio
-async def test_a_busy_session_on_an_old_runner_is_not_reset_until_an_edit_finds_it_idle(
-    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
-) -> None:
-    client, app = factory_app
-    requests: list[httpx.Request] = []
-    _attach_runner(app, requests, capabilities=[])
-    project_id = await _project(client, db_uri)
-    session_id = _live_session(db_uri, project_id)
-
-    with _status(session_id, "running"):
-        await _edit_mandate(client, project_id, "Ship weekly.")
-        await _edit_mandate(client, project_id, "Ship daily.")
-        assert _resets(requests) == []
-    # A background shell reported without a count leaves the turn idle and the tally empty.
-    store = SqlAlchemyConversationStore(db_uri)
-    store.set_background_work_running(session_id, True, runner_id=RUNNER_ID)
-    with _status(session_id, "idle"):
-        await _edit_mandate(client, project_id, "Ship weekly.")
-        assert _resets(requests) == []
-    store.set_background_work_running(session_id, False, runner_id=RUNNER_ID)
-
-    with _status(session_id, "idle"):
-        await _edit_mandate(client, project_id, "Ship hourly.")
-        assert _resets(requests) == [session_id]
-
-
-@pytest.mark.asyncio
-async def test_an_opencode_session_is_relaunched_rather_than_pushed_even_on_a_new_runner(
-    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
-) -> None:
-    client, app = factory_app
-    requests: list[httpx.Request] = []
-    _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
-    project_id = await _project(client, db_uri)
-    session_id = _live_session(db_uri, project_id, harness="opencode-native")
-
-    with _status(session_id, "idle"):
-        await _edit_mandate(client, project_id, "Ship weekly.")
-    assert _resets(requests) == [session_id]
-    assert _pushed(requests) == []
-
-
-@pytest.mark.asyncio
-async def test_a_failed_reset_is_retried_by_the_next_edit_and_the_next_launch_has_the_text(
-    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
-) -> None:
-    client, app = factory_app
-    requests: list[httpx.Request] = []
-    _attach_runner(
-        app,
-        requests,
-        capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH],
-        runner=_flaky_runner(requests),
-    )
-    project_id = await _project(client, db_uri)
-    session_id = _live_session(db_uri, project_id, harness="opencode-native")
+    session_id = _live_session(db_uri, project_id, harness=harness)
     await _initialize(app, db_uri, session_id)
     requests.clear()
 
     with _status(session_id, "idle"):
         await _edit_mandate(client, project_id, "Ship weekly.")
-        assert _resets(requests) == [session_id]
-        await _edit_mandate(client, project_id, "Ship daily.")
-    assert _resets(requests) == [session_id, session_id]
-    # The reset that succeeded leaves the session to re-initialize with the current text.
-    requests.clear()
-    await _initialize(app, db_uri, session_id)
-    [init_body] = _init_bodies(requests)
-    text = init_body[SESSION_INIT_PAYLOAD_KEY]["session_instructions"]
-    assert "Ship daily." in text and "Ship weekly." not in text
+    assert requests == []
 
 
 @pytest.mark.asyncio
@@ -520,10 +427,10 @@ async def test_edits_during_a_run_and_its_rerun_each_cost_at_most_one_more_pass(
 
 
 @pytest.mark.asyncio
-async def test_an_uninitialized_session_on_a_capable_runner_is_neither_pushed_nor_reset(
+async def test_an_uninitialized_session_on_a_capable_runner_is_not_pushed(
     factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
 ) -> None:
-    """Its next init carries the current text, and a reset would kill its terminal."""
+    """Its next init carries the current text."""
     client, app = factory_app
     requests: list[httpx.Request] = []
     _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
@@ -549,76 +456,6 @@ async def test_a_session_without_a_wrapper_label_has_its_agent_read_off_the_even
 
     await _edit_mandate(client, project_id, "Ship weekly.")
     assert reads and threading.get_ident() not in reads
-
-
-@pytest.mark.asyncio
-async def test_a_turn_admitted_during_a_reset_initializes_only_after_it(
-    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
-) -> None:
-    """The reset releases the session's process, so a new turn's process must start after it."""
-    client, app = factory_app
-    requests: list[httpx.Request] = []
-    reset_gate = asyncio.Event()
-    _attach_runner(app, requests, capabilities=[], runner=_stepped_runner(requests, [reset_gate]))
-    project_id = await _project(client, db_uri)
-    session_id = _live_session(db_uri, project_id)
-
-    with _status(session_id, "idle"):
-        await _edit_mandate_nowait(client, project_id, "Ship weekly.")
-        await poll_until_async(lambda: len(requests) == 1, timeout_s=10.0, interval_s=0.01)
-        turn = asyncio.create_task(_initialize(app, db_uri, session_id))
-        await asyncio.wait({turn}, timeout=0.5)
-        assert _resets(requests) == [session_id]
-        assert _init_bodies(requests) == []
-        reset_gate.set()
-        await turn
-        await _settle()
-    assert len(_init_bodies(requests)) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("init", ["sent", "preparing"])
-async def test_an_edit_during_a_sessions_initialization_lets_it_finish_without_a_reset(
-    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str, init: str
-) -> None:
-    """A reset would cancel or race that init, which a reconnect may need to restore children."""
-    import sqlalchemy as sa
-
-    from omnigent.db.utils import get_or_create_engine
-
-    client, app = factory_app
-    requests: list[httpx.Request] = []
-    init_sent = asyncio.Event()
-    gates = [init_sent] if init == "sent" else []
-    _attach_runner(app, requests, capabilities=[], runner=_stepped_runner(requests, gates))
-    project_id = await _project(client, db_uri)
-    session_id = _live_session(db_uri, project_id)
-    # The init reads the session's agent before it sends anything; hold that read.
-    agent_read, release_read = threading.Event(), threading.Event()
-
-    def hold_agent_read(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        if init == "preparing" and "FROM agents" in statement and not agent_read.is_set():
-            agent_read.set()
-            release_read.wait(timeout=10)
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "before_cursor_execute", hold_agent_read)
-    try:
-        with _status(session_id, "idle"):
-            turn = asyncio.create_task(_initialize(app, db_uri, session_id))
-            if init == "sent":
-                await poll_until_async(lambda: len(requests) == 1, timeout_s=10.0)
-            else:
-                assert await asyncio.to_thread(agent_read.wait, 10)
-            await _edit_mandate(client, project_id, "Ship weekly.")
-            init_sent.set()
-            release_read.set()
-            await turn
-    finally:
-        release_read.set()
-        sa.event.remove(engine, "before_cursor_execute", hold_agent_read)
-    assert _resets(requests) == []
-    assert len(_init_bodies(requests)) == 1
 
 
 @pytest.mark.asyncio

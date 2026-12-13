@@ -4,12 +4,12 @@ The edit routes call :func:`refresh_after_project_text_edit` once their write co
 With the ``factory`` flag off for the project owner it does nothing. Otherwise it runs in
 the background, and each affected native session on a runner of this server is then:
 
-- sent its current instructions through the refresh-only runner route, when the runner
-  carries project-text updates and this process has initialized the session; or
-- reset once, when the runner doesn't (see :mod:`omnigent.server.stale_runner_refresh`).
+sent its current instructions through the refresh-only runner route, when the runner
+carries project-text updates and this process has initialized the session.
 
-A runner absent from this replica's tunnel registry is skipped here, so its sessions keep
-their previous text until their next launch.
+Anything else is left exactly as it is and gets the current text at its next launch, as
+without this module: a runner without the refresh capability, an opencode-native session,
+or a runner absent from this replica's tunnel registry.
 """
 
 from __future__ import annotations
@@ -24,26 +24,16 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 from omnigent.server.session_instructions import with_session_instructions
-from omnigent.server.stale_runner_refresh import keep_task, relaunch_once
 from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 
-#: Harnesses that receive Factory's project text when they launch.
-MANDATE_HARNESSES = frozenset(
-    {
-        "claude-native",
-        "codex-native",
-        "pi-native",
-        "antigravity-native",
-        "devin-native",
-        "opencode-native",
-    }
+#: Native harnesses whose running session takes a pushed update of its project text.
+PUSH_HARNESSES = frozenset(
+    {"claude-native", "codex-native", "pi-native", "antigravity-native", "devin-native"}
 )
-#: Harnesses whose running session takes a pushed update. opencode-native only resets.
-PUSH_HARNESSES = MANDATE_HARNESSES - {"opencode-native"}
-#: Most sessions one pass sends an update or reset to. Sessions past it keep their old text
-#: until their next launch, as they do today.
+#: Most sessions one pass sends an update to. Sessions past it keep their old text until
+#: their next launch, as they do today.
 MAX_SESSIONS_PER_EDIT = 50
 #: Project metadata rows one page examines, and how many pages one pass may read. A pass
 #: examines at most ROWS_PER_PAGE * PAGES_PER_PASS rows, whatever the matches.
@@ -60,6 +50,15 @@ class _ProjectRefresh:
     """
 
     dirty: set[str | None] = field(default_factory=set)
+
+
+def _keep_task(app: Any, task: asyncio.Task[Any]) -> None:
+    """Hold *task* until it finishes, so the event loop cannot drop it early."""
+    tasks = getattr(app.state, "project_text_refresh_tasks", None)
+    if tasks is None:
+        tasks = app.state.project_text_refresh_tasks = set()
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
 
 
 def _running(app: Any) -> dict[str, _ProjectRefresh]:
@@ -101,7 +100,7 @@ def refresh_after_project_text_edit(
         _run_project_refresh(app, project.id, project.user_id, identity_id, refresh),
         name=f"project-text-refresh:{project.id}",
     )
-    keep_task(app, task)
+    _keep_task(app, task)
 
 
 async def _run_project_refresh(
@@ -158,55 +157,53 @@ _REFRESH_LABEL_KEYS = (
 )
 
 
-def _native_harnesses(conversations: list[Any]) -> dict[str, str]:
-    """The native harness of each candidate that takes project text, read off the loop."""
+def _pushable_session_ids(conversations: list[Any]) -> set[str]:
+    """The candidates on a native harness that takes a pushed update, read off the loop."""
     from omnigent.server.routes._sessions.helpers import _native_coding_agent_for_session
 
-    harnesses = {}
+    pushable = set()
     for conversation in conversations:
         agent = _native_coding_agent_for_session(conversation)
-        if agent is not None and agent.harness in MANDATE_HARNESSES:
-            harnesses[conversation.id] = agent.harness
-    return harnesses
+        if agent is not None and agent.harness in PUSH_HARNESSES:
+            pushable.add(conversation.id)
+    return pushable
 
 
-async def _refresh_session(app: Any, conversation: Any, harness: str, *, initializer: Any) -> bool:
+async def _refresh_session(app: Any, conversation: Any, *, initializer: Any) -> bool:
     """Refresh one candidate; returns whether it used a slot of the per-edit cap.
 
-    A slot is used once a push is attempted or a reset is sent, whatever the outcome, so
-    failures count toward the cap too.
+    A slot is used once a push is attempted, whatever the outcome, so failures count toward
+    the cap too. A runner without the refresh capability is left exactly as it is.
     """
     registry = app.state.tunnel_registry
     connection = registry.get(conversation.runner_id)
     if connection is None:
         return False
+    if CAP_PROJECT_INSTRUCTION_REFRESH not in (connection.hello.capabilities or []):
+        return False
     generation = connection.generation
-    capabilities = connection.hello.capabilities or []
     charged = False
     try:
-        if CAP_PROJECT_INSTRUCTION_REFRESH in capabilities and harness in PUSH_HARNESSES:
-            # Only a session this process initialized on this tunnel is sent the route; its
-            # next init carries the current text otherwise.
-            routed = await asyncio.to_thread(
-                app.state.runner_router.client_for_session_control,
+        # Only a session this process initialized on this tunnel is sent the route; its
+        # next init carries the current text otherwise.
+        routed = await asyncio.to_thread(
+            app.state.runner_router.client_for_session_control,
+            conversation.id,
+            conversation=conversation,
+        )
+        if not initializer.is_initialized(conversation, routed.client):
+            return False
+        charged = True
+        response = await _push_text(
+            conversation, routed.client, generation=generation, timeout=_PUSH_TIMEOUT_S
+        )
+        if response is not None and response.status_code >= 300:
+            _logger.warning(
+                "Runner refused project text for session %s with HTTP %d",
                 conversation.id,
-                conversation=conversation,
+                response.status_code,
             )
-            if not initializer.is_initialized(conversation, routed.client):
-                return False
-            charged = True
-            response = await _push_text(
-                conversation, routed.client, generation=generation, timeout=_PUSH_TIMEOUT_S
-            )
-            if response is not None and response.status_code >= 300:
-                _logger.warning(
-                    "Runner refused project text for session %s with HTTP %d",
-                    conversation.id,
-                    response.status_code,
-                )
-            return True
-        # Only an admitted reset uses a slot; a busy session is left as it is.
-        return await relaunch_once(app, conversation, generation=generation)
+        return True
     except Exception:
         _logger.warning(
             "Could not refresh project text for session %s", conversation.id, exc_info=True
@@ -250,18 +247,15 @@ async def _refresh_project_sessions(
                     continue
                 if not _enabled(app, owner_id):
                     return
-                harnesses = await asyncio.to_thread(_native_harnesses, chunk)
+                pushable = await asyncio.to_thread(_pushable_session_ids, chunk)
                 for conversation in chunk:
-                    harness = harnesses.get(conversation.id)
-                    if harness is None:
+                    if conversation.id not in pushable:
                         continue
                     if handled >= MAX_SESSIONS_PER_EDIT:
                         skipped += 1
                     elif not _enabled(app, owner_id):
                         return
-                    elif await _refresh_session(
-                        app, conversation, harness, initializer=initializer
-                    ):
+                    elif await _refresh_session(app, conversation, initializer=initializer):
                         handled += 1
         if page.next_after is None:
             break
