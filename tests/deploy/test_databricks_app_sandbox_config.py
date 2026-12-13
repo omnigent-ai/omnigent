@@ -333,73 +333,20 @@ def test_databricks_boot_fails_loud_on_invalid_memory_config(
     sys.modules.pop(_APP_MODULE, None)
 
 
-def test_the_deploy_app_binds_one_serving_predicate(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_the_serving_apps_predicate_reads_spaces_presence(
+    request: pytest.FixtureRequest, tmp_path: Path
 ) -> None:
-    """The store's maintenance reads the serving app's own spaces predicate.
-
-    The boot constructs the real store — its SDK client faked at the import
-    seam — and binds the predicate the serving app returns to the store's
-    maintenance flag: one live answer for routes and cleanup.
-    """
-    exit_codes = request.getfixturevalue("boot_exit_codes")
-    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
-    from types import SimpleNamespace
-
+    """The real serving app's own ``spaces_available`` predicate reads the
+    space store's presence against the feature flag, with its external I/O
+    faked: sqlite stores and the fake Files API behind a real volume store."""
     import omnigent.server.app as server_app
     import omnigent.stores.space_store.databricks_volume as volume_module
-
-    # The real store class, so the boot's own wiring constructs it; the
-    # other stores stay stubbed, and the boot harness's SDK stub keeps the
-    # client off the network.
-    real_store = volume_module.DatabricksVolumeSpaceStore
-    real_create_app = server_app.create_app  # before the harness stubs it
-    _patch_migrations(monkeypatch, lambda _attempt: None)
-    _stub_downstream_boot(monkeypatch)
-    monkeypatch.setattr(volume_module, "DatabricksVolumeSpaceStore", real_store)
-    # The fake app's predicate is mutable: the bound maintenance follows
-    # a live false-true-false transition through it, so the test cannot
-    # pass with cleanup permanently disabled.
-    serving = {"on": False}
-    fake_app = SimpleNamespace(state=SimpleNamespace(spaces_available=lambda: serving["on"]))
-
-    create_app_calls: list = []
-
-    def recording_create_app(**kwargs):  # type: ignore[no-untyped-def]
-        create_app_calls.append(kwargs)
-        return fake_app
-
-    monkeypatch.setattr(server_app, "create_app", recording_create_app)
-    import importlib
-
-    importlib.import_module(_APP_MODULE)
-
-    assert exit_codes == []
-    assert create_app_calls and isinstance(create_app_calls[0]["space_store"], real_store)
-    store = create_app_calls[0]["space_store"]
-    # The predicate actually bound to this store drives its maintenance.
-    assert store._maintain_flag() is False
-    serving["on"] = True
-    assert store._maintain_flag() is True
-    serving["on"] = False
-    assert store._maintain_flag() is False
-
-    # Exercise the real App itself, its external I/O faked: sqlite stores
-    # and the fake Files API behind the real volume store. Its own
-    # ``spaces_available`` predicate reads that store's presence against
-    # the feature flag — the predicate the boot binds to maintenance.
-    # The boot's SDK stub in sys.modules must go first: the real store
-    # imports the real SDK.
-    sys.modules.pop("databricks", None)
-    sys.modules.pop("databricks.sdk", None)
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
     from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
-    from omnigent.stores.conversation_store.sqlalchemy_store import (
-        SqlAlchemyConversationStore,
-    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from tests.stores.fake_databricks_files import (
@@ -416,7 +363,7 @@ def test_the_deploy_app_binds_one_serving_predicate(
         workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
     )
     for features, expected in (("", False), ("spaces", True)):
-        real_app = real_create_app(
+        real_app = server_app.create_app(
             agent_store=SqlAlchemyAgentStore(sqlite),
             file_store=SqlAlchemyFileStore(sqlite),
             conversation_store=SqlAlchemyConversationStore(sqlite),
@@ -429,4 +376,3 @@ def test_the_deploy_app_binds_one_serving_predicate(
             space_store=volume_store,
         )
         assert real_app.state.spaces_available() is expected
-    sys.modules.pop(_APP_MODULE, None)

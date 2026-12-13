@@ -10,6 +10,7 @@ import pytest
 import omnigent.stores.space_store.databricks_volume as volume_module
 from omnigent.stores.space_store import (
     Busy,
+    CapacityExceeded,
     Conflict,
     CorruptData,
     InvalidInput,
@@ -1644,6 +1645,73 @@ def test_a_file_over_a_retired_directory_too_big_for_one_step_is_busy() -> None:
     ]
 
 
+def test_a_directory_larger_than_the_listing_maximum_answers_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One listing materializes at most the hard maximum: generic paging
+    # costs the directory's size up to that bound and answers
+    # CapacityExceeded beyond it, never a scan without end. The drain's
+    # own listings use their page bound, which the maximum never caps.
+    store, _, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("cards")
+    for number in range(11):
+        handle.create_json(f"cards/{number:02d}.json", {"n": number})
+    monkeypatched = volume_module._LISTING_HARD_MAX
+    try:
+        monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", 10)
+        with pytest.raises(CapacityExceeded, match="too much to list"):
+            handle.list_page("cards", after=None, limit=5)
+        # At the bound exactly, the page answers; the limit applies after it.
+        monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", 11)
+        page, more = handle.list_page("cards", after=None, limit=4)
+        assert page == [f"{number:02d}.json" for number in range(4)] and more
+        # The drain's own listing keeps its page bound under the maximum.
+        handle.delete_tree("cards")
+        assert store._drain_step(reads=6, notes=1) >= 0
+    finally:
+        monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", monkeypatched)
+
+
+def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
+    # A note whose doomed root or saved frontier points outside the scope
+    # its validated fields name is corruption, not a work order: the drain
+    # keeps it, logs it, and never touches the content it named. A shared
+    # volume prefix is not enough — another space's files must stand.
+    import json
+
+    store, files, _ = make_volume_space_store(maintain=False)
+    victim = store.create(ALICE, "Victim")
+    victim_files = store.space_files(victim.id)
+    victim_files.mkdirs("cards")
+    victim_files.create_json("cards/x.json", {"n": 1})
+    doomed = store.create("bob@example.com", "Doomed")
+    handle = store.space_files(doomed.id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/a.json", {"n": 1})
+    handle.delete_tree("docs")
+    note = next(
+        path
+        for path, entry in files.tree().items()
+        if "/.trash/" in path and not entry.is_directory
+    )
+    plan = json.loads(store._download(note))
+    other_root = f"{VOLUME_ROOT}/spaces/{victim.id}/files/docs"
+    plan["doomed"] = other_root
+    plan["frontier"] = [other_root]
+    store._upload(note, json.dumps(plan).encode("utf-8"), overwrite=True)
+
+    assert store._drain_step() == 0
+    assert [
+        path
+        for path, entry in files.tree().items()
+        if "/.trash/" in path and not entry.is_directory
+    ]
+    assert victim_files.read_json("cards/x.json") == {"n": 1}, "the named content stands"
+    # The doomed tree itself stands too: nothing was removed.
+    assert [p for p in files.tree() if f"/spaces/{doomed.id}/files/docs" in p]
+
+
 def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:
     # A branch deeper than one step's call budget: every step saves its
     # frontier, so the next resumes inside the tree and the chain drains.
@@ -1785,47 +1853,28 @@ def test_a_drain_steps_whole_sdk_trace_stays_under_its_call_budget() -> None:
         assert not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
 
     # A failing directory delete and an upload retry are calls too: their
-    # attempts spend the budget, and the cleanup still finishes.
+    # attempts are recorded and spend the budget, and the cleanup still
+    # finishes. The upload fault lands on the frontier write itself - the
+    # note's re-upload inside the trash directory.
     doomed = store.create(ALICE, "Flaky")
     handle = store.space_files(doomed.id)
-    handle.mkdirs("docs")
-    handle.create_json("docs/a.json", {"n": 1})
+    handle.mkdirs("docs/a/b/c")
+    handle.create_json("docs/a/b/c/x.json", {"n": 1})
+    handle.create_json("docs/a/b/c/y.json", {"n": 2})
     handle.delete_tree("docs")
-    real_delete_directory = files.delete_directory
-    failing = {"left": 4}
-
-    def sometimes_failing_delete_directory(path: str) -> None:
-        from databricks.sdk.errors import BadRequest
-
-        if failing["left"] > 0:
-            failing["left"] -= 1
-            raise BadRequest("the directory still holds entries")
-        return real_delete_directory(path)
-
-    files.delete_directory = sometimes_failing_delete_directory  # type: ignore[method-assign]
-    real_upload = files.upload
-    retried = {"left": 2}
-
-    def sometimes_unreported_upload(path: str, contents, *, overwrite=False):  # type: ignore[no-untyped-def]
-        if retried["left"] > 0 and "/.trash/" not in path:
-            retried["left"] -= 1
-            real_upload(path, contents, overwrite=overwrite)
-            raise TypeError("the request logger failed")
-        return real_upload(path, contents, overwrite=overwrite)
-
-    files.upload = sometimes_unreported_upload  # type: ignore[method-assign]
-    try:
-        for total in (6, 8, 22):
-            if not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
-                break
-            files.reset_calls()
-            store._drain_step(budget=10, reads=total, notes=1)
-            assert len(files.calls) <= total, (total, files.calls)
-        while store._drain_step():
-            pass
-    finally:
-        files.delete_directory = real_delete_directory  # type: ignore[method-assign]
-        files.upload = real_upload  # type: ignore[method-assign]
+    files.directory_delete_failures = 4
+    files.unreported_uploads = 2
+    for total in (6, 8, 22):
+        if not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
+            break
+        files.reset_calls()
+        store._drain_step(budget=10, reads=total, notes=1)
+        assert len(files.calls) <= total, (total, files.calls)
+    while store._drain_step():
+        pass
+    # Both faults fired: the retries and re-listings they forced were real.
+    assert files.directory_delete_failures == 0, "the injected delete failures never ran"
+    assert files.unreported_uploads == 0, "the injected upload faults never ran"
     assert not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
     assert not [p for p in files.tree() if f"/spaces/{doomed.id}/files/docs" in p]
 
@@ -1944,6 +1993,37 @@ def test_cleanup_runs_once_per_request_after_its_outermost_write(
     assert not any("/.trash/" in call for call in files.calls), "no cleanup ran"
     assert notes_left() == before, "the pending note is untouched"
     release.set()
+    thread.join(10)
+
+    # Sequential scopes in one request share the request's single step:
+    # the route wrapper installs a "drained" box before running the
+    # handler, and the store checks and sets it. Only the first scope's
+    # exit lists the trash; the later ones run no SDK call at all.
+    from omnigent.stores.space_store import request_cleanup_state
+
+    token = request_cleanup_state.set({"drained": False})
+    try:
+        files.reset_calls()
+        with handle.exclusive("records/r1") as first:
+            assert first
+        trash_lists = [
+            call for call in files.calls if call.startswith("list:") and "/.trash" in call
+        ]
+        assert len(trash_lists) == 1, "the request's first scope ran one step"
+        files.reset_calls()
+        with handle.exclusive("records/r2") as second:
+            assert second
+        with handle.exclusive("records/r3") as third:
+            assert third
+        assert files.calls == [], "the request's later scopes added no calls"
+    finally:
+        request_cleanup_state.reset(token)
+    # Outside a request — no box — each scope keeps today's step.
+    files.reset_calls()
+    with handle.exclusive("records/r4") as scope:
+        assert scope
+    trash_lists = [call for call in files.calls if call.startswith("list:") and "/.trash" in call]
+    assert len(trash_lists) == 1, "a scope outside a request still gets its step"
     thread.join(10)
 
 

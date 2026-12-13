@@ -32,14 +32,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from databricks.sdk.errors.platform import (
-    AlreadyExists,
-    BadRequest,
-    NotFound,
-    ResourceConflict,
-)
-
 from omnigent.stores.space_store import SpaceStore, _user_key
+
+
+def _sdk_errors():
+    """The SDK's exception classes, imported only when a volume case runs.
+
+    Local-only collection works without the Databricks extra this way."""
+    from databricks.sdk.errors import platform
+
+    return platform
+
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
@@ -111,6 +114,10 @@ class FakeDatabricksFiles:
         self._lock = threading.RLock()
         self._calls: list[str] = []
         self._upload_conflict_raises = upload_conflict_raises
+        # Fault counters a test sets and reads back: each failed attempt is
+        # still recorded in ``calls``, like the real SDK making the call.
+        self.directory_delete_failures = 0
+        self.unreported_uploads = 0
         # How many listing entries callers have consumed, so a test can assert
         # a bounded step never drains an unbounded iterator.
         self._listed_entries = 0
@@ -192,15 +199,19 @@ class FakeDatabricksFiles:
         with self._lock:
             found = self._get(file_path)
             if found is not None and found.is_directory:
-                raise ResourceConflict(f"a directory is at {file_path}")
+                raise _sdk_errors().ResourceConflict(f"a directory is at {file_path}")
             if found is not None and not overwrite:
                 if self._upload_conflict_raises is not None:
                     raise self._upload_conflict_raises("the request logger failed")
-                raise AlreadyExists(f"{file_path} already exists")
+                raise _sdk_errors().AlreadyExists(f"{file_path} already exists")
             self._create_parents(file_path)
             self._entries[file_path] = _Entry(
                 is_directory=False, content=data, last_modified_ms=int(time.time() * 1000)
             )
+            if self.unreported_uploads > 0:
+                # The file persisted; the SDK's request logger then failed.
+                self.unreported_uploads -= 1
+                raise TypeError("the request logger failed")
 
     def download(self, file_path: str) -> _DownloadResponse:
         self._gated(file_path)
@@ -208,7 +219,7 @@ class FakeDatabricksFiles:
         with self._lock:
             found = self._get(file_path)
             if found is None or found.is_directory:
-                raise NotFound(f"no file at {file_path}")
+                raise _sdk_errors().NotFound(f"no file at {file_path}")
             return _DownloadResponse(found.content)
 
     def delete(self, file_path: str) -> None:
@@ -217,19 +228,22 @@ class FakeDatabricksFiles:
         with self._lock:
             found = self._get(file_path)
             if found is None or found.is_directory:
-                raise NotFound(f"no file at {file_path}")
+                raise _sdk_errors().NotFound(f"no file at {file_path}")
             del self._entries[file_path]
 
     def delete_directory(self, directory_path: str) -> None:
         self._gated(directory_path)
         self._calls.append(f"delete_directory:{directory_path}")
         with self._lock:
+            if self.directory_delete_failures > 0:
+                self.directory_delete_failures -= 1
+                raise _sdk_errors().BadRequest(f"{directory_path} is not empty")
             found = self._get(directory_path)
             if found is None or not found.is_directory:
-                raise NotFound(f"no directory at {directory_path}")
+                raise _sdk_errors().NotFound(f"no directory at {directory_path}")
             children = [path for path in self._entries if path.startswith(f"{directory_path}/")]
             if children:
-                raise BadRequest(f"{directory_path} is not empty")
+                raise _sdk_errors().BadRequest(f"{directory_path} is not empty")
             del self._entries[directory_path]
 
     def get_metadata(self, file_path: str) -> None:
@@ -238,7 +252,7 @@ class FakeDatabricksFiles:
         with self._lock:
             found = self._get(file_path)
             if found is None or found.is_directory:
-                raise NotFound(f"no file at {file_path}")
+                raise _sdk_errors().NotFound(f"no file at {file_path}")
 
     def get_directory_metadata(self, directory_path: str) -> None:
         self._gated(directory_path)
@@ -246,7 +260,7 @@ class FakeDatabricksFiles:
         with self._lock:
             found = self._get(directory_path)
             if found is None or not found.is_directory:
-                raise NotFound(f"no directory at {directory_path}")
+                raise _sdk_errors().NotFound(f"no directory at {directory_path}")
 
     def create_directory(self, directory_path: str) -> None:
         self._gated(directory_path)
@@ -254,7 +268,7 @@ class FakeDatabricksFiles:
         with self._lock:
             found = self._get(directory_path)
             if found is not None and not found.is_directory:
-                raise ResourceConflict(f"a file is at {directory_path}")
+                raise _sdk_errors().ResourceConflict(f"a file is at {directory_path}")
             self._create_parents(directory_path)
             self._entries.setdefault(directory_path, _Entry(is_directory=True))
 
@@ -266,7 +280,7 @@ class FakeDatabricksFiles:
         with self._lock:
             found = self._get(directory_path)
             if found is None or not found.is_directory:
-                raise NotFound(f"no directory at {directory_path}")
+                raise _sdk_errors().NotFound(f"no directory at {directory_path}")
             prefix = f"{directory_path}/"
             # Direct children only: nothing of the path reaches past the prefix.
             children = [

@@ -27,8 +27,17 @@ import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
+
+# One bounded cleanup step per serving request: the route wrapper installs a
+# mutable box here before running the handler, and the store's piggyback
+# checks and sets it. Absent (outside a route), each outermost lock scope
+# keeps its own step.
+request_cleanup_state: ContextVar[dict | None] = ContextVar(
+    "omnigent_space_request_cleanup", default=None
+)
 
 __all__ = [
     "MAX_FILE_BYTES",

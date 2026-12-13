@@ -66,6 +66,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
     SpaceStore,
+    request_cleanup_state,
 )
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon_user_id
@@ -231,6 +232,9 @@ class _SpaceRoute(APIRoute):
                 space_caller=_caller(request),
                 space_id=request.path_params.get("app_id") or request.path_params.get("space_id"),
             )
+            # One bounded cleanup step per request: the box is visible to the
+            # handler's threadpool calls (contexts are copied, the box is not).
+            token = request_cleanup_state.set({"drained": False})
             try:
                 response = await original(request)
             except _SPACE_ERRORS as exc:
@@ -246,8 +250,10 @@ class _SpaceRoute(APIRoute):
                         "PERMISSION_DENIED" if exc.status_code == 403 else "INVALID_ARGUMENT",
                         detail or "Invalid request content or origin",
                         exc.status_code,
-                    )
+                    ),
                 )
+            finally:
+                request_cleanup_state.reset(token)
             response.headers.update(_NO_STORE)
             return response
 

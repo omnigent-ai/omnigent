@@ -133,6 +133,7 @@ from omnigent.stores.space_store import (
     SPACE_ID_PATTERN,
     BatchResult,
     Busy,
+    CapacityExceeded,
     Conflict,
     CorruptData,
     InvalidInput,
@@ -146,6 +147,7 @@ from omnigent.stores.space_store import (
     _space_metadata,
     _space_record_from_metadata,
     _user_key,
+    request_cleanup_state,
     validate_relative_path,
 )
 
@@ -188,19 +190,17 @@ _DRAIN_NOTE_CANDIDATES = 32
 # second short session to validate the note, so this many keep at most
 # 2 x this many pool connections tied up in cleanup, never the whole pool.
 _DRAIN_CONCURRENCY = 4
-# Files API calls one cleanup step may make, every call counted: the trash
-# listing, a note's download and validation, the walk's listings, each
-# member of its parallel delete waves, failed attempts and SDK retries
-# included, and the frontier write or note deletion. One listing returns at
-# most a page of entries, so a step never walks, reads or removes without
-# bound however wide the tree; the waves stay parallel, so the wall-clock
-# cost is the sequential share of these calls.
+# Limit each cleanup step to its Files API call budget, reserving one call
+# to persist progress. The piggyback variant halves it below.
 _DRAIN_READS_PER_STEP = 160
+# One listing may materialize at most this many entries however large the
+# directory: generic paging costs the directory's size up to this bound and
+# answers CapacityExceeded beyond it, so no request scans without end.
+_LISTING_HARD_MAX = 50_000
 _DRAIN_LISTING_PAGE = 128
 # The piggybacked step's per-request budget: one cleanup runs per request,
 # after its outermost committed write, making at most this many Files API
-# invocations of every kind — housekeeping and wave members included — and
-# removing at most these entries.
+# invocations of every kind and removing at most these entries.
 _DRAIN_PIGGYBACK_REMOVALS = 10
 _DRAIN_PIGGYBACK_READS = 22
 _DRAIN_PIGGYBACK_NOTES = 2
@@ -757,20 +757,22 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """A directory's (name, is_directory, last_modified) entries.
 
         The Files API lists files before directories and not by name, so callers
-        sort what they need. *bound* caps how many entries one call returns.
+        sort what they need. *bound* caps how many entries one call returns;
+        without one, the hard maximum applies and a larger directory answers
+        ``CapacityExceeded`` rather than scanning without end.
         """
         self._spend_calls()
         errors = _errors()
         try:
-            listing = self._client.files.list_directory_contents(path)
-            if bound is None:
-                entries = list(listing)
-            else:
-                entries = []
-                for entry in listing:
-                    entries.append(entry)
-                    if len(entries) >= bound:
-                        break
+            listing = iter(self._client.files.list_directory_contents(path))
+            entries: list = []
+            for entry in listing:
+                entries.append(entry)
+                cap = bound if bound is not None else _LISTING_HARD_MAX
+                if len(entries) >= cap:
+                    if bound is None and next(listing, None) is not None:
+                        raise CapacityExceeded("A space directory holds too much to list")
+                    break
         except errors.NotFound:
             raise NotFound("Space directory not found") from None
         return [
@@ -1306,6 +1308,11 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         state = getattr(self._cleanup_depth, "state", None)
         if state is not None and state["depth"] > 0:
             return  # A record-lock scope is still open; its exit runs it.
+        request = request_cleanup_state.get()
+        if request is not None:
+            if request["drained"]:
+                return  # This request's single step has already run.
+            request["drained"] = True
         if not self._maintain_flag():
             return
         try:
@@ -1409,6 +1416,12 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if not committed:
             self._delete_file(note_path)
             return 0, True
+        if not self._note_paths_bound(plan):
+            _LOG.warning(
+                "A cleanup note names content outside its own scope; it stays",
+                extra={"note": note},
+            )
+            return 0, False  # Unproven content: the note stays, untouched.
         doomed = plan.get("doomed")
         frontier = plan.get("frontier")
         stack: list[str] = (
@@ -1436,6 +1449,57 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             with contextlib.suppress(Exception):  # the next step retries
                 self._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
         return removed, complete
+
+    def _note_root(self, plan: dict) -> list[str] | None:
+        """The physical roots the plan's validated fields can name.
+
+        A generation of zero is ambiguous between a plain root and a
+        ``.g0`` one, so both candidates are returned; anything else the
+        plan names is another scope's content, never acted on.
+        """
+        kind = plan.get("kind")
+        if kind == "space":
+            space_id = plan.get("space_id")
+            if not isinstance(space_id, str) or not space_id:
+                return None
+            return [self._join(_SPACES_DIR, space_id)]
+        if kind == "user":
+            key = plan.get("key")
+            if not isinstance(key, str) or not key:
+                return None
+            scope = f"{_USERS_DIR}/{key}"
+            return [self._join(scope), self._join(f"{scope}.g0")]
+        if kind == "dir":
+            scope = plan.get("scope")
+            parts = plan.get("parts")
+            generation = plan.get("generation")
+            if not isinstance(scope, str) or not isinstance(parts, list) or not parts:
+                return None
+            if not all(isinstance(part, str) and part for part in parts):
+                return None
+            base = self._join(scope, *parts)
+            if not isinstance(generation, int) or generation < 0:
+                return None
+            return [base] if generation == 0 else [f"{base}.g{generation}"]
+        return None
+
+    def _note_paths_bound(self, plan: dict) -> bool:
+        """The doomed root and every frontier path stay inside the note's own
+        validated scope — a shared volume prefix is not enough."""
+        roots = self._note_root(plan)
+        if roots is None:
+            return False
+
+        candidates: list[str] = roots
+
+        def inside(path: object) -> bool:
+            return isinstance(path, str) and any(
+                path == root or path.startswith(f"{root}/") for root in candidates
+            )
+
+        return inside(plan.get("doomed")) and all(
+            inside(step) for step in plan.get("frontier") or []
+        )
 
     def _note_committed(self, plan: dict) -> bool | None:
         """Whether a note's deletion committed; ``None`` when it is in flight

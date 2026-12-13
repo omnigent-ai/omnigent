@@ -55,6 +55,9 @@ def case(request: pytest.FixtureRequest, tmp_path: Path, db_uri: str) -> Iterato
         store = LocalSpaceStore(str(tmp_path / "spaces"))
         yield SpaceStoreCase(kind="local", store=store, root=tmp_path / "spaces")
         return
+    # The Databricks extra is needed only for the volume cases; local
+    # cases collect and run without it.
+    pytest.importorskip("databricks.sdk")
     from sqlalchemy.engine import Engine
 
     store, files, coordinator = make_volume_space_store(db_uri=db_uri)

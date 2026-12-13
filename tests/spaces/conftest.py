@@ -491,6 +491,9 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
         store: SpaceStore = HookedStore(str(tmp_path / "spaces"))
         layout = StoreLayout(root=tmp_path / "spaces")
     else:
+        # The Databricks extra is needed only for the volume cases; local
+        # cases collect and run without it.
+        pytest.importorskip("databricks.sdk")
         files = FakeDatabricksFiles()
         locks = InProcessLocks()
         store = HookedVolumeStore(

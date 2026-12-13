@@ -917,6 +917,59 @@ async def test_a_create_waiting_too_long_for_the_owner_index_is_busy_and_retryab
     assert again.status_code == 201
 
 
+async def test_one_request_runs_one_volume_cleanup_step(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    """A request that opens several sequential record scopes still triggers the
+    volume store's piggybacked cleanup exactly once."""
+    import omnigent.stores.space_store.databricks_volume as volume_module
+    from tests.stores.fake_databricks_files import (
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    files = FakeDatabricksFiles()
+    store = volume_module.DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        lock_coordinator=InProcessLocks(),
+        workspace_client=FakeWorkspaceClient(files),
+        maintain=True,
+    )
+    volume_stores = SimpleNamespace(
+        db_uri=stores.db_uri,
+        conversations=stores.conversations,
+        permissions=stores.permissions,
+        spaces=store,
+    )
+    async for client in _client(_app(volume_stores, tmp_path)):
+        space = await _published(client, actions=[_ACTION])
+        handle = store.space_files(space["id"])
+        handle.mkdirs("data/old")
+        handle.create_json("data/old/x.json", {"n": 1})
+        handle.delete_tree("data/old")  # one pending note
+
+        base = f"/v1/spaces/{space['id']}"
+        files.reset_calls()
+        # One request whose document create opens several sequential record
+        # scopes (reserve, create, release): the request's single cleanup
+        # step lists the trash once, whatever the scope count.
+        created = await client.post(
+            f"{base}/rpc",
+            json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        assert created.status_code == 200, created.text
+        trash_lists = [
+            call for call in files.calls if call.startswith("list:") and "/.trash" in call
+        ]
+        assert len(trash_lists) == 1, files.calls
+        # A second request may run its own step; the first never ran two.
+        files.reset_calls()
+        listed = await client.post(f"{base}/rpc", json=_rpc(space, "list"), headers=_as(ALICE))
+        assert listed.status_code == 200, listed.text
+
+
 async def test_a_volume_store_lock_failure_answers_busy_through_the_route(
     stores: SimpleNamespace,
     tmp_path: Path,
