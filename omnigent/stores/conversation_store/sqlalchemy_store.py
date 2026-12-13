@@ -4882,9 +4882,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _upsert_labels(session, conversation_id, updates, stamp)
             return matched
 
-        return run_write_transaction(
-            self._conv_session_immediate, "resolve_label_if", write
-        )
+        return run_write_transaction(self._conv_session_immediate, "resolve_label_if", write)
 
     def delete_label(
         self,
