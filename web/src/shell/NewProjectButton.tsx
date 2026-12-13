@@ -308,7 +308,9 @@ export const NewProjectButton = memo(function NewProjectButton({
   const destinationDefault = repoName ? joinPath(cloneParent, repoName) : "";
   const destinationShown = destinationOverride ?? destinationDefault;
   const folderCreationDisabled = isPending || (!hostsLoading && hostTarget === null);
-  const createWorkspaceFolder = createWorkspaceFolderChoice ?? workingDirectoryRequired;
+  // A folder the user already picked wins over the Factory default.
+  const createWorkspaceFolder =
+    createWorkspaceFolderChoice ?? (workingDirectoryRequired && workspace === null);
   // A Factory project's folder goes under one parent, with -2, -3, … added when the name is taken.
   const nameFolderPath = workingDirectoryRequired
     ? `${PROJECT_FOLDER_PARENT}/${projectFolderSlug(name)}`

@@ -908,9 +908,15 @@ describe("Factory during project creation", () => {
 
     fireEvent.click(factory);
     expect(workingDirectory).toHaveTextContent("Working directory (optional)");
+    chooseWorkspace();
 
     fireEvent.click(factory);
     expect(workingDirectory).toHaveTextContent("Working directory (required)");
+    // A folder picked with Factory off is kept when Factory turns on.
+    expect(
+      screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Working directory: /work/repo" })).toBeVisible();
     expect(
       screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
     ).toBeVisible();
