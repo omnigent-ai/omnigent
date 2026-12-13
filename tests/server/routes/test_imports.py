@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from omnigent.db.utils import builtin_agent_id
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import _ensure_default_agents
@@ -1181,12 +1182,37 @@ async def test_local_import_id_collision_counts_as_already_imported(
 
     agent_id = _seed_claude_agent(db_uri)
     store = SqlAlchemyConversationStore(db_uri)
-    # Occupy the deterministic id but leave the external id unindexed, so the
-    # pre-check misses and only the create surfaces the collision (the race).
-    store.create_conversation(
+    # A finished import holds the deterministic id; the pre-check misses it once,
+    # as when the other batch finished between this batch's pre-check and create.
+    finished = store.create_conversation(
         agent_id=agent_id,
         title="pre-existing",
         conversation_id=_import_conversation_id("claude", "race-1"),
+    )
+    store.append(
+        finished.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="claude:0",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+            )
+        ],
+    )
+    store.set_external_session_id(finished.id, "race-1")
+    real_find = SqlAlchemyConversationStore.find_conversation_by_external_session_id
+    missed: list[str] = []
+
+    def _find_after_the_race(self: SqlAlchemyConversationStore, external_session_id: str):
+        if not missed:
+            missed.append(external_session_id)
+            return None
+        return real_find(self, external_session_id)
+
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore,
+        "find_conversation_by_external_session_id",
+        _find_after_the_race,
     )
 
     async def _fake_stream(**_kwargs: object):
@@ -1705,20 +1731,32 @@ async def test_create_collision_names_the_import_without_another_lookup(
     agent_id = _seed_claude_agent(db_uri)
     store = SqlAlchemyConversationStore(db_uri)
     conversation_id = _import_conversation_id("claude", "race-2")
+    # A finished import holds the id; the pre-check misses it, as when another
+    # import finished meanwhile.
     store.create_conversation(agent_id=agent_id, title="other", conversation_id=conversation_id)
+    store.append(
+        conversation_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="claude:0",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+            )
+        ],
+    )
+    store.set_external_session_id(conversation_id, "race-2")
     real_get = SqlAlchemyConversationStore.get_conversation
     real_find = SqlAlchemyConversationStore.find_conversation_by_external_session_id
     finds: list[str] = []
 
     def _get_misses_once(self: SqlAlchemyConversationStore, cid: str, **kwargs: Any):
-        # The pre-check misses the row, as when another import created it meanwhile.
         if cid == conversation_id and not finds:
             return None
         return real_get(self, cid, **kwargs)
 
     def _counted_find(self: SqlAlchemyConversationStore, external_session_id: str):
         finds.append(external_session_id)
-        return real_find(self, external_session_id)
+        return None if len(finds) == 1 else real_find(self, external_session_id)
 
     monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", _get_misses_once)
     monkeypatch.setattr(
