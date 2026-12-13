@@ -872,10 +872,20 @@ describe("WorkspacePanel surface presentation", () => {
   );
 
   it("keeps a search focus request until the reopened rail's input takes focus", () => {
-    const frames: FrameRequestCallback[] = [];
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) =>
-      frames.push(callback),
-    );
+    // A frame queue that honours cancellation, as the browser's does.
+    const frames = new Map<number, FrameRequestCallback>();
+    let lastFrame = 0;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.set(++lastFrame, callback);
+      return lastFrame;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => frames.delete(id));
+    const runFrame = () => {
+      const [id, callback] = [...frames][0] ?? [];
+      if (id === undefined || callback === undefined) return;
+      frames.delete(id);
+      act(() => callback(0));
+    };
     const { view } = renderWorkspace({
       showContentSearch: true,
       rightRailTab: "content-search",
@@ -888,18 +898,29 @@ describe("WorkspacePanel surface presentation", () => {
     fireEvent.keyDown(window, chord);
     expect(input).not.toHaveFocus();
     refuse.mockRestore();
-    act(() => frames.shift()?.(0));
+    runFrame();
     expect(input).toHaveFocus();
-    expect(frames).toEqual([]);
+    expect(frames.size).toBe(0);
 
     // Whatever the user does before the next frame wins: focusing elsewhere, pressing on the
     // page, or moving focus away and back.
     const other = document.createElement("input");
     const back = document.createElement("input");
     document.body.append(other, back);
+    // The sidebar toggles handle their keys in window capture and stop propagation.
+    const sidebarChord = { code: "KeyB", ctrlKey: true };
+    const sidebarToggle = (event: KeyboardEvent) => {
+      if (event.code === "KeyB") event.stopPropagation();
+    };
+    window.addEventListener("keydown", sidebarToggle, true);
     const interventions: [string, () => void, () => void][] = [
       ["focus elsewhere", () => input.blur(), () => other.focus()],
       ["press on the page", () => input.blur(), () => fireEvent.pointerDown(document.body)],
+      [
+        "a shortcut that stops propagation",
+        () => input.blur(),
+        () => fireEvent.keyDown(document.body, sidebarChord),
+      ],
       [
         "away and back",
         () => back.focus(),
@@ -915,11 +936,12 @@ describe("WorkspacePanel surface presentation", () => {
       fireEvent.keyDown(window, chord);
       intervene();
       const kept = document.activeElement;
-      act(() => frames.shift()?.(0));
+      runFrame();
       expect(document.activeElement, name).toBe(kept);
-      expect(frames, name).toEqual([]);
+      expect(frames.size, name).toBe(0);
       refuseOnce.mockRestore();
     }
+    window.removeEventListener("keydown", sidebarToggle, true);
     other.remove();
     back.remove();
 
@@ -928,18 +950,18 @@ describe("WorkspacePanel surface presentation", () => {
     vi.spyOn(input, "focus").mockImplementation(() => {});
     fireEvent.keyDown(window, chord);
     let retries = 0;
-    while (frames.length > 0 && retries < 100) {
+    while (frames.size > 0 && retries < 100) {
       retries += 1;
-      act(() => frames.shift()?.(0));
+      runFrame();
     }
-    expect(frames).toEqual([]);
+    expect(frames.size).toBe(0);
     expect(retries).toBeLessThan(20);
 
     // Unmounting with a retry queued cancels it.
-    const cancel = vi.spyOn(window, "cancelAnimationFrame");
     fireEvent.keyDown(window, chord);
+    expect(frames.size).toBe(1);
     view.unmount();
-    expect(cancel).toHaveBeenCalledWith(frames.length);
+    expect(frames.size).toBe(0);
   });
 
   it.each([

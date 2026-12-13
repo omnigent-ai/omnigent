@@ -1800,21 +1800,17 @@ function WorkspacePanelImpl({
     let frame = 0;
     let attempts = 0;
     // A press, key or focus move by the user while the request waits wins over the retry.
-    let abandoned = false;
+    // Window capture sees keys that other window-capture shortcuts stop from propagating.
     const abandon = (event: Event) => {
-      if (event.type !== "focusin" || event.target !== contentSearchInputRef.current) {
-        abandoned = true;
-      }
+      if (event.type === "focusin" && event.target === contentSearchInputRef.current) return;
+      cancelAnimationFrame(frame);
+      setContentSearchFocusSession(null);
     };
     for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
-      document.addEventListener(type, abandon, true);
+      window.addEventListener(type, abandon, true);
     }
     const focusSearch = () => {
       const input = contentSearchInputRef.current;
-      if (abandoned) {
-        setContentSearchFocusSession(null);
-        return;
-      }
       input?.focus();
       attempts += 1;
       if ((input !== null && document.activeElement === input) || attempts >= SEARCH_FOCUS_FRAMES) {
@@ -1827,7 +1823,7 @@ function WorkspacePanelImpl({
     return () => {
       cancelAnimationFrame(frame);
       for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
-        document.removeEventListener(type, abandon, true);
+        window.removeEventListener(type, abandon, true);
       }
     };
   }, [
