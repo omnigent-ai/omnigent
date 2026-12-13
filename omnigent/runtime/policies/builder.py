@@ -52,6 +52,7 @@ from omnigent.spec.types import (
     LabelDef,
     LLMConfig,
     Phase,
+    PhaseSelector,
     PolicySpec,
 )
 from omnigent.stores.conversation_store import (
@@ -87,7 +88,8 @@ _SUBAGENT_COST_POLICY_PATH = "omnigent.policies.builtins.cost.subagent_cost_budg
 # policies without user approval.
 _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
     name="__ask_on_add_policy",
-    on=None,
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.ask_on_add_policy",
         arguments=None,
@@ -99,7 +101,8 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 # Listing and deleting tasks stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
-    on=None,
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.ask_on_scheduled_task_change",
         arguments=None,
@@ -110,7 +113,8 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
 # are refused, and most valid ones run without the review.
 _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__check_scheduled_task_change",
-    on=None,
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.check_scheduled_task_change",
         arguments=None,
@@ -697,17 +701,18 @@ def build_policy_engine(
     # Deriving the root from the pre-refresh row while taking rows from a
     # corrected tree was the defect: a conversation deleted and recreated under
     # another root seeded the OLD tree's spend.
-    verified = (
-        load_verified_session_tree(
+    # Full rows only for this conversation and its root (the only rows the
+    # engine reads fields from); every other member's place in the tree and usage.
+    tree: list[Conversation | SpawnTreeUsage] = []
+    root_conversation_id = conversation_id
+    tree_paged = False
+    if conv is not None:
+        tree, root_conversation_id, tree_paged = _load_verified_tree(
             conversation_id,
             conversation_store,
-            conv.root_conversation_id if conv is not None else None,
+            conv.root_conversation_id,
+            lambda root, store: _load_policy_tree_pages(root, store, conversation_id),
         )
-        if conv is not None
-        else VerifiedSessionTree([], conversation_id, False)
-    )
-    tree = verified.rows
-    root_conversation_id = verified.root_conversation_id
     db_default_policy_specs = _load_default_policy_specs(policy_store)
     admin_policy_specs: list[PolicySpec] = db_default_policy_specs + list(default_policies or [])
     all_policy_specs = session_policy_specs + agent_policy_specs + admin_policy_specs
@@ -739,7 +744,9 @@ def build_policy_engine(
     # earlier copy, which would authorize from state captured before whatever
     # removed the row.
     if conv is not None:
-        fresh_self = next((c for c in tree if c.id == conversation_id), None)
+        fresh_self = next(
+            (c for c in tree if c.id == conversation_id and isinstance(c, Conversation)), None
+        )
         if fresh_self is None:
             fresh_self = conversation_store.get_conversation(conversation_id)
         if fresh_self is None:
@@ -770,7 +777,7 @@ def build_policy_engine(
     # for the tree but not for any row inside it. Confirm identity once when
     # that is actually the case — single-page trees, which is nearly all of
     # them, pay nothing.
-    if conv is not None and verified.paged:
+    if conv is not None and tree_paged:
         confirmed = conversation_store.get_conversation(conversation_id)
         if (
             confirmed is None
@@ -830,7 +837,10 @@ def build_policy_engine(
     root_conv = (
         conv
         if root_conversation_id == conversation_id
-        else next((c for c in tree if c.id == root_conversation_id), None)
+        else next(
+            (c for c in tree if c.id == root_conversation_id and isinstance(c, Conversation)),
+            None,
+        )
     )
     if root_conv is None and conv is not None and root_conversation_id != conversation_id:
         # The tree now includes archived rows, so a missing root means the row
@@ -1544,7 +1554,7 @@ def load_verified_session_tree(
     return VerifiedSessionTree(rows, root, paged)
 
 
-_TreeRow = TypeVar("_TreeRow", Conversation, SpawnTreeUsage)
+_TreeRow = TypeVar("_TreeRow", bound=Conversation | SpawnTreeUsage)
 
 
 def _load_verified_tree(
@@ -1781,6 +1791,51 @@ def _load_tree_pages(
             break
         after = page.last_id
     return convs, pages > 1
+
+
+@restart_on_stale_cursor
+def _load_policy_tree_pages(
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+    conversation_id: str,
+) -> tuple[list[Conversation | SpawnTreeUsage], bool]:
+    """
+    Page a spawn tree for :func:`build_policy_engine`, reporting whether it paged.
+
+    Reads :meth:`ConversationStore.list_spawn_tree_for_policy_page` when the store
+    offers it: full rows for *conversation_id* and the root, the hierarchy and
+    usage for everyone else. Otherwise, or if the store declines partway, lists
+    full rows with :func:`_load_tree_pages`. A cursor that leaves the tree
+    mid-walk restarts the walk.
+
+    :param root_conversation_id: The tree's root conversation id.
+    :param conversation_store: Store to read from. Test doubles that predate the
+        read are treated as declining it.
+    :param conversation_id: The conversation the engine is built for.
+    :returns: ``(rows, paged)`` as :func:`_load_tree_pages` returns them.
+    """
+    read_page = getattr(conversation_store, "list_spawn_tree_for_policy_page", None)
+    if read_page is not None:
+        full_row_ids = frozenset({conversation_id, root_conversation_id})
+        rows: list[Conversation | SpawnTreeUsage] = []
+        after: str | None = None
+        pages = 0
+        while True:
+            page = read_page(
+                root_conversation_id,
+                full_row_ids=full_row_ids,
+                limit=_SUBTREE_USAGE_PAGE_SIZE,
+                after=after,
+            )
+            if page is None:
+                break
+            pages += 1
+            rows.extend(page.data)
+            if not page.has_more or page.last_id is None:
+                return rows, pages > 1
+            after = page.last_id
+    full, paged = _load_tree_pages(root_conversation_id, conversation_store)
+    return list(full), paged
 
 
 def _load_tree_usage_pages(

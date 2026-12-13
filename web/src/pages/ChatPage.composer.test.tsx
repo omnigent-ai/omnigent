@@ -81,6 +81,8 @@ import {
   setSessionDraft,
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -1027,6 +1029,57 @@ describe("Composer session drafts", () => {
     // ...and switching back re-arms the saved attachment as a chip.
     act(() => useChatStore.setState({ conversationId: "conv_draft" }));
     await waitFor(() => expect(screen.getByText("notes.txt")).toBeTruthy());
+  });
+});
+
+/** The open session's auto-wake listener, as ChatPage mounts it for an asleep, wakeable sandbox. */
+function PrewarmWakeListener({ sessionId }: { sessionId: string }) {
+  useSandboxAutoWake(sessionId, true, () => void wakeSandboxSession(sessionId));
+  return null;
+}
+
+describe("Composer sandbox prewarm", () => {
+  beforeEach(() => {
+    clearSessionDrafts();
+    localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    useChatStore.setState({ conversationId: "conv_prewarm" });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+    localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    vi.restoreAllMocks();
+  });
+
+  it("wakes the sandbox only once a new prompt is typed past five characters", async () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    setSessionDraft("conv_prewarm", { text: "A saved draft from yesterday", files: [] });
+    localStorage.setItem(
+      "omnigent:prompt-history:conv_prewarm",
+      JSON.stringify(["An older prompt in this session"]),
+    );
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    // Viewing a restored draft or a recalled prompt leaves the sandbox asleep.
+    await waitFor(() => expect(textarea()).toHaveValue("A saved draft from yesterday"));
+    fireEvent.change(textarea(), { target: { value: "" } });
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    expect(textarea()).toHaveValue("An older prompt in this session");
+    fireEvent.change(textarea(), { target: { value: "Hello" } });
+    expect(retry).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea(), { target: { value: "Hello!" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+    // Once that request settles, further typing in the same draft doesn't ask again.
+    await act(async () => {});
+    fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("Hello! Pick up the");
   });
 });
 
@@ -11830,6 +11883,31 @@ describe("Composer with the CodeMirror release flag on", () => {
     const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
     expect(sentText).toBe("> Signups climbed\n\nMake it bars");
     expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
+  });
+
+  it("counts only the typed text, not a quote card, toward the sandbox prewarm", async () => {
+    setComposerState({ conversationId: "conv_prewarm" });
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    onTestFinished(() => {
+      retry.mockRestore();
+      cleanup();
+      clearSessionDrafts();
+    });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    act(() => ref.current?.appendReplyQuote("Signups climbed every week this quarter"));
+    let editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, "Why?"));
+    expect(retry).not.toHaveBeenCalled();
+
+    editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, " Make it bars"));
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
   });
 
   it("renders the main composer on CodeMirror and sends a typed message", async () => {

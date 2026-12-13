@@ -327,6 +327,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   When neither `codex plugin list` nor Codex's loaded-skill catalog can be read,
   the menu names the failure with Retry beside the skills it did read, instead
   of "No skills available".
+- `pi-host-skills`: in both composers for Pi (`pi` and `pi-native`), typing `/`
+  lists enabled Pi host skills (global, workspace, configured paths, and
+  installed packages) as `/skill:<name>` when the agent's skill filter is `all`.
+  Agents with `skills: none` or a named-list filter suppress Pi host
+  auto-discovery and list only bundled skills. When Pi discovery is unavailable
+  or a Pi settings/skill source cannot be read, the menu reports a warning with
+  Retry rather than showing a complete empty catalog.
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can

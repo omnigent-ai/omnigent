@@ -39,8 +39,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
 from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
-    factory_settings,
-    factory_turned_on,
+    factory_enabled,
 )
 from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
@@ -161,7 +160,11 @@ class SqlProjectShareProvider:
     def level(self, project: Project, user_id: str | None) -> int | None:
         if project.user_id == user_id:
             return LEVEL_MANAGE
-        if user_id is None or not factory_turned_on(self._settings.snapshot(project)):
+        if (
+            user_id is None
+            or not factory_enabled(project.config)
+            or not self._settings.lead_exists(project.id)
+        ):
             return None
         return self.cleanup_level(project, user_id)
 
@@ -182,7 +185,7 @@ class SqlProjectShareProvider:
             return LEVEL_MANAGE
         if (
             user_id is None
-            or factory_settings(project.config).get("enabled") is not True
+            or not factory_enabled(project.config)
             or session.get(
                 SqlProjectIdentity, (current_workspace_id(), project.id, LEAD_IDENTITY_UUID)
             )
@@ -444,7 +447,7 @@ class SqlProjectShareProvider:
         """Commit one batch of grant cleanup; ask the caller to retry a full batch."""
         cleanup = (
             _delete_exact_project_shares_batch
-            if factory_settings(project.config).get("enabled") is True
+            if factory_enabled(project.config)
             else delete_project_shares_batch
         )
         deleted = run_write_transaction(
@@ -490,7 +493,7 @@ class SqlProjectShareProvider:
             share is None
             or share.user_id != actor
             or share.level != LEVEL_MANAGE
-            or factory_settings(decode_config(row.config)).get("enabled") is not True
+            or not factory_enabled(decode_config(row.config))
             or session.get(
                 SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
             )

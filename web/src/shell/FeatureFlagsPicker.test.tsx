@@ -96,7 +96,7 @@ describe("FeatureFlagsPicker", () => {
     fireEvent.change(input, { target: { value: "Workspace sidebar v2" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByRole("option", { name: /Automatic \(Off\)/ })).toHaveTextContent(
-      "Pane corners turns the floating off.",
+      "Show the workspace sidebar as tabs.",
     );
   });
 

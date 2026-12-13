@@ -1501,6 +1501,52 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(1);
   });
 
+  it("asks the Chrome browser opened from the menu to focus its address bar once", async () => {
+    renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(true);
+
+    act(() => chromePane.props?.onFocused?.());
+    expect(chromePane.props?.focusAddress).toBe(false);
+
+    // A new tab after that is the pane's own to focus, once the host is asked for it.
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(false);
+  });
+
+  it("drops the address bar's focus when the Chrome browser is left before its page shows", async () => {
+    const { rerender } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(true);
+
+    rerender({ rightRailTab: "files" });
+    rerender({ rightRailTab: "chrome-browser" });
+
+    expect(chromePane.props?.focusAddress).toBe(false);
+  });
+
+  it("drops the address bar's focus when the session changes with the Chrome browser shown", async () => {
+    writeSessionWorkspaceState("conv_other", { chromeBrowserOpen: true });
+    const { rerender } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(true);
+
+    rerender({ conversationId: "conv_other" });
+    expect(chromePane.props?.conversationId).toBe("conv_other");
+    rerender({ conversationId: "conv_ws" });
+
+    expect(chromePane.props?.conversationId).toBe("conv_ws");
+    expect(chromePane.props?.focusAddress).toBe(false);
+  });
+
   it("closes the Chrome browser's restored tab", async () => {
     writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
     const { onRightRailTabChange } = renderWorkspace({

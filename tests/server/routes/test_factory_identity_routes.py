@@ -246,7 +246,7 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     assert "project-specific instructions" in oversized.json()["error"]["message"]
 
 
-async def test_agents_edit_only_what_an_agent_made_and_never_act_for_the_owner_in_person(
+async def test_agents_edit_unprotected_roles_and_never_act_for_the_owner_in_person(
     board: Any, db_uri: str
 ) -> None:
     client, _, project_id = board
@@ -260,13 +260,17 @@ async def test_agents_edit_only_what_an_agent_made_and_never_act_for_the_owner_i
         _url(project_id, f"/{helper['id']}"), json={"instructions": "Help."}, headers=agent
     )
     assert edited.status_code == 200, edited.text
+    # A role a person created is the agent's to edit too, unless it's protected.
+    edited = await client.patch(
+        _url(project_id, f"/{owners}"), json={"instructions": "Review."}, headers=agent
+    )
+    assert edited.status_code == 200 and edited.json()["instructions"] == "Review.", edited.text
     # The charter and owner-only overrides refuse a verified agent and an unnamed one.
     token_only = _token_only(ALICE)
     picked = {"name": "Picked", "session_overrides": {"harness": "codex"}}
     spoofed = {**AS_ALICE, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex}
     for headers in (agent, token_only):
         for suffix, payload in (
-            (f"/{owners}", {"instructions": "x"}),
             (f"/{LEAD}", {"instructions": "x"}),
             (f"/{helper['id']}", {"session_overrides": {"permission_mode": "plan"}}),
         ):
@@ -359,8 +363,8 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
             )
             assert owned.status_code == 200, (identity_id, edit, owned.text)
 
-    # Any other identity keeps the usual levels: a Manager edits every field, an agent
-    # the identities agents made, and owner-only overrides stay the owner's.
+    # Any other identity keeps the usual levels: a Manager and an agent edit its name and
+    # instructions, and owner-only overrides stay the owner's.
     for headers, name in ((AS_BOB, "Plain by Bob"), (agent, "Plain by an agent")):
         for edit in _edits(name):
             edited = await client.patch(_url(project_id, f"/{plain}"), json=edit, headers=headers)
