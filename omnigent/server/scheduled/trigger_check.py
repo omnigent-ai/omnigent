@@ -467,9 +467,7 @@ def seen_label_room(fingerprint: str, polls_needed: int = 1, accepted_base: int 
     The fire path refuses to write a state whose hashes would not all fit, so the
     label is never silently cut: a cut record would hide the keys it dropped.
     """
-    prefix = (
-        f"{fingerprint} {format_check_time(0)} {polls_needed} {accepted_base}"
-    )
+    prefix = f"{fingerprint} {format_check_time(0)} {polls_needed} {accepted_base}"
     return (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
 
 
