@@ -934,8 +934,8 @@ class SqlAlchemyProjectIdentityStore:
         """Change the given fields; replace the editable session override overlay.
 
         Managers in person edit protected identities: the Lead, router and Reviewer.
-        An agent (*by_agent*) may edit only unprotected identities an agent created,
-        and never their owner-only overrides. Omitted owner-only keys are preserved
+        An agent (*by_agent*) may edit any unprotected identity, whoever created it,
+        but never its owner-only overrides. Omitted owner-only keys are preserved
         unless the owner edits in person. The Lead keeps its name.
 
         :returns: The identity, or ``None`` when it doesn't exist.
@@ -973,10 +973,6 @@ class SqlAlchemyProjectIdentityStore:
             if by_agent and (role := protected.get(row.id)) is not None:
                 raise OmnigentError(
                     f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
-                )
-            if by_agent and row.created_by_session_id is None:
-                raise OmnigentError(
-                    "Agents can't edit an identity a person created", code=ErrorCode.FORBIDDEN
                 )
             if stored_name is not None and stored_name != row.name:
                 if row.id == LEAD_IDENTITY_UUID:
