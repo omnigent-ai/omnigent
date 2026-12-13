@@ -41,6 +41,7 @@ class Feature(StrEnum):
     MCP_DISABLED_SERVERS_CODEX = "mcp_disabled_servers_codex"
     CANVAS = "canvas"
     IMPORT_REVIEW = "import_review"
+    IMPORT_PROGRESS = "import_progress"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
     CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
@@ -398,6 +399,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Auto-opening import review modal for a newly connected host's context",
         owner="onboarding",
         review_by_release="0.18.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_PROGRESS,
+        description=(
+            "Hosts send progress frames and a heartbeat every 10 s during a local session import"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.SIDEBAR_GROUPING_UI,
@@ -800,6 +810,25 @@ def github_read_budget_stamp() -> bool | None:
     except Exception:  # the default is the safe side: it only removes reads
         _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
         return True
+
+
+def import_progress_enabled() -> bool:
+    """
+    Whether a local import asks its host for progress frames and heartbeats, right now.
+
+    Read on each import request. Off keeps the host on its legacy protocol, which
+    starts no heartbeat task. A failing provider answers off for the same reason.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(Feature.IMPORT_PROGRESS)
+    except Exception:  # off is the legacy protocol, the safe side
+        _logger.warning(
+            "Couldn't read import_progress; asking hosts without progress", exc_info=True
+        )
+        return False
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

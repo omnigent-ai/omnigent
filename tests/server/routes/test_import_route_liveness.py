@@ -291,9 +291,35 @@ class HostLivenessTest(ImportPatchTestCase):
     # ── Heartbeats, progress events, stall detection ─────────────────────────────
 
     def test_progress_events_report_done_of_total(self) -> None:
+        # Progress is the gated path: with the import_progress flag on, a host that
+        # understands it reports progress, and a legacy host sends nothing.
+        self.setattr(imports_module, "import_progress_enabled", lambda: True)
         for legacy_host in (False, True):
             with self.subTest(legacy_host=legacy_host):
                 asyncio.run(self._progress_scenario(legacy_host))
+
+    def test_progress_and_heartbeats_stay_off_while_the_flag_is_off(self) -> None:
+        # The default. The gate is read once per import request; if it is removed,
+        # the count is 0 and the request asks the host for progress.
+        gate = mock.Mock(wraps=imports_module.import_progress_enabled)
+        self.setattr(imports_module, "import_progress_enabled", gate)
+        sessions = {f"s{i}": local_session(f"s{i}") for i in range(3)}
+        pair = TunnelPair()
+        app = imports_app(FakeConversationStore(), host_registry=pair.registry, host=host_record())
+        with patch_local_sessions(sessions):
+
+            async def scenario() -> list[dict[str, Any]]:
+                async with pair:
+                    return await _stream(app)
+
+            events = asyncio.run(scenario())
+        assert gate.call_count == 1
+        (request,) = [f for f in pair.to_host if isinstance(f, HostImportLocalFrame)]
+        assert request.progress is False
+        # The host sends no progress frames; the server's own per-session tally
+        # still streams, and costs the host nothing.
+        assert not [f for f in pair.host_frames() if isinstance(f, HostImportLocalProgressFrame)]
+        assert events[-1]["imported"] == 3
 
     async def _progress_scenario(self, legacy_host: bool) -> None:
         sessions = {f"s{i}": local_session(f"s{i}") for i in range(3)}

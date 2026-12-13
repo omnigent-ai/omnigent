@@ -35,6 +35,7 @@ from omnigent.host.frames import (
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
+from omnigent.server.feature_flags import import_progress_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
@@ -621,13 +622,16 @@ async def _stream_local_sessions_from_host(
                     details={"silent_seconds": int(silent_for)},
                 )
     request_id = secrets.token_hex(8)
+    # The one place every import request reaches its host: the host's heartbeat
+    # task and per-session frames run only when this live flag asks for them.
+    progress = import_progress_enabled()
     request_frame = (
         HostImportLocalByIdFrame(
             request_id=request_id,
             source=source,
             session_id=session_id,
             allow_session_chunks=True,
-            progress=True,
+            progress=progress,
         )
         if session_id is not None
         else HostImportLocalFrame(
@@ -635,7 +639,7 @@ async def _stream_local_sessions_from_host(
             source=source,
             limit=limit,
             allow_session_chunks=True,
-            progress=True,
+            progress=progress,
             skip_external_session_ids=(
                 list(skip_external_session_ids) if _host_skips_known(host_conn) else []
             ),
