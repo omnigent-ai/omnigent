@@ -21,7 +21,9 @@ from omnigent.runtime.project_instructions_notice import (
 _latest: dict[str, str] = {}
 _latest_skills: dict[str, frozenset[str]] = {}
 _given: dict[str, str | None] = {}
-_pending: dict[str, str | None] = {}
+# Marks a session whose last delivery attempt failed, so the next turn always retries.
+_UNRESOLVED = object()
+_pending: dict[str, object] = {}
 _GIVEN_MAX = 4096
 
 
@@ -108,3 +110,9 @@ def remember_pending_instructions(session_id: str, text: str | None) -> None:
     """Record the text written to a launched session's hidden context files."""
     if session_id in _given:
         _pending[session_id] = text
+
+
+def mark_delivery_unresolved(session_id: str) -> None:
+    """Record that writing a session's update failed, so the next turn retries it."""
+    if session_id in _given:
+        _pending[session_id] = _UNRESOLVED

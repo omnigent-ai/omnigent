@@ -39,6 +39,7 @@ from tests.runner.helpers import make_test_terminal_instance
         "relaunch",
         "revert",
         "revert-after-consumed",
+        "revert-failed-repair",
         "replace",
         "cancel-delivery",
         "write-failure",
@@ -185,8 +186,13 @@ async def test_hidden_update_lifecycle(
                 )
                 assert context("instructions-update") == context("startup-context") == ""
                 await refresh("Newest mandate.")
-            if mode in {"revert", "revert-after-consumed", "cancel-delivery"}:
-                if mode == "revert-after-consumed":
+            if mode in {
+                "revert",
+                "revert-after-consumed",
+                "revert-failed-repair",
+                "cancel-delivery",
+            }:
+                if mode in {"revert-after-consumed", "revert-failed-repair"}:
                     stream = terminal.stream
                     current_update = compose_project_instructions_update(new_text)
 
@@ -201,6 +207,18 @@ async def test_hidden_update_lifecycle(
                     await turn(failed=True)
                 assert instructions._given[session_id] == old_text
                 await refresh(old_text)
+                if mode == "revert-failed-repair":
+                    # The repair's write fails once; the next turn must still restore the text.
+                    replace = os.replace
+
+                    def fail_repair(source: Any, target: Any) -> None:
+                        if Path(target).name == bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE:
+                            raise OSError("Repair write failed.")
+                        replace(source, target)
+
+                    with monkeypatch.context() as failing:
+                        failing.setattr(os, "replace", fail_repair)
+                        await turn()
                 await turn()
                 notice = context("instructions-update")
                 assert notice == compose_project_instructions_update(old_text)

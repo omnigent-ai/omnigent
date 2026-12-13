@@ -195,6 +195,7 @@ from omnigent.runner.session_instructions import (
     forget_session_instructions,
     latest_session_instructions,
     latest_session_skills,
+    mark_delivery_unresolved,
     remember_given_instructions,
     remember_pending_instructions,
     remember_session_instructions,
@@ -7740,6 +7741,7 @@ def create_runner_app(
                             extra={"session_id": conv_id},
                         )
                         instructions_update = None
+                        mark_delivery_unresolved(conv_id)
             if not _owns_live_turn():
                 return
             _inject_mcp_schemas(event_body, _mcp_schemas)
