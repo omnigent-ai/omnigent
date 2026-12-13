@@ -452,16 +452,10 @@ def test_identity_actor_authority_grid(
     if factory_on:
         owned = create(actor_user_id=OWNER, name="Owner's")
         assert made.created_by_session_id == agent_session
-        edited = update(made.id, actor_user_id=OWNER, by_agent=True, instructions="Help.")
-        assert edited is not None and edited.instructions == "Help."
-        _refused(
-            ErrorCode.FORBIDDEN,
-            update,
-            owned.id,
-            actor_user_id=OWNER,
-            by_agent=True,
-            instructions="x",
-        )
+        # Agents edit unprotected roles whoever created them.
+        for identity_id in (made.id, owned.id):
+            edited = update(identity_id, actor_user_id=OWNER, by_agent=True, instructions="Help.")
+            assert edited is not None and edited.instructions == "Help."
         for identity_id in (owned.id, made.id):
             _refused(ErrorCode.FORBIDDEN, delete, identity_id, actor_user_id=OWNER, by_agent=True)
         _refused(ErrorCode.FORBIDDEN, delete, made.id, actor_user_id=None)
