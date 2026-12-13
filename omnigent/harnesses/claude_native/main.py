@@ -6292,7 +6292,9 @@ async def _ensure_local_claude_resume_transcript(
         if resume_copy:
             # Publish the marker first so import never sees an unmarked copy.
             target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
-        keep_original_resume_transcript(target)
+        else:
+            # A resume copy is Omnigent's own file; only the user's original is kept.
+            keep_original_resume_transcript(target)
         os.replace(tmp, target)
     except OSError as exc:
         raise click.ClickException(

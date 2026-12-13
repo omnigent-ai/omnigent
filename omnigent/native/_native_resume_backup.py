@@ -42,8 +42,9 @@ def keep_original_resume_transcript(target: Path) -> Path | None:
         keep, a backup already existed, or the link failed.
     """
     backup = resume_backup_path(target)
-    # A hard link, not a copy, so a multi-GB transcript is never duplicated.
-    # link() refuses to overwrite, so a later resume can't replace the first original.
+    # A hard link, then the caller's atomic os.replace: the live name exists at
+    # every point and a large transcript is never copied. link() refuses to
+    # overwrite a backup, so a later resume cannot replace the first original.
     try:
         os.link(target, backup)
     except (FileNotFoundError, FileExistsError):
