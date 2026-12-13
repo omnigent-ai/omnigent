@@ -309,6 +309,49 @@ def queue_message(client: httpx.Client, session_id: str, text: str) -> None:
         )
 
 
+def queue_message_for_send(client: httpx.Client, session_id: str, text: str) -> None:
+    """
+    Queue *text* on an EXISTING session from ``omnigent session send``.
+
+    Same wire path as :func:`queue_message` (``POST /v1/sessions/{id}/events``),
+    but the error text is about steering a running session, not about a session
+    that was just created.
+
+    :param client: Authenticated client for the server.
+    :param session_id: The session, e.g. ``"conv_abc123"``.
+    :param text: The message.
+    :raises click.ClickException: When the server refused, denied or did not
+        confirm the message.
+    """
+    try:
+        resp = client.post(
+            f"/v1/sessions/{session_id}/events",
+            json=_user_message_event(text),
+            timeout=_MESSAGE_TIMEOUT,
+        )
+    except httpx.HTTPError as exc:
+        raise click.ClickException(
+            f"Could not reach the server to send to session {session_id} ({exc}). "
+            "Check the session and try again."
+        ) from exc
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(
+            rejection, context=f"Message to session {session_id} was not sent: "
+        )
+    if resp.status_code >= 400:
+        raise click.ClickException(
+            f"The server refused the message to session {session_id} "
+            f"({resp.status_code}): {server_error(resp)}"
+        )
+    ack = _json_object(resp)
+    if ack.get("denied") is True:
+        raise click.ClickException(f"A policy denied the message to session {session_id}.")
+    if ack.get("queued") is not True:
+        raise click.ClickException(
+            f"The server did not confirm the message to session {session_id}."
+        )
+
+
 def server_error(resp: httpx.Response) -> str:
     """
     Return the server's error message from *resp*, or its leading text.
