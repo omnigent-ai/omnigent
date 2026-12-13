@@ -11364,7 +11364,7 @@ def test_full_family_protects_its_key_member_and_source(conversation_store, coll
 
 def _assert_conditional_idle_archive(store) -> None:
     """The conditional write refuses activity, pins and in-flight work."""
-    from sqlalchemy import insert, update
+    from sqlalchemy import delete, insert, update
 
     from omnigent.db.db_models import (
         SqlConversation,
@@ -11399,7 +11399,17 @@ def _assert_conditional_idle_archive(store) -> None:
     store.set_labels(pinned.id, {pinned_label_key("alice"): "1"})
     assert not store.archive_if_idle(pinned.id, cutoff)
     assert not store.get_conversation(pinned.id).archived
-    # So does a family pin, stamped by the server rather than set_labels.
+    # So does a family pin, stamped by the server rather than set_labels. The
+    # per-user pin is gone first, so this refusal is the family pin's alone.
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            delete(SqlConversationLabel).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == pinned.id,
+                SqlConversationLabel.key == pinned_label_key("alice"),
+            )
+        )
+    assert pinned_label_key("alice") not in store.get_conversation(pinned.id).labels
     with store._conv_engine.begin() as connection:
         connection.execute(
             insert(SqlConversationLabel).values(
@@ -11434,6 +11444,97 @@ def _assert_conditional_idle_archive(store) -> None:
     assert archived.archived
     assert int(archived.labels[ARCHIVED_AT_LABEL_KEY]) >= cutoff
     assert not store.archive_if_idle(busy.id, cutoff)
+
+
+def _holds_conversation_row(store, session_id: str):
+    """A live transaction holding the conversation row lock an archive takes."""
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id
+
+    connection = store._conv_engine.connect()
+    transaction = connection.begin()
+    connection.execute(
+        sa.select(SqlConversation.id)
+        .where(
+            SqlConversation.workspace_id == current_workspace_id(),
+            SqlConversation.id == session_id,
+        )
+        .with_for_update()
+    )
+    return connection, transaction
+
+
+def test_idle_archive_and_pin_writers_serialize_on_the_conversation_row(
+    conversation_store, db_uri
+) -> None:
+    """A pin cannot commit between the idle archive's protection read and write.
+
+    On the row-locking databases the CI shards run, the archive and pin
+    writers both take the conversation row lock while the retention gate is
+    on, so each waits for the other instead of racing. SQLite serializes
+    whole writers, and CockroachDB restarts the loser rather than blocking,
+    so both skip.
+    """
+    import threading
+
+    from omnigent.db.utils import now_epoch
+    from omnigent.stores.conversation_store import pinned_label_key
+
+    store = conversation_store
+    if store._conv_engine.dialect.name not in ("postgresql", "mysql"):
+        pytest.skip("row-lock serialization needs a blocking row-locking database")
+    store.idle_archive_gate = lambda: True
+    cutoff = now_epoch() - 60
+    session = store.create_conversation()
+    with store._conv_engine.begin() as connection:
+        from sqlalchemy import update
+
+        from omnigent.db.db_models import SqlConversation
+
+        connection.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == session.id)
+            .values(updated_at=cutoff - 1)
+        )
+
+    def run_blocked(work) -> threading.Thread:
+        result = {}
+
+        def runner():
+            try:
+                work()
+            except BaseException as exc:  # reported to the main thread
+                result["error"] = exc
+
+        thread = threading.Thread(target=runner)
+        thread.start()
+        thread.join(1.0)
+        assert not thread.is_alive(), "the row lock did not block the writer"
+        assert "error" not in result, result.get("error")
+        return thread
+
+    # The archive write takes the conversation row lock: it waits for the
+    # holder, then finishes once the holder commits.
+    connection, transaction = _holds_conversation_row(store, session.id)
+    try:
+        thread = run_blocked(lambda: store.archive_if_idle(session.id, cutoff))
+    finally:
+        transaction.commit()
+        connection.close()
+    thread.join(30)
+    assert store.get_conversation(session.id).archived
+
+    # A pin write takes the same lock while retention runs, on the same row.
+    second = store.create_conversation()
+    connection, transaction = _holds_conversation_row(store, second.id)
+    try:
+        thread = run_blocked(lambda: store.set_labels(second.id, {pinned_label_key("alice"): "1"}))
+    finally:
+        transaction.commit()
+        connection.close()
+    thread.join(30)
+    assert store.get_conversation(second.id).labels[pinned_label_key("alice")] == "1"
 
 
 def test_conditional_idle_archive_refuses_activity_pins_and_in_flight_work(

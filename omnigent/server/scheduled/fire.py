@@ -204,6 +204,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    PINNED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -1496,6 +1497,12 @@ async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conv
 # workers of older runs stay until a later firing reaches them.
 IDLE_ARCHIVE_RUNS_READ = 20
 
+# The exact label keys a retention family read hydrates, so the read stays
+# bounded by the member count, not the sessions' whole label history. Pins
+# beyond these keys (per-user and family pins) are decided by the conditional
+# archive write, which re-reads every label under the row locks.
+IDLE_ARCHIVE_LABEL_KEYS = (SCHEDULED_TASK_LAUNCH_LABEL_KEY, PINNED_LABEL_KEY)
+
 
 def _idle_archive_protected(member: Conversation) -> bool:
     """Whether a pin or in-flight work keeps an idle session in the list."""
@@ -1518,23 +1525,31 @@ async def archive_idle_launched_sessions(
     does it. A trigger's firing reads the one family its polling session
     anchors; a firing that starts its own session reads the families of its
     task's most recent runs, whose sessions the agents it spawned workers
-    from (:external ``sys_session_create``) keyed. Both reads are bounded and
-    indexed (at most the family cap's members each). Only members carrying
+    from (:external ``sys_session_create``) keyed. Both reads are bounded,
+    indexed and label-projected: at most the family cap's members each, and
+    only the retention's own exact label keys per member. Only members carrying
     this automation's launch label are archived, never the run or polling
     sessions themselves, members other automations or the owner started, or a
     person's fork (a fork drops the launch label). Pinned or busy members are
     kept, and each archive is one conditional write, so a member that resumed
     after the read stays open. Failures are logged and never fail the run.
-    Off entirely — no statements — while the idle window is unset or the
-    automation's ``idle_archive`` option is off.
+    Off entirely — no statements — unless the live automation_idle_archive
+    flag is on, the idle window is set, and the automation opted in with
+    its ``idle_archive`` task option.
 
     :param deps: The fire's stores and lifecycle handles.
     :param task: The automation being fired.
     :param conv: The session this firing runs in: the trigger's polling
         session, or the one this run just started.
     """
+    # The live release gate, read per firing: a closed flag runs no retention
+    # statements at all, and a reopened one starts archiving at the next fire.
+    flags = getattr(deps.app_state, "feature_flags", None)
+    if flags is None or not flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE):
+        return
     if deps.automation_idle_archive_s <= 0 or not task.idle_archive_enabled:
         return
+    from omnigent.inner._subprocess_lifecycle import await_joined
     from omnigent.server.routes._sessions.helpers import (
         _prune_session_read_state,
         archive_teardown_is_elsewhere,
@@ -1567,7 +1582,9 @@ async def archive_idle_launched_sessions(
     if not family_ids:
         return
     try:
-        families = await asyncio.to_thread(store.get_session_families, family_ids)
+        families = await asyncio.to_thread(
+            store.get_session_families, family_ids, label_keys=IDLE_ARCHIVE_LABEL_KEYS
+        )
     except Exception:
         _logger.exception("scheduled fire: task %s could not read its sessions", task.id)
         return
@@ -1593,17 +1610,29 @@ async def archive_idle_launched_sessions(
                     deps.host_store,
                 ):
                     continue
-                if not await asyncio.to_thread(store.archive_if_idle, member.id, cutoff):
-                    continue
-                _prune_session_read_state(member.id)
-                _spawn_archive_stop(
-                    member.id,
-                    store,
-                    deps.runner_router,
-                    deps.host_registry,
-                    host_store=deps.host_store,
-                    sandbox_config=deps.sandbox_config,
-                )
+
+                async def archive_and_stop(member_id: str = member.id) -> None:
+                    """Archive one member, then schedule its teardown.
+
+                    One settled unit (event-loop rule 4): a cancelled firing
+                    waits for the archive write to finish and its teardown to
+                    be scheduled before the cancellation propagates, so a
+                    session is never left archived with its runner alive.
+                    """
+
+                    if not await asyncio.to_thread(store.archive_if_idle, member_id, cutoff):
+                        return
+                    _prune_session_read_state(member_id)
+                    _spawn_archive_stop(
+                        member_id,
+                        store,
+                        deps.runner_router,
+                        deps.host_registry,
+                        host_store=deps.host_store,
+                        sandbox_config=deps.sandbox_config,
+                    )
+
+                await await_joined(archive_and_stop())
             except Exception:
                 _logger.exception(
                     "scheduled fire: task %s could not archive idle session %s", task.id, member.id

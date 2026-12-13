@@ -32,7 +32,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
@@ -281,8 +288,13 @@ _TRIGGER_WITH_RRULE_MSG = (
 )
 
 
-def _validate_task_options(options: dict[str, bool] | None) -> dict[str, bool] | None:
-    """Allow only the options this server knows, each a boolean."""
+def _check_task_options(options: dict[str, bool] | None) -> dict[str, bool] | None:
+    """Allow only the options this server knows, each a boolean.
+
+    A field validator runs this only when the request supplied the field, so an
+    update that omits ``task_options`` leaves the stored options alone (a model
+    validator that assigns the field would mark it set and clear it).
+    """
     unknown = sorted(set(options or ()) - set(KNOWN_TASK_OPTIONS))
     if unknown:
         raise ValueError(f"unknown task options: {', '.join(unknown)}")
@@ -344,6 +356,12 @@ class CreateScheduledTaskRequest(BaseModel):
     # A session the caller owns. Create copies it, and every run starts a new
     # session from that copy; responses carry the copy's id here.
     source_session_id: str | None = Field(default=None, min_length=1)
+
+    @field_validator("task_options")
+    @classmethod
+    def _check_known_task_options(cls, options: dict[str, bool] | None) -> dict[str, bool] | None:
+        return _check_task_options(options)
+
     # Expected first-run epoch; reject the create if the schedule resolves differently.
     first_run_at: int | None = Field(default=None, gt=0, le=_MAX_FIRST_RUN_AT)
     # "reminder" marks a one-time message into session_id, which clients can list
@@ -358,7 +376,6 @@ class CreateScheduledTaskRequest(BaseModel):
     def _validate_create(self) -> CreateScheduledTaskRequest:
         if self.prompt is not None and reserves_event_trigger_header(self.prompt):
             raise ValueError(_RESERVED_PROMPT_MSG)
-        self.task_options = _validate_task_options(self.task_options)
         if self.trigger_config is not None:
             if self.rrule is not None and self.rrule != EVENT_TRIGGER_RULE:
                 raise ValueError(_TRIGGER_WITH_RRULE_MSG)
@@ -444,10 +461,14 @@ class UpdateScheduledTaskRequest(BaseModel):
     # The run's specifics for the task's saved workflow; null clears them.
     workflow_details: str | None = None
 
+    @field_validator("task_options")
+    @classmethod
+    def _check_known_task_options(cls, options: dict[str, bool] | None) -> dict[str, bool] | None:
+        return _check_task_options(options)
+
     @model_validator(mode="after")
     def _validate_patch(self) -> UpdateScheduledTaskRequest:
         """Keep the public update surface to active/paused connected-host runs."""
-        self.task_options = _validate_task_options(self.task_options)
         if self.state is not None and self.state not in {"active", "paused"}:
             raise ValueError("state must be 'active' or 'paused'; use DELETE to delete a task")
         if "host_id" in self.model_fields_set and self.host_id is None:

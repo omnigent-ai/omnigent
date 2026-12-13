@@ -6372,6 +6372,34 @@ def _idle_archive_store(tmp_path):
     return SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
 
 
+def _idle_archive_deps(store, *, window, toggle=True, flag=True):
+    """Fire dependencies with the three retention gates set by hand.
+
+    The flag gate is read live per firing, so a closed one runs no retention
+    statements even with the window set and the automation opted in.
+    """
+    from omnigent.server.feature_flags import Feature
+
+    return SimpleNamespace(
+        conversation_store=store,
+        runner_router=None,
+        host_registry=None,
+        host_store=None,
+        sandbox_config=None,
+        app_state=SimpleNamespace(
+            feature_flags=SimpleNamespace(
+                enabled=lambda feature: flag and feature is Feature.AUTOMATION_IDLE_ARCHIVE
+            )
+        ),
+        scheduled_task_store=SimpleNamespace(
+            list_runs=lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("this test fires no run reads")
+            )
+        ),
+        automation_idle_archive_s=window,
+    )
+
+
 def _age_session(store, session_id, updated_at, live_status=None):
     """Set a session's activity and liveness directly, as time and a runner would."""
     from sqlalchemy import update
@@ -6436,7 +6464,7 @@ async def test_a_trigger_firing_archives_only_its_own_idle_launched_family_membe
     _age_session(store, sessions["busy"].id, stale, live_status="running")
     real_families = store.get_session_families
 
-    def stale_snapshot(family_ids):
+    def stale_snapshot(family_ids, **kwargs):
         # "resumed" looked idle when read, then got activity before the archive write.
         def as_read(member):
             if member.id == sessions["resumed"].id:
@@ -6445,7 +6473,7 @@ async def test_a_trigger_firing_archives_only_its_own_idle_launched_family_membe
 
         return {
             family_id: [as_read(member) for member in members]
-            for family_id, members in real_families(family_ids).items()
+            for family_id, members in real_families(family_ids, **kwargs).items()
         }
 
     monkeypatch.setattr(store, "get_session_families", stale_snapshot)
@@ -6458,19 +6486,7 @@ async def test_a_trigger_firing_archives_only_its_own_idle_launched_family_membe
         "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
         lambda session_id, *args, **kwargs: stopped.append(session_id),
     )
-    deps = SimpleNamespace(
-        conversation_store=store,
-        runner_router=None,
-        host_registry=None,
-        host_store=None,
-        sandbox_config=None,
-        scheduled_task_store=SimpleNamespace(
-            list_runs=lambda *a, **k: (_ for _ in ()).throw(
-                AssertionError("continue fires read no runs")
-            )
-        ),
-        automation_idle_archive_s=window,
-    )
+    deps = _idle_archive_deps(store, window=window)
 
     await fire_mod.archive_idle_launched_sessions(
         deps,
@@ -6490,40 +6506,53 @@ async def test_a_trigger_firing_archives_only_its_own_idle_launched_family_membe
 
 
 @pytest.mark.asyncio
-async def test_an_unset_idle_window_runs_no_archive_statements(tmp_path, monkeypatch) -> None:
-    """The default window keeps the fire path's statements identical to a fire without it."""
-    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+@pytest.mark.parametrize(
+    ("flag_on", "window", "toggled_on", "archives"),
+    [
+        # Any gate left off runs not one retention statement.
+        (False, 60, True, False),
+        (True, 0, True, False),
+        (True, 60, False, False),
+        (True, 60, True, True),
+    ],
+)
+async def test_idle_archive_gates_run_no_statements_until_all_three_are_on(
+    tmp_path, monkeypatch, flag_on, window, toggled_on, archives
+) -> None:
+    """The release flag, the server window and the task toggle each gate retention.
 
-    window = 60
-    store = _idle_archive_store(tmp_path)
+    A real store records the statements one firing runs: with any gate off
+    there are none at all, and with all three on the idle member archives.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    store = SqlAlchemyConversationStore(uri)
     monitor = store.create_conversation(title="Slack trigger")
     sibling = store.create_conversation(title="launched")
     store.add_new_sibling(monitor.id, sibling.id, user_id="alice")
     store.set_labels(sibling.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
-    _age_session(store, sibling.id, int(time.time()) - window - 60)
+    _age_session(store, sibling.id, int(time.time()) - 3_600)
 
-    def no_statements(*args, **kwargs):
-        raise AssertionError("the fire path must not read or write while the window is unset")
-
-    monkeypatch.setattr(store, "get_session_families", no_statements)
-    monkeypatch.setattr(store, "archive_if_idle", no_statements)
-    deps = SimpleNamespace(
-        conversation_store=store,
-        runner_router=None,
-        host_registry=None,
-        host_store=None,
-        sandbox_config=None,
-        scheduled_task_store=SimpleNamespace(list_runs=no_statements),
-        automation_idle_archive_s=0,
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
     )
+    deps = _idle_archive_deps(store, window=window, toggle=toggled_on, flag=flag_on)
+    task = SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=toggled_on)
 
-    await fire_mod.archive_idle_launched_sessions(
-        deps,
-        SimpleNamespace(id="task", session_mode="new", idle_archive_enabled=True),
-        store.get_conversation(monitor.id),
-    )
+    conv = store.get_conversation(monitor.id)
+    with recorded_statements(db_uri=uri) as statements:
+        await fire_mod.archive_idle_launched_sessions(deps, task, conv)
 
-    assert not store.get_conversation(sibling.id).archived
+    # A pooled connection's PRAGMA setup is not retention work.
+    retention = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert bool(retention) is archives, retention
+    assert store.get_conversation(sibling.id).archived is archives
+    assert stopped == ([sibling.id] if archives else [])
 
 
 @pytest.mark.asyncio
@@ -6551,19 +6580,7 @@ async def test_archiving_idle_members_frees_the_family_slots(tmp_path, monkeypat
         "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
         lambda session_id, *args, **kwargs: None,
     )
-    deps = SimpleNamespace(
-        conversation_store=store,
-        runner_router=None,
-        host_registry=None,
-        host_store=None,
-        sandbox_config=None,
-        scheduled_task_store=SimpleNamespace(
-            list_runs=lambda *a, **k: (_ for _ in ()).throw(
-                AssertionError("continue fires read no runs")
-            )
-        ),
-        automation_idle_archive_s=window,
-    )
+    deps = _idle_archive_deps(store, window=window)
     await fire_mod.archive_idle_launched_sessions(
         deps,
         SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
@@ -6580,50 +6597,6 @@ async def test_archiving_idle_members_frees_the_family_slots(tmp_path, monkeypat
     assert {member.id for member in admitted} <= family
     assert monitor.id in family
     assert store.get_conversation(rejected.id).family_id is None
-
-
-@pytest.mark.asyncio
-async def test_an_idle_archive_toggle_left_off_runs_no_archive_statements(
-    tmp_path, monkeypatch
-) -> None:
-    """An automation that did not opt in reads and writes nothing, window or not."""
-    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
-
-    window = 60
-    store = _idle_archive_store(tmp_path)
-    monitor = store.create_conversation(title="Slack trigger")
-    sibling = store.create_conversation(title="launched")
-    store.add_new_sibling(monitor.id, sibling.id, user_id="alice")
-    store.set_labels(sibling.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
-    _age_session(store, sibling.id, int(time.time()) - window - 60)
-
-    def no_statements(*args, **kwargs):
-        raise AssertionError("an opted-out automation's fire must not read or write")
-
-    monkeypatch.setattr(store, "get_session_families", no_statements)
-    monkeypatch.setattr(store, "archive_if_idle", no_statements)
-    deps = SimpleNamespace(
-        conversation_store=store,
-        runner_router=None,
-        host_registry=None,
-        host_store=None,
-        sandbox_config=None,
-        scheduled_task_store=SimpleNamespace(list_runs=no_statements),
-        automation_idle_archive_s=window,
-    )
-
-    # A trigger's continued session and a new session's own run both stay quiet.
-    for conv, session_mode in (
-        (store.get_conversation(monitor.id), "continue"),
-        (store.create_conversation(title="this run"), "new"),
-    ):
-        await fire_mod.archive_idle_launched_sessions(
-            deps,
-            SimpleNamespace(id="task", session_mode=session_mode, idle_archive_enabled=False),
-            conv,
-        )
-
-    assert not store.get_conversation(sibling.id).archived
 
 
 @pytest.mark.asyncio
@@ -6680,15 +6653,8 @@ async def test_a_firing_archives_the_idle_workers_its_previous_runs_created(
         lambda session_id, *args, **kwargs: stopped.append(session_id),
     )
     stopped = []
-    deps = SimpleNamespace(
-        conversation_store=store,
-        runner_router=None,
-        host_registry=None,
-        host_store=None,
-        sandbox_config=None,
-        scheduled_task_store=SimpleNamespace(list_runs=list_runs),
-        automation_idle_archive_s=window,
-    )
+    deps = _idle_archive_deps(store, window=window)
+    deps.scheduled_task_store = SimpleNamespace(list_runs=list_runs)
 
     # This firing just started its own run session, which has no workers yet.
     current = store.create_conversation(title="this run")

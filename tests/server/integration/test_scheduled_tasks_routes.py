@@ -10851,6 +10851,19 @@ async def test_task_options_round_trip_and_validation(
     [row] = listed.json()["scheduled_tasks"]
     assert row["task_options"] == {"idle_archive": True}
 
+    # An unrelated PATCH — a rename, a pause, or nothing at all — keeps them.
+    for body in ({"name": "renamed"}, {"state": "paused"}, {"name": "renamed twice"}):
+        patched = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}", json=body, headers=_headers()
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["task_options"] == {"idle_archive": True}
+    resumed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"state": "active"}, headers=_headers()
+    )
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["task_options"] == {"idle_archive": True}
+
     # Turn the option off by clearing the options.
     patched = await auth_client.patch(
         f"/v1/scheduled-tasks/{task_id}",

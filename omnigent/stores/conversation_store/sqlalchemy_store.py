@@ -2316,7 +2316,12 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            # Pin writes serialize with the conditional idle archive's protection
+            # read, but only while retention runs.
+            takes_lock = closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
+            if not takes_lock and self._idle_archive_active():
+                takes_lock = any(is_pin_label_key(key) for key in stable_updates)
+            if takes_lock:
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -2510,7 +2515,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return [source]
         return self.get_session_families([family_id])[family_id]
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
@@ -2525,7 +2532,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                     .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                 ).all()
-            members = self.get_conversations([row.id for row in rows])
+            members = self.get_conversations([row.id for row in rows], label_keys=label_keys)
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])
@@ -2784,6 +2791,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_session_family(session, family_id)
             ids = self._family_member_ids(session, family_id)
             with self._profile_label_session(session) as labels_session:
+                if self._idle_archive_active():
+                    # The family pin lands on every member, so every member's
+                    # conversation row serializes with the idle archive, in a
+                    # stable order so concurrent pins cannot deadlock.
+                    for member_id in sorted(ids):
+                        self._lock_conversation(labels_session, member_id)
                 self._require_family_representative(labels_session, ids, session_id, family_id)
                 if value:
                     for member_id in ids:
@@ -4875,6 +4888,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         _prepare_label_updates({key: ""})
 
         def write(session: Session) -> None:
+            # A pin removal serializes with the conditional idle archive, like a
+            # pin write, but only while retention runs.
+            if self._idle_archive_active() and is_pin_label_key(key):
+                self._lock_conversation(session, conversation_id)
             session.execute(
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -6286,19 +6303,30 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
+    def _idle_archive_active(self) -> bool:
+        """Whether idle-archive coordination should run right now.
+
+        The gate is evaluated at each use so coordination follows the live
+        feature flag; an archive transaction already running re-reads its
+        protections under row locks, so a flip cannot undermine it.
+        """
+        gate = self.idle_archive_gate
+        return gate is not None and gate()
+
     def archive_if_idle(self, conversation_id: str, idle_before: int) -> bool:
         """
         Archive a session only if nothing has kept it alive since ``idle_before``.
 
         The idle check and the archive share one write: a session that gained
         activity, a pin or in-flight work after the caller read it stays open.
-        Busy state is re-read under the metadata row lock and every pin label
-        under the conversation row lock, so a resume that is still committing
-        refuses the archive instead of racing it. Comparisons happen in
-        application code over a bounded key read, because a key range in SQL
-        follows the database's collation and can miss keys on non-byte
-        collations. A session with more label rows than the read cap is kept:
-        a protection could sit past the read.
+        Busy state is re-read under the metadata row lock, and — while
+        retention runs — the conversation row lock that pin writers also take,
+        so a pin committing beside the protection read refuses the archive
+        instead of racing it. Pin comparisons happen in application code over
+        a bounded key read, because a key range in SQL follows the database's
+        collation and can miss keys on non-byte collations. A session with
+        more label rows than the read cap is kept: a protection could sit
+        past the read.
         """
         now = now_epoch()
 
@@ -6328,6 +6356,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 else self._conv_session_immediate("archive_if_idle")
             )
             with archive_session as session:
+                if self._idle_archive_active():
+                    # Serializes with pin writers, which take the same lock while
+                    # retention runs.
+                    self._lock_conversation(session, conversation_id)
                 keys = session.scalars(
                     select(SqlConversationLabel.key)
                     .where(

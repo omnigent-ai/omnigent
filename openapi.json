@@ -2961,6 +2961,20 @@
             ],
             "title": "Source Session Id"
           },
+          "task_options": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Options"
+          },
           "timezone": {
             "anyOf": [
               {
@@ -8954,6 +8968,11 @@
           "scheduled_task_one_time": {
             "default": false,
             "title": "Scheduled Task One Time",
+            "type": "boolean"
+          },
+          "scheduled_task_options": {
+            "default": true,
+            "title": "Scheduled Task Options",
             "type": "boolean"
           },
           "scheduled_task_overlap_modes": {
@@ -17208,6 +17227,20 @@
               }
             ],
             "title": "State"
+          },
+          "task_options": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Options"
           },
           "timezone": {
             "anyOf": [

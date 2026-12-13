@@ -662,6 +662,13 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
+    # The live gate for idle-archive coordination, set once the retention flag
+    # is wired: it is evaluated at each use, so pin writes take their extra
+    # conversation-row lock only while retention may actually run — flipped
+    # live with the feature flag — and a deployment with it off keeps its
+    # previous pin-path statements. ``None`` never coordinates.
+    idle_archive_gate: Callable[[], bool] | None = None
+
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         """Find saved inputs among at most 200 sessions in the current workspace."""
         del session_ids
@@ -1953,8 +1960,14 @@ class ConversationStore(ABC):
         """Return family members in stable creation order, including archived members."""
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
-        """Batch-load bounded families in stable creation order, including archived members."""
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
+        """Batch-load bounded families in stable creation order, including archived members.
+
+        ``label_keys`` hydrates only those exact label keys, bounding the label
+        rows read; ``None`` loads every label.
+        """
         raise NotImplementedError
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
