@@ -102,7 +102,10 @@ export function useMainSessionVisit(visit: string) {
       // A cancelled read, or one a newer write overtook (a Main just chosen), mustn't replace it.
       const shared = queryClient.getQueryState(sharedKey);
       if (!signal.aborted && (shared === undefined || shared.dataUpdatedAt <= startedAt)) {
-        queryClient.setQueryData(sharedKey, state);
+        // An older shared read still in flight, such as the sidebar's, would land after this
+        // one and replace it, so it's cancelled first.
+        await queryClient.cancelQueries({ queryKey: sharedKey, exact: true });
+        if (!signal.aborted) queryClient.setQueryData(sharedKey, state);
       }
       return state;
     },

@@ -240,6 +240,52 @@ describe("MainSessionPage", () => {
     expect(navigate).not.toHaveBeenCalledWith("/c/conv_archived", { replace: true });
   });
 
+  it("keeps the visit's newer answer when the sidebar's older read finishes after it", async () => {
+    const server = newServer();
+    // The sidebar's read, which will say there's no Main session, is slow.
+    let releaseSidebarRead: (response: Response) => void = () => {};
+    server.getAnswers.push(
+      new Promise((resolve) => {
+        releaseSidebarRead = resolve;
+      }),
+    );
+    function Logo() {
+      const link = useMainSessionLink();
+      return link ? <Link to={link.to}>Main logo</Link> : null;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { main_session: true } }}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/"]}>
+              <Logo />
+              <Routes>
+                <Route path="/main" element={<MainSessionPage />} />
+                <Route path="*" element={null} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledOnce());
+    // Another device makes Main; the visit reads it and opens it.
+    server.mainSessionId = "conv_elsewhere";
+    fireEvent.click(screen.getByRole("link", { name: "Main logo" }));
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith("/c/conv_elsewhere", { replace: true }),
+    );
+
+    // The sidebar's older "none" arrives last.
+    await act(async () => releaseSidebarRead(Response.json({ session_id: null })));
+    await act(async () => {});
+    const shared = client
+      .getQueriesData<{ session_id: string | null }>({ queryKey: ["main-session"] })
+      .filter(([key]) => !key.includes("visit"));
+    expect(shared.map(([, state]) => state?.session_id)).toEqual(["conv_elsewhere"]);
+  });
+
   it("opens New session when the visit's read reaches a server without Main", async () => {
     const server = newServer();
     function Logo() {
