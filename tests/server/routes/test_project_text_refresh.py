@@ -20,6 +20,7 @@ import pytest_asyncio
 from omnigent.db.utils import generate_agent_id
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import FactoryInstructionsProvider
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runtime import get_artifact_store
 from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
@@ -251,6 +252,20 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     assert all("Ship daily." in text and "Ship weekly." not in text for text in latest.values())
     assert elsewhere not in {session_id for session_id, _ in pushed}
     assert _init_bodies(requests) == []
+
+    # Accepting a mandate proposal is the other way to edit it.
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    proposals = f"/v1/projects/{project_id}/factory/mandate-proposals"
+    proposal = await client.post(proposals, json={"text": "Ship hourly."}, headers=AS_ALICE)
+    assert proposal.status_code == 200, proposal.text
+    accepted = await client.post(f"{proposals}/{proposal.json()['id']}/accept", headers=AS_ALICE)
+    assert accepted.status_code == 200, accepted.text
+    await _settle()
+    accepted_texts = dict(_pushed(requests)[4:])
+    assert set(accepted_texts) == {first, second}
+    assert all("Ship hourly." in text for text in accepted_texts.values())
 
 
 def _dashed_upper(identity_id: str) -> str:
