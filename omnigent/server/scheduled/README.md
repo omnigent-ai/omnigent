@@ -1017,6 +1017,7 @@ scheduled_task_scheduler:
   recovery_seconds: 30   # Time limit for inspecting and recovering one run
   batch_size: 100        # Most rows read in one database page
   max_startups: 100      # Startups in progress per server (not running agent turns)
+  automation_idle_archive_seconds: 0  # Idle age at which a trigger's firings archive its sessions (0 keeps them)
 ```
 
 - Leave out the section, or any setting, to use the default.
@@ -1031,6 +1032,12 @@ scheduled_task_scheduler:
   `lease_seconds`.
 - With the flag on, an invalid setting stops the server from starting. With the
   flag off, only `startup_retry_seconds` is read and checked.
+- `automation_idle_archive_seconds` is 0 (unset) by default: sessions a trigger
+  automation started stay in the list forever. A positive window archives them
+  once they have been idle that long, with no server background job — each
+  firing of the trigger does it, reading only its polling session's family.
+  Pinned, busy, recently active, human-forked and other automations' sessions
+  are kept; see the fire path's `archive_idle_launched_sessions`.
 
 ## Turning automations off for some callers
 

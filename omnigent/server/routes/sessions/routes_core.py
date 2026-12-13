@@ -245,6 +245,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validate_terminal_launch_args,
     _validated_cost_control_mode_override,
     _validated_subagent_routing_override,
+    archive_teardown_is_elsewhere,
     reconcile_orphaned_running_status,
 )
 from omnigent.server.routes._sessions.orchestration import (
@@ -338,7 +339,6 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.session_pull_request_store import SessionSummary
@@ -720,18 +720,12 @@ async def _require_archive_teardown_replica(
     if host_registry is None or host_store is None:
         return
     conv = conversation or await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    if conv is None or conv.runner_id is None:
+    if conv is None:
         return
-    # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
-    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store)
-    if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
-        return
-    host_id = owner.host_id
-    if host_registry.get(host_id) is not None:
-        return
-    host = await asyncio.to_thread(host_store.get_host, host_id)
-    # An offline host has no runner to stop; archiving it here loses nothing.
-    if host is not None and host_is_live(host):
+    host_id = await asyncio.to_thread(
+        archive_teardown_is_elsewhere, conv, conversation_store, host_registry, host_store
+    )
+    if host_id is not None:
         raise WrongReplicaError(
             "host is on another replica; retry with the host's slice key", host_id=host_id
         )

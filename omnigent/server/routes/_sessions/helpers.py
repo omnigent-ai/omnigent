@@ -369,7 +369,7 @@ from omnigent.stores.conversation_store import (
     muted_label_key,
 )
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.host_store import Host, HostStore
+from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
@@ -702,6 +702,49 @@ def _prune_session_read_state(session_id: str) -> None:
         seen.pop(session_id, None)
     for unread in _read_explicit_unread.values():
         unread.discard(session_id)
+
+
+def archive_teardown_is_elsewhere(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    host_registry: Any | None,
+    host_store: HostStore | None,
+) -> str | None:
+    """
+    The live host another replica holds, whose runner archiving must stop.
+
+    Archive teardown reaches a host-launched runner only over its host's
+    tunnel, so archiving on a replica without that tunnel hides the session
+    while its runner keeps running. Blocking: walks the session's routing
+    ancestry and reads the host row. Shared by the archive route (which
+    refuses with ``WRONG_REPLICA``) and paths that archive outside a request,
+    which skip such sessions instead.
+
+    :param conv: The session to archive.
+    :param conversation_store: Store the routing ancestry is read through.
+    :param host_registry: This replica's live host tunnels, or ``None``.
+    :param host_store: Host rows, for liveness, or ``None``.
+    :returns: The elsewhere-held live host's id, or ``None`` when this
+        replica may archive.
+    """
+    from omnigent.runner.routing import routing_host_session  # noqa: FlagLocalImports
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if not _deployment_is_sharded() or host_registry is None or host_store is None:
+        return None
+    if conv.runner_id is None:
+        return None
+    # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
+    owner = routing_host_session(conv, conversation_store)
+    if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
+        return None
+    if host_registry.get(owner.host_id) is not None:
+        return None
+    host = host_store.get_host(owner.host_id)
+    # An offline host has no runner to stop; archiving it here loses nothing.
+    if host is not None and host_is_live(host):
+        return owner.host_id
+    return None
 
 
 def _discovery_key(user_id: str | None) -> str:
@@ -14379,6 +14422,7 @@ __all__ = [
     "_wait_for_managed_runner_tunnel",
     "_wait_for_runner_client",
     "announce_hosts_changed",
+    "archive_teardown_is_elsewhere",
     "cancel_managed_launch_tasks",
     "cost_display_hidden",
     "prefetch_session_routing_catalogs",

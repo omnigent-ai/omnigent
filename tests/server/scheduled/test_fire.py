@@ -6363,3 +6363,203 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+def _idle_archive_store(tmp_path):
+    """A real store whose sessions can be aged and pinned by hand."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    return SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+
+
+def _age_session(store, session_id, updated_at, live_status=None):
+    """Set a session's activity and liveness directly, as time and a runner would."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.db.enum_codecs import encode_session_live_status
+
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == session_id)
+            .values(updated_at=updated_at)
+        )
+    if live_status is not None:
+        with store._engine.begin() as connection:
+            connection.execute(
+                update(SqlConversationMetadata)
+                .where(SqlConversationMetadata.id == session_id)
+                .values(live_status=encode_session_live_status(live_status))
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_firing_archives_only_its_own_idle_launched_family_members(
+    tmp_path, monkeypatch
+) -> None:
+    """One firing archives only this automation's idle, unpinned, unbusy members."""
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+
+    window = 3 * 24 * 60 * 60
+    store = _idle_archive_store(tmp_path)
+    monitor = store.create_conversation(title="Slack trigger")
+    names = (
+        "idle",
+        "active",
+        "resumed",
+        "elsewhere",
+        "pinned",
+        "busy",
+        "owner_added",
+        "other",
+    )
+    sessions = {name: store.create_conversation(title=name) for name in names}
+    # A person's fork of a launched session drops the launch label, so even one
+    # later grouped into the family is never the automation's to archive.
+    fork = store.fork_conversation(sessions["idle"].id, title="fork of idle")
+    assert SCHEDULED_TASK_LAUNCH_LABEL_KEY not in fork.labels
+    for session in (*sessions.values(), fork):
+        store.add_new_sibling(monitor.id, session.id, user_id="alice")
+    for name, session in sessions.items():
+        if name != "owner_added":
+            launched_by = "other-task" if name == "other" else "task"
+            store.set_labels(session.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: launched_by})
+    store.set_labels(sessions["pinned"].id, {pinned_label_key("alice"): "1"})
+    stale = int(time.time()) - window - 60
+    stale_targets = ("idle", "elsewhere", "pinned", "busy")
+    for target in (*[sessions[name] for name in stale_targets], fork):
+        _age_session(store, target.id, stale)
+    _age_session(store, sessions["busy"].id, stale, live_status="running")
+    real_families = store.get_session_families
+
+    def stale_snapshot(family_ids):
+        # "resumed" looked idle when read, then got activity before the archive write.
+        def as_read(member):
+            if member.id == sessions["resumed"].id:
+                return replace(member, updated_at=stale)
+            return member
+
+        return {
+            family_id: [as_read(member) for member in members]
+            for family_id, members in real_families(family_ids).items()
+        }
+
+    monkeypatch.setattr(store, "get_session_families", stale_snapshot)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers.archive_teardown_is_elsewhere",
+        lambda conv, *args: conv.id == sessions["elsewhere"].id,
+    )
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    deps = SimpleNamespace(
+        conversation_store=store,
+        runner_router=None,
+        host_registry=None,
+        host_store=None,
+        sandbox_config=None,
+        automation_idle_archive_s=window,
+    )
+
+    await fire_mod.archive_idle_launched_sessions(
+        deps, SimpleNamespace(id="task"), store.get_conversation(monitor.id)
+    )
+
+    assert stopped == [sessions["idle"].id]
+    archived = {name for name, s in sessions.items() if store.get_conversation(s.id).archived}
+    assert archived == {"idle"}
+    assert not store.get_conversation(monitor.id).archived
+    assert not store.get_conversation(fork.id).archived
+    kept = {sessions[name].id for name in names if name != "idle"} | {fork.id}
+    family = {member.id for member in real_families([monitor.id])[monitor.id]}
+    # The archived member keeps its row; every protected member keeps its slot.
+    assert family == {monitor.id, sessions["idle"].id} | kept
+
+
+@pytest.mark.asyncio
+async def test_an_unset_idle_window_runs_no_archive_statements(tmp_path, monkeypatch) -> None:
+    """The default window keeps the fire path's statements identical to a fire without it."""
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+
+    window = 60
+    store = _idle_archive_store(tmp_path)
+    monitor = store.create_conversation(title="Slack trigger")
+    sibling = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, sibling.id, user_id="alice")
+    store.set_labels(sibling.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    _age_session(store, sibling.id, int(time.time()) - window - 60)
+
+    def no_statements(*args, **kwargs):
+        raise AssertionError("the fire path must not read or write while the window is unset")
+
+    monkeypatch.setattr(store, "get_session_families", no_statements)
+    monkeypatch.setattr(store, "archive_if_idle", no_statements)
+    deps = SimpleNamespace(
+        conversation_store=store,
+        runner_router=None,
+        host_registry=None,
+        host_store=None,
+        sandbox_config=None,
+        automation_idle_archive_s=0,
+    )
+
+    await fire_mod.archive_idle_launched_sessions(
+        deps, SimpleNamespace(id="task"), store.get_conversation(monitor.id)
+    )
+
+    assert not store.get_conversation(sibling.id).archived
+
+
+@pytest.mark.asyncio
+async def test_archiving_idle_members_frees_the_family_slots(tmp_path, monkeypatch) -> None:
+    """A family whose idle members a firing archived admits new siblings again."""
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import (
+        MAX_SESSION_FAMILY_MEMBERS,
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    )
+
+    window = 60
+    store = _idle_archive_store(tmp_path)
+    monitor = store.create_conversation(title="Slack trigger")
+    members = [store.create_conversation() for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1)]
+    for member in members:
+        store.add_new_sibling(monitor.id, member.id, user_id="alice")
+        store.set_labels(member.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+        _age_session(store, member.id, int(time.time()) - window - 60)
+    rejected = store.create_conversation()
+    with pytest.raises(OmnigentError, match="family full"):
+        store.add_new_sibling(monitor.id, rejected.id, user_id="alice")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        lambda session_id, *args, **kwargs: None,
+    )
+    deps = SimpleNamespace(
+        conversation_store=store,
+        runner_router=None,
+        host_registry=None,
+        host_store=None,
+        sandbox_config=None,
+        automation_idle_archive_s=window,
+    )
+    await fire_mod.archive_idle_launched_sessions(
+        deps, SimpleNamespace(id="task"), store.get_conversation(monitor.id)
+    )
+
+    assert all(store.get_conversation(member.id).archived for member in members)
+    # The archived members' slots are freed as new siblings need them.
+    admitted = [store.create_conversation() for _ in range(2)]
+    for new_member in admitted:
+        store.add_new_sibling(monitor.id, new_member.id, user_id="alice")
+    family = {member.id for member in store.get_session_families([monitor.id])[monitor.id]}
+    assert len(family) == MAX_SESSION_FAMILY_MEMBERS
+    assert {member.id for member in admitted} <= family
+    assert monitor.id in family
+    assert store.get_conversation(rejected.id).family_id is None

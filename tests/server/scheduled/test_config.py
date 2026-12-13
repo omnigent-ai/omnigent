@@ -9,6 +9,9 @@ from omnigent.server.scheduled.config import ScheduledTaskSchedulerConfig
 @pytest.mark.parametrize("field", list(ScheduledTaskSchedulerConfig.model_fields))
 @pytest.mark.parametrize("value", [0, -1, True, "30", None])
 def test_rejects_invalid_settings(field, value):
+    # The idle window is the one setting whose "off" value is 0.
+    if field == "automation_idle_archive_seconds" and value == 0:
+        return
     with pytest.raises(ValidationError):
         ScheduledTaskSchedulerConfig.model_validate({field: value})
 
@@ -52,8 +55,15 @@ def test_partial_settings_keep_defaults_and_are_immutable():
         "batch_size": 100,
         "max_startups": 100,
         "recovery_seconds": 30,
+        "automation_idle_archive_seconds": 0,
     }
     with pytest.raises(ValidationError, match="frozen"):
         config.lease_seconds = 10
     with pytest.raises(ValidationError, match="extra_forbidden"):
         ScheduledTaskSchedulerConfig.model_validate({"poll_second": 60})
+
+
+def test_idle_archive_window_defaults_off_and_accepts_a_positive_value():
+    assert ScheduledTaskSchedulerConfig().automation_idle_archive_seconds == 0
+    enabled = ScheduledTaskSchedulerConfig(automation_idle_archive_seconds=86400)
+    assert enabled.automation_idle_archive_seconds == 86400

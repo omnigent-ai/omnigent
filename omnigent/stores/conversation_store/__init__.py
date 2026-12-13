@@ -309,6 +309,13 @@ def family_pinned_label_key(user_id: str | None) -> str:
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
 
 
+def is_pin_label_key(key: str) -> bool:
+    """Whether a label key holds a pin, whose presence keeps a session in place."""
+    return key == PINNED_LABEL_KEY or key.startswith(
+        (f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX)
+    )
+
+
 # Labels that must NOT cross into a new session context — deliberately
 # dropped both when forking (not copied to the clone) and on an in-place
 # agent switch (deleted from the switched session). Two distinct reasons
@@ -1545,6 +1552,22 @@ class ConversationStore(ABC):
         then. A matching already archived session is an idempotent success.
         Stores supporting conditional role Stop must implement this operation,
         including the ordinary archive labels.
+        """
+        raise NotImplementedError
+
+    def archive_if_idle(self, conversation_id: str, idle_before: int) -> bool:
+        """
+        Archive a session only if nothing has kept it alive since ``idle_before``.
+
+        One conditional write: the archive refuses a session that gained
+        activity, a pin or in-flight work after the caller read it, so a
+        member that resumed after that read stays open. Stores without this
+        operation keep every session.
+
+        :param conversation_id: The session to archive, e.g. ``"9f2c..."``.
+        :param idle_before: Unix epoch seconds; a newer ``updated_at`` counts
+            as activity and refuses the archive.
+        :returns: ``True`` only when this call archived the session.
         """
         raise NotImplementedError
 
