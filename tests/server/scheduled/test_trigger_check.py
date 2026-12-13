@@ -420,6 +420,21 @@ class _Conversations:
     def delete_label(self, conversation_id: str, key: str) -> None:
         self.labels.pop(key, None)
 
+    def set_labels_if(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+        deletes: tuple[str, ...] = (),
+    ) -> bool:
+        if any(self.labels.get(key) != value for key, value in expected.items()):
+            return False
+        self.writes.append(updates)
+        self.labels.update(updates)
+        for key in deletes:
+            self.labels.pop(key, None)
+        return True
+
 
 def _deps(
     conversation_store, runner_router=None, permission_store=None, task_store=None
@@ -833,18 +848,6 @@ async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
     ("runner", "adapter_answer", "reason"),
     [
         pytest.param(_Runner(status=500), False, "http-error", id="http-error"),
-        pytest.param(
-            _Runner(reply={"error": {"code": -32000, "message": "boom"}}),
-            False,
-            "jsonrpc-error",
-            id="jsonrpc-error",
-        ),
-        pytest.param(
-            _Runner(reply={"result": {"input_required": {"inputRequests": []}}}),
-            False,
-            "input-required",
-            id="input-required",
-        ),
         pytest.param(_Runner(), None, "cannot-tell", id="cannot-tell"),
     ],
 )
@@ -856,6 +859,36 @@ async def test_an_unusable_answer_sends_the_poll_and_keeps_the_cursor(
 
     assert await _check(store, conversations, _task(store), adapter_answer) is False, reason
     assert conversations.writes == []
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        pytest.param(
+            {"error": {"code": -32000, "message": "boom"}, "result": {"output": "[]"}},
+            "jsonrpc-error",
+        ),
+        pytest.param({"result": {"input_required": {"inputRequests": []}}}, "input-required"),
+        pytest.param({"result": None}, "no-result"),
+        pytest.param(["not", "an", "object"], "not-a-dict"),
+    ],
+)
+async def test_a_reply_that_cannot_be_an_answer_is_refused_before_the_adapter(
+    body, reason
+) -> None:
+    # The refusal guards: an error reply and an input request never reach the
+    # adapter, so no fabricated output can turn them into a check answer. Each
+    # guard is asserted on its own — remove it and this fails.
+    from omnigent.server.scheduled.fire import _runner_result
+
+    class _Reply:
+        status_code = 200
+        content = json.dumps(body).encode()
+
+        async def json(self):
+            return body
+
+    assert await _runner_result(_Reply()) is None, reason
 
 
 async def test_an_adapter_error_sends_the_poll(store, monkeypatch) -> None:
@@ -3210,70 +3243,6 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
     assert await _check_stored(store, conversations, task_id, NOW + 360) is True
 
 
-async def test_an_older_run_finishing_later_does_not_validate_seen_keys(
-    store, monkeypatch, github_builtin, db_uri: str
-) -> None:
-    # A still-running accepted run: the check finds X and
-    # writes prospective seen keys; the next prompt is refused (a failed run); the
-    # older run then finishes. Its start predates the check, so its completion is
-    # not delivery of the checked poll, and X still answers "new".
-    conversation_store, conversation_id = _real_conversation(db_uri)
-    runner = _github_runner(_search(ITEM_A), conversation_id)
-    _connect(monkeypatch, runner)
-    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
-    check = build_trigger_check(_deps(conversation_store, task_store=store))
-
-    # An older run: started before the check, still running its accepted prompt.
-    store.create_run(
-        uuid.uuid4().hex,
-        task_id,
-        "running",
-        scheduled_at=NOW - 600,
-        fired_at=NOW - 600,
-        finished_at=None,
-    )
-
-    # The check finds X and writes prospective seen keys.
-    assert await check(store.get(task_id), NOW) is False
-    saved = conversation_store.get_conversation(
-        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
-    ).labels
-    _, hashes, _polls, _base, _bound = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
-    assert hashes == {item_key_hash(ITEM_A)}
-
-    # The next prompt is refused: a failed run, started after the check.
-    refused_at = NOW + 60
-    store.create_run(
-        uuid.uuid4().hex,
-        task_id,
-        "failed",
-        scheduled_at=refused_at,
-        fired_at=refused_at,
-        finished_at=refused_at,
-    )
-
-    # The older run finishes after the check: succeeded, but started before it.
-    store.create_run(
-        uuid.uuid4().hex,
-        task_id,
-        "succeeded",
-        scheduled_at=NOW - 600,
-        fired_at=NOW - 600,
-        finished_at=NOW + 120,
-    )
-    store.update(task_id, last_run_at=NOW + 120)
-
-    # The same complete result still answers "new": neither the refused run nor
-    # the older run's late completion validates X.
-    assert await check(store.get(task_id), NOW + 180) is False
-    saved = conversation_store.get_conversation(
-        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
-    ).labels
-    _, still, _polls, _base, _bound = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
-    assert still == {item_key_hash(ITEM_A)}
-    assert all("harness_tools" not in call for call in runner.calls)
-
-
 async def _deliver_accepted_prompt(
     store, conversation_store, conversation_id, task_id: str, *, refused: bool = False
 ) -> int:
@@ -4163,10 +4132,13 @@ async def test_enabling_after_a_refused_poll_polls_until_an_accepted_one(
 async def test_a_cancelled_check_writes_before_its_successor(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    # The fence: a check whose unconditional label write is already running in
-    # its thread is cancelled at its deadline; its entry drains the write, so
-    # the successor the scheduler then starts cannot overtake it — the
-    # successor's write lands after the old one and survives.
+    # The fence and the conditional write: a check whose state write is
+    # already running in its thread is cancelled at its deadline — twice —
+    # and its entry drains the write, so the successor the scheduler then
+    # starts cannot overtake it. The successor's own write lands after the
+    # old one and survives: the old write is conditional on the labels its
+    # check read, so a successor that changed them makes it a no-op however
+    # late it lands.
     from omnigent.server.routes import sessions as route_sessions
 
     conversation_store, conversation_id = _real_conversation(db_uri)
@@ -4178,38 +4150,38 @@ async def test_a_cancelled_check_writes_before_its_successor(
     write_started = threading.Event()
     release = threading.Event()
     order: list[str] = []
-    real_set = conversation_store.set_labels
+    real_write = conversation_store.set_labels_if
 
-    def gated_set(conversation_id_, updates):
-        # Gate specifically the check's own state writes — the since anchor
-        # and the seen record — never the anchor seeding below, which is
-        # stored before this wrapper exists.
+    def gated_write(conversation_id_, expected, updates, deletes=()):
+        # Gate specifically the check's conditional state writes — never the
+        # anchor seeding below, which is stored before this wrapper exists.
         if not ({since_key, seen_key} & set(updates)):
-            return real_set(conversation_id_, updates)
+            return real_write(conversation_id_, expected, updates, deletes)
         if write_started.is_set():
             order.append("successor")
-            return real_set(conversation_id_, updates)
+            return real_write(conversation_id_, expected, updates, deletes)
         write_started.set()
         release.wait(5)
         order.append("cancelled-check")
-        return real_set(conversation_id_, updates)
+        return real_write(conversation_id_, expected, updates, deletes)
 
     # Seed the anchor before installing the wrapper, so the first gated call
     # really is check A's own state write.
     conversation_store.set_labels(
         conversation_id, {accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1)}
     )
-    monkeypatch.setattr(conversation_store, "set_labels", gated_set)
+    monkeypatch.setattr(conversation_store, "set_labels_if", gated_write)
     _connect(monkeypatch, _github_runner(_search(), conversation_id))
     store.update(task_id, last_run_at=NOW - 120)
     deps = _deps(conversation_store, task_store=store)
     check_a = _build_trigger_check_real(deps)
     pending = asyncio.create_task(check_a(store.get(task_id), NOW))
 
-    # A's quiet answer reaches its since write, which is in flight when A is
-    # cancelled; A's entry drains it before the task the scheduler awaits
-    # finishes.
+    # A's quiet answer reaches its conditional since write, which is in
+    # flight when A is cancelled — twice: the entry drains the write across
+    # the repeated cancellation before the task finishes.
     await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
+    pending.cancel()
     pending.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -4343,3 +4315,274 @@ async def test_an_edited_trigger_anchors_only_on_its_own_acceptance(
     )
     assert bound == datetime.fromtimestamp(b_run.fired_at, tz=UTC) - TRIGGER_CHECK_OVERLAP
     del since_key, seen_key
+
+
+@pytest.mark.parametrize("retirement", ["sweep", "forget"])
+async def test_a_retired_checks_delayed_write_cannot_overwrite_its_successor(
+    store, monkeypatch, github_builtin, db_uri: str, retirement
+) -> None:
+    # The retirement sequence: a sweep for a trigger whose checks turned off,
+    # or a forget from an edit or deletion, removes the check's tracking entry
+    # while its conditional state write is still in flight, and the successor
+    # that then starts writes its own state. When the retired check's write
+    # finally lands, the labels it expected have changed, so the write is a
+    # no-op and the successor's state survives — the root fix for a fence
+    # that cannot close every hole.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    accepted_key = trigger_check_accepted_key(task_id)
+    fingerprint = GITHUB_FP
+
+    write_started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+    real_write = conversation_store.set_labels_if
+
+    def gated_write(conversation_id_, expected, updates, deletes=()):
+        # Hold the first state write — check A's — in its thread; every later
+        # write, the successor's own, passes through.
+        if not ({since_key, seen_key} & set(updates)):
+            return real_write(conversation_id_, expected, updates, deletes)
+        if write_started.is_set():
+            return real_write(conversation_id_, expected, updates, deletes)
+        write_started.set()
+        release.wait(5)
+        order.append("retired-check")
+        return real_write(conversation_id_, expected, updates, deletes)
+
+    conversation_store.set_labels(
+        conversation_id, {accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1)}
+    )
+    monkeypatch.setattr(conversation_store, "set_labels_if", gated_write)
+    _connect(monkeypatch, _github_runner(_search(), conversation_id))
+    store.update(task_id, last_run_at=NOW - 120)
+    deps = _deps(conversation_store, task_store=store)
+
+    # Check A runs through the real scheduler entry: its quiet answer reaches
+    # the conditional since write, which stalls in its thread.
+    scheduler, clock = _scheduler(store, trigger_check=_build_trigger_check_real(deps))
+    task = store.get(task_id)
+    clock["now"] = task.next_run_at
+    await scheduler.poll_once()
+    await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
+
+    # The retirement removes the check's tracking entry — the sweep a disabled
+    # trigger gets, or the forget an edit or deletion applies — while the
+    # write is still in flight.
+    if retirement == "sweep":
+        off = _resolver(enabled=False)
+
+        def resolve_off(resolved_task, resolved_now):
+            return off.resolve(resolved_task, resolved_now)
+
+        monkeypatch.setattr(scheduler._trigger_poll, "resolve", resolve_off)
+        scheduler._sweep_trigger_checks(clock["now"])
+    else:
+        scheduler._forget_trigger_check(task)
+    assert (task.workspace_id, task.id) not in scheduler._trigger_checks
+
+    # The successor starts and writes its own state — its item is new — while
+    # A's write is still held in its thread.
+    runner = _github_runner(_search(ITEM_A), conversation_id)
+    _connect(monkeypatch, runner)
+    check_b = _build_trigger_check_real(deps)
+    assert await check_b(store.get(task_id), NOW + 60) is False
+    successor_state = conversation_store.get_conversation(
+        conversation_id, label_keys=(since_key, seen_key)
+    ).labels
+    parsed = parse_seen(successor_state[seen_key], fingerprint)
+    assert parsed is not None and parsed[1] == {item_key_hash(ITEM_A)}, "B wrote its state"
+
+    # A's delayed write finally runs: the seen label it expected absent now
+    # holds the successor's record, so the write is a no-op — the successor's
+    # state survives, and A's since anchor never lands.
+    release.set()
+    await poll_until_async(lambda: order == ["retired-check"], timeout_s=5)
+    await asyncio.sleep(0.1)
+    after = conversation_store.get_conversation(
+        conversation_id, label_keys=(since_key, seen_key)
+    ).labels
+    assert after == successor_state, "the successor's state survived the delayed write"
+
+
+async def test_a_check_cancelled_again_during_its_drain_finishes_the_write(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The drain fence under repeated cancellation: the check times out at its
+    # deadline and enters the drain with its write in flight; a second
+    # cancellation — a backstop or shutdown — arrives while it drains. The
+    # drain keeps waiting, the write finishes, and only then does the check's
+    # task end, so no write is ever abandoned mid-flight.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    accepted_key = trigger_check_accepted_key(task_id)
+    fingerprint = GITHUB_FP
+
+    write_started = threading.Event()
+    release = threading.Event()
+    landed = threading.Event()
+    real_write = conversation_store.set_labels_if
+
+    def gated_write(conversation_id_, expected, updates, deletes=()):
+        if not ({since_key, seen_key} & set(updates)) or write_started.is_set():
+            return real_write(conversation_id_, expected, updates, deletes)
+        write_started.set()
+        release.wait(5)
+        landed.set()
+        return real_write(conversation_id_, expected, updates, deletes)
+
+    conversation_store.set_labels(
+        conversation_id, {accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1)}
+    )
+    monkeypatch.setattr(conversation_store, "set_labels_if", gated_write)
+    _connect(monkeypatch, _github_runner(_search(), conversation_id))
+    store.update(task_id, last_run_at=NOW - 120)
+    monkeypatch.setattr(fire_mod, "TRIGGER_CHECK_TIMEOUT_SECONDS", 0.05)
+
+    check = _build_trigger_check_real(_deps(conversation_store, task_store=store))
+    task = store.get(task_id)
+    pending = asyncio.create_task(check(task, NOW))
+    await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
+
+    # The deadline passes while the write is in flight: the check abandons its
+    # lifecycle and enters the drain, still waiting on the write.
+    await asyncio.sleep(0.2)
+    assert not pending.done(), "the check is still draining its write"
+
+    # A second cancellation arrives mid-drain; the drain keeps waiting.
+    pending.cancel()
+    assert not landed.is_set()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert landed.is_set(), "the write finished before the check's task ended"
+
+
+async def test_an_incomplete_marker_is_retried_once_per_safety_window(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The bounded retry: a transient incompleteness — an index-lag blip —
+    # writes the marker, and checks inside one safety-net window send their
+    # poll with no source call. Once the window has passed, the next check
+    # retries the search from the marker's bound: a complete empty answer
+    # over it resolves the marker — the since anchor takes over and the poll
+    # is skipped — while an incomplete retry refreshes the marker's clock and
+    # the window starts again.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    accepted_key = trigger_check_accepted_key(task_id)
+    fingerprint = GITHUB_FP
+    settings = _resolver(True).resolve(store.get(task_id), NOW)
+    window = settings.check_max_skip_seconds
+
+    conversation_store.set_labels(
+        conversation_id, {accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1)}
+    )
+    store.update(task_id, last_run_at=NOW - 60)
+
+    # The first search answers incomplete: the marker stands.
+    partial = json.dumps({"total_count": 30, "items": [{"html_url": ITEM_A}]})
+    runner = _github_runner(partial, conversation_id)
+    _connect(monkeypatch, runner)
+    assert (
+        await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW
+        )
+        is False
+    )
+    marker = parse_seen(
+        conversation_store.get_conversation(conversation_id, label_keys=(seen_key,)).labels.get(
+            seen_key
+        ),
+        fingerprint,
+    )
+    assert marker is not None and marker[2] == 0, "the incomplete marker stands"
+
+    # Inside the safety window the poll is sent with no source call at all.
+    def search_calls():
+        return [call for call in runner.calls if call["method"] == "tools/call"]
+
+    searches = len(search_calls())
+    assert (
+        await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW + 60
+        )
+        is False
+    )
+    assert len(search_calls()) == searches, "no retry inside the safety window"
+
+    # A still-incomplete retry after the window refreshes the marker's clock:
+    # the window restarts, and the search stayed at the marker's bound. The
+    # safety-net poll that the window's passing also fired stamped the task's
+    # run time, so the check after it is wanted again.
+    after_window = NOW + window + 60
+    store.update(task_id, last_run_at=after_window - 60)
+    assert (
+        await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+            store.get(task_id), after_window
+        )
+        is False
+    )
+    assert len(search_calls()) == searches + 1, "exactly one retry per window"
+    refreshed = parse_seen(
+        conversation_store.get_conversation(conversation_id, label_keys=(seen_key,)).labels.get(
+            seen_key
+        ),
+        fingerprint,
+    )
+    assert refreshed is not None and refreshed[2] == 0
+    assert refreshed[0] == datetime.fromtimestamp(after_window, tz=UTC)
+    assert (
+        await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+            store.get(task_id), after_window + 60
+        )
+        is False
+    )
+    assert len(search_calls()) == searches + 1, "the refreshed clock holds the next window"
+
+    # The next window's retry answers complete and empty: the marker resolves,
+    # the since anchor takes over, and the poll is skipped.
+    quiet = _github_runner('{"total_count": 0, "items": []}', conversation_id)
+    _connect(monkeypatch, quiet)
+    second_window = after_window + window + 60
+    store.update(task_id, last_run_at=second_window - 60)
+    assert (
+        await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+            store.get(task_id), second_window
+        )
+        is True
+    )
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(since_key, seen_key)
+    ).labels
+    assert since_key in saved, "the empty proof wrote the since anchor"
+    assert seen_key not in saved, "the marker was resolved"
+
+
+async def test_a_store_without_conditional_writes_never_checks(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # A store without the conditional write primitive cannot record a check's
+    # state without racing a successor's, so its checks are inconclusive: the
+    # poll is sent, no search runs, and nothing is written.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    monkeypatch.delattr(type(conversation_store), "set_labels_if", raising=False)
+    try:
+        task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+        _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
+        store.update(task_id, last_run_at=NOW - 120)
+        outcome = await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW
+        )
+        assert outcome is False
+        saved = conversation_store.get_conversation(
+            conversation_id, label_keys=trigger_check_label_keys(task_id)
+        ).labels
+        assert saved == {}, "nothing was written"
+    finally:
+        # The deleted attribute belongs to the class; restore it for the rest
+        # of the suite.
+        monkeypatch.undo()

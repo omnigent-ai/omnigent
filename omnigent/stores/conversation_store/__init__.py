@@ -1700,6 +1700,24 @@ class ConversationStore(ABC):
         """
         ...
 
+    def set_labels_if(
+        self,
+        conversation_id: str,
+        expected: Mapping[str, str | None],
+        updates: dict[str, str],
+        deletes: Sequence[str] = (),
+    ) -> bool:
+        """Upsert ``updates`` and delete ``deletes`` only while ``expected`` holds.
+
+        ``expected`` maps label keys to the value the caller read — ``None``
+        meaning the key was absent. The delete and the upserts apply, in one
+        transaction, only when every expected key still holds that value;
+        otherwise nothing changes and the result is ``False``. This base
+        implementation raises ``NotImplementedError``; stores may implement it
+        atomically as one transaction.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def delete_label(
         self,

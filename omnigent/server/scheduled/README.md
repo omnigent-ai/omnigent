@@ -485,7 +485,9 @@ The harness listing reaches only the session's own harness and its layers: the r
 resolves the session's effective harness (a routed session runs the harness the server
 pinned) and its working directory, reads that harness's user-level and project
 configuration, and applies the same MCP inheritance and saved-disable decisions its
-launches apply — against the same canonical `plugin:<plugin>:<server>` identities for
+launches apply. The runner's own discovery is bounded too: the process-tree walk
+that finds a native Claude session's CLI is capped by an aggregate node and
+thread budget and declines past it, so a pathological tree cannot hold the runner — against the same canonical `plugin:<plugin>:<server>` identities for
 plugin servers. A server excluded by those settings is never started; a server of another
 harness never is either, and the session's project settings gate its plugins the same
 way its launches do. A native Codex session reads the servers its launch materialized
@@ -548,7 +550,10 @@ edited:
   count proves coverage of an unknown remainder — and resolves only through evidence about
   the window from its bound: a complete recordable answer replaces it with ordinary debt,
   and a complete empty answer over that window proves nothing exists since the bound and may
-  skip. While either marker stands the window is clamped to the searched-from bound — never
+  skip. The incomplete marker is retried at most once per safety-net window — a transient
+  blip such as a source's index lag recovers on that one retry — and while it stands within
+  a window the check sends its poll with no source search at all. While either marker stands
+  the window is clamped to the searched-from bound — never
   to the task's run time, which a refused or failed fire also advances — and no answer may
   skip. Without check labels the window reaches back to the start of the most recent run
   whose prompt the runner accepted; a failed or refused run is not such evidence, and with
@@ -590,10 +595,12 @@ them needs. Until that many accepted polls are counted the keys stay unhandled, 
 still answers "new" — no answer, empty or not, may skip its poll — and the window is clamped to
 the bound the finding search covered. A poll that handles
 fewer items than it was sent (for example, after a refused call) is retried at the hourly safety
-net. An incomplete page is not retried at all: its marker's window can never become complete,
-so while it stands the check sends its poll with no source search — no discovery cost, no call —
-and the marker holds its bound until the trigger's configuration changes, when the new
-configuration ignores it and establishes its own evidence.
+net. An incomplete page is retried at most once per safety-net window, searching from the
+marker's bound: a transient incompleteness — a source's index lag, a pagination blip —
+recovers when that one retry answers complete, by the rules above, while a window that
+genuinely holds more than a page keeps polling at one search per window instead of paying
+for discovery and a search on every interval. An incomplete retry refreshes the marker's
+clock, so the next window — not the next interval — holds the next retry.
 
 The check loads the manager with the labels the continued-session rules read (a fixed set, listed
 beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),

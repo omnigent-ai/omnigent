@@ -305,10 +305,15 @@ class _JoinedWrites:
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            # Join the in-flight write: it completes before this check ends.
-            # Shielded, so a second cancellation cannot detach the join.
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.shield(task)
+            # Join the in-flight write across repeated cancellations: it
+            # completes before this check ends, and only then re-raises.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:  # noqa: BLE001 — the write failed; the join is done
+                    break
             raise
         finally:
             self._pending.discard(task)
@@ -316,18 +321,49 @@ class _JoinedWrites:
     async def drain(self) -> None:
         """Await every in-flight write, whatever happened to the check.
 
-        The non-abandonable fence: called by the check's outermost entry, so
-        the task the scheduler awaits cannot finish while a write is running.
-        Each write is discarded here once awaited: the owner that would
-        otherwise discard it — the check's cancelled coroutine — may not be
-        scheduled again for some time, and awaiting a write that is already
-        done does not yield, so a drain that only waited would spin.
+        The fence: called by the check's outermost entry, so the task the
+        scheduler awaits cannot finish while a write is running. A cancellation
+        arriving mid-drain — a backstop or shutdown cancelling the check a
+        second time — does not abandon the remaining writes: the drain keeps
+        waiting and re-raises only once every write has finished. Each write
+        is discarded here once awaited: the owner that would otherwise discard
+        it — the check's cancelled coroutine — may not be scheduled again for
+        some time, and awaiting a write that is already done does not yield,
+        so a drain that only waited would spin.
         """
+        cancelled = False
         while self._pending:
             task = next(iter(self._pending))
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            try:
                 await asyncio.shield(task)
-            self._pending.discard(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:  # noqa: BLE001 — the write's own failure is not the check's
+                self._pending.discard(task)
+                continue
+            # Discard only a finished write: an unfinished one stays and is
+            # awaited again — the shield keeps it running through the
+            # cancellation — so no write is ever abandoned mid-flight.
+            if task.done():
+                self._pending.discard(task)
+        if cancelled:
+            raise asyncio.CancelledError
+
+
+def _check_state_expected(task: ScheduledTask, labels: Any) -> dict[str, str | None]:
+    """The label values a check's state write is conditional on.
+
+    Everything the check read and reasoned about: the since anchor, the seen
+    state and the accepted count. A write carrying these expectations is a
+    no-op when any of them changed, so a stale write from a retired check
+    cannot overwrite a successor's state however late it lands.
+    """
+    since_key, seen_key = trigger_check_label_keys(task.id)
+    return {
+        since_key: labels.get(since_key),
+        seen_key: labels.get(seen_key),
+        trigger_check_accepted_key(task.id): labels.get(trigger_check_accepted_key(task.id)),
+    }
 
 
 _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
@@ -1227,11 +1263,11 @@ async def _record_unresolved(
 
     An over-capacity answer owes ``ceil(items / 10)`` accepted polls, by the same
     per-poll rule as ordinary debt, and resolves once they are counted. An
-    incomplete page owes zero: its unreturned remainder is unknown, no guessed
-    poll count proves coverage, and its window can never become complete, so
-    it is never retried — while it stands the check sends its poll with no
-    source search, and the window keeps starting at that bound until the
-    trigger's configuration changes. A state with
+    incomplete page owes zero: its unreturned remainder is unknown and no
+    guessed poll count proves coverage, so it is retried at most once per
+    safety-net window from the marker's bound — this rewrite refreshes that
+    clock — until a complete answer resolves it or the trigger's configuration
+    changes. A state with
     recorded hashes stands only while its debt is outstanding: uncovered debt is
     left untouched, and covered state yields to a new marker.
     """
@@ -1249,36 +1285,30 @@ async def _record_unresolved(
             is None
         ):
             return
+    updates = {
+        seen_key: format_seen(
+            now,
+            (),
+            fingerprint,
+            polls_needed=polls_needed,
+            accepted_base=accepted[2] if accepted is not None else 0,
+            searched_from=int(since.timestamp()),
+        )
+    }
     try:
         if writes is not None:
             await writes.run(
-                deps.conversation_store.set_labels,
+                deps.conversation_store.set_labels_if,
                 conversation.id,
-                {
-                    seen_key: format_seen(
-                        now,
-                        (),
-                        fingerprint,
-                        polls_needed=polls_needed,
-                        accepted_base=accepted[2] if accepted is not None else 0,
-                        searched_from=int(since.timestamp()),
-                    )
-                },
+                _check_state_expected(task, labels),
+                updates,
             )
         else:
             await asyncio.to_thread(
-                deps.conversation_store.set_labels,
+                deps.conversation_store.set_labels_if,
                 conversation.id,
-                {
-                    seen_key: format_seen(
-                        now,
-                        (),
-                        fingerprint,
-                        polls_needed=polls_needed,
-                        accepted_base=accepted[2] if accepted is not None else 0,
-                        searched_from=int(since.timestamp()),
-                    )
-                },
+                _check_state_expected(task, labels),
+                updates,
             )
     except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
         return
@@ -1319,6 +1349,11 @@ async def _run_trigger_check_once(
     # task the scheduler awaits has finished.
     if writes is None:
         writes = _JoinedWrites()
+    # Every state write is conditional on the labels this check read, and a
+    # store without that primitive gets no check at all: its polls could not
+    # be recorded without racing a successor's.
+    if getattr(deps.conversation_store, "set_labels_if", None) is None:
+        return _inconclusive(task, "no_conditional_label_write")
 
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
@@ -1377,11 +1412,17 @@ async def _run_trigger_check_once(
         return _inconclusive(task, "no_runner")
     labels = conversation.labels
     standing = parse_seen(labels.get(seen_key), fingerprint)
-    if standing is not None and not standing[1] and standing[2] == 0:
-        # An incomplete marker's window cannot become complete — retrying pays
-        # for discovery and a search on every interval and then polls anyway —
-        # so the check does not retry: the poll is sent with no check cost, and
-        # the marker holds its bound until the trigger's configuration changes.
+    if (
+        standing is not None
+        and not standing[1]
+        and standing[2] == 0
+        and now - int(standing[0].timestamp()) < settings.check_max_skip_seconds
+    ):
+        # An incomplete marker is retried at most once per safety-net window:
+        # a transient incompleteness — a source's index lag or a pagination
+        # blip — recovers on that one retry, while a window that genuinely
+        # holds more than a page keeps polling at one search per window
+        # instead of paying for discovery and a search on every interval.
         return _inconclusive(task, "incomplete_marker")
     # Seen keys count as handled only once the accepted polls their check requires
     # are counted: a refused or failed dispatch leaves them unhandled, and so does
@@ -1474,20 +1515,35 @@ async def _run_trigger_check_once(
     if (
         prior is not None
         and not prior[1]
+        and prior[2] != 0
         and valid_seen(labels.get(seen_key), accepted_label, fingerprint) is None
         and not _result_recordable(result, handled, fingerprint, since)
     ):
         # An over-capacity marker owes known polls: no answer may skip until
-        # they are counted, and only a recordable answer replaces it.
+        # they are counted, and only a recordable answer replaces it. An
+        # incomplete marker (zero debt) is exempt: its retry falls through to
+        # refresh the marker's clock or resolve it, never to skip.
         return False
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
-        await writes.run(
-            deps.conversation_store.set_labels,
+        updates = {since_key: format_since(now, fingerprint)}
+        deletes: tuple[str, ...] = ()
+        if prior is not None and not prior[1] and prior[2] == 0:
+            # The complete answer covered the incomplete marker's window: the
+            # since anchor takes over and the marker's job is done.
+            deletes = (seen_key,)
+        written = await writes.run(
+            deps.conversation_store.set_labels_if,
             conversation.id,
-            {since_key: format_since(now, fingerprint)},
+            _check_state_expected(task, labels),
+            updates,
+            deletes,
         )
+        if not written:
+            # Another writer changed the state this check reasoned about, so
+            # its proof does not stand: the poll goes out.
+            return _inconclusive(task, "state_changed")
         return True
     if not result.complete:
         # Keep this search bound until a complete answer resolves it.
@@ -1532,21 +1588,27 @@ async def _run_trigger_check_once(
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
     # The label records the poll debt and the bound this check searched from,
-    # so a later search cannot start after items the debt still holds.
-    await writes.run(
-        deps.conversation_store.set_labels,
-        conversation.id,
-        {
-            seen_key: format_seen(
-                now,
-                result.keys,
-                fingerprint,
-                polls_needed=polls_needed,
-                accepted_base=accepted_base,
-                searched_from=int(since.timestamp()),
-            )
-        },
-    )
+    # so a later search cannot start after items the debt still holds. The
+    # write is conditional: a successor that changed the state in the
+    # meantime keeps its own, and this poll still goes out.
+    try:
+        await writes.run(
+            deps.conversation_store.set_labels_if,
+            conversation.id,
+            _check_state_expected(task, labels),
+            {
+                seen_key: format_seen(
+                    now,
+                    result.keys,
+                    fingerprint,
+                    polls_needed=polls_needed,
+                    accepted_base=accepted_base,
+                    searched_from=int(since.timestamp()),
+                )
+            },
+        )
+    except NotImplementedError:
+        return _inconclusive(task, "no_conditional_label_write")
     return False
 
 

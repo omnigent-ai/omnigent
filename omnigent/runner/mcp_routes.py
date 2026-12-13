@@ -76,6 +76,10 @@ _UNMODELED_MCP_ARGS = frozenset(
 # A launch's own settings and MCP config are read as additional layers; anything
 # bigger than this is treated as unparsable rather than read.
 _LAUNCH_VALUE_MAX_BYTES = 1024 * 1024
+# The procfs walk's aggregate budget: process nodes visited, and thread
+# children files read, before the walk declines conservatively.
+_PROCFS_WALK_MAX_NODES = 512
+_PROCFS_WALK_MAX_READS = 2048
 
 
 def _flag_values(args: Sequence[str], flag: str) -> list[str]:
@@ -142,6 +146,13 @@ def _claude_cli_pid(pane_pid: int | None) -> int | None:
     if sys.platform != "linux" or pane_pid <= 0:
         return None
 
+    # The whole walk is bounded: an aggregate budget on nodes visited and
+    # threads read, so a pathological tree — a wrapper spawning hundreds of
+    # children, a process with thousands of threads — cannot hold the runner
+    # in procfs. Over the budget the walk declines conservatively.
+    nodes_left = _PROCFS_WALK_MAX_NODES
+    reads_budget = [_PROCFS_WALK_MAX_READS]
+
     def cmdline(pid: int) -> list[bytes]:
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as handle:
@@ -155,15 +166,20 @@ def _claude_cli_pid(pane_pid: int | None) -> int | None:
             parts.pop()
         return parts
 
-    def children_of(pid: int) -> list[int]:
+    def children_of(pid: int, budget: list[int]) -> list[int]:
         # A wrapper may be multithreaded and fork the CLI from a non-leader
-        # thread, so every task of the process contributes its children.
+        # thread, so every task of the process contributes its children. Each
+        # thread's children file read spends the aggregate read budget; past
+        # it the walk stops adding nodes.
         result: list[int] = []
         try:
             tasks = os.listdir(f"/proc/{pid}/task")
         except OSError:
             return result
         for tid in tasks:
+            if budget[0] <= 0:
+                return result
+            budget[0] -= 1
             try:
                 with open(f"/proc/{pid}/task/{tid}/children", "rb") as handle:
                     raw = handle.read(1 << 20)
@@ -180,6 +196,9 @@ def _claude_cli_pid(pane_pid: int | None) -> int | None:
     seen: set[int] = set()
     candidates: list[int] = []
     while pending:
+        if nodes_left <= 0:
+            return None
+        nodes_left -= 1
         pid = pending.pop()
         if pid in seen:
             continue
@@ -193,7 +212,7 @@ def _claude_cli_pid(pane_pid: int | None) -> int | None:
         )
         if is_claude_cli:
             candidates.append(pid)
-        pending.extend(children_of(pid))
+        pending.extend(children_of(pid, reads_budget))
     return candidates[0] if len(candidates) == 1 else None
 
 
