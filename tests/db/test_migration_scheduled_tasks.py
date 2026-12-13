@@ -1727,9 +1727,11 @@ def test_task_options_upgrade_repairs_a_missing_check_after_a_partial_apply(
     with pytest.raises((IntegrityError, sa.exc.OperationalError)), engine.begin() as conn:
         conn.execute(tasks.insert().values(id=b"b" * 16, task_options=oversized, **values))
     # The rejected row never landed; the legacy task's NULL options survived.
-    assert engine.connect().execute(
-        sa.select(tasks.c.task_options).order_by(tasks.c.id)
-    ).scalars().all() == [None]
+    # A managed connection, so the fixture's database drop finds no user left.
+    with engine.connect() as conn:
+        assert conn.execute(
+            sa.select(tasks.c.task_options).order_by(tasks.c.id)
+        ).scalars().all() == [None]
 
 
 @pytest.mark.parametrize("dispatch_migration_engine", [_TASK_OPTIONS_PREVIOUS], indirect=True)
