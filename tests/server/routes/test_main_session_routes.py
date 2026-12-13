@@ -187,7 +187,9 @@ async def test_only_the_callers_own_open_top_level_session_can_be_chosen(
         ).id
         server.permissions.grant(ALICE, side_chat, LEVEL_OWNER)
 
-        for session_id in (bobs, shared, child, archived, side_chat, uuid4().hex):
+        # A malformed id is refused too, not answered 404 as if Main weren't offered.
+        malformed = "not-a-session-id"
+        for session_id in (bobs, shared, child, archived, side_chat, uuid4().hex, malformed):
             response = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
             assert response.status_code == 400, (session_id, response.text)
         assert (await _state(client, ALICE))["session_id"] is None

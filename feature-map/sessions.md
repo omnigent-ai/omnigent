@@ -33,7 +33,9 @@ the header menu), and each place is a separate entry point.
   (`GET /v1/main-session`) and opens it, or, before they have one, shows setup:
   host, directory, agent and model start as New session's do (the last-used host
   and agent), and **Start** creates the session and makes it Main
-  (`PUT /v1/main-session`). A viewer has one: archiving or deleting it, alone,
+  (`PUT /v1/main-session`). If the session starts but naming it fails, the
+  button reads **Try again**, which names that same session instead of starting
+  another. A viewer has one: archiving or deleting it, alone,
   in bulk or with its project, brings setup back, and unarchiving it before
   another is made restores it.
 

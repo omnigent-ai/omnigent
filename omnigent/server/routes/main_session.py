@@ -20,7 +20,7 @@ from omnigent.server.routes._auth_helpers import is_root_owner, require_user
 from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import ConversationPlacement
 from omnigent.stores.user_settings_store import UserSettingsStore
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import normalize_uuid, parse_uuid
 
 # Concurrent requests that each moved the stored id before this one gives up.
 _MAX_REPLACE_ATTEMPTS = 3
@@ -96,7 +96,8 @@ def create_main_session_router(
         return MainSessionState(session_id=session_id)
 
     def _choose(user_id: str | None, session_id: str) -> MainSessionState:
-        chosen = _usable(user_id, session_id)
+        # Checked here: the store's 404 for a malformed id would read as "Main isn't offered".
+        chosen = _usable(user_id, session_id) if parse_uuid(session_id) else None
         if chosen is None:
             raise OmnigentError(
                 "Only your own open top-level session can be your Main session",
