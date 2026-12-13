@@ -72,6 +72,7 @@ const TASK: api.ScheduledTask = {
   lastRunStatus: null,
   lastRunConversationId: null,
   nextRunAt: null,
+  idleArchive: false,
 };
 
 function makeWrapper() {

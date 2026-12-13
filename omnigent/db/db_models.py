@@ -700,6 +700,41 @@ def _on_sqlite_family(
     return dialect.name in ("sqlite", "cloudflare_d1")
 
 
+def _on_octet_length_dialects(
+    ddl: BaseDDLElement,
+    target: SchemaItem | str,
+    bind: Connection | None,
+    tables: list[Table] | None = None,
+    state: Any | None = None,
+    *,
+    dialect: Dialect,
+    compiler: DDLCompiler | None = None,
+    checkfirst: bool = False,
+) -> bool:
+    """
+    Whether DDL runs on a dialect with ``octet_length``: PostgreSQL and
+    CockroachDB, whose VARCHAR width counts characters, not stored bytes.
+    """
+    del ddl, target, bind, tables, state, compiler, checkfirst
+    return dialect.name in ("postgresql", "cockroachdb")
+
+
+def _on_mysql(
+    ddl: BaseDDLElement,
+    target: SchemaItem | str,
+    bind: Connection | None,
+    tables: list[Table] | None = None,
+    state: Any | None = None,
+    *,
+    dialect: Dialect,
+    compiler: DDLCompiler | None = None,
+    checkfirst: bool = False,
+) -> bool:
+    """Whether DDL runs on MySQL, where ``LENGTH`` already counts bytes."""
+    del ddl, target, bind, tables, state, compiler, checkfirst
+    return dialect.name == "mysql"
+
+
 def sqlite_value_checks(
     table: str,
     *,
@@ -2257,6 +2292,11 @@ class SqlScheduledTask(OmnigentBase):
     # Stable int code: automation=1, reminder=2, timer=3. Defaults to automation so
     # existing tasks keep listing as automations.
     kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
+    # JSON object of per-task options; NULL = none. Never SQL-queried — read and
+    # written whole, one bounded JSON document like mcp_services next to it.
+    # The declared width leaves room for four-byte characters up to the stored-
+    # byte ceiling, so every dialect also gets an explicit byte CHECK.
+    task_options: Mapped[str | None] = mapped_column(String(4096), nullable=True)
     # Stable int code: on=1, off=2. NULL keeps "never chosen" apart from off.
     smart_routing: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     # False starts run sessions muted for the task's owner.
@@ -2276,6 +2316,21 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint("session_mode IN (1, 2)", name="ck_scheduled_tasks_session_mode"),
         CheckConstraint("kind IN (1, 2, 3)", name="ck_scheduled_tasks_task_kind"),
         CheckConstraint("smart_routing IN (1, 2)", name="ck_scheduled_tasks_smart_routing"),
+        # One byte bound per dialect, under one name: VARCHAR widths count
+        # characters everywhere, so a four-byte character could store more
+        # than the 16,383-byte ceiling, and SQLite enforces no width at all.
+        CheckConstraint(
+            f"length(CAST(task_options AS BLOB)) <= {MAX_STORED_VALUE_BYTES}",
+            name="ck_scheduled_tasks_task_options_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            f"octet_length(task_options) <= {MAX_STORED_VALUE_BYTES}",
+            name="ck_scheduled_tasks_task_options_bytes",
+        ).ddl_if(callable_=_on_octet_length_dialects),
+        CheckConstraint(
+            f"LENGTH(task_options) <= {MAX_STORED_VALUE_BYTES}",
+            name="ck_scheduled_tasks_task_options_bytes",
+        ).ddl_if(callable_=_on_mysql),
         CheckConstraint("overlap_mode IN (1, 2, 3)", name="ck_scheduled_tasks_overlap_mode"),
         # SQLite stores any value in a SMALLINT column, so it could hold a long string.
         CheckConstraint(

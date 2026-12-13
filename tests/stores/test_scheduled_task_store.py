@@ -4831,3 +4831,52 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     rest, last_cursor = store.list_inbox_failures(owner_user_id="u", after=cursor, limit=1)
     assert [failure.task_id for failure in rest] == [automation.id]
     assert last_cursor is None
+
+
+def test_task_options_round_trip_replace_clear_and_keep(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """Options save on create, replace on update, clear on null and survive a reload."""
+    created = store.create(
+        scheduled_task_id=_uid("st_options"),
+        name="n",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        task_options={"idle_archive": True},
+    )
+    assert created.idle_archive_enabled is True
+    kept = store.update(_uid("st_options"), name="renamed")
+    assert kept is not None
+    assert kept.task_options == {"idle_archive": True}
+    replaced = store.update(_uid("st_options"), task_options={})
+    assert replaced is not None
+    assert replaced.task_options is None
+    assert replaced.idle_archive_enabled is False
+    restored = store.update(_uid("st_options"), task_options={"idle_archive": True})
+    assert restored is not None
+    assert restored.idle_archive_enabled is True
+    cleared = store.update(_uid("st_options"), task_options=None)
+    assert cleared is not None
+    assert cleared.task_options is None
+    # A task saved without options reads none, and a new store round-trips them.
+    plain = store.create(
+        scheduled_task_id=_uid("st_options_plain"),
+        name="n",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    assert plain.task_options is None
+    # A second store over the same database round-trips a saved option.
+    replica = SqlAlchemyScheduledTaskStore(store.storage_location)
+    restored_again = replica.update(_uid("st_options"), task_options={"idle_archive": True})
+    assert restored_again is not None
+    assert restored_again.task_options == {"idle_archive": True}
+    saved = replica.get(_uid("st_options_plain"))
+    assert saved is not None
+    assert saved.task_options is None

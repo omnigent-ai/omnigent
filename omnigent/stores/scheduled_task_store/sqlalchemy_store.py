@@ -109,7 +109,9 @@ from omnigent.stores.scheduled_task_store import (
     ScheduledTaskFirstRunMismatchError,
     ScheduledTaskStore,
     decode_mcp_services,
+    decode_task_options,
     encode_mcp_services,
+    encode_task_options,
 )
 from omnigent.stores.scheduled_task_store.dispatch import (
     DeletedTaskCursor,
@@ -778,6 +780,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         reasoning_effort=row.reasoning_effort,
         permission_mode=row.permission_mode,
         mcp_services=decode_mcp_services(row.mcp_services),
+        task_options=decode_task_options(row.task_options),
         max_cost_usd=row.max_cost_usd,
         notifications=row.notifications,
         max_retries=row.max_retries,
@@ -922,6 +925,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         kind: str = "automation",
         schedule_anchor: int | None = None,
         trigger_config: dict[str, Any] | None = None,
+        task_options: dict[str, Any] | None = None,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``.
 
@@ -967,6 +971,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 reasoning_effort=reasoning_effort,
                 permission_mode=permission_mode,
                 mcp_services=encode_mcp_services(mcp_services),
+                task_options=encode_task_options(task_options),
                 max_cost_usd=max_cost_usd,
                 notifications=notifications,
                 max_retries=max_retries,
@@ -1163,6 +1168,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         last_run_at: int | None = None,
         last_run_conversation_id: str | None = _UNSET,
         trigger_config: dict[str, Any] | None = _UNSET,
+        task_options: dict[str, Any] | None = _UNSET,
         expected_schedule: ScheduledTask | None = None,
         guard: Callable[[ScheduledTask], None] | None = None,
     ) -> ScheduledTask | None:
@@ -1278,6 +1284,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 encoded_services = encode_mcp_services(mcp_services)
                 if row.mcp_services != encoded_services:
                     row.mcp_services = encoded_services
+                    changed = True
+            if task_options is not _UNSET:
+                encoded_options = encode_task_options(task_options)
+                if row.task_options != encoded_options:
+                    row.task_options = encoded_options
                     changed = True
             if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
                 row.max_cost_usd = max_cost_usd

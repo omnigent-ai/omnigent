@@ -232,6 +232,7 @@ function task(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
     state: "active",
     lastRunAt: null,
     lastRunStatus: null,
+    idleArchive: false,
     lastRunConversationId: null,
     nextRunAt: null,
     ...overrides,

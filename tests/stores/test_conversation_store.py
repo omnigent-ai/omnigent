@@ -11362,6 +11362,98 @@ def test_full_family_protects_its_key_member_and_source(conversation_store, coll
     assert departed.archived and departed.family_id is None
 
 
+def _assert_conditional_idle_archive(store) -> None:
+    """The conditional write refuses activity, pins and in-flight work."""
+    from sqlalchemy import delete, insert, update
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.db.enum_codecs import encode_session_live_status
+    from omnigent.db.utils import now_epoch
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        family_pinned_label_key,
+        pinned_label_key,
+    )
+
+    cutoff = now_epoch() - 60
+    fresh = store.create_conversation()
+    pinned = store.create_conversation()
+    busy = store.create_conversation()
+    for session_id in (pinned.id, busy.id):
+        with store._conv_engine.begin() as connection:
+            connection.execute(
+                update(SqlConversation)
+                .where(SqlConversation.id == session_id)
+                .values(updated_at=cutoff - 1)
+            )
+
+    # Activity after the cutoff refuses the archive.
+    assert not store.archive_if_idle(fresh.id, cutoff)
+    assert not store.get_conversation(fresh.id).archived
+    # A per-user pin refuses it.
+    store.set_labels(pinned.id, {pinned_label_key("alice"): "1"})
+    assert not store.archive_if_idle(pinned.id, cutoff)
+    assert not store.get_conversation(pinned.id).archived
+    # So does a family pin, stamped by the server rather than set_labels. The
+    # per-user pin is gone first, so this refusal is the family pin's alone.
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            delete(SqlConversationLabel).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == pinned.id,
+                SqlConversationLabel.key == pinned_label_key("alice"),
+            )
+        )
+    assert pinned_label_key("alice") not in store.get_conversation(pinned.id).labels
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            insert(SqlConversationLabel).values(
+                workspace_id=current_workspace_id(),
+                conversation_id=pinned.id,
+                key=family_pinned_label_key("alice"),
+                value="1",
+                updated_at=now_epoch(),
+            )
+        )
+    assert not store.archive_if_idle(pinned.id, cutoff)
+    assert not store.get_conversation(pinned.id).archived
+    # In-flight work refuses it while the write re-reads it under the row lock.
+    with store._engine.begin() as connection:
+        connection.execute(
+            update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == busy.id)
+            .values(live_status=encode_session_live_status("running"))
+        )
+    assert not store.archive_if_idle(busy.id, cutoff)
+    assert not store.get_conversation(busy.id).archived
+    with store._engine.begin() as connection:
+        connection.execute(
+            update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == busy.id)
+            .values(live_status=None)
+        )
+
+    # An idle, unpinned, unbusy session archives exactly once.
+    assert store.archive_if_idle(busy.id, cutoff)
+    archived = store.get_conversation(busy.id)
+    assert archived.archived
+    assert int(archived.labels[ARCHIVED_AT_LABEL_KEY]) >= cutoff
+    assert not store.archive_if_idle(busy.id, cutoff)
+
+
+def test_conditional_idle_archive_refuses_activity_pins_and_in_flight_work(
+    conversation_store, split_db_conversation_store
+) -> None:
+    """One conditional write decides; nothing read stale is archived."""
+    _assert_conditional_idle_archive(conversation_store)
+    _assert_conditional_idle_archive(split_db_conversation_store)
+
+
 @pytest.mark.parametrize(
     "split_database,retry_from_member,failure_boundary",
     [(False, False, None), (True, False, None), (True, True, None)]
@@ -11660,3 +11752,21 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+def test_has_pin_label_reads_a_session_s_pins(conversation_store) -> None:
+    """The bounded pin read sees per-user and family pins, and caps out safely."""
+    from omnigent.stores.conversation_store import pinned_label_key
+
+    store = conversation_store
+    session = store.create_conversation()
+    assert store.has_pin_label(session.id) is False
+    store.set_labels(session.id, {pinned_label_key("alice"): "1"})
+    assert store.has_pin_label(session.id) is True
+    store.update_conversation(session.id, archived=False)
+    # Cap-out reads as pinned: a protection could sit past the read.
+    from omnigent.stores.conversation_store.sqlalchemy_store import _PIN_LABEL_READ_CAP
+
+    keys = {f"omnigent.padded.{i:03d}": "1" for i in range(_PIN_LABEL_READ_CAP + 1)}
+    store.set_labels(session.id, keys)
+    assert store.has_pin_label(session.id) is True

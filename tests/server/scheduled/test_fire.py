@@ -6363,3 +6363,833 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+def _idle_archive_store(tmp_path):
+    """A real store whose sessions can be aged and pinned by hand."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    return SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+
+
+def _idle_archive_deps(store, *, window, toggle=True, flag=True):
+    """Fire dependencies with the three retention gates set by hand.
+
+    The flag gate is read live per firing, so a closed one runs no retention
+    statements even with the window set and the automation opted in.
+    """
+    from omnigent.server.feature_flags import Feature
+
+    return SimpleNamespace(
+        conversation_store=store,
+        runner_router=None,
+        host_registry=None,
+        host_store=None,
+        sandbox_config=None,
+        app_state=SimpleNamespace(
+            feature_flags=SimpleNamespace(
+                enabled=lambda feature: flag and feature is Feature.AUTOMATION_IDLE_ARCHIVE
+            )
+        ),
+        scheduled_task_store=SimpleNamespace(
+            list_runs=lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("this test fires no run reads")
+            )
+        ),
+        automation_idle_archive_s=window,
+    )
+
+
+def _age_session(store, session_id, updated_at, live_status=None):
+    """Set a session's activity and liveness directly, as time and a runner would."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.db.enum_codecs import encode_session_live_status
+
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == session_id)
+            .values(updated_at=updated_at)
+        )
+    if live_status is not None:
+        with store._engine.begin() as connection:
+            connection.execute(
+                update(SqlConversationMetadata)
+                .where(SqlConversationMetadata.id == session_id)
+                .values(live_status=encode_session_live_status(live_status))
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_firing_archives_only_its_own_idle_launched_family_members(
+    tmp_path, monkeypatch
+) -> None:
+    """One firing archives only this automation's idle, unpinned, unbusy members."""
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+
+    window = 3 * 24 * 60 * 60
+    store = _idle_archive_store(tmp_path)
+    monitor = store.create_conversation(title="Slack trigger")
+    names = (
+        "idle",
+        "active",
+        "resumed",
+        "elsewhere",
+        "pinned",
+        "busy",
+        "owner_added",
+        "other",
+    )
+    sessions = {name: store.create_conversation(title=name) for name in names}
+    # A person's fork of a launched session drops the launch label, so even one
+    # later grouped into the family is never the automation's to archive.
+    fork = store.fork_conversation(sessions["idle"].id, title="fork of idle")
+    assert SCHEDULED_TASK_LAUNCH_LABEL_KEY not in fork.labels
+    for session in (*sessions.values(), fork):
+        store.add_new_sibling(monitor.id, session.id, user_id="alice")
+    for name, session in sessions.items():
+        if name != "owner_added":
+            launched_by = "other-task" if name == "other" else "task"
+            store.set_labels(session.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: launched_by})
+    store.set_labels(sessions["pinned"].id, {pinned_label_key("alice"): "1"})
+    stale = int(time.time()) - window - 60
+    stale_targets = ("idle", "elsewhere", "pinned", "busy")
+    for target in (*[sessions[name] for name in stale_targets], fork):
+        _age_session(store, target.id, stale)
+    _age_session(store, sessions["busy"].id, stale, live_status="running")
+    real_families = store.get_session_families
+
+    def stale_snapshot(family_ids, **kwargs):
+        # "resumed" looked idle when read, then got activity before the archive write.
+        def as_read(member):
+            if member.id == sessions["resumed"].id:
+                return replace(member, updated_at=stale)
+            return member
+
+        return {
+            family_id: [as_read(member) for member in members]
+            for family_id, members in real_families(family_ids, **kwargs).items()
+        }
+
+    monkeypatch.setattr(store, "get_session_families", stale_snapshot)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers.archive_teardown_is_elsewhere",
+        lambda conv, *args: conv.id == sessions["elsewhere"].id,
+    )
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    deps = _idle_archive_deps(store, window=window)
+
+    await fire_mod.archive_idle_launched_sessions(
+        deps,
+        SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
+    )
+
+    assert stopped == [sessions["idle"].id]
+    archived = {name for name, s in sessions.items() if store.get_conversation(s.id).archived}
+    assert archived == {"idle"}
+    assert not store.get_conversation(monitor.id).archived
+    assert not store.get_conversation(fork.id).archived
+    kept = {sessions[name].id for name in names if name != "idle"} | {fork.id}
+    family = {member.id for member in real_families([monitor.id])[monitor.id]}
+    # The archived member keeps its row; every protected member keeps its slot.
+    assert family == {monitor.id, sessions["idle"].id} | kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("flag_on", "window", "toggled_on", "archives"),
+    [
+        # Any gate left off runs not one retention statement.
+        (False, 60, True, False),
+        (True, 0, True, False),
+        (True, 60, False, False),
+        (True, 60, True, True),
+    ],
+)
+async def test_idle_archive_gates_run_no_statements_until_all_three_are_on(
+    tmp_path, monkeypatch, flag_on, window, toggled_on, archives
+) -> None:
+    """The release flag, the server window and the task toggle each gate retention.
+
+    A real store records the statements one firing runs: with any gate off
+    there are none at all, and with all three on the idle member archives.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    store = SqlAlchemyConversationStore(uri)
+    monitor = store.create_conversation(title="Slack trigger")
+    sibling = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, sibling.id, user_id="alice")
+    store.set_labels(sibling.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    _age_session(store, sibling.id, int(time.time()) - 3_600)
+
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    deps = _idle_archive_deps(store, window=window, toggle=toggled_on, flag=flag_on)
+    task = SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=toggled_on)
+
+    conv = store.get_conversation(monitor.id)
+    with recorded_statements(db_uri=uri) as statements:
+        await fire_mod.archive_idle_launched_sessions(deps, task, conv)
+
+    # A pooled connection's PRAGMA setup is not retention work.
+    retention = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert bool(retention) is archives, retention
+    assert store.get_conversation(sibling.id).archived is archives
+    assert stopped == ([sibling.id] if archives else [])
+
+
+@pytest.mark.asyncio
+async def test_archiving_idle_members_frees_the_family_slots(tmp_path, monkeypatch) -> None:
+    """A family whose idle members a firing archived admits new siblings again."""
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import (
+        MAX_SESSION_FAMILY_MEMBERS,
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    )
+
+    window = 60
+    store = _idle_archive_store(tmp_path)
+    monitor = store.create_conversation(title="Slack trigger")
+    members = [store.create_conversation() for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1)]
+    for member in members:
+        store.add_new_sibling(monitor.id, member.id, user_id="alice")
+        store.set_labels(member.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+        _age_session(store, member.id, int(time.time()) - window - 60)
+    rejected = store.create_conversation()
+    with pytest.raises(OmnigentError, match="family full"):
+        store.add_new_sibling(monitor.id, rejected.id, user_id="alice")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: None,
+    )
+    deps = _idle_archive_deps(store, window=window)
+    await fire_mod.archive_idle_launched_sessions(
+        deps,
+        SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
+    )
+
+    assert all(store.get_conversation(member.id).archived for member in members)
+    # The archived members' slots are freed as new siblings need them.
+    admitted = [store.create_conversation() for _ in range(2)]
+    for new_member in admitted:
+        store.add_new_sibling(monitor.id, new_member.id, user_id="alice")
+    family = {member.id for member in store.get_session_families([monitor.id])[monitor.id]}
+    assert len(family) == MAX_SESSION_FAMILY_MEMBERS
+    assert {member.id for member in admitted} <= family
+    assert monitor.id in family
+    assert store.get_conversation(rejected.id).family_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_firing_archives_the_idle_workers_its_previous_runs_created(
+    tmp_path, monkeypatch
+) -> None:
+    """A run-session firing reaches the sys_session_create workers of earlier runs."""
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+
+    window = 60
+    store = _idle_archive_store(tmp_path)
+    # Two earlier runs, each with its own family of workers the run's agent created.
+    runs = {name: store.create_conversation(title=f"run {name}") for name in ("older", "newer")}
+    worker_specs = (
+        ("idle", "older", "task"),
+        ("active", "older", "task"),
+        ("pinned", "older", "task"),
+        ("busy", "older", "task"),
+        ("other", "older", "other-task"),
+        ("owner_added", "older", None),
+        ("second_run_idle", "newer", "task"),
+    )
+    workers = {}
+    for name, run_name, launched_by in worker_specs:
+        worker = store.create_conversation(title=name)
+        workers[name] = worker
+        store.add_new_sibling(runs[run_name].id, worker.id, user_id="alice")
+        if launched_by is not None:
+            store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: launched_by})
+    # A person's fork of a worker drops the launch label, so it is never archived.
+    fork = store.fork_conversation(workers["idle"].id, title="fork of a worker")
+    store.add_new_sibling(runs["older"].id, fork.id, user_id="alice")
+    store.set_labels(workers["pinned"].id, {pinned_label_key("alice"): "1"})
+    stale = int(time.time()) - window - 60
+    stale_names = ("idle", "pinned", "busy", "other", "second_run_idle")
+    for target in (*[workers[name] for name in stale_names], fork):
+        _age_session(store, target.id, stale)
+    _age_session(store, workers["busy"].id, stale, live_status="running")
+
+    read_limits = []
+
+    def list_runs(task_id, *, limit, **kwargs):
+        read_limits.append(limit)
+        return (
+            [SimpleNamespace(conversation_id=runs[name].id) for name in ("newer", "older")],
+            None,
+        )
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    stopped = []
+    deps = _idle_archive_deps(store, window=window)
+    deps.scheduled_task_store = SimpleNamespace(list_runs=list_runs)
+
+    # This firing just started its own run session, which has no workers yet.
+    current = store.create_conversation(title="this run")
+    await fire_mod.archive_idle_launched_sessions(
+        deps,
+        SimpleNamespace(id="task", session_mode="new", idle_archive_enabled=True),
+        current,
+    )
+
+    assert read_limits == [fire_mod.IDLE_ARCHIVE_RUNS_READ]
+    # The newer run's family is read first, per the runs' most-recent-first order.
+    assert stopped == [workers["second_run_idle"].id, workers["idle"].id]
+    archived = {name for name, w in workers.items() if store.get_conversation(w.id).archived}
+    assert archived == {"idle", "second_run_idle"}
+    # The run sessions themselves, protected workers and the fork are kept.
+    for run in runs.values():
+        assert not store.get_conversation(run.id).archived
+    assert not store.get_conversation(fork.id).archived
+    assert not store.get_conversation(current.id).archived
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_continued_automation_firing_archives_its_idle_workers(
+    tmp_path, monkeypatch
+) -> None:
+    """A continued firing — not only a trigger's — runs retention on its kept session.
+
+    The real continued-fire entry point drives an ordinary continue-mode
+    automation whose kept session's family holds one idle launched worker and
+    one protected: only the idle one archives.
+    """
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+
+    # The conversation store keys agents and hosts by 32-char hex ids, so the
+    # fakes serve one of each.
+    agent_id = "a" * 32
+    host_id = "4b653f6031f35d168cc0b37caa1306d1"
+    store = _idle_archive_store(tmp_path)
+    kept = store.create_conversation(
+        agent_id=agent_id, host_id=host_id, workspace="/repo", title="kept"
+    )
+    worker = store.create_conversation(agent_id=agent_id, title="worker")
+    pinned = store.create_conversation(agent_id=agent_id, title="pinned worker")
+    for member in (worker, pinned):
+        store.add_new_sibling(kept.id, member.id, user_id="alice")
+        store.set_labels(member.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"})
+    store.set_labels(pinned.id, {pinned_label_key("alice"): "1"})
+    _age_session(store, worker.id, int(time.time()) - 3_600)
+    from omnigent.server.routes._sessions.helpers import _read_state_entry, _set_read_state
+
+    _set_read_state("alice@example.com", worker.id, 123, True)
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: None,
+    )
+    task = _continuing_task(
+        agent_id=agent_id,
+        host_id=host_id,
+        task_options={"idle_archive": True},
+    )
+    task.session_id = kept.id
+    deps = replace(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": task}),
+            agent_store=FakeAgentStore({agent_id: _FakeAgent(agent_id)}),
+            conversation_store=store,
+            app_state=SimpleNamespace(
+                feature_flags=SimpleNamespace(
+                    enabled=lambda feature: feature is Feature.AUTOMATION_IDLE_ARCHIVE
+                )
+            ),
+        ),
+        automation_idle_archive_s=60,
+    )
+
+    launched = await _fire_once(deps)
+
+    assert [conv.id for conv in launched] == [kept.id]
+    assert store.get_conversation(worker.id).archived
+    assert not store.get_conversation(pinned.id).archived
+    assert not store.get_conversation(kept.id).archived
+    # Retention leaves read state alone: archived sessions never surface, and
+    # the entry ages out of the per-user cache's LRU instead of a viewer walk.
+    assert _read_state_entry("alice@example.com", worker.id) == (123, True)
+
+
+@pytest.mark.asyncio
+async def test_a_firing_keeps_idle_workers_with_sub_agents(tmp_path, monkeypatch) -> None:
+    """A session with any child is never archived — before or after the snapshot.
+
+    The conservative rule covers running and finished children alike, and the
+    conditional write re-checks it under the archive's locks, so a child that
+    lands after the caller's read refuses the archive too.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    window = 60
+    uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    store = SqlAlchemyConversationStore(uri)
+    monitor = store.create_conversation(title="Slack trigger")
+    names = ("childless", "running_child", "finished_child", "raced_child", "side_chat")
+    workers = {name: store.create_conversation(title=name) for name in names}
+    for worker in workers.values():
+        store.add_new_sibling(monitor.id, worker.id, user_id="alice")
+        store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+        _age_session(store, worker.id, int(time.time()) - window - 60)
+    # A running sub-agent, and a finished one: both keep their parent.
+    running_child = store.create_conversation(
+        parent_conversation_id=workers["running_child"].id, title="busy child"
+    )
+    store.create_conversation(
+        parent_conversation_id=workers["finished_child"].id, title="finished child"
+    )
+    # A child that lands after the snapshot: the write's locked recheck refuses.
+    raced_child = store.create_conversation(
+        parent_conversation_id=workers["raced_child"].id, title="late child"
+    )
+    # An active generic side chat: it shares its source's runner, so the source
+    # is never a candidate even though it is idle itself.
+    side_chat = store.create_conversation(
+        side_chat_parent_id=workers["side_chat"].id, title="running side chat"
+    )
+    for child in (running_child, raced_child, side_chat):
+        _age_session(store, child.id, int(time.time()) - window - 60, live_status="running")
+    del running_child, raced_child, side_chat
+
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    # The snapshot's child check misses the raced child; the write must not.
+    real_has_child = store.has_child_conversation
+
+    def misses_the_raced_child(conversation_id):
+        if conversation_id == workers["raced_child"].id:
+            return False
+        return real_has_child(conversation_id)
+
+    monkeypatch.setattr(store, "has_child_conversation", misses_the_raced_child)
+    deps = _idle_archive_deps(store, window=window)
+
+    with recorded_statements(db_uri=uri) as statements:
+        await fire_mod.archive_idle_launched_sessions(
+            deps,
+            SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+            store.get_conversation(monitor.id),
+        )
+
+    assert stopped == [workers["childless"].id]
+    archived = {
+        name for name, worker in workers.items() if store.get_conversation(worker.id).archived
+    }
+    assert archived == {"childless"}  # the side-chat source stays too
+    # The child check is one bounded existence read: an indexed parent lookup
+    # capped at one row, not a descendant walk.
+    child_reads = [
+        statement
+        for statement in statements
+        if "conversations.parent_conversation_id = ?" in statement
+    ]
+    assert child_reads, statements
+    assert all("LIMIT" in statement for statement in child_reads)
+
+
+@pytest.mark.asyncio
+async def test_a_child_landing_after_the_write_undoes_the_archive(tmp_path, monkeypatch) -> None:
+    """A dependent that lands after the archive write restores the session.
+
+    The write's locked recheck and this post-write check bracket the archive;
+    in the vanishing window where one slips through anyway, the archive is
+    undone — never a protected parent left archived — and the runner teardown
+    never starts, so the runner is untouched.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    window = 60
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    monitor = store.create_conversation(title="Slack trigger")
+    worker = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, worker.id, user_id="alice")
+    store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    _age_session(store, worker.id, int(time.time()) - window - 60)
+
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    # The snapshot's child check misses the dependent; the post-write check —
+    # the one after the archive write — sees it, so the archive is undone.
+    checks = {"count": 0}
+
+    def late_child(conversation_id):
+        checks["count"] += 1
+        return checks["count"] > 1
+
+    monkeypatch.setattr(store, "has_child_conversation", late_child)
+
+    deps = _idle_archive_deps(store, window=window)
+    await fire_mod.archive_idle_launched_sessions(
+        deps,
+        SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
+    )
+
+    assert checks["count"] == 2
+    assert not store.get_conversation(worker.id).archived
+    assert stopped == []
+
+
+@pytest.mark.asyncio
+async def test_a_pin_from_a_non_cooperating_writer_undoes_the_archive(
+    tmp_path, monkeypatch
+) -> None:
+    """A pin any writer commits around the archive restores the session.
+
+    Pin writers no longer coordinate with retention — the guarantee comes from
+    the fresh post-commit read — so a plain label write (an older replica, or
+    one with the flag off) that lands right after the archive commits is caught
+    and undone before teardown is ever scheduled.
+    """
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    window = 60
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    monitor = store.create_conversation(title="Slack trigger")
+    worker = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, worker.id, user_id="alice")
+    store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    _age_session(store, worker.id, int(time.time()) - window - 60)
+
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    # The writer every deployment has: an ordinary label write with no
+    # retention coordination, landing between the archive commit and the
+    # post-commit read.
+    real_archive = store.archive_if_idle
+
+    def archive_then_pin(conversation_id, idle_before):
+        archived = real_archive(conversation_id, idle_before)
+        if archived:
+            store.set_labels(conversation_id, {pinned_label_key("alice"): "1"})
+        return archived
+
+    monkeypatch.setattr(store, "archive_if_idle", archive_then_pin)
+
+    deps = _idle_archive_deps(store, window=window)
+    await fire_mod.archive_idle_launched_sessions(
+        deps,
+        SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
+    )
+
+    assert store.get_conversation(worker.id).archived is False
+    assert store.get_conversation(worker.id).labels[pinned_label_key("alice")] == "1"
+    assert stopped == []
+
+
+@pytest.mark.asyncio
+async def test_retention_teardown_stops_only_the_sessions_own_runner(
+    tmp_path, monkeypatch
+) -> None:
+    """The retention teardown never stops a host runner, and skips on dependents.
+
+    With a pin or dependent present it stops nothing; without one it stops the
+    session's runner session (with the row it already loaded) and cancels its
+    relay — and never the host runner, even one the session owns.
+    """
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    worker = store.create_conversation(
+        title="host-launched", host_id="b" * 32, runner_id="r1", workspace="/repo"
+    )
+    store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    store.update_conversation(worker.id, archived=True)
+
+    calls = {"stopped": [], "host": [], "sandbox": [], "deleted": [], "convs": []}
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._stop_session_via_runner",
+        lambda session_id, runner_router, *, conversation=None: (
+            calls["stopped"].append((session_id, conversation)) or True
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._stop_session_host_runner",
+        lambda *a, **k: calls["host"].append(a) or True,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._get_runner_client",
+        lambda *a, **k: None,
+    )
+    from omnigent.server import managed_hosts
+
+    monkeypatch.setattr(
+        managed_hosts,
+        "stop_archived_session_sandbox",
+        lambda *a, **k: calls["sandbox"].append(a) or True,
+    )
+    import omnigent.server.routes._sessions.orchestration as orchestration
+
+    def archived_again() -> None:
+        """Reset the case: unarchived, no stop calls, ready for the next one."""
+        store.unarchive_if_archived(worker.id)
+        calls["stopped"].clear()
+        calls["host"].clear()
+        calls["sandbox"].clear()
+
+    def assert_restored_and_untouched() -> None:
+        """A protected session comes back unarchived with its runner left alone."""
+        assert store.get_conversation(worker.id).archived is False
+        assert calls == {"stopped": [], "host": [], "sandbox": [], "deleted": [], "convs": []}
+
+    # A pin, a child and a side chat, each landing between the firing's
+    # validation and this teardown: the session is restored and nothing stops.
+    protections = {
+        "pin": lambda: store.set_labels(worker.id, {pinned_label_key("alice"): "1"}),
+        "child": lambda: store.create_conversation(
+            parent_conversation_id=worker.id, title="late child"
+        ),
+        "side chat": lambda: store.create_conversation(
+            side_chat_parent_id=worker.id, title="late side chat"
+        ),
+    }
+    for name, protect in protections.items():
+        archived_again()
+        store.update_conversation(worker.id, archived=True)
+        protect()
+        await orchestration._retention_archive_stop(worker.id, store, None)
+        assert_restored_and_untouched(), name
+
+    # Unprotected: a fresh session with no protections — the worker above
+    # still carries its late child and side chat — whose own runner stops
+    # with the loaded row while the host runner and sandbox stay untouched.
+    bare = store.create_conversation(title="bare")
+    store.update_conversation(bare.id, archived=True)
+    await orchestration._retention_archive_stop(bare.id, store, None)
+    stopped_id, stopped_conv = calls["stopped"][0]
+    assert stopped_id == bare.id
+    # The loaded row is the projected one the teardown read.
+    assert stopped_conv.labels == {}
+    assert calls["host"] == []
+    assert calls["sandbox"] == []
+    assert store.get_conversation(bare.id).archived is True
+
+
+@pytest.mark.asyncio
+async def test_retention_teardown_reads_a_projected_row(tmp_path, monkeypatch) -> None:
+    """The teardown's row read stays projected, however many labels pile up.
+
+    Labels written after the archive (a session's label history is unbounded)
+    must not widen the teardown's read: only the routing and sandbox keys load,
+    and pin detection stays in the bounded pin query.
+    """
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    store = SqlAlchemyConversationStore(uri)
+    worker = store.create_conversation(title="launched")
+    store.update_conversation(worker.id, archived=True)
+    # Labels land after the archive, on keys teardown never reads.
+    for index in range(40):
+        store.set_labels(worker.id, {f"omnigent.unrelated.{index}": "x"})
+
+    reads = []
+    real_get_conversation = store.get_conversation
+
+    def spy_get_conversation(conversation_id, label_keys=None):
+        reads.append(label_keys)
+        return real_get_conversation(conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(store, "get_conversation", spy_get_conversation)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._stop_session_via_runner",
+        lambda session_id, runner_router, *, conversation=None: True,
+    )
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", lambda *a, **k: None)
+    import omnigent.server.routes._sessions.orchestration as orchestration
+
+    await orchestration._retention_archive_stop(worker.id, store, None)
+
+    assert reads == [orchestration._RETENTION_TEARDOWN_LABEL_KEYS]
+    # The same read, seen through its SQL: the label query projects its keys.
+    with recorded_statements(db_uri=uri) as statements:
+        await orchestration._retention_archive_stop(worker.id, store, None)
+    label_reads = [
+        statement
+        for statement in statements
+        if "FROM conversation_labels" in statement and '"key" IN' in statement
+    ]
+    assert label_reads, statements
+    assert all("omnigent.unrelated" not in statement for statement in label_reads)
+
+
+@pytest.mark.asyncio
+async def test_retention_teardown_finishes_after_a_silent_runner_stop(
+    tmp_path, monkeypatch
+) -> None:
+    """A runner that never answers the stop request cannot stall the teardown.
+
+    Tunnel transports can await a head future indefinitely, so the stop has
+    its own deadline: when it expires, the cleanup still releases the runner
+    session and cancels the relay.
+    """
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    worker = store.create_conversation(title="silent", runner_id="r1")
+    store.update_conversation(worker.id, archived=True)
+
+    class NeverAnswers:
+        """A runner client whose stop request hangs but cleanup succeeds."""
+
+        def __init__(self) -> None:
+            self.requests = []
+
+        async def post(self, path, **kwargs):
+            self.requests.append(("post", path))
+            await asyncio.Event().wait()  # never answers
+
+        async def delete(self, path, **kwargs):
+            self.requests.append(("delete", path))
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    silent = NeverAnswers()
+
+    async def fake_stop(session_id, runner_router, *, conversation=None):
+        return True
+
+    async def fake_get_runner_client(session_id, runner_router, **kwargs):
+        return silent
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._stop_session_via_runner",
+        fake_stop,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._get_runner_client",
+        fake_get_runner_client,
+    )
+    # The deadline is short so the test itself does not wait.
+    import omnigent.server.routes._sessions.orchestration as orchestration
+
+    monkeypatch.setattr(orchestration, "_RETENTION_STOP_REQUEST_TIMEOUT_S", 0.05)
+    import time as time_module
+
+    started = time_module.monotonic()
+    await orchestration._retention_archive_stop(worker.id, store, None)
+    waited = time_module.monotonic() - started
+
+    # The cleanup ran: the runner-session release was reached and completed.
+    assert ("delete", f"/v1/sessions/{worker.id}") in silent.requests
+    assert waited < 10  # bounded, not the 30s teardown timeout
+
+
+@pytest.mark.asyncio
+async def test_the_archive_undo_issues_no_label_read(tmp_path, monkeypatch) -> None:
+    """Restoring an over-archived session never reads its label history.
+
+    The undo is a conditional UPDATE plus a two-key DELETE, so however many
+    labels a session has, none is ever SELECTed by the restore.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    store = SqlAlchemyConversationStore(uri)
+    monitor = store.create_conversation(title="Slack trigger")
+    worker = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, worker.id, user_id="alice")
+    store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    # A long, irrelevant label history the undo must never read.
+    for index in range(60):
+        store.set_labels(worker.id, {f"omnigent.unrelated.{index}": "x"})
+    _age_session(store, worker.id, int(time.time()) - 4_200)
+
+    # The post-commit check sees a dependent that landed after the write.
+    checks = {"count": 0}
+
+    def late_dependent(conversation_id):
+        checks["count"] += 1
+        return checks["count"] > 1
+
+    monkeypatch.setattr(store, "has_child_conversation", late_dependent)
+    monkeypatch.setattr(store, "has_side_chat_dependent", lambda conversation_id: False)
+    monkeypatch.setattr(store, "has_pin_label", lambda conversation_id: False)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: None,
+    )
+    deps = _idle_archive_deps(store, window=60)
+
+    with recorded_statements(db_uri=uri) as statements:
+        await fire_mod.archive_idle_launched_sessions(
+            deps,
+            SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+            store.get_conversation(monitor.id),
+        )
+
+    assert store.get_conversation(worker.id).archived is False
+    # The undo itself: one UPDATE and a two-key DELETE; no label SELECT at all
+    # in the whole undo window (the firing's reads are all projected already).
+    undo_writes = [
+        statement
+        for statement in statements
+        if "UPDATE conversations" in statement or "DELETE FROM conversation_labels" in statement
+    ]
+    assert any("archived" in statement for statement in undo_writes)
+    label_selects = [
+        statement
+        for statement in statements
+        if "FROM conversation_labels" in statement
+        and "unrelated" in statement
+        and '"key" IN' not in statement
+    ]
+    assert label_selects == [], label_selects[:1]

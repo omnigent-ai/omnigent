@@ -144,6 +144,9 @@ class ScheduledTask:
     :param trigger_config: The event trigger, e.g. ``{"provider": "omnigent",
         "events": ["turn.completed"]}``, or ``None`` for a scheduled task. Each
         provider validates its own shape.
+    :param task_options: Per-task options as a JSON object, or ``None`` for none.
+        Read through typed accessors (e.g. :attr:`idle_archive_enabled`), never
+        by key at call sites; the create/update APIs accept only known keys.
     :param kind: ``"automation"``, ``"reminder"`` for a one-time message an
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
@@ -185,11 +188,22 @@ class ScheduledTask:
     project_id: str | None = None
     delegation_ref: str | None = None
     trigger_config: dict[str, Any] | None = None
+    task_options: dict[str, Any] | None = None
 
     @property
     def continues_session(self) -> bool:
         """Whether the next firing sends its prompt into an existing session."""
         return self.session_mode == "continue" and self.session_id is not None
+
+    @property
+    def idle_archive_enabled(self) -> bool:
+        """Whether each firing may archive this automation's own idle sessions.
+
+        The toggle works only beside a server idle window
+        (``scheduled_task_scheduler.automation_idle_archive_seconds``); with the
+        window unset nothing archives, whatever this says.
+        """
+        return bool((self.task_options or {}).get("idle_archive"))
 
 
 @dataclass

@@ -1017,6 +1017,7 @@ scheduled_task_scheduler:
   recovery_seconds: 30   # Time limit for inspecting and recovering one run
   batch_size: 100        # Most rows read in one database page
   max_startups: 100      # Startups in progress per server (not running agent turns)
+  automation_idle_archive_seconds: 0  # Idle age at which a trigger's firings archive its sessions (0 keeps them)
 ```
 
 - Leave out the section, or any setting, to use the default.
@@ -1031,6 +1032,38 @@ scheduled_task_scheduler:
   `lease_seconds`.
 - With the flag on, an invalid setting stops the server from starting. With the
   flag off, only `startup_retry_seconds` is read and checked.
+- `automation_idle_archive_seconds` is 0 (unset) by default: sessions an
+  automation started stay in the list forever. A positive window archives them
+  once they have been idle that long, with no server background job — each
+  firing of an opted-in automation does it (see `archive_idle_launched_sessions`
+  in the fire path). Three gates, all off by default, must be on before a
+  firing runs a single retention statement: the live `automation_idle_archive`
+  release flag, this window, and the automation's own `idle_archive` task
+  option (`task_options` in the create/update API). While the flag is on, each
+  opted-in firing adds one indexed read of its runs or kept-session family, a
+  bounded label read per member, and one conditional archive write per idle
+  member; with any gate off, the fire path keeps its previous statements. A continued firing — a trigger's, or an
+  ordinary automation's — reads the family of the session it keeps; a firing
+  that starts its own session also reads its task's 20 most recent runs'
+  families, which is where the sessions its runs spawned with
+  `sys_session_create` live. Pinned, busy, recently active, human-forked
+  and other automations' sessions are kept; a session with sub-agents or
+  side chats is never auto-archived — running or finished — so retention
+  never stops work beneath a session. Each archive is one conditional write,
+  and right after it commits a fresh read re-validates pins and dependents —
+  each its own transaction, so it sees a pin or dependent any writer
+  committed, on any replica or with the flag off — and restores the session
+  if one is there. Pin writers need no coordination with retention at all.
+  Sessions whose host another replica holds are skipped. The teardown is
+  bounded and non-cascading: it stops only the session's own runner,
+  relay and opted-in sandbox — never the host runner, which is left to its
+  existing lifecycle (a host disconnect, the owner's Stop, or a person
+  archiving the session) — and it re-checks pins and dependents with a
+  fresh read first, skipping entirely if one appeared. Bounded
+  coverage: workers that could not join a run session's family (a different
+  project or host, or sibling sessions off), sessions those workers
+  themselves created, and runs older than the 20-read window are not archived
+  by this path.
 
 ## Turning automations off for some callers
 

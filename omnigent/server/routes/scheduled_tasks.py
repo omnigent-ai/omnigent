@@ -32,7 +32,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
@@ -168,6 +175,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.scheduled_task_store import (
+    KNOWN_TASK_OPTIONS,
     MAX_TRIGGER_CONFIG_CHARS,
     AutomationFailure,
     ScheduledTaskFirstRunMismatchError,
@@ -280,6 +288,19 @@ _TRIGGER_WITH_RRULE_MSG = (
 )
 
 
+def _check_task_options(options: dict[str, bool] | None) -> dict[str, bool] | None:
+    """Allow only the options this server knows, each a boolean.
+
+    A field validator runs this only when the request supplied the field, so an
+    update that omits ``task_options`` leaves the stored options alone (a model
+    validator that assigns the field would mark it set and clear it).
+    """
+    unknown = sorted(set(options or ()) - set(KNOWN_TASK_OPTIONS))
+    if unknown:
+        raise ValueError(f"unknown task options: {', '.join(unknown)}")
+    return options
+
+
 class CreateScheduledTaskRequest(BaseModel):
     """Body for ``POST /v1/scheduled-tasks``."""
 
@@ -313,6 +334,10 @@ class CreateScheduledTaskRequest(BaseModel):
     # What a due occurrence does while the previous run is still going; a mode must
     # be in ``scheduled_task_overlap_modes`` in ``/v1/info``.
     overlap_mode: ScheduledTaskOverlapMode = "allow"
+    # Per-task options; null keeps none. ``idle_archive`` lets each firing archive
+    # the idle sessions the automation itself started, once the server also sets an
+    # idle window.
+    task_options: dict[str, bool] | None = None
     # "continue" sends every run's prompt into one session: ``session_id`` when
     # given, else the session the first run creates. A prompt that runs a saved
     # workflow needs "new" (see ``workflow_session_reuse_error``).
@@ -331,6 +356,12 @@ class CreateScheduledTaskRequest(BaseModel):
     # A session the caller owns. Create copies it, and every run starts a new
     # session from that copy; responses carry the copy's id here.
     source_session_id: str | None = Field(default=None, min_length=1)
+
+    @field_validator("task_options")
+    @classmethod
+    def _check_known_task_options(cls, options: dict[str, bool] | None) -> dict[str, bool] | None:
+        return _check_task_options(options)
+
     # Expected first-run epoch; reject the create if the schedule resolves differently.
     first_run_at: int | None = Field(default=None, gt=0, le=_MAX_FIRST_RUN_AT)
     # "reminder" marks a one-time message into session_id, which clients can list
@@ -413,6 +444,8 @@ class UpdateScheduledTaskRequest(BaseModel):
     notifications: bool | None = None
     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
     overlap_mode: ScheduledTaskOverlapMode | None = None
+    # Per-task options; null clears them (``idle_archive`` off).
+    task_options: dict[str, bool] | None = None
     session_mode: Literal["new", "continue"] | None = None
     # Null makes a continue-mode task's next run start a new session.
     session_id: str | None = Field(default=None, min_length=1)
@@ -427,6 +460,11 @@ class UpdateScheduledTaskRequest(BaseModel):
     workflow_id: str | None = Field(default=None, min_length=1)
     # The run's specifics for the task's saved workflow; null clears them.
     workflow_details: str | None = None
+
+    @field_validator("task_options")
+    @classmethod
+    def _check_known_task_options(cls, options: dict[str, bool] | None) -> dict[str, bool] | None:
+        return _check_task_options(options)
 
     @model_validator(mode="after")
     def _validate_patch(self) -> UpdateScheduledTaskRequest:
@@ -627,6 +665,7 @@ def _to_response(
         "prompt": task.prompt,
         "rrule": None if hide_trigger_rrule and is_trigger_automation(task) else task.rrule,
         "trigger_config": task.trigger_config,
+        "task_options": task.task_options,
         # JSON key preserved for API/UI stability; the DB column + entity
         # attribute are now ``user_id``.
         "owner_user_id": task.user_id,
@@ -992,6 +1031,7 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
         max_retries=task.max_retries,
         # The request model rejects a mode this release doesn't accept.
         overlap_mode=cast(ScheduledTaskOverlapMode, task.overlap_mode),
+        task_options=cast(dict[str, bool] | None, task.task_options),
         session_mode="continue" if task.session_mode == "continue" else "new",
         workspace=task.workspace,
         base_branch=task.base_branch,
@@ -2080,6 +2120,7 @@ def create_scheduled_tasks_router(
                         project_id=project_id,
                         execution_target=execution_target,
                         trigger_config=trigger_config,
+                        task_options=body.task_options,
                         first_run_at=body.first_run_at,
                         kind=body.kind,
                         # A clone of a paused automation stays paused, so it can't run unasked.

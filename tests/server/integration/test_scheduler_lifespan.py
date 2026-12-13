@@ -280,7 +280,12 @@ async def test_lifespan_database_switch_dispatches_claim_and_drains(
         scheduler = app.state.scheduled_task_scheduler
         assert isinstance(scheduler, PersistentTaskScheduler)
         for name, value in settings.model_dump(
-            exclude={"startup_retry_seconds", "host_reconnect_grace_seconds"}
+            exclude={
+                "startup_retry_seconds",
+                "host_reconnect_grace_seconds",
+                # The fire path reads the idle window per fire, not the scheduler.
+                "automation_idle_archive_seconds",
+            }
         ).items():
             assert getattr(scheduler, f"_{name}") == value
         new_task = store.create(

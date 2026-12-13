@@ -165,6 +165,7 @@ from omnigent.stores.conversation_store import (
     SessionTodosUpdate,
     SpawnTreeUsage,
     family_pinned_label_key,
+    is_pin_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -342,6 +343,15 @@ _WORKSPACE_SHARER_SCAN_LIMIT = 32
 
 class _RowCountResult(Protocol):
     rowcount: int
+
+
+# Label rows one conditional idle archive walks; a session with more labels
+# than this is kept rather than decided from a partial read.
+_PIN_LABEL_READ_CAP = 64
+
+
+class _IdleArchiveRefused(Exception):
+    """Raised inside an idle-archive write to roll it back: the session is protected."""
 
 
 def _bind_runner(meta: SqlConversationMetadata, runner_id: str | None) -> None:
@@ -2503,7 +2513,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return [source]
         return self.get_session_families([family_id])[family_id]
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
@@ -2518,7 +2530,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                     .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                 ).all()
-            members = self.get_conversations([row.id for row in rows])
+            members = self.get_conversations([row.id for row in rows], label_keys=label_keys)
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])
@@ -2764,6 +2776,48 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
 
         run_write_transaction(self._session_immediate, "move_session_nest", write)
+
+    def unarchive_if_archived(self, conversation_id: str) -> bool:
+        """
+        Undo a retention archive in one bounded write.
+
+        The same visible change an ordinary unarchive makes — the flag off,
+        ``updated_at`` bumped, the archive-time labels cleared — in a
+        conditional UPDATE plus a two-key DELETE. The conversation row is
+        never hydrated, so the session's labels bound nothing here.
+
+        :param conversation_id: The session to restore, e.g. ``"9f2c..."``.
+        :returns: ``True`` when this call unarchived the session.
+        """
+        now = now_epoch()
+
+        def write(session: Session) -> bool:
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlConversation)
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id == conversation_id,
+                        SqlConversation.archived.is_(True),
+                    )
+                    .values(archived=False, updated_at=now)
+                ),
+            )
+            if not result.rowcount:
+                return False
+            session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(
+                        (ARCHIVED_AT_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY)
+                    ),
+                )
+            )
+            return True
+
+        return run_write_transaction(self._conv_session_immediate, "unarchive_if_archived", write)
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
         value = _prepare_label_updates({PINNED_LABEL_KEY: value})[PINNED_LABEL_KEY]
@@ -6332,6 +6386,162 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return _to_conversation(row, metadata, labels)
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
+
+    def has_side_chat_dependent(self, conversation_id: str) -> bool:
+        """Whether any generic side chat names *conversation_id* as its source.
+
+        One row over the side-chat listing index
+        (``ix_conversation_metadata_side_chat_parent_id``); never hydrates the
+        side chats.
+        """
+        with self._session("has_side_chat_dependent") as session:
+            return self._has_side_chat(session, conversation_id)
+
+    def has_pin_label(self, conversation_id: str) -> bool:
+        """Whether any user's pin label is set on the session.
+
+        One bounded read of the session's label keys, checked in application
+        code because pin keys carry dynamic per-user suffixes. A session with
+        more label rows than the cap reads as pinned: a pin could sit past
+        the read.
+        """
+        with self._conv_session("has_pin_label") as session:
+            keys = session.scalars(
+                select(SqlConversationLabel.key)
+                .where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                )
+                .limit(_PIN_LABEL_READ_CAP + 1)
+            ).all()
+            if len(keys) > _PIN_LABEL_READ_CAP:
+                return True
+            return any(is_pin_label_key(key) for key in keys)
+
+    def has_child_conversation(self, conversation_id: str) -> bool:
+        """Whether any conversation names *conversation_id* as its parent.
+
+        One row over the child-listing index (``idx_conversations_parent``);
+        never hydrates the children.
+        """
+        with self._conv_session("has_child_conversation") as session:
+            return self._has_child(session, conversation_id)
+
+    @staticmethod
+    def _has_side_chat(session: Session, conversation_id: str) -> bool:
+        """One bounded, indexed read: does this session source any side chat?"""
+        return (
+            session.scalars(
+                select(SqlConversationMetadata.id)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.side_chat_parent_id == conversation_id,
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
+
+    @staticmethod
+    def _has_child(session: Session, conversation_id: str) -> bool:
+        """One bounded, indexed read: does this session have any child?"""
+        return (
+            session.scalars(
+                select(SqlConversation.id)
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.parent_conversation_id == conversation_id,
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
+
+    def archive_if_idle(self, conversation_id: str, idle_before: int) -> bool:
+        """
+        Archive a session only if nothing has kept it alive since ``idle_before``.
+
+        The idle check and the archive share one write: a session that gained
+        activity, a pin, a child, a side chat or in-flight work after the
+        caller read it stays open. Busy state is re-read under the metadata
+        row lock; pin comparisons happen in application code over a bounded
+        key read, because a key range in SQL follows the database's collation
+        and can miss keys on non-byte collations. A session with more label
+        rows than the read cap is kept: a protection could sit past the read.
+        A writer this transaction cannot observe — a non-cooperating pin
+        writer, or a REPEATABLE READ snapshot — is caught by the caller
+        validating pins and dependents in a fresh transaction after the commit.
+        """
+        now = now_epoch()
+
+        def write(metadata_session: Session) -> bool:
+            metadata = metadata_session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if metadata is not None:
+                live_status = (
+                    decode_session_live_status(metadata.live_status)
+                    if metadata.live_status is not None
+                    else None
+                )
+                if (
+                    live_status in ("running", "waiting")
+                    or (metadata.pending_elicitation_count or 0) > 0
+                    or metadata.background_work_running is True
+                ):
+                    raise _IdleArchiveRefused(conversation_id)
+            # A side chat shares this session's runner, so archiving it would
+            # interrupt the side chat's turn: refuse under these locks, so one
+            # created after the caller's snapshot also refuses the archive.
+            if self._has_side_chat(metadata_session, conversation_id):
+                raise _IdleArchiveRefused(conversation_id)
+            # Same-DB deployments use one transaction. Separate AP storage
+            # commits its archive while the metadata lock still holds.
+            archive_session = (
+                nullcontext(metadata_session)
+                if self._engine is self._conv_engine
+                else self._conv_session_immediate("archive_if_idle")
+            )
+            with archive_session as session:
+                # Retention never archives a session with children, even finished
+                # ones; a writer this transaction cannot see is caught by the
+                # caller's fresh post-commit validation.
+                if self._has_child(session, conversation_id):
+                    raise _IdleArchiveRefused(conversation_id)
+                keys = session.scalars(
+                    select(SqlConversationLabel.key)
+                    .where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                    )
+                    .limit(_PIN_LABEL_READ_CAP + 1)
+                ).all()
+                if len(keys) > _PIN_LABEL_READ_CAP or any(is_pin_label_key(key) for key in keys):
+                    raise _IdleArchiveRefused(conversation_id)
+                result = cast(
+                    _RowCountResult,
+                    session.execute(
+                        update(SqlConversation)
+                        .where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id == conversation_id,
+                            SqlConversation.archived.is_(False),
+                            SqlConversation.updated_at <= idle_before,
+                        )
+                        .values(archived=True, updated_at=now)
+                    ),
+                )
+                if not result.rowcount:
+                    return False
+                _upsert_labels(session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
+                return True
+
+        try:
+            return run_write_transaction(self._session_immediate, "archive_if_idle", write)
+        except _IdleArchiveRefused:
+            return False
 
     def restore_session_settings_if_matches(
         self,

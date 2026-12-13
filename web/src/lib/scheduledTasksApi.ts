@@ -82,6 +82,11 @@ export interface ScheduledTask {
   maxRetries?: number;
   /** What a due run does while the previous run is still going; absent means `"allow"`. */
   overlapMode?: ScheduledTaskOverlapMode;
+  /**
+   * Whether each firing may archive the idle sessions this automation started,
+   * once the server also sets an idle window; absent on servers without the option.
+   */
+  idleArchive: boolean;
   /** MCP services every session the automation creates starts with. */
   mcpServices: string[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
@@ -229,6 +234,8 @@ export interface CreateScheduledTaskInput {
   maxRetries?: number;
   /** Omit to start every run (`"allow"`). */
   overlapMode?: ScheduledTaskOverlapMode;
+  /** Let each firing archive the idle sessions this automation started; omit for off. */
+  idleArchive?: boolean;
   /** MCP services every run starts with; omit for none. */
   mcpServices?: string[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
@@ -281,6 +288,8 @@ export interface UpdateScheduledTaskInput {
   notifications?: boolean;
   maxRetries?: number;
   overlapMode?: ScheduledTaskOverlapMode;
+  /** Turns idle-session archiving on; `false` turns it off. */
+  idleArchive?: boolean;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
   sessionMode?: ScheduledTaskSessionMode;
@@ -325,6 +334,8 @@ interface ScheduledTaskWire {
   // Absent on servers that predate retries.
   max_retries?: number;
   overlap_mode?: ScheduledTaskOverlapMode;
+  // Absent on servers that predate per-task options.
+  task_options?: Record<string, boolean> | null;
   mcp_services?: string[];
   session_mode?: ScheduledTaskSessionMode;
   session_id?: string | null;
@@ -429,6 +440,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     notifications: wire.notifications !== false,
     maxRetries: wire.max_retries ?? 0,
     overlapMode: wire.overlap_mode ?? "allow",
+    idleArchive: wire.task_options?.idle_archive === true,
     mcpServices: wire.mcp_services ?? [],
     sessionMode: wire.session_mode ?? "new",
     sessionId: wire.session_id ?? null,
@@ -737,6 +749,8 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.overlapMode !== undefined && input.overlapMode !== "allow") {
     body.overlap_mode = input.overlapMode;
   }
+  // Only sent when on, so a server without the field still accepts the create.
+  if (input.idleArchive) body.task_options = { idle_archive: true };
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
@@ -842,6 +856,9 @@ export async function updateScheduledTask(
   if (input.workflowId !== undefined) body.workflow_id = input.workflowId;
   if (input.workflowDetails !== undefined) body.workflow_details = input.workflowDetails;
   if (input.projectId !== undefined) body.project_id = input.projectId;
+  if (input.idleArchive !== undefined) {
+    body.task_options = input.idleArchive ? { idle_archive: true } : null;
+  }
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
     // Pause and resume replace one state: they retry, and a newer one supersedes a refused one

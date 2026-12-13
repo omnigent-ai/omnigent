@@ -118,6 +118,7 @@ function task(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
     timezone: "UTC",
     createdAt: 1,
     updatedAt: 2,
+    idleArchive: false,
     modelOverride: null,
     reasoningEffort: null,
     permissionMode: null,

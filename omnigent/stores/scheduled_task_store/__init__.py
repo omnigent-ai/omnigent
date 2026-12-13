@@ -48,6 +48,37 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
     return tuple(json.loads(raw))
 
 
+# Stored-byte bound of the ``scheduled_tasks.task_options`` column, enforced
+# by its CHECK on every dialect and re-checked here on every write path.
+TASK_OPTIONS_MAX_STORED_BYTES = 16_383
+
+# Options a create or update may set. Read them through typed accessors on
+# :class:`ScheduledTask`, never by key at call sites.
+KNOWN_TASK_OPTIONS = ("idle_archive",)
+
+
+def encode_task_options(options: dict[str, Any] | None) -> str | None:
+    """Serialize a task's options for its column; no options store NULL.
+
+    The bound is stored bytes, matching the column's CHECK, so multibyte
+    option values are refused as a 400 rather than a database error.
+    """
+    if not options:
+        return None
+    encoded = json.dumps(options)
+    if len(encoded.encode()) > TASK_OPTIONS_MAX_STORED_BYTES:
+        raise OmnigentError("Too many task options set", code=ErrorCode.INVALID_INPUT)
+    return encoded
+
+
+def decode_task_options(raw: str | None) -> dict[str, Any] | None:
+    """Read a task's options column back; NULL is no options."""
+    if not raw:
+        return None
+    options = json.loads(raw)
+    return options if isinstance(options, dict) else None
+
+
 # How :meth:`ScheduledTaskStore.adopt_session` resolved: the task now continues
 # the session, another session got there first, or the task changed under the run.
 AdoptOutcome = Literal["adopted", "taken", "stale"]
@@ -171,6 +202,7 @@ class ScheduledTaskStore(ABC):
         state: str = "active",
         delegation_ref: str | None = None,
         trigger_config: dict[str, Any] | None = None,
+        task_options: dict[str, Any] | None = None,
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
@@ -372,6 +404,7 @@ class ScheduledTaskStore(ABC):
         last_run_conversation_id: str | None = _UNSET,
         expected_schedule: ScheduledTask | None = None,
         trigger_config: dict[str, Any] | None = _UNSET,
+        task_options: dict[str, Any] | None = _UNSET,
         guard: Callable[[ScheduledTask], None] | None = None,
     ) -> ScheduledTask | None:
         """

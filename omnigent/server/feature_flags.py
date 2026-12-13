@@ -55,6 +55,7 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    AUTOMATION_IDLE_ARCHIVE = "automation_idle_archive"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
@@ -301,6 +302,23 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_IDLE_ARCHIVE,
+        description=(
+            "Fire-path retention for automations that opted in with the idle_archive "
+            "task option, once scheduled_task_scheduler.automation_idle_archive_seconds "
+            "is also set to a positive window. Each firing of an opted-in automation "
+            "then adds one indexed read of its runs or polling family, a bounded label "
+            "read per member, and one conditional archive write per idle member, plus "
+            "the same teardown a UI archive runs. While off (the default), or the "
+            "window is unset, a firing runs no retention statements, and pin writes "
+            "keep their previous statements"
+        ),
+        owner="server",
+        review_by_release="0.28.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_LOOPS,

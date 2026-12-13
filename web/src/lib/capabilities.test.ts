@@ -786,6 +786,7 @@ describe("picker curation", () => {
 describe.each([
   "scheduled_task_worktrees",
   "scheduled_task_notifications",
+  "scheduled_task_options",
   "factory_project_runtime_validation",
 ] as const)("resolveServerInfo %s", (flag) => {
   it.each([

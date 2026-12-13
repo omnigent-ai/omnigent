@@ -491,6 +491,7 @@ from omnigent.stores.conversation_store import (
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
@@ -910,6 +911,20 @@ _pending_archive_stops: dict[str, asyncio.Task[None]] = {}
 _ARCHIVE_STOP_LOOKUP_ATTEMPTS = 3
 _ARCHIVE_STOP_LOOKUP_RETRY_S = 0.2
 _ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S = 30.0
+# The initial stop request's own deadline. Tunnel transports await a head
+# future without enforcing HTTPX timeouts, so this enclosing timeout is what
+# actually bounds it; the teardown continues best-effort when it expires.
+_RETENTION_STOP_REQUEST_TIMEOUT_S = 10.0
+# The only label keys the retention teardown reads: routing (side chats) for
+# client resolution, and the sandbox provenance pair for the sandbox stop.
+# Pins are NOT read here — they stay in the bounded pin query — so the
+# teardown's row read stays projected however many labels the session has.
+_RETENTION_TEARDOWN_LABEL_KEYS = (
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+)
 # A session that archives itself keeps its runner until the turn that asked
 # ends. The wait is bounded so a turn that never settles still gets torn down.
 _SELF_ARCHIVE_TURN_POLL_S = 2.0
@@ -1323,6 +1338,154 @@ def _spawn_archive_stop(
         # re-archive may have already replaced it.
         if _pending_archive_stops.get(session_id) is t:
             del _pending_archive_stops[session_id]
+
+    task.add_done_callback(_done)
+
+
+async def _retention_archive_stop(
+    session_id: str,
+    conversation_store: ConversationStore,
+    runner_router: Any,
+    host_store: HostStore | None = None,
+    sandbox_config: ManagedSandboxDeployment | None = None,
+) -> None:
+    """
+    Stop one retention-archived session's own runner — never a cascade.
+
+    Retention only archives sessions with no children and no side chats, both
+    re-checked under the archive's locks and again by a fresh read below, so
+    nothing else shares their runner: every step touches this session alone,
+    in bounded work — no descendant walk, no runner-session paging, no global
+    relay scan. The HOST runner is never stopped, even one the session owns:
+    it is left to its existing lifecycle (a host disconnect, the owner's Stop,
+    or a person archiving the session), so a dependent created after the last
+    check can never lose a shared runner.
+
+    :param session_id: Session/conversation identifier.
+    :param conversation_store: Store for the row re-reads.
+    :param runner_router: The ``RunnerRouter`` for runner-client resolution,
+        or ``None`` in tests / in-process setups.
+    :param host_store: Persistent host registrations, or ``None``.
+    :param sandbox_config: The deployment's managed-sandbox config, or ``None``.
+    """
+    from omnigent.server.routes import sessions as _facade
+
+    try:
+        conv = await asyncio.to_thread(
+            conversation_store.get_conversation,
+            session_id,
+            label_keys=_RETENTION_TEARDOWN_LABEL_KEYS,
+        )
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Retention teardown could not re-read session %s; leaving its runner",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return
+    # Unarchived (or deleted) since the firing: leave the runner alone.
+    if conv is None or not conv.archived:
+        return
+    # A fresh read of pins and dependents: a dependent that landed after the
+    # firing's post-commit validation, or a pin from any writer, means this
+    # session's runner is protecting someone — restore it and skip the
+    # teardown, settling as one unit so a cancellation cannot leave a
+    # protected session archived.
+    from omnigent.inner._subprocess_lifecycle import await_joined
+    from omnigent.server.scheduled.fire import _idle_archive_dependent_or_pinned
+
+    async def _restore_if_protected() -> bool:
+        if not await _idle_archive_dependent_or_pinned(conversation_store, session_id):
+            return False
+        # The same bounded write the fire path's undo uses: never a partial
+        # archive — the protected session is back on the list.
+        await asyncio.to_thread(conversation_store.unarchive_if_archived, session_id)
+        return True
+
+    if await await_joined(_restore_if_protected()):
+        _logger.warning(
+            "Retention teardown skipped for %s: a pin or dependent appeared; restored",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        return
+    # Stop only this session's runner session; the loaded row is passed
+    # through so client resolution never reads the session a second time. The
+    # stop's own deadline lets a silent runner still reach the cleanup below.
+    try:
+        async with asyncio.timeout(_RETENTION_STOP_REQUEST_TIMEOUT_S):
+            await _facade._stop_session_via_runner(session_id, runner_router, conversation=conv)
+    except TimeoutError:
+        _logger.warning(
+            "Retention stop for %s did not answer in %ss; continuing cleanup",
+            session_id,
+            _RETENTION_STOP_REQUEST_TIMEOUT_S,
+            extra={"session_id": session_id},
+        )
+    except Exception:  # noqa: BLE001
+        _logger.debug(
+            "Retention stop failed for %s; proceeding anyway",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+    # Release this session's resources on its runner: one request.
+    try:
+        runner_client = await _facade._get_runner_client(
+            session_id, runner_router, conversation=conv, for_control=True
+        )
+        if runner_client is not None:
+            response = await asyncio.wait_for(
+                runner_client.delete(
+                    f"/v1/sessions/{session_id}", timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S
+                ),
+                timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S,
+            )
+            response.raise_for_status()
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Retention runner-session teardown failed for %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+    # Cancel this session's relay alone: one keyed lookup, no registry scan.
+    handle = _runner_relay_tasks.get(session_id)
+    if handle is not None and not handle.task.done():
+        handle.task.cancel()
+    # The host runner is deliberately never stopped here — see the docstring.
+    if host_store is not None:
+        await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
+
+
+def _spawn_retention_archive_stop(
+    session_id: str,
+    conversation_store: ConversationStore,
+    runner_router: Any,
+    *,
+    host_store: HostStore | None = None,
+    sandbox_config: ManagedSandboxDeployment | None = None,
+) -> None:
+    """Run :func:`_retention_archive_stop` detached, as a retained task.
+
+    The firing's archive must not wait on the stop's per-runner timeouts, so
+    the task is only created here; its first step re-reads the persisted
+    ``archived`` flag, so a manual unarchive before it runs keeps the runner.
+    """
+    task = asyncio.create_task(
+        _retention_archive_stop(
+            session_id,
+            conversation_store,
+            runner_router,
+            host_store=host_store,
+            sandbox_config=sandbox_config,
+        )
+    )
+    _detached_stop_tasks.add(task)
+
+    def _done(t: asyncio.Task[None]) -> None:
+        _detached_stop_tasks.discard(t)
 
     task.add_done_callback(_done)
 

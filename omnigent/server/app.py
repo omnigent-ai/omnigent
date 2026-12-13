@@ -378,6 +378,8 @@ class ServerInfoResponse(BaseModel):
     scheduled_task_worktrees: bool = True
     # Scheduled tasks accept ``notifications``; older servers reject the field.
     scheduled_task_notifications: bool = True
+    # Scheduled tasks accept ``task_options``; older servers reject the field.
+    scheduled_task_options: bool = True
     # The archive PATCH accepts ``delete_worktree``; older servers reject it.
     archive_worktree_cleanup: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
@@ -3101,7 +3103,9 @@ def create_app(
                 project_store=project_store,
                 single_user_owner=RESERVED_USER_LOCAL if auth_provider is not None else None,
                 host_reconnect_grace_s=dispatch_config.host_reconnect_grace_seconds,
+                automation_idle_archive_s=dispatch_config.automation_idle_archive_seconds,
             )
+
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.
                 # The database scheduler handles Run now itself.
@@ -4976,6 +4980,7 @@ def create_app(
                 "dictation_available": dictation_available,
                 "scheduled_task_worktrees": True,
                 "scheduled_task_notifications": True,
+                "scheduled_task_options": True,
                 "archive_worktree_cleanup": True,
                 "session_search_scope": True,
                 "session_mute": True,

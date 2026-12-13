@@ -321,6 +321,13 @@ def family_pinned_label_key(user_id: str | None) -> str:
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
 
 
+def is_pin_label_key(key: str) -> bool:
+    """Whether a label key holds a pin, whose presence keeps a session in place."""
+    return key == PINNED_LABEL_KEY or key.startswith(
+        (f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX)
+    )
+
+
 # Labels that must NOT cross into a new session context — deliberately
 # dropped both when forking (not copied to the clone) and on an in-place
 # agent switch (deleted from the switched session). Two distinct reasons
@@ -1568,6 +1575,64 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def has_side_chat_dependent(self, conversation_id: str) -> bool:
+        """
+        Whether any generic side chat names *conversation_id* as its source.
+
+        Side chats share their source's runner, so a source with one is not a
+        retention candidate. One bounded existence read over the side-chat
+        index; never hydrates the side chats.
+        """
+        raise NotImplementedError
+
+    def unarchive_if_archived(self, conversation_id: str) -> bool:
+        """
+        Undo a retention archive in one bounded write.
+
+        Flips ``archived`` off and bumps ``updated_at`` like an ordinary
+        unarchive, and clears the labels an ordinary unarchive clears, but
+        never reads or returns the conversation — so the session's label
+        history bounds nothing here.
+
+        :param conversation_id: The session to restore, e.g. ``"9f2c..."``.
+        :returns: ``True`` when this call unarchived the session.
+        """
+        raise NotImplementedError
+
+    def has_pin_label(self, conversation_id: str) -> bool:
+        """
+        Whether any user's pin label is set on the session.
+
+        One bounded read of the session's label keys, checked in application
+        code because pin keys are dynamic per-user suffixes.
+        """
+        raise NotImplementedError
+
+    def has_child_conversation(self, conversation_id: str) -> bool:
+        """
+        Whether any conversation names *conversation_id* as its parent.
+
+        One bounded existence read over the child-listing index; never
+        hydrates the children.
+        """
+        raise NotImplementedError
+
+    def archive_if_idle(self, conversation_id: str, idle_before: int) -> bool:
+        """
+        Archive a session only if nothing has kept it alive since ``idle_before``.
+
+        One conditional write: the archive refuses a session that gained
+        activity, a pin or in-flight work after the caller read it, so a
+        member that resumed after that read stays open. Stores without this
+        operation keep every session.
+
+        :param conversation_id: The session to archive, e.g. ``"9f2c..."``.
+        :param idle_before: Unix epoch seconds; a newer ``updated_at`` counts
+            as activity and refuses the archive.
+        :returns: ``True`` only when this call archived the session.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def update_conversation_with_changes(
         self,
@@ -1950,8 +2015,14 @@ class ConversationStore(ABC):
         """Return family members in stable creation order, including archived members."""
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
-        """Batch-load bounded families in stable creation order, including archived members."""
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
+        """Batch-load bounded families in stable creation order, including archived members.
+
+        ``label_keys`` hydrates only those exact label keys, bounding the label
+        rows read; ``None`` loads every label.
+        """
         raise NotImplementedError
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
