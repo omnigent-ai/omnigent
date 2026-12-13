@@ -896,6 +896,7 @@ def load_claude_session(
     ]
     capped = _items_within_import_cap(items) if full_history else items
     if not capped:
+        _raise_if_unreadable_transcript(transcript_path)
         raise SessionImportEmptyError(
             f"Claude Code session {session_id!r} has no importable history"
         )
@@ -1260,6 +1261,28 @@ def _codex_native_thread_ids(omnigent_session_id: str) -> frozenset[str]:
     return frozenset(thread_ids)
 
 
+def _raise_if_unreadable_transcript(path: Path) -> None:
+    """Raise the decode error when every non-blank line of a transcript fails to decode.
+
+    A loader calls this only after it found no history, so a readable session costs
+    one line: the scan stops at the first line that decodes. The error reaches the
+    host as a malformed-record read failure instead of a skipped empty session.
+    """
+    error: json.JSONDecodeError | None = None
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                json.loads(line)
+            except json.JSONDecodeError as exc:
+                error = exc
+                continue
+            return
+    if error is not None:
+        raise error
+
+
 def _first_codex_record(lines: Iterable[str]) -> dict[str, object] | None:
     """The first line that decodes to a JSON object; blank and corrupt lines are skipped."""
     for line in lines:
@@ -1527,6 +1550,7 @@ def load_codex_session(
     )
     capped = _items_within_import_cap(items)
     if not _codex_has_visible_history(capped):
+        _raise_if_unreadable_transcript(rollout_path)
         raise SessionImportEmptyError(f"Codex session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="codex",
@@ -1654,6 +1678,7 @@ def load_qwen_session(
             )
         )
     if not items:
+        _raise_if_unreadable_transcript(transcript_path)
         raise SessionImportEmptyError(
             f"Qwen Code session {session_id!r} has no importable history"
         )
@@ -1719,6 +1744,7 @@ def load_kiro_session(
         for message in messages
     )
     if not items:
+        _raise_if_unreadable_transcript(transcript_path)
         raise SessionImportEmptyError(f"Kiro session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="kiro",
@@ -2074,6 +2100,7 @@ def load_pi_session(
         )
     )
     if not items:
+        _raise_if_unreadable_transcript(transcript_path)
         raise SessionImportEmptyError(f"Pi session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="pi",
@@ -2128,6 +2155,7 @@ def load_kimi_session(
         if item.kind == "message"
     )
     if not items:
+        _raise_if_unreadable_transcript(wire_path)
         raise SessionImportEmptyError(f"Kimi session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="kimi",

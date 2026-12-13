@@ -2824,14 +2824,53 @@ def test_load_codex_session_finds_archived_rollout(tmp_path: Path) -> None:
 
 
 def test_load_codex_session_rejects_empty_history(tmp_path: Path) -> None:
-    """A structurally present but unreadable history must not claim an import."""
+    """A rollout whose lines all fail to decode is unreadable, not an empty session."""
     session_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
     rollout = tmp_path / "sessions" / "2026" / "07" / "15" / f"rollout-x-{session_id}.jsonl"
     rollout.parent.mkdir(parents=True)
     rollout.write_text("not-json\n", encoding="utf-8")
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(json.JSONDecodeError) as raised:
         load_codex_session(session_id, codex_home=tmp_path)
+
+    # The host reports the decode error as a malformed-record read failure.
+    from omnigent.host.connect import _unreadable_session_failure
+
+    assert _unreadable_session_failure(raised.value)["read_failure"] == "malformed_record"
+
+
+def test_load_codex_session_skips_a_corrupt_line_before_real_history(tmp_path: Path) -> None:
+    """One undecodable line does not hide the readable history after it."""
+    session_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    rollout = tmp_path / "sessions" / "2026" / "07" / "15" / f"rollout-x-{session_id}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(
+        "".join(
+            [
+                "not-json\n",
+                json.dumps(
+                    {"type": "session_meta", "payload": {"id": session_id, "cwd": "/repo"}}
+                ),
+                "\n",
+                json.dumps(
+                    {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "real prompt"}],
+                        },
+                    }
+                ),
+                "\n",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    imported = load_codex_session(session_id, codex_home=tmp_path)
+
+    assert imported.title == "real prompt"
 
 
 def test_list_recent_codex_sessions_includes_archived_and_deduplicates(
