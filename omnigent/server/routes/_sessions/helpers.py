@@ -275,6 +275,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _pushed_model_options_cache,
     _read_explicit_unread,
     _read_last_seen,
+    _read_state_owners,
     _session_active_response_cache,
     _session_background_agents_cache,
     _session_background_task_count_cache,
@@ -676,6 +677,7 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
     """
     key = _discovery_key(user_id)
     _read_last_seen.setdefault(key, {})[session_id] = last_seen
+    _read_state_owners.setdefault(session_id, set()).add(key)
     if unread:
         _read_explicit_unread.setdefault(key, set()).add(session_id)
     else:
@@ -698,10 +700,15 @@ def _prune_session_read_state(session_id: str) -> None:
 
     :param session_id: Session/conversation identifier.
     """
-    for seen in _read_last_seen.values():
-        seen.pop(session_id, None)
-    for unread in _read_explicit_unread.values():
-        unread.discard(session_id)
+    # The reverse index bounds the work to the session's own viewers, so an
+    # archived automation worker costs its viewers, not every user's cache.
+    for key in _read_state_owners.pop(session_id, set()):
+        seen = _read_last_seen.get(key)
+        if seen is not None:
+            seen.pop(session_id, None)
+        unread = _read_explicit_unread.get(key)
+        if unread is not None:
+            unread.discard(session_id)
 
 
 def archive_teardown_is_elsewhere(

@@ -224,3 +224,9 @@ def test_prune_clears_read_state_across_all_users() -> None:
     assert sessions_mod._read_state_entry("bob@example.com", "conv_a") == (None, False)
     # ...but other sessions are untouched.
     assert sessions_mod._read_state_entry("alice@example.com", "conv_b") == (200, True)
+    # The reverse index no longer tracks the pruned session, and a later read
+    # of the same id re-registers its owner so a second prune still reaches it.
+    assert "conv_a" not in sessions_mod._read_state_owners
+    sessions_mod._set_read_state("carol@example.com", "conv_a", 300, False)
+    sessions_mod._prune_session_read_state("conv_a")
+    assert sessions_mod._read_state_entry("carol@example.com", "conv_a") == (None, False)

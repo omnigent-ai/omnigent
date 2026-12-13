@@ -6674,3 +6674,67 @@ async def test_a_firing_archives_the_idle_workers_its_previous_runs_created(
         assert not store.get_conversation(run.id).archived
     assert not store.get_conversation(fork.id).archived
     assert not store.get_conversation(current.id).archived
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_continued_automation_firing_archives_its_idle_workers(
+    tmp_path, monkeypatch
+) -> None:
+    """A continued firing — not only a trigger's — runs retention on its kept session.
+
+    The real continued-fire entry point drives an ordinary continue-mode
+    automation whose kept session's family holds one idle launched worker and
+    one protected: only the idle one archives.
+    """
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+
+    # The conversation store keys agents and hosts by 32-char hex ids, so the
+    # fakes serve one of each.
+    agent_id = "a" * 32
+    host_id = "4b653f6031f35d168cc0b37caa1306d1"
+    store = _idle_archive_store(tmp_path)
+    kept = store.create_conversation(
+        agent_id=agent_id, host_id=host_id, workspace="/repo", title="kept"
+    )
+    worker = store.create_conversation(agent_id=agent_id, title="worker")
+    pinned = store.create_conversation(agent_id=agent_id, title="pinned worker")
+    for member in (worker, pinned):
+        store.add_new_sibling(kept.id, member.id, user_id="alice")
+        store.set_labels(member.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"})
+    store.set_labels(pinned.id, {pinned_label_key("alice"): "1"})
+    _age_session(store, worker.id, int(time.time()) - 3_600)
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        lambda session_id, *args, **kwargs: None,
+    )
+    task = _continuing_task(
+        agent_id=agent_id,
+        host_id=host_id,
+        task_options={"idle_archive": True},
+    )
+    task.session_id = kept.id
+    deps = replace(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": task}),
+            agent_store=FakeAgentStore({agent_id: _FakeAgent(agent_id)}),
+            conversation_store=store,
+            app_state=SimpleNamespace(
+                feature_flags=SimpleNamespace(
+                    enabled=lambda feature: feature is Feature.AUTOMATION_IDLE_ARCHIVE
+                )
+            ),
+        ),
+        automation_idle_archive_s=60,
+    )
+
+    launched = await _fire_once(deps)
+
+    assert [conv.id for conv in launched] == [kept.id]
+    assert store.get_conversation(worker.id).archived
+    assert not store.get_conversation(pinned.id).archived
+    assert not store.get_conversation(kept.id).archived

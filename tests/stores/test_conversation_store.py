@@ -11498,42 +11498,50 @@ def test_idle_archive_and_pin_writers_serialize_on_the_conversation_row(
             .values(updated_at=cutoff - 1)
         )
 
-    def run_blocked(work) -> threading.Thread:
-        result = {}
+    def run_blocked(work):
+        """Start *work* off-thread; under the held lock it must still be running."""
+        outcome = {}
 
         def runner():
             try:
                 work()
             except BaseException as exc:  # reported to the main thread
-                result["error"] = exc
+                outcome["error"] = exc
 
         thread = threading.Thread(target=runner)
         thread.start()
         thread.join(1.0)
-        assert not thread.is_alive(), "the row lock did not block the writer"
-        assert "error" not in result, result.get("error")
-        return thread
+        assert thread.is_alive(), "the writer did not block on the held row lock"
+        return thread, outcome
+
+    def settle(thread: threading.Thread, outcome: dict) -> None:
+        """After the lock releases, the writer finishes without an error."""
+        thread.join(30)
+        assert not thread.is_alive()
+        assert "error" not in outcome, outcome.get("error")
 
     # The archive write takes the conversation row lock: it waits for the
     # holder, then finishes once the holder commits.
     connection, transaction = _holds_conversation_row(store, session.id)
     try:
-        thread = run_blocked(lambda: store.archive_if_idle(session.id, cutoff))
+        thread, outcome = run_blocked(lambda: store.archive_if_idle(session.id, cutoff))
     finally:
         transaction.commit()
         connection.close()
-    thread.join(30)
+    settle(thread, outcome)
     assert store.get_conversation(session.id).archived
 
     # A pin write takes the same lock while retention runs, on the same row.
     second = store.create_conversation()
     connection, transaction = _holds_conversation_row(store, second.id)
     try:
-        thread = run_blocked(lambda: store.set_labels(second.id, {pinned_label_key("alice"): "1"}))
+        thread, outcome = run_blocked(
+            lambda: store.set_labels(second.id, {pinned_label_key("alice"): "1"})
+        )
     finally:
         transaction.commit()
         connection.close()
-    thread.join(30)
+    settle(thread, outcome)
     assert store.get_conversation(second.id).labels[pinned_label_key("alice")] == "1"
 
 

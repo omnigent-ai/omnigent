@@ -48,8 +48,9 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
     return tuple(json.loads(raw))
 
 
-# Width of the ``scheduled_tasks.task_options`` column.
-TASK_OPTIONS_MAX_STORED_CHARS = 4096
+# Stored-byte bound of the ``scheduled_tasks.task_options`` column, enforced
+# by its CHECK on every dialect and re-checked here on every write path.
+TASK_OPTIONS_MAX_STORED_BYTES = 16_383
 
 # Options a create or update may set. Read them through typed accessors on
 # :class:`ScheduledTask`, never by key at call sites.
@@ -59,13 +60,13 @@ KNOWN_TASK_OPTIONS = ("idle_archive",)
 def encode_task_options(options: dict[str, Any] | None) -> str | None:
     """Serialize a task's options for its column; no options store NULL.
 
-    SQLite does not enforce the column width, so the limit is checked here,
-    on every write path.
+    The bound is stored bytes, matching the column's CHECK, so multibyte
+    option values are refused as a 400 rather than a database error.
     """
     if not options:
         return None
     encoded = json.dumps(options)
-    if len(encoded) > TASK_OPTIONS_MAX_STORED_CHARS:
+    if len(encoded.encode()) > TASK_OPTIONS_MAX_STORED_BYTES:
         raise OmnigentError("Too many task options set", code=ErrorCode.INVALID_INPUT)
     return encoded
 

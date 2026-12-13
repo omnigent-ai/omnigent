@@ -1522,10 +1522,11 @@ async def archive_idle_launched_sessions(
     Archive idle sessions an automation started, from its own firing.
 
     No server background job runs this: each firing of an opted-in automation
-    does it. A trigger's firing reads the one family its polling session
-    anchors; a firing that starts its own session reads the families of its
-    task's most recent runs, whose sessions the agents it spawned workers
-    from (:external ``sys_session_create``) keyed. Both reads are bounded,
+    does it. A continued firing — a trigger's, or an ordinary automation's —
+    reads the one family of the session it keeps; a firing that starts its
+    own session reads the families of its task's most recent runs, whose
+    sessions the agents it spawned workers from (:external
+    ``sys_session_create``) keyed. Both reads are bounded,
     indexed and label-projected: at most the family cap's members each, and
     only the retention's own exact label keys per member. Only members carrying
     this automation's launch label are archived, never the run or polling
@@ -1721,9 +1722,10 @@ async def _continue_session(
         app_state=deps.app_state,
         host_registry=deps.host_registry,
     )
-    if is_trigger_automation(task):
-        # Retention rides the fire itself, so no server job sweeps for it.
-        await archive_idle_launched_sessions(deps, task, conv)
+    # Retention rides the fire itself, so no server job sweeps for it: every
+    # continued firing, trigger or not, reads the family of the session it
+    # keeps — the trigger's polling session, or an ordinary automation's own.
+    await archive_idle_launched_sessions(deps, task, conv)
     progress = _PromptSendProgress(recorder.dispatching)
     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
     # Stamped before the prompt goes in, so the journal entries the session records

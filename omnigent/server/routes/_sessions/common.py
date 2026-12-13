@@ -732,6 +732,10 @@ _read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCach
 
 _read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
 
+# The sessions each user key has read state for, so pruning one archived or
+# deleted session touches its own viewers instead of every user's cache.
+_read_state_owners: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 
@@ -1352,6 +1356,7 @@ __all__ = [
     "_pushed_model_options_cache",
     "_read_explicit_unread",
     "_read_last_seen",
+    "_read_state_owners",
     "_recent_mirrored_tool_calls",
     "_runner_relay_tasks",
     "_runner_status_probe_backoff",

@@ -1040,14 +1040,15 @@ scheduled_task_scheduler:
   firing runs a single retention statement: the live `automation_idle_archive`
   release flag, this window, and the automation's own `idle_archive` task
   option (`task_options` in the create/update API). While the flag is on, each
-  opted-in firing adds one indexed read of its runs or polling family, a
+  opted-in firing adds one indexed read of its runs or kept-session family, a
   bounded label read per member, and one conditional archive write per idle
   member, and pin writes take an extra conversation-row lock so a pin cannot
   commit beside an archive's protection read; with any gate off, both paths
-  keep their previous statements. A trigger's firing reads only its polling
-  session's family; a firing that starts its own session also reads its task's
-  20 most recent runs' families, which is where the sessions its runs spawned
-  with `sys_session_create` live. Pinned, busy, recently active, human-forked
+  keep their previous statements. A continued firing — a trigger's, or an
+  ordinary automation's — reads the family of the session it keeps; a firing
+  that starts its own session also reads its task's 20 most recent runs'
+  families, which is where the sessions its runs spawned with
+  `sys_session_create` live. Pinned, busy, recently active, human-forked
   and other automations' sessions are kept, each archive is one conditional
   write, and sessions whose host another replica holds are skipped. Bounded
   coverage: workers that could not join a run session's family (a different
