@@ -2156,12 +2156,13 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
             await init(None)
             assert await relaunch() == composed[0]
             await init("")
-            assert latest_instructions == {}
+            # An explicit clear is kept, so it reads apart from text never received.
+            assert latest_instructions == {session_id: ""}
             assert await relaunch() == plain
             await init(text)
             assert latest_instructions == {session_id: text}
             await init_joined_by("")
-            assert latest_instructions == {}
+            assert latest_instructions == {session_id: ""}
             assert await relaunch() == plain
             await init_joined_by("Updated guidance.")
             assert latest_instructions == {session_id: "Updated guidance."}
