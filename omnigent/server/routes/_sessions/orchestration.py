@@ -270,6 +270,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_error_label_intake,
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
@@ -10649,6 +10650,7 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_status_cache.pop(session_id, None)
     _session_last_applied_intake.pop(session_id, None)
     _session_last_running_intake.pop(session_id, None)
+    _session_error_label_intake.pop(session_id, None)
     _session_turn_end_notifications.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
@@ -11253,7 +11255,7 @@ def _host_recovery_owns_turn(recovery: SessionRecovery | None, conv: Conversatio
 
 def _publish_turn_lost_with_runner(
     session_id: str, *, status_intake: int | None = None
-) -> tuple[bool, str | None]:
+) -> tuple[int, str | None] | None:
     """
     Publish a failed status for a turn whose runner is gone, as a runner disconnect.
 
@@ -11261,8 +11263,16 @@ def _publish_turn_lost_with_runner(
     truncation.
 
     :param status_intake: The observation's intake, so newer edges still win.
-    :returns: Whether the failure applied, and the turn it ended.
+    :returns: The failure's intake and the turn it ended, or ``None`` if it didn't apply.
     """
+    if status_intake is None:
+        status_intake = _next_status_intake()
+    elif status_intake < max(
+        _session_last_applied_intake.get(session_id, 0),
+        _session_last_running_intake.get(session_id, 0),
+    ):
+        # Newer status or activity supersedes this observation; it ends no turn.
+        return None
     turn_id = _session_active_response_cache.get(session_id)
     _publish_status(
         session_id,
@@ -11271,14 +11281,16 @@ def _publish_turn_lost_with_runner(
         failure_origin="runner_disconnected_mid_turn",
         status_intake=status_intake,
     )
-    return _session_status_cache.get(session_id) == "failed", turn_id
+    if _session_status_cache.get(session_id) != "failed":
+        return None
+    return status_intake, turn_id
 
 
 async def _record_turn_lost_with_runner(
     session_id: str,
     conversation_store: ConversationStore,
     runner_id: str | None,
-    turn_id: str | None,
+    failure: tuple[int, str | None],
     *,
     conversation: Conversation | None = None,
 ) -> None:
@@ -11288,8 +11300,11 @@ async def _record_turn_lost_with_runner(
     The labels let snapshots and child summaries tell a benign disconnect from a
     real task failure; the next ``running`` edge clears them like other failures.
 
+    :param failure: The published failure's intake and turn, so a newer edge's
+        label write wins over this delayed one.
     :param conversation: The session, when loaded; a root has no parent to tell.
     """
+    status_intake, turn_id = failure
     if conversation is None or conversation.parent_conversation_id is not None:
         await record_subagent_activity(
             session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
@@ -11299,6 +11314,7 @@ async def _record_turn_lost_with_runner(
         _RUNNER_DISCONNECT_ERROR,
         conversation_store,
         owner_runner_id=runner_id,
+        status_intake=status_intake,
     )
 
 
@@ -11317,9 +11333,9 @@ async def _fail_turn_lost_with_runner(
     status_intake: int | None = None,
 ) -> None:
     """Fail a turn whose runner is gone, as a runner disconnect, recording it if it applied."""
-    applied, turn_id = _publish_turn_lost_with_runner(session_id, status_intake=status_intake)
-    if applied:
-        await _record_turn_lost_with_runner(session_id, conversation_store, runner_id, turn_id)
+    failure = _publish_turn_lost_with_runner(session_id, status_intake=status_intake)
+    if failure is not None:
+        await _record_turn_lost_with_runner(session_id, conversation_store, runner_id, failure)
 
 
 async def _relay_runner_stream_once(

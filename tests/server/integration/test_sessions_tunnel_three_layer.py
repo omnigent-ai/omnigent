@@ -3286,7 +3286,14 @@ class _GatedInitTransport(httpx.AsyncBaseTransport):
 @pytest.mark.usefixtures("_isolated_session_status_cache")
 @pytest.mark.parametrize(
     "case",
-    ["failure_then_clear", "clear_then_failure", "older_runner", "init_fails", "no_reconnect"],
+    [
+        "failure_then_clear",
+        "clear_then_failure",
+        "newer_activity",
+        "older_runner",
+        "init_fails",
+        "no_reconnect",
+    ],
 )
 async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
     tunnel_three_layer_stack: _TunnelStack,
@@ -3298,6 +3305,7 @@ async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
     The relay's outage check is held while the same runner reconnects. Its failure is ordered
     as of the outage's start, so a reconnect that settles the turn wins whichever comes first,
     and a reconnect that can't settle it (an older runner, a failed init) leaves it failed.
+    New activity on a still-running session supersedes the late failure, trigger event too.
     """
     import sqlalchemy as sa
 
@@ -3308,9 +3316,19 @@ async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
     from omnigent.server.routes import runner_tunnel
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.scheduled import session_triggers
     from tests._helpers.polling import poll_until_async
 
     ap_app = tunnel_three_layer_stack.ap_app
+    failure_events: list[str] = []
+    real_notify = session_triggers.notify
+
+    def count_failures(event: str, *args: Any, **kwargs: Any) -> None:
+        if event == "turn.failed":
+            failure_events.append(event)
+        real_notify(event, *args, **kwargs)
+
+    monkeypatch.setattr(session_triggers, "notify", count_failures)
     monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", 0.05)
     monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.05)
     response = await tunnel_three_layer_stack.ap_client.post(
@@ -3368,7 +3386,8 @@ async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
                 task.cancel()
         assert await asyncio.to_thread(check_started.wait, budget(5.0))
         if case != "no_reconnect":
-            transport.turn_running = None if case == "older_runner" else False
+            older_runner = case in ("older_runner", "newer_activity")
+            transport.turn_running = None if older_runner else False
             transport.fail_with = 500 if case == "init_fails" else None
             transport.release_init = asyncio.Event()
             if case != "failure_then_clear":
@@ -3381,14 +3400,22 @@ async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
             if case != "failure_then_clear":
                 # The reconnect's recovery finishes before the old relay's late failure.
                 await poll_until_async(lambda: len(connected) == 2, timeout_s=budget(5.0))
+        if case == "newer_activity":
+            sessions_module._publish_status(session_id, "running")
         release_check.set()
         await asyncio.wait_for(asyncio.shield(handle.task), timeout=budget(5.0))
         if case == "failure_then_clear":
             transport.release_init.set()
             await poll_until_async(lambda: len(connected) == 2, timeout_s=budget(5.0))
 
-        settled = "idle" if case in ("failure_then_clear", "clear_then_failure") else "failed"
+        settled = {
+            "failure_then_clear": "idle",
+            "clear_then_failure": "idle",
+            "newer_activity": "running",
+        }.get(case, "failed")
         assert sessions_module._session_status_cache.get(session_id) == settled
+        # A lost turn fails once, from whichever of the relay and the reconnect saw it.
+        assert len(failure_events) == (0 if case == "newer_activity" else 1)
         await poll_until_async(
             lambda: (
                 (conv := store.get_conversation(session_id)) is not None
@@ -3399,7 +3426,7 @@ async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
         conv = store.get_conversation(session_id)
         assert conv is not None
         error = sessions_module._last_task_error_from_labels(conv.labels)
-        if settled == "idle":
+        if settled != "failed":
             assert error is None
         else:
             assert error is not None and error["code"] == "runner_disconnected"

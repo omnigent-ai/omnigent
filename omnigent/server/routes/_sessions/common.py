@@ -14,7 +14,7 @@ import re
 import time
 import weakref
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
 
@@ -662,6 +662,22 @@ _session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCa
 # turn that starts on a stale cached running is still seen as newer.
 _session_last_running_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]]] = (
+    WorkspaceScopedCache()
+)
+# Intake of the latest failure-label write, and a lock per session while one runs, so a
+# delayed failure record can't restore labels a newer status edge already cleared.
+_session_error_label_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+
+
+@dataclass
+class _ErrorLabelWriteLock:
+    """A session's failure-label write lock, kept while any writer holds or awaits it."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    writers: int = 0
+
+
+_session_error_label_locks: WorkspaceScopedCache[str, _ErrorLabelWriteLock] = (
     WorkspaceScopedCache()
 )
 
@@ -1366,6 +1382,8 @@ __all__ = [
     "_session_background_task_count_cache",
     "_session_background_tasks_cache",
     "_session_blocked_on_cache",
+    "_session_error_label_intake",
+    "_session_error_label_locks",
     "_session_last_applied_intake",
     "_session_mcp_startup_cache",
     "_session_sandbox_status_cache",

@@ -264,6 +264,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
+    _ErrorLabelWriteLock,
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
@@ -280,6 +281,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_error_label_intake,
+    _session_error_label_locks,
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
@@ -6134,6 +6137,7 @@ async def _persist_session_status_error_labels(
     agent_name: str | None = None,
     item_id: str | None = None,
     keep_run_interruption: bool = False,
+    status_intake: int | None = None,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -6156,6 +6160,8 @@ async def _persist_session_status_error_labels(
         a client whose POST answer was lost can match the refusal to its own send.
     :param keep_run_interruption: Leave the run-interruption marker when clearing,
         because the runner's return does not show that the turn continued.
+    :param status_intake: Intake of the status edge this write records, so it is
+        skipped once a write for a newer edge has run. ``None`` is a fresh intake.
     """
     # Structured fields are optional (present only when the runner classified
     # the failure). Always write all keys — empty when absent — because the
@@ -6193,14 +6199,28 @@ async def _persist_session_status_error_labels(
         )
     elif not keep_run_interruption:
         updates[RUN_INTERRUPTED_AT_LABEL_KEY] = ""
+    if status_intake is None:
+        status_intake = _next_status_intake()
+    write_lock = _session_error_label_locks.get(session_id)
+    if write_lock is None:
+        write_lock = _session_error_label_locks[session_id] = _ErrorLabelWriteLock()
+    write_lock.writers += 1
     try:
-        await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
+        async with write_lock.lock:
+            if _session_error_label_intake.get(session_id, 0) > status_intake:
+                return
+            _session_error_label_intake[session_id] = status_intake
+            await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001
         _logger.exception(
             "Failed to persist session status error labels for %s",
             session_id,
             extra={"session_id": session_id},
         )
+    finally:
+        write_lock.writers -= 1
+        if not write_lock.writers:
+            _session_error_label_locks.pop(session_id, None)
 
 
 def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | None:

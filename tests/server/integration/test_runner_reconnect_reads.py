@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -30,10 +31,14 @@ from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature
 from omnigent.server.routes import sessions
+from omnigent.server.routes._sessions import common, orchestration
 from omnigent.server.routes._sessions.common import _next_status_intake
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+from omnigent.stores.conversation_store import (
+    PENDING_INPUT_RESPONSE_ID,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
@@ -429,6 +434,63 @@ async def test_a_turn_edge_received_before_the_settle_still_wins(
         )
         sessions._publish_status(root.id, "running", status_intake=received[0])
         assert sessions._session_status_cache.get(root.id) == "running"
+
+
+@pytest.mark.parametrize("recording", ["held_in_its_write", "after_the_new_turn"])
+async def test_a_settle_recorded_late_keeps_a_new_turns_cleared_labels(
+    budget_app: FastAPI, monkeypatch: pytest.MonkeyPatch, recording: str
+) -> None:
+    # The settle has published its failure; a new turn's edge clears the failure labels
+    # and runs before the settle's label write, or while that write is still in flight.
+    root = _running_root(budget_app)
+    store = budget_app.state.runner_router._conversation_store
+    sessions._session_status_cache[root.id] = "running"
+    failure = orchestration._publish_turn_lost_with_runner(
+        root.id, status_intake=_next_status_intake()
+    )
+    assert failure is not None
+
+    async def new_turn() -> None:
+        # The external status route clears the labels, then publishes the edge.
+        await sessions._persist_session_status_error_labels(root.id, None, store)
+        sessions._publish_status(root.id, "running")
+
+    def record() -> Any:
+        return orchestration._record_turn_lost_with_runner(
+            root.id, store, _RUNNER, failure, conversation=root
+        )
+
+    if recording == "after_the_new_turn":
+        await new_turn()
+        await record()
+    else:
+        write_started, release_write = threading.Event(), threading.Event()
+        set_labels = store.set_labels
+
+        def hold_failure_write(conversation_id: str, updates: dict[str, str]) -> None:
+            if "runner_disconnected" in updates.values():
+                write_started.set()
+                release_write.wait(timeout=10)
+            set_labels(conversation_id, updates)
+
+        monkeypatch.setattr(store, "set_labels", hold_failure_write)
+        recorded = asyncio.create_task(record())
+        assert await asyncio.to_thread(write_started.wait, 10)
+        started = asyncio.create_task(new_turn())
+        # The new turn finishes, or waits behind the in-flight failure write.
+        await poll_until_async(
+            lambda: (
+                started.done()
+                or getattr(common._session_error_label_locks.get(root.id), "writers", 0) > 1
+            ),
+            timeout_s=10,
+        )
+        release_write.set()
+        await asyncio.gather(recorded, started)
+    assert sessions._session_status_cache.get(root.id) == "running"
+    labels = store.get_conversation(root.id).labels
+    assert sessions._last_task_error_from_labels(labels) is None
+    assert not labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
 
 
 @pytest.fixture

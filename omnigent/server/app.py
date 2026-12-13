@@ -6261,8 +6261,6 @@ def create_app(
         )
         from omnigent.server.routes._sessions.common import (
             _next_status_intake,
-            _session_last_applied_intake,
-            _session_last_running_intake,
             _session_sandbox_status_cache,
             _session_status_cache,
         )
@@ -6564,27 +6562,24 @@ def create_app(
                             return
                         response.raise_for_status()
                         # A fresh runner under the same id doesn't run the dead one's turn,
-                        # unless host recovery is resuming it. An edge applied since the
-                        # runner connected is newer work. No await from here to the publish.
-                        if (
-                            _runner_runs_no_turn(response)
+                        # unless host recovery is resuming it. The publish skips an edge
+                        # newer than the connect. No await from here to the publish.
+                        failure = (
+                            _publish_turn_lost_with_runner(conv.id, status_intake=connect_intake)
+                            if _runner_runs_no_turn(response)
                             and not _host_recovery_owns_turn(recovery, conv)
                             and _session_status_cache.get(conv.id, conv.live_status) == "running"
-                            and _session_last_applied_intake.get(conv.id, 0) <= connect_intake
-                            and _session_last_running_intake.get(conv.id, 0) <= connect_intake
-                        ):
-                            applied, turn_id = _publish_turn_lost_with_runner(
-                                conv.id, status_intake=connect_intake
-                            )
-                            if applied:
-                                async with store_slots:
-                                    await _record_turn_lost_with_runner(
-                                        conv.id,
-                                        conversation_store,
-                                        runner_id,
-                                        turn_id,
-                                        conversation=conv,
-                                    )
+                            else None
+                        )
+                        if failure is not None:
+                            async with store_slots:
+                                await _record_turn_lost_with_runner(
+                                    conv.id,
+                                    conversation_store,
+                                    runner_id,
+                                    failure,
+                                    conversation=conv,
+                                )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
                     # Children retain interruption evidence until continuation runs.
