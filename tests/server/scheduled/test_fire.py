@@ -6976,21 +6976,49 @@ async def test_retention_teardown_stops_only_the_sessions_own_runner(
     )
     import omnigent.server.routes._sessions.orchestration as orchestration
 
-    # A pinned session: the teardown stops nothing at all.
-    store.set_labels(worker.id, {pinned_label_key("alice"): "1"})
-    await orchestration._retention_archive_stop(worker.id, store, None)
-    assert calls == {"stopped": [], "host": [], "sandbox": [], "deleted": [], "convs": []}
+    def archived_again() -> None:
+        """Reset the case: unarchived, no stop calls, ready for the next one."""
+        store.unarchive_if_archived(worker.id)
+        calls["stopped"].clear()
+        calls["host"].clear()
+        calls["sandbox"].clear()
 
-    # Unpinned: the session's own runner stops with the loaded row, and the
-    # host runner and sandbox stay untouched.
-    store.delete_label(worker.id, pinned_label_key("alice"))
-    await orchestration._retention_archive_stop(worker.id, store, None)
+    def assert_restored_and_untouched() -> None:
+        """A protected session comes back unarchived with its runner left alone."""
+        assert store.get_conversation(worker.id).archived is False
+        assert calls == {"stopped": [], "host": [], "sandbox": [], "deleted": [], "convs": []}
+
+    # A pin, a child and a side chat, each landing between the firing's
+    # validation and this teardown: the session is restored and nothing stops.
+    protections = {
+        "pin": lambda: store.set_labels(worker.id, {pinned_label_key("alice"): "1"}),
+        "child": lambda: store.create_conversation(
+            parent_conversation_id=worker.id, title="late child"
+        ),
+        "side chat": lambda: store.create_conversation(
+            side_chat_parent_id=worker.id, title="late side chat"
+        ),
+    }
+    for name, protect in protections.items():
+        archived_again()
+        store.update_conversation(worker.id, archived=True)
+        protect()
+        await orchestration._retention_archive_stop(worker.id, store, None)
+        assert_restored_and_untouched(), name
+
+    # Unprotected: a fresh session with no protections — the worker above
+    # still carries its late child and side chat — whose own runner stops
+    # with the loaded row while the host runner and sandbox stay untouched.
+    bare = store.create_conversation(title="bare")
+    store.update_conversation(bare.id, archived=True)
+    await orchestration._retention_archive_stop(bare.id, store, None)
     stopped_id, stopped_conv = calls["stopped"][0]
-    assert stopped_id == worker.id
+    assert stopped_id == bare.id
     # The loaded row is the projected one the teardown read.
     assert stopped_conv.labels == {}
     assert calls["host"] == []
     assert calls["sandbox"] == []
+    assert store.get_conversation(bare.id).archived is True
 
 
 @pytest.mark.asyncio

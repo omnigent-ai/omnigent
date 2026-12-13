@@ -1389,12 +1389,23 @@ async def _retention_archive_stop(
         return
     # A fresh read of pins and dependents: a dependent that landed after the
     # firing's post-commit validation, or a pin from any writer, means this
-    # session's runner is protecting someone — skip the teardown entirely.
+    # session's runner is protecting someone — restore it and skip the
+    # teardown, settling as one unit so a cancellation cannot leave a
+    # protected session archived.
+    from omnigent.inner._subprocess_lifecycle import await_joined
     from omnigent.server.scheduled.fire import _idle_archive_dependent_or_pinned
 
-    if await _idle_archive_dependent_or_pinned(conversation_store, session_id):
+    async def _restore_if_protected() -> bool:
+        if not await _idle_archive_dependent_or_pinned(conversation_store, session_id):
+            return False
+        # The same bounded write the fire path's undo uses: never a partial
+        # archive — the protected session is back on the list.
+        await asyncio.to_thread(conversation_store.unarchive_if_archived, session_id)
+        return True
+
+    if await await_joined(_restore_if_protected()):
         _logger.warning(
-            "Retention teardown skipped for %s: a pin or dependent appeared",
+            "Retention teardown skipped for %s: a pin or dependent appeared; restored",
             session_id,
             extra={"session_id": session_id},
         )
