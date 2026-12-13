@@ -690,7 +690,7 @@ export function TerminalView({
         // Wait for the session's host before the first dial, so a keyed dial does
         // not reach the wrong replica and cost a 4400 round-trip. A keyless dial
         // sends no key, so there is nothing to wait for.
-        if (!(isDatabricksWorkspace() && keylessRef.current)) {
+        if (!keylessRef.current) {
           const hostResolve = resolveSessionHost(sessionId);
           if (hostResolve !== null) await hostResolve;
           if (superseded()) return;
