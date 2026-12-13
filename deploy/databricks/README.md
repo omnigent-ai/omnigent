@@ -1,12 +1,5 @@
 # Deploying Omnigent on Databricks Apps
 
-Measured on a deployed App: uncached deep reads pay one probe wave (~95 ms)
-before their call, a listing one more concurrent probe of its children's
-pointers, and a cold owner's ``data.v1.list`` about one call per entry. The
-document layer's capacity probes (64 create-only slot reads per record) make
-a write request cost 15–40 s end to end — addressed separately by the
-owner-side cache and by batching the probes, not by this store.
-
 This directory deploys the Omnigent server to
 [Databricks Apps](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/)
 via [Databricks Asset Bundles](https://docs.databricks.com/aws/en/dev-tools/bundles/):
@@ -274,6 +267,12 @@ fixed window of four older generations by number, so its work never grows
 with the index; generations further below and pre-generation folders are not
 cleaned on rebuild — lookups never read them, and the space's deletion
 removes the whole index.
+
+Measured on a deployed App, an uncached deep read pays one probe wave (about
+95 ms) before its call, a listing one more concurrent probe of its children's
+pointers, and a cold owner's `data.v1.list` about one call per entry. The
+document layer's capacity probes (64 create-only slot reads per record) make a
+write request take 15–40 s end to end; that cost sits above this store.
 
 ## Configuration reference
 
