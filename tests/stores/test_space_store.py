@@ -263,8 +263,10 @@ def test_writes_after_a_deletion_fail_and_never_bring_its_files_back(
     with pytest.raises(NotFound):
         files.list_paths("data/cards")
     assert store.rename(space.id, "Renamed") is None
-    # Nothing of the space remains in the backend's storage, whichever its
-    # layout is, once the deferred cleanup has run.
+    # The local store detaches at once; the volume store's deferred cleanup
+    # empties it, whichever its layout is.
+    if case.fake is None:
+        assert not case.space_scope_files(space.id)
     case.drain_to_completion()
     assert not case.space_scope_files(space.id)
 
@@ -542,6 +544,14 @@ def test_delete_tree_removes_a_file_or_a_directory_at_once(
     files.delete_tree("data/cards/c1")
     with pytest.raises(NotFound):
         files.read_json("data/cards/c1")
+    # The first segment after cleanup: a file at a deleted top-level
+    # directory's path refuses a directory beneath it, whichever store.
+    files.delete_tree("data")
+    case.drain_to_completion()
+    files.create_json("data", {"kind": "file"})
+    with pytest.raises(InvalidInput, match="in the way"):
+        files.mkdirs("data/leaf")
+    assert files.read_json("data") == {"kind": "file"}
 
 
 def test_delete_tree_detaches_at_once_and_removes_files_a_step_at_a_time(

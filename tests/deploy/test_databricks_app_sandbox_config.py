@@ -333,13 +333,6 @@ def test_databricks_boot_fails_loud_on_invalid_memory_config(
     sys.modules.pop(_APP_MODULE, None)
 
 
-def _space_store_stub() -> MagicMock:
-    """The stubbed volume space-store class, after a boot ran through it."""
-    import omnigent.stores.space_store.databricks_volume as volume_store
-
-    return volume_store.DatabricksVolumeSpaceStore
-
-
 def test_the_space_store_serving_predicate_counts_no_io_while_spaces_are_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -427,15 +420,23 @@ def test_the_deploy_app_binds_one_serving_predicate(
 ) -> None:
     """The store's maintenance reads the serving app's own spaces predicate.
 
-    The boot hands create_app the store, then binds the predicate it built to
-    the store's maintenance flag — one live answer for routes and cleanup.
+    The boot constructs the real store — its SDK client faked at the import
+    seam — and binds the predicate the serving app returns to the store's
+    maintenance flag: one live answer for routes and cleanup.
     """
     exit_codes = request.getfixturevalue("boot_exit_codes")
     monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
     from types import SimpleNamespace
 
+    import omnigent.stores.space_store.databricks_volume as volume_module
+
+    # The real store class, so the boot's own wiring constructs it; the
+    # other stores stay stubbed, and the boot harness's SDK stub keeps the
+    # client off the network.
+    real_store = volume_module.DatabricksVolumeSpaceStore
     _patch_migrations(monkeypatch, lambda _attempt: None)
     _stub_downstream_boot(monkeypatch)
+    monkeypatch.setattr(volume_module, "DatabricksVolumeSpaceStore", real_store)
     flag = {"on": False}
     fake_app = SimpleNamespace(state=SimpleNamespace(spaces_available=lambda: flag["on"]))
 
@@ -453,18 +454,13 @@ def test_the_deploy_app_binds_one_serving_predicate(
     importlib.import_module(_APP_MODULE)
 
     assert exit_codes == []
-    assert create_app_calls and "space_store" in create_app_calls[0]
-    built = _space_store_stub().call_args
-    assert built.args[0] == "dbfs:/Volumes/test/catalog/vol/spaces"
-    assert built.args[1].startswith("postgresql+psycopg://")
-    maintain = built.kwargs["maintain"]
+    assert create_app_calls and isinstance(create_app_calls[0]["space_store"], real_store)
+    store = create_app_calls[0]["space_store"]
     # The store's maintenance is the serving app's own predicate, read live:
     # one answer for the routes and the cleanup, flipping with the flag.
-    assert callable(maintain)
-    assert maintain() is False
+    assert store._maintain_flag() is False
     flag["on"] = True
-    assert maintain() is True
+    assert store._maintain_flag() is True
     flag["on"] = False
-    assert maintain() is False
-    assert built.kwargs["workspace_client"] is not None
-    assert create_app_calls[0]["space_store"] is _space_store_stub().return_value
+    assert store._maintain_flag() is False
+    sys.modules.pop(_APP_MODULE, None)

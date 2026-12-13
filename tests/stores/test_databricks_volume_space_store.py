@@ -818,7 +818,7 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(
         serving["on"] = True
         pool = ThreadPoolExecutor(max_workers=volume_module._LOCK_POOL_SIZE)
         try:
-            pool.map(writer, range(volume_module._LOCK_POOL_SIZE))
+            mapped = pool.map(writer, range(volume_module._LOCK_POOL_SIZE))
             assert arrived.wait(30), "the admitted drains reached their downloads"
             # A foreground write completes while cleanup holds connections:
             # admission left it more than the checkout timeout's worth of pool.
@@ -826,6 +826,7 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(
         finally:
             resume.set()
             pool.shutdown()
+        assert list(mapped) == [None] * volume_module._LOCK_POOL_SIZE
         assert len(files.list_paths("data")) == volume_module._LOCK_POOL_SIZE + 1
         # The backlog finishes: a step may legitimately remove nothing while
         # it completes already-empty trees, so the loop runs on the notes.
@@ -1112,6 +1113,58 @@ def test_a_concurrent_drain_keeps_an_in_flight_space_deletes_note() -> None:
     assert not [path for path in files.tree() if "/.trash/" in path]
 
 
+def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> None:
+    # A whole-scope delete commits by removing the metadata, and its drain
+    # can remove the pointer tree between a read's liveness answer and its
+    # pointer probe. The reused optimistic download is fenced against that,
+    # so the read never answers bytes the scope's own generation replaced.
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/x.json", {"current": False})
+    handle.delete_tree("docs")
+    handle.mkdirs("docs")
+    handle.create_json("docs/x.json", {"current": True})
+    assert handle.read_json("docs/x.json") == {"current": True}
+
+    pointer_path = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
+    paused, proceed = threading.Event(), threading.Event()
+    real_get_metadata = files.get_metadata
+
+    def gated_get_metadata(file_path: str):  # type: ignore[no-untyped-def]
+        if file_path == pointer_path:
+            paused.set()  # The wave's other answers are already in.
+            proceed.wait(10)
+        return real_get_metadata(file_path)
+
+    files.get_metadata = gated_get_metadata
+    read: list = []
+
+    def reader() -> None:
+        try:
+            read.append(("read", handle.read_json("docs/x.json")))
+        except NotFound as error:
+            read.append(("not_found", error))
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert paused.wait(10)
+    files.get_metadata = real_get_metadata
+    assert store.delete(space.id) is True
+    guard = 0
+    while [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
+        store._drain_step()
+        guard += 1
+        assert guard < 100
+    assert not [p for p, e in files.tree().items() if f"/spaces/{space.id}/" in p]
+    proceed.set()
+    thread.join(10)
+    # The old plain bytes were obsolete before the read began; the fence
+    # answers NotFound instead of standing them in for the current file.
+    assert read[0][0] == "not_found"
+
+
 def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone() -> None:
     # A child deletion holds the shared scope-root and ancestor locks with
     # its exclusive target, so a whole-space deletion waits for it: the
@@ -1281,6 +1334,36 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
     handle.mkdirs("docs")
     handle.create_json("docs/fresh.json", {"n": 4})
     assert handle.read_json("docs/fresh.json") == {"n": 4}
+
+    # A retained shared hold never satisfies the deletion's exclusive
+    # request: two writers under different record locks keep shared holds
+    # on the directory, and the one deleting it below its own lock is
+    # refused — upgrading would have to exclude the other writer's hold.
+    holder, release = threading.Event(), threading.Event()
+
+    def retaining_writer() -> None:
+        with handle.exclusive("records/hold") as got:
+            assert got
+            handle.create_json("docs/held.json", {"n": 5})
+            holder.set()
+            release.wait(10)
+
+    writer_thread = threading.Thread(target=retaining_writer)
+    writer_thread.start()
+    assert holder.wait(10)
+    with handle.exclusive("records/other") as got:
+        assert got
+        handle.create_json("docs/mine.json", {"n": 6})
+        with pytest.raises(Conflict, match="busy"):
+            handle.delete_tree("docs")
+    release.set()
+    writer_thread.join(10)
+    assert handle.read_json("docs/held.json") == {"n": 5}
+    assert handle.read_json("docs/mine.json") == {"n": 6}
+    # Outside the record locks the deletion works again.
+    handle.delete_tree("docs")
+    with pytest.raises(NotFound):
+        handle.read_json("docs/mine.json")
 
 
 def test_a_wide_directory_frontier_drains_across_bounded_steps(

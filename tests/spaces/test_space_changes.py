@@ -327,11 +327,21 @@ def test_a_write_that_fails_before_its_revision_commits_leaves_no_change(
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     start = changes(owner, app)["cursor"]
 
-    def crash_on_record_commit(path: str) -> None:
-        if path.startswith("data/catalog/") and path.endswith("00000001.json"):
-            raise RuntimeError("simulated crash before the record commits")
+    if spaces.layout.fake is not None:
+        # The fault lands at the SDK: the record's own upload fails, so the
+        # write stops where the commit would have happened.
+        _fail_uploads(
+            spaces,
+            RuntimeError("simulated crash before the record commits"),
+            "data/catalog/c1/00000001.json",
+        )
+    else:
 
-    spaces.store.before_create = crash_on_record_commit
+        def crash_on_record_commit(path: str) -> None:
+            if path.startswith("data/catalog/") and path.endswith("00000001.json"):
+                raise RuntimeError("simulated crash before the record commits")
+
+        spaces.store.before_create = crash_on_record_commit
     with pytest.raises(RuntimeError):
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
     spaces.store.before_create = None
@@ -452,6 +462,20 @@ def test_a_damaged_change_entry_does_not_fail_a_committed_write(
     assert call(owner, app, "get", "catalog", id="c1") is not None
 
 
+def _fail_uploads(spaces: Fixture, failure: Exception, marker: str) -> None:
+    """Fail the volume SDK's uploads whose path contains *marker*, so the
+    fault lands inside the store's own write rather than above it."""
+    assert spaces.layout.fake is not None
+    real_upload = spaces.layout.fake.upload
+
+    def failing_upload(file_path: str, contents: object, *, overwrite: bool = False) -> None:
+        if marker in file_path:
+            raise failure
+        real_upload(file_path, contents, overwrite=overwrite)
+
+    spaces.layout.fake.upload = failing_upload
+
+
 @pytest.mark.parametrize(
     "failure",
     [Conflict("slot taken by another writer", reason="concurrent_write"), OSError("disk full")],
@@ -464,15 +488,22 @@ def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     start = changes(owner, app)["cursor"]
 
-    def fail_change_writes(path: str) -> None:
-        if "/.changes/" in path:
-            raise failure
-
-    spaces.store.before_create = fail_change_writes
-    try:
+    if spaces.layout.fake is not None:
+        # The fault lands at the SDK: every change-note upload fails, after
+        # the record's own upload committed.
+        _fail_uploads(spaces, failure, "/.changes/")
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-    finally:
-        spaces.store.before_create = None
+    else:
+
+        def fail_change_writes(path: str) -> None:
+            if "/.changes/" in path:
+                raise failure
+
+        spaces.store.before_create = fail_change_writes
+        try:
+            call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+        finally:
+            spaces.store.before_create = None
 
     # The write committed; its change is not noted, so the periodic re-read is what delivers it.
     assert call(owner, app, "get", "catalog", id="c1") is not None
@@ -554,18 +585,18 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
         else:
             spaces.write_bytes(f"{prefix}/g{number}/entry", b"{}")
 
-    def touched(before: set[str], window: set[str]) -> set[str]:
-        """The generations a retirement's own commits named.
+    def touched(before: set[str]) -> set[str]:
+        """The generations this retirement's own commits named.
 
         On the volume store: a pointer upload hides a present window member
         and an exact-path delete removes an absent one — neither the
         rebuild's index writes (inside the committed generation) nor a
         drain's calls match either shape. On the local store there is no
-        SDK, so the window shows itself in the index: exactly the window's
-        present folders leave the refs tree.
+        SDK, so the window shows itself in the index: the folders that left
+        the refs tree.
         """
         if spaces.layout.fake is None:
-            return before - pending() == window & before and window & pending() == set()
+            return before - pending()
         names: set[str] = set()
         for entry in spaces.layout.fake.calls:
             kind, _, path = entry.partition(":")
@@ -595,7 +626,7 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
         spaces.layout.fake.reset_calls()
     app = rebuild(5)
     window = {"g2", "g3", "g4", "g5"}
-    assert touched(before, window)
+    assert touched(before) == (window if spaces.layout.fake is not None else window & before)
     if spaces.layout.fake is not None:
         root_lists = [
             call
@@ -617,6 +648,7 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
     if spaces.layout.fake is not None:
         spaces.layout.fake.reset_calls()
     app = rebuild(6)
-    assert touched(before, {"g3", "g4", "g5", "g6"})
+    later = {"g3", "g4", "g5", "g6"}
+    assert touched(before) == (later if spaces.layout.fake is not None else later & before)
     if spaces.layout.fake is None:
         assert "g1" in pending() and "g7" in pending()

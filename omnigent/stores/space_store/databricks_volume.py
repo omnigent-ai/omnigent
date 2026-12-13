@@ -38,9 +38,12 @@ Reads take no advisory locks at all — the pointer consult *is* the atomicity
 directory, then meets a committed deletion before its download, reads
 pre-deletion content from the old generation, exactly the local store's
 rename semantics. A *single-file* read is linearizable without a post-read
-check: whether it finds the file or not, its answer equals the state at some
-instant between the read's start and end (before the commit or after it),
-which is all the contract asks. A *multi-entry* read — a listing, or a batch
+pointer check: its answer equals the state at some instant between the
+read's start and end. Reusing the wave's optimistic download adds one
+liveness fence, because a whole-scope delete commits by removing the
+metadata without advancing a pointer, and the wave's concurrent answers
+can straddle that: the fence keeps a drained scope's old plain bytes
+from standing in for the current generation. A *multi-entry* read — a listing, or a batch
 window — observes several entries at once, so it re-probes the covering
 pointers after the read and reads the tree once more (or answers
 ``NotFound``) when a deletion committed underneath it; otherwise the
@@ -186,11 +189,9 @@ _DRAIN_CONCURRENCY = 4
 # step never walks or reads without bound, whatever the tree's width.
 _DRAIN_DIR_VISITS_PER_STEP = 64
 _DRAIN_READS_PER_STEP = 128
-# The smaller budget a step piggybacked on a committed request runs with, so
-# the request pays a bounded cleanup cost; the saved frontier carries the rest
-# to the next trigger. Enumerating the pending notes is free of the step's
-# read budget — a backlog of notes must never spend the whole step discovering
-# itself — so every enabled step still removes something.
+# The piggybacked step's smaller budget, so a committed request pays a
+# bounded cleanup cost; note enumeration is free of the read budget, so a
+# backlog never spends the whole step discovering itself.
 _DRAIN_PIGGYBACK_REMOVALS = 8
 _DRAIN_PIGGYBACK_READS = 16
 _DRAIN_PIGGYBACK_NOTES = 2
@@ -424,8 +425,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     def _lock_state(self) -> dict[str, object]:
         # "lease" is the thread's open session; "keys" the locks its live
         # blocks hold, each [depth, exclusive]; "sticky" the keys the lease
-        # still holds after an inner block left — advisory locks taken in a
-        # transaction only release with it.
+        # holds after an inner block left — xact locks release with it.
         state = getattr(self._held, "state", None)
         if state is None:
             state = {"lease": None, "keys": {}, "sticky": {}}
@@ -445,19 +445,31 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         Nested holds run in the thread's already-open lease, taking one
         connection per thread however deep the nesting; the locks an inner
         hold took stay until the outermost block ends, which only lengthens
-        every hold. A key the lease already holds — live or sticky — is
-        covered without asking again.
+        every hold. A key the lease already holds — live or sticky — covers
+        a shared request, or any request when held exclusively. A shared
+        hold never covers an exclusive one: the upgrade is refused as busy,
+        because acquiring it would have to exclude this very hold, and two
+        upgraders would deadlock waiting on each other.
         """
         wait_s = _LOCK_WAIT_S if timeout_s is None else timeout_s
         state = self._lock_state()
         keys: dict[str, list] = state["keys"]  # type: ignore[assignment]
         sticky: dict[str, bool] = state["sticky"]  # type: ignore[assignment]
-        covered = [key for key, _ in requests if key in keys or key in sticky]
-        fresh = [
-            (key, exclusive)
-            for key, exclusive in requests
-            if key not in keys and key not in sticky
-        ]
+        covered: list[str] = []
+        fresh: list[tuple[str, bool]] = []
+        refused = False
+        for key, exclusive in requests:
+            live = keys.get(key)
+            held_exclusive = live[1] if live is not None else sticky.get(key)
+            if held_exclusive is None:
+                fresh.append((key, exclusive))
+            elif held_exclusive or not exclusive:
+                covered.append(key)
+            else:
+                refused = True
+        if refused:
+            yield False
+            return
         for key in covered:
             if key not in keys:
                 keys[key] = [0, sticky.get(key, False)]
@@ -806,11 +818,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             owner_registration=owner_registration,
         )
         owner_dir = self._owner_dir(owner_id, owner_registration)
-        # The lock is held across the whole publication — marker, directories,
-        # metadata — so a page reclaiming a stale marker can never interleave
-        # with a live create. The marker goes first: a create that stops
-        # anywhere leaves at most a stray marker, which the next owner page
-        # repairs once its metadata is missing under the same lock.
+        # The lock covers the whole publication, so a stale-marker reclaim
+        # never interleaves with a live create; the marker goes first, so a
+        # stopped create leaves a marker the next owner page repairs.
         with self._owner_index(owner_dir, query_name="create_space"):
             segment = self._segment_with_room(owner_dir)
             if not self._upload_create_only(self._join(owner_dir, segment, space.id), b""):
@@ -898,10 +908,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             if found is None:
                 return False
             space, segment = found
-            # The cleanup note first, inside the lock: if anything fails from
-            # here the space stands, and the drain — checking the metadata
-            # under this same lock — drops the note. The metadata delete is
-            # the commit.
+            # The note first, inside the lock: anything failing from here
+            # leaves the space standing, and the drain — checking the
+            # metadata under this lock — drops the note. The delete commits.
             self._note_trash(
                 {
                     "kind": "space",
@@ -1416,6 +1425,15 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     # ── resolution ─────────────────────────────────────────
 
+    def _scope_alive_now(self, snapshot: dict) -> bool:
+        """The scope's liveness, re-checked: a space's metadata, or a user
+        scope's still-materialized root."""
+        alive = self._alive_path()
+        if alive is not None:
+            return self._store._file_exists(alive)
+        root = self._resolve((), include_self=True, snapshot=snapshot)
+        return root is not None and self._store._directory_exists(root[0])
+
     def _alive_path(self) -> str | None:
         """The scope's liveness marker: a space's metadata, or a user's live root."""
         if self._user_key is not None:
@@ -1571,14 +1589,9 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     def read_json(self, path: str) -> dict:
         parts = _validate_segments(path)
-        # No locks and no post-read re-check: a single-file read is
-        # linearizable without one (see the module docstring). The download
-        # rides the probe wave optimistically against the logical path: with
-        # no pointer tree in the scope the logical path is the physical one,
-        # so the common case costs one wave — and when a pointer tree exists
-        # but resolution still picks that same path (the common case after
-        # any unrelated delete in the scope), the optimistic result stands
-        # rather than downloading the file again.
+        # No locks: a single-file read is linearizable through the pointer
+        # consult (module docstring). The download rides the wave against
+        # the logical path; reuse it once resolution and liveness hold.
         logical = f"{self._store._join(self._scope)}/{'/'.join(parts)}"
         snapshot, alive, optimistic, fast = self._probe_scope(
             self._covering(parts, include_self=False),
@@ -1590,8 +1603,10 @@ class _VolumeSpaceFiles(SpaceFiles):
         )
         if not alive:
             raise NotFound("Space not found")
+        reused = False
         if fast:
             raw, is_directory = optimistic
+            reused = True
         else:
             resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
             if resolved is None:
@@ -1599,9 +1614,16 @@ class _VolumeSpaceFiles(SpaceFiles):
             target = f"{resolved[0]}/{parts[-1]}"
             if target == logical:
                 raw, is_directory = optimistic  # resolution picked it already
+                reused = True
             else:
                 raw = self._store._try_download(target)
                 is_directory = raw is None and self._store._directory_exists(target)
+        # Fence the reuse: a whole-scope delete's drain can remove the
+        # pointer tree between the wave's liveness answer and its pointer
+        # probes, dressing old plain bytes up as current. A miss answers
+        # NotFound either way, so only returned bytes need the fence.
+        if reused and raw is not None and not self._scope_alive_now(snapshot):
+            raise NotFound("Space not found") from None
         if raw is None and is_directory:
             raise CorruptData("Expected a space file, found a directory") from None
         if raw is None:
@@ -1766,12 +1788,9 @@ class _VolumeSpaceFiles(SpaceFiles):
     def create_json(self, path: str, value: dict) -> None:
         parts = _validate_segments(path)
         encoded = _encode(value)
-        # A writer's locks: shared on the scope root and each ancestor,
-        # excluding a deletion of any of them, and exclusive on the target's
-        # own key, so a file and a directory cannot be created at one logical
-        # path at the same time. The parent check rides the probe wave
-        # optimistically against the logical path — valid with no pointer
-        # tree — so the common case is one wave plus the upload.
+        # Shared on the scope root and each ancestor, exclusive on the
+        # target's key, so a file and a directory never commit at one logical
+        # path together; the parent check rides the probe wave.
         with self._store._hold_shared_chain(
             self._scope, parts[:-1], query_name="create_space_file"
         ) as held:
@@ -1832,9 +1851,7 @@ class _VolumeSpaceFiles(SpaceFiles):
     def mkdirs(self, path: str) -> None:
         parts = _validate_segments(path)
         # The shared chain covers the ancestors; the target's own key is
-        # exclusive, so a file and a directory cannot be created at one
-        # logical path at the same time, whichever representation each
-        # would take.
+        # exclusive, so both kinds of creation serialize at one path.
         with self._store._hold_shared_chain(
             self._scope, parts[:-1], query_name="make_space_directories"
         ) as held:
@@ -1864,10 +1881,9 @@ class _VolumeSpaceFiles(SpaceFiles):
             if resolved is None:
                 raise NotFound("Space not found")
         directory, _ = resolved
-        # No logical ancestor may be a file — a file's physical slot is
-        # beside whichever generation the chain resolves to, and a chain
-        # created over one would put children under a logical file. The
-        # checks share one wave; the target's own slot is checked below.
+        # No logical ancestor may be a file, whichever generation its slot
+        # resolves beside: a chain over one would put children under a
+        # logical file. The checks share one wave; the target is below.
         blocking: list[bool] = []
         self._store._together(
             [
@@ -1892,13 +1908,17 @@ class _VolumeSpaceFiles(SpaceFiles):
             raise InvalidInput("A space file is in the way of that directory") from None
 
     def _ancestor_files(self, parts: Sequence[str], snapshot: dict) -> list[str]:
-        """The physical path a file at each logical ancestor of *parts* takes."""
+        """The physical path a file at each proper ancestor of *parts* takes.
+
+        Each ancestor's slot is beside its own parent's resolved generation,
+        so the first segment's slot sits beside the scope root itself.
+        """
         files: list[str] = []
-        for index in range(1, len(parts)):
-            prefix = self._resolve(parts[:index], include_self=True, snapshot=snapshot)
-            if prefix is None:
+        for index in range(len(parts) - 1):
+            parent = self._resolve(parts[:index], include_self=True, snapshot=snapshot)
+            if parent is None:
                 continue
-            files.append(f"{prefix[0]}/{parts[index]}")
+            files.append(f"{parent[0]}/{parts[index]}")
         return files
 
     def delete_tree(self, path: str) -> None:
@@ -2017,12 +2037,9 @@ class _VolumeSpaceFiles(SpaceFiles):
         answers = self._store._together(
             [lambda parts=parts: read_at(parts) for _, parts in entries]
         )
-        # The window is one multi-entry observation: re-probe its pointers —
-        # and the space's liveness, since a whole-space delete commits by
-        # removing metadata without advancing a pointer — and a path a
-        # committed deletion moved underneath reads once more. With no pointer
-        # tree in the scope (the common case), the re-probe is one sentinel
-        # call plus the liveness probe, and nothing can have moved.
+        # Re-probe the window's pointers and the space's liveness — a
+        # whole-space delete commits without advancing a pointer — and read
+        # a moved path once more; a pointer-free scope costs one call.
         fresh, still_alive, _, _ = self._probe_scope(targets, liveness=self._alive_path())
         moved_keys = {key for key, generation in fresh.items() if snapshot.get(key) != generation}
         if not still_alive:
