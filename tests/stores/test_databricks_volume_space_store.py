@@ -8,7 +8,13 @@ import time
 import pytest
 
 import omnigent.stores.space_store.databricks_volume as volume_module
-from omnigent.stores.space_store import Conflict, CorruptData, NotFound, SpaceStore
+from omnigent.stores.space_store import (
+    Conflict,
+    CorruptData,
+    InvalidInput,
+    NotFound,
+    SpaceStore,
+)
 from omnigent.stores.space_store.databricks_volume import AdvisoryLocks
 from tests.stores.fake_databricks_files import (
     VOLUME_ROOT,
@@ -52,11 +58,13 @@ def _holder(
 # ── Construction ───────────────────────────────────────────
 
 
-def test_construction_needs_postgres_or_a_coordinator() -> None:
+def test_construction_touches_no_storage() -> None:
     from sqlalchemy import create_engine
 
     from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
 
+    # No coordination, or a non-PostgreSQL one, is refused at construction:
+    # the store coordinates through PostgreSQL advisory locks.
     with pytest.raises(ValueError, match="database or lock coordinator"):
         DatabricksVolumeSpaceStore("dbfs:/Volumes/test/main/spaces")
     with pytest.raises(ValueError, match="PostgreSQL advisory locks"):
@@ -65,9 +73,6 @@ def test_construction_needs_postgres_or_a_coordinator() -> None:
         )
     with pytest.raises(ValueError, match="PostgreSQL advisory locks"):
         DatabricksVolumeSpaceStore("dbfs:/Volumes/test/main/spaces", db_uri="sqlite:///:memory:")
-
-
-def test_construction_touches_no_storage() -> None:
     _, files, _ = make_volume_space_store(maintain=True)
     assert files.calls == []
     # Constructed without maintenance: no call until something is written,
@@ -124,6 +129,45 @@ def test_a_logger_failure_that_left_no_file_is_retried() -> None:
     files_api.upload = failing_upload
     handle.create_json("data/x.json", {"n": 1})
     assert handle.read_json("data/x.json") == {"n": 1}
+
+
+def test_a_file_and_a_directory_cannot_be_created_at_one_path_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Both kinds of creation take the target's key exclusively, so a file
+    # and a directory at one logical path serialize: whichever commits first
+    # decides the path's kind, and the other is refused — never both.
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("docs")
+    arrived, resume = threading.Event(), threading.Event()
+    real_upload = files.upload
+    target_path = f"{VOLUME_ROOT}/spaces/{space.id}/files/docs/item"
+
+    def gated_upload(file_path: str, contents: object, *, overwrite: bool = False) -> None:
+        if file_path == target_path:
+            arrived.set()  # The existence checks passed; the upload is held.
+            resume.wait(10)
+        real_upload(file_path, contents, overwrite=overwrite)
+
+    files.upload = gated_upload
+
+    def creator() -> None:
+        handle.create_json("docs/item", {"kind": "file"})
+
+    thread = threading.Thread(target=creator)
+    thread.start()
+    assert arrived.wait(10)
+    with pytest.raises(Conflict, match="busy"):
+        handle.mkdirs("docs/item")
+    resume.set()
+    thread.join(10)
+    files.upload = real_upload
+    assert handle.list_paths("docs") == ["item"]
+    with pytest.raises(InvalidInput, match="in the way"):
+        handle.mkdirs("docs/item")
 
 
 def test_a_directory_in_the_way_matches_the_local_store() -> None:
@@ -276,28 +320,6 @@ def test_a_stale_marker_older_than_the_grace_is_repaired() -> None:
 
 
 # ── Deletion and the deferred drain ────────────────────────
-
-
-def test_a_deleted_space_refuses_work_while_its_files_wait_to_drain() -> None:
-    store, files, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    handle = store.space_files(space.id)
-    handle.mkdirs("data")
-    handle.create_json("data/x.json", {"n": 1})
-
-    assert store.delete(space.id) is True
-    # The space is gone at once; its files are still in the volume, undrained.
-    assert any(path.endswith("data/x.json") for path in files.tree())
-    with pytest.raises(NotFound, match="Space not found"):
-        handle.create_json("data/y.json", {"n": 2})
-    with pytest.raises(NotFound):
-        handle.read_json("data/x.json")
-    with pytest.raises(NotFound):
-        handle.list_paths("data")
-
-    while store._drain_step():
-        pass
-    assert not any(f"/spaces/{space.id}/" in path for path in files.tree())
 
 
 def test_a_delete_that_fails_keeps_the_space_and_drops_its_intent() -> None:
@@ -724,24 +746,50 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
         engine.dispose()
 
 
-def test_concurrent_locked_writes_share_one_pool_of_sessions(db_uri: str) -> None:
+def test_concurrent_locked_writes_share_one_pool_of_sessions(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Each thread holds one connection for its whole record-lock-plus-write,
-    # however deep the nesting inside it, so the lock pool serves them all.
+    # however deep the nesting inside it, so the lock pool serves them all —
+    # and when every writer's release piggybacks a drain over a pending-note
+    # backlog whose downloads are held, cleanup's own admission keeps pool
+    # connections for foreground writes instead of holding them all while
+    # waiting for one more of its own.
+    monkeypatch.setattr(volume_module, "_LOCK_POOL_TIMEOUT_S", 3)
     engine = _postgres_engine(db_uri)
     try:
         from concurrent.futures import ThreadPoolExecutor
 
         from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+        from tests.stores.fake_databricks_files import FakeDatabricksFiles
 
+        serving = {"on": False}
+        files_api = FakeDatabricksFiles()
         store = DatabricksVolumeSpaceStore(
             "dbfs:/Volumes/test/main/spaces",
             engine=engine,
-            workspace_client=FakeWorkspaceClient(),
+            workspace_client=FakeWorkspaceClient(files_api),
+            maintain=lambda: serving["on"],
         )
+        doomed = [
+            store.create(ALICE, f"Wide {number}").id
+            for number in range(volume_module._LOCK_POOL_SIZE)
+        ]
+        for space_id in doomed:
+            handle = store.space_files(space_id)
+            handle.mkdirs("data")
+            handle.create_json("data/x.json", {"n": 1})
+            assert store.delete(space_id) is True  # one pending note each
+
         space = store.create(ALICE, "Board")
         files = store.space_files(space.id)
         files.mkdirs("data")
         barrier = threading.Barrier(volume_module._LOCK_POOL_SIZE, timeout=10)
+        # Hold the admitted drains' note downloads until every writer has
+        # released its lock: at most the admission cap park here, and the
+        # rest of the pool stays open to foreground work.
+        admitted = volume_module._DRAIN_CONCURRENCY
+        arrived, resume = files_api.gate_calls("/.trash/", count=admitted)
 
         def writer(number: int) -> None:
             with files.exclusive(f"records/r{number}") as got:
@@ -749,9 +797,25 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(db_uri: str) -> Non
                 barrier.wait()
                 files.create_json(f"data/r{number}.json", {"n": number})
 
-        with ThreadPoolExecutor(max_workers=volume_module._LOCK_POOL_SIZE) as pool:
-            list(pool.map(writer, range(volume_module._LOCK_POOL_SIZE)))
-        assert len(files.list_paths("data")) == volume_module._LOCK_POOL_SIZE
+        serving["on"] = True
+        pool = ThreadPoolExecutor(max_workers=volume_module._LOCK_POOL_SIZE)
+        try:
+            pool.map(writer, range(volume_module._LOCK_POOL_SIZE))
+            assert arrived.wait(30), "the admitted drains reached their downloads"
+            # A foreground write completes while cleanup holds connections:
+            # admission left it more than the checkout timeout's worth of pool.
+            files.create_json("data/foreground.json", {"n": 0})
+        finally:
+            resume.set()
+            pool.shutdown()
+        assert len(files.list_paths("data")) == volume_module._LOCK_POOL_SIZE + 1
+        # The backlog finishes: a step may legitimately remove nothing while
+        # it completes already-empty trees, so the loop runs on the notes.
+        while [p for p, e in files_api.tree().items() if "/.trash/" in p and not e.is_directory]:
+            store._drain_step()
+        assert not [
+            p for p, e in files_api.tree().items() if "/.trash/" in p and not e.is_directory
+        ]
     finally:
         engine.dispose()
 
@@ -802,20 +866,6 @@ def test_a_batch_reads_its_paths_together_under_one_session() -> None:
     ]
 
 
-def test_a_deleted_space_refuses_every_path_of_a_batch() -> None:
-    store, _, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    handle = store.space_files(space.id)
-    handle.mkdirs("data/cards")
-    handle.create_json("data/cards/one.json", {"n": 1})
-    assert store.delete(space.id) is True
-
-    reads = handle.read_json_batch(["data/cards/one.json", "data/missing.json", "data/cards"])
-    assert [type(result.error) for result in reads] == [NotFound, NotFound, NotFound]
-    listings = handle.list_paths_batch(["data/cards", "data"])
-    assert all(isinstance(listing.error, NotFound) for listing in listings)
-
-
 def test_a_batch_racing_a_committed_delete_answers_what_the_tree_is_now(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -828,6 +878,18 @@ def test_a_batch_racing_a_committed_delete_answers_what_the_tree_is_now(
     from omnigent.stores.space_store import InvalidInput
 
     store, files_api, _ = make_volume_space_store(maintain=False)
+    dead = store.create(ALICE, "Dead")
+    dead_files = store.space_files(dead.id)
+    dead_files.mkdirs("data/cards")
+    dead_files.create_json("data/cards/one.json", {"n": 1})
+    assert store.delete(dead.id) is True
+    # A whole-space delete refuses every path of a batch, read or listing:
+    # the batch's liveness path answers the scope, not each file.
+    reads = dead_files.read_json_batch(["data/cards/one.json", "data/missing.json", "data/cards"])
+    assert [type(result.error) for result in reads] == [NotFound, NotFound, NotFound]
+    listings = dead_files.list_paths_batch(["data/cards", "data"])
+    assert all(isinstance(listing.error, NotFound) for listing in listings)
+
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("data")
     handle.create_json("data/a.json", {"n": 1})
@@ -892,28 +954,27 @@ def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
             },
         )
 
-    batched: list[int] = []
-    original = spaces_conftest.HookedFiles.read_json_batch
+    # The page's record downloads fly together: a window of eight is in
+    # flight at the SDK at once — one path at a time never gets there.
+    arrived, resume = files_api.gate_calls("/data/cards/", count=8)
+    listed: list = []
 
-    def counting(self, paths, *args, **kwargs):  # type: ignore[no-untyped-def]
-        batched.append(len(paths))
-        return original(self, paths, *args, **kwargs)
+    def reader() -> None:
+        listed.append(
+            service.rpc(
+                app["id"],
+                app["published_revision"],
+                "data.v1.list",
+                {"collection": "cards", "limit": 100},
+            )["items"]
+        )
 
-    spaces_conftest.HookedFiles.read_json_batch = counting  # type: ignore[method-assign]
-    try:
-        listed = service.rpc(
-            app["id"],
-            app["published_revision"],
-            "data.v1.list",
-            {"collection": "cards", "limit": 100},
-        )["items"]
-    finally:
-        spaces_conftest.HookedFiles.read_json_batch = original  # type: ignore[method-assign]
-
-    assert [item["id"] for item in listed] == [f"c{number:02d}" for number in range(12)]
-    # The page's reads ride multi-path windows of at most eight, not one path
-    # at a time.
-    assert batched and max(batched) == 8 and min(batched) > 1
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert arrived.wait(10), "the window's downloads never flew together"
+    resume.set()
+    thread.join(10)
+    assert [item["id"] for item in listed[0]] == [f"c{number:02d}" for number in range(12)]
 
 
 # ── Deletion-intent validation ─────────────────────────────
@@ -1031,6 +1092,60 @@ def test_a_concurrent_drain_keeps_an_in_flight_space_deletes_note() -> None:
         pass
     assert not [path for path in files.tree() if f"/spaces/{space_id}/" in path]
     assert not [path for path in files.tree() if "/.trash/" in path]
+
+
+def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone() -> None:
+    # A child deletion holds the shared scope-root and ancestor locks with
+    # its exclusive target, so a whole-space deletion waits for it: the
+    # child's pointer cannot be published after that deletion's cleanup
+    # already removed the scope's storage.
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/a.json", {"n": 1})
+    handle.create_json("keep.json", {"n": 2})
+    pointer_path = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
+    paused, proceed = threading.Event(), threading.Event()
+    real_upload = files.upload
+
+    def gated_upload(file_path: str, contents: object, *, overwrite: bool = False) -> None:
+        if file_path == pointer_path:
+            paused.set()  # The intent is durable; the commit is not yet.
+            proceed.wait(10)
+        real_upload(file_path, contents, overwrite=overwrite)
+
+    files.upload = gated_upload
+
+    def child_deleter() -> None:
+        handle.delete_tree("docs")
+
+    child_thread = threading.Thread(target=child_deleter)
+    child_thread.start()
+    assert paused.wait(10)
+    outcome: dict[str, object] = {}
+
+    def space_deleter() -> None:
+        outcome["deleted"] = store.delete(space.id)
+
+    space_thread = threading.Thread(target=space_deleter)
+    space_thread.start()
+    space_thread.join(1.5)
+    # The whole-space delete waits: the child's shared scope-root hold
+    # excludes it, so nothing is removed while the child is uncommitted.
+    assert store.get(space.id) is not None
+    proceed.set()
+    child_thread.join(10)
+    space_thread.join(10)
+    files.upload = real_upload
+    assert outcome["deleted"] is True
+    guard = 0
+    while [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
+        store._drain_step()
+        guard += 1
+        assert guard < 100
+    # No physical storage for the space survives, pointer mirror included.
+    assert not [p for p, e in files.tree().items() if f"/spaces/{space.id}/" in p]
 
 
 def test_an_accepted_pointer_leaf_path_never_poisons_an_ancestor() -> None:

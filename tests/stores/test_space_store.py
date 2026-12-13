@@ -258,6 +258,10 @@ def test_writes_after_a_deletion_fail_and_never_bring_its_files_back(
         files.mkdirs("data/cards/c1")
     with pytest.raises(NotFound, match="Space not found"):
         files.create_json("data/cards/y.json", {"a": 2})
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/x.json")
+    with pytest.raises(NotFound):
+        files.list_paths("data/cards")
     assert store.rename(space.id, "Renamed") is None
     # Nothing of the space remains in the backend's storage, whichever its
     # layout is, once the deferred cleanup has run.
@@ -528,6 +532,16 @@ def test_delete_tree_removes_a_file_or_a_directory_at_once(
         files.read_json("data/cards/c1")
     with pytest.raises(NotFound):
         files.list_paths("data/cards/c1")
+    # A file ancestor refuses the whole chain, whichever representation
+    # either side would take, and the file keeps its contents.
+    files.create_json("data/cards/c1", {"kind": "file"})
+    with pytest.raises(InvalidInput, match="in the way"):
+        files.mkdirs("data/cards/c1/deeper/leaf")
+    assert files.read_json("data/cards/c1") == {"kind": "file"}
+    assert files.list_paths("data/cards") == ["c1"]
+    files.delete_tree("data/cards/c1")
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/c1")
 
 
 def test_delete_tree_detaches_at_once_and_removes_files_a_step_at_a_time(

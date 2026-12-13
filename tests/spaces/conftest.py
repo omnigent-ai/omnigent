@@ -519,6 +519,7 @@ _LOCAL_ONLY_CASES = frozenset(
         "test_a_cursor_from_another_space_is_answered_with_resync",
         "test_malformed_numeric_cursor_parts_are_answered_with_resync",
         "test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync",
+        "test_a_backlog_larger_than_one_read_is_answered_with_resync",
     }
 )
 

@@ -3,9 +3,9 @@
 The interim store for a server deployed as a Databricks App, which runs on
 Lakebase and a UC volume and has no shared file system for the local store.
 A database-backed store may replace it; until then this one serves Spaces
-there with no schema change. Read speed is addressed separately by a
-forthcoming owner-side cache: this store only has to be correct underneath
-it and cheap enough for the uncached paths.
+there with no schema change. Its responsibility is correct storage and
+bounded per-request work; read speed comes from the owner-side cache that
+sits above it.
 
 ## Deletion: hide, then clean up
 
@@ -178,6 +178,10 @@ _DRAIN_REMOVALS_PER_STEP = 64
 _DRAIN_NOTES_PER_STEP = 8
 # Notes one step may consider, past the busy ones other instances hold.
 _DRAIN_NOTE_CANDIDATES = 32
+# Drains one instance may hold a note's session at once: each also opens a
+# second short session to validate the note, so this many keep at most
+# 2 x this many pool connections tied up in cleanup, never the whole pool.
+_DRAIN_CONCURRENCY = 4
 # Directories one drain step may visit, and listing entries it may read: a
 # step never walks or reads without bound, whatever the tree's width.
 _DRAIN_DIR_VISITS_PER_STEP = 64
@@ -387,6 +391,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             self._client = WorkspaceClient()
         self._executor: ThreadPoolExecutor | None = None
         self._executor_lock = threading.Lock()
+        # Nonblocking admission for drains, so cleanup never holds every
+        # pool connection waiting for one more of its own.
+        self._drain_admission = threading.Semaphore(_DRAIN_CONCURRENCY)
         # This thread's open lease and the lock keys it holds, with how deeply.
         self._held = threading.local()
 
@@ -1199,21 +1206,26 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 break
             if is_dir:
                 continue
-            with self._name_lock(
-                _TRASH_DIR,
-                f"note/{note}",
-                query_name="drain_trash_note",
-                timeout_s=0,
-            ) as held:
-                if not held:
-                    continue  # Another instance is draining this note.
-                share = max(1, remaining // max(1, pending - drained))
-                step, complete = self._drain_note(note, share, reads_left)
-                drained += 1
-                removed += step
-                remaining -= step
-                if complete:
-                    self._delete_file(self._join(_TRASH_DIR, note))
+            if not self._drain_admission.acquire(blocking=False):
+                break  # This instance drains at most a few notes at once.
+            try:
+                with self._name_lock(
+                    _TRASH_DIR,
+                    f"note/{note}",
+                    query_name="drain_trash_note",
+                    timeout_s=0,
+                ) as held:
+                    if not held:
+                        continue  # Another instance is draining this note.
+                    share = max(1, remaining // max(1, pending - drained))
+                    step, complete = self._drain_note(note, share, reads_left)
+                    drained += 1
+                    removed += step
+                    remaining -= step
+                    if complete:
+                        self._delete_file(self._join(_TRASH_DIR, note))
+            finally:
+                self._drain_admission.release()
         return removed
 
     def _drain_note(self, note: str, budget: int, reads_left: list[int]) -> tuple[int, bool]:
@@ -1602,6 +1614,8 @@ class _VolumeSpaceFiles(SpaceFiles):
         return self._listed(_validate_segments(path))
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        # The provider is unsorted, so every page reads the whole physical
+        # directory once; the cost is bounded by its size, not the page's.
         names = self._listed(_validate_segments(path))
         start = 0 if after is None else bisect.bisect_right(names, after)
         page = names[start : start + limit]
@@ -1755,53 +1769,63 @@ class _VolumeSpaceFiles(SpaceFiles):
         parts = _validate_segments(path)
         encoded = _encode(value)
         # A writer's locks: shared on the scope root and each ancestor,
-        # excluding a deletion of any of them. The parent check rides the
-        # probe wave optimistically against the logical path — valid with no
-        # pointer tree — so the common case is one wave plus the upload.
+        # excluding a deletion of any of them, and exclusive on the target's
+        # own key, so a file and a directory cannot be created at one logical
+        # path at the same time. The parent check rides the probe wave
+        # optimistically against the logical path — valid with no pointer
+        # tree — so the common case is one wave plus the upload.
         with self._store._hold_shared_chain(
             self._scope, parts[:-1], query_name="create_space_file"
         ) as held:
             if not held:
                 raise self._store._busy()
-            chain = "/".join(parts[:-1])
-            logical = f"{self._store._join(self._scope)}/{chain}" if chain else self._scope_root()
-            # The covering pointers include the target's own slot: a
-            # directory may occupy the same logical path at a generation
-            # address, which the plain-path checks cannot see.
-            snapshot, alive, optimistic, fast = self._probe_scope(
-                self._covering(parts, include_self=True),
-                liveness=self._alive_path(),
-                optimistic=[lambda: self._store._directory_exists(logical)],
-            )
-            if not alive:
+            with self._store._hold_exclusive_dir(
+                self._scope, parts, query_name="create_space_file"
+            ) as target:
+                if not target:
+                    raise self._store._busy()
+                self._create_within(parts, encoded)
+
+    def _create_within(self, parts: Sequence[str], encoded: bytes) -> None:
+        chain = "/".join(parts[:-1])
+        logical = f"{self._store._join(self._scope)}/{chain}" if chain else self._scope_root()
+        # The covering pointers include the target's own slot: a
+        # directory may occupy the same logical path at a generation
+        # address, which the plain-path checks cannot see.
+        snapshot, alive, optimistic, fast = self._probe_scope(
+            self._covering(parts, include_self=True),
+            liveness=self._alive_path(),
+            optimistic=[lambda: self._store._directory_exists(logical)],
+        )
+        if not alive:
+            raise NotFound("Space not found")
+        if fast:
+            parent, parent_exists = logical, optimistic[0]
+        else:
+            resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
+            if resolved is None:
                 raise NotFound("Space not found")
-            if fast:
-                parent, parent_exists = logical, optimistic[0]
+            parent, _ = resolved
+            if parent == logical:
+                # Resolution picked the path the optimistic check read.
+                parent_exists = optimistic[0]
             else:
-                resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
-                if resolved is None:
-                    raise NotFound("Space not found")
-                parent, _ = resolved
-                if parent == logical:
-                    # Resolution picked the path the optimistic check read.
-                    parent_exists = optimistic[0]
-                else:
-                    parent_exists = self._store._directory_exists(parent)
-                # A directory can occupy the same logical path at a
-                # generation address; the create-only upload only conflicts
-                # with the plain representation.
-                directory = self._resolve(parts, include_self=True, snapshot=snapshot)
-                plain = f"{logical}/{parts[-1]}"
-                if (
-                    directory is not None
-                    and directory[0] != plain
-                    and self._store._directory_exists(directory[0])
-                ):
-                    raise Conflict("Space file already exists", reason="already_exists") from None
-            if not parent_exists:
-                raise NotFound("Space directory not found")
-            if not self._store._upload_create_only(f"{parent}/{parts[-1]}", encoded):
-                raise Conflict("Space file already exists", reason="already_exists")
+                parent_exists = self._store._directory_exists(parent)
+            # A directory can occupy the same logical path at a
+            # generation address; the create-only upload only conflicts
+            # with the plain representation.
+            directory = self._resolve(parts, include_self=True, snapshot=snapshot)
+            plain = f"{logical}/{parts[-1]}"
+            if (
+                directory is not None
+                and directory[0] != plain
+                and self._store._directory_exists(directory[0])
+            ):
+                raise Conflict("Space file already exists", reason="already_exists") from None
+        if not parent_exists:
+            raise NotFound("Space directory not found")
+        if not self._store._upload_create_only(f"{parent}/{parts[-1]}", encoded):
+            raise Conflict("Space file already exists", reason="already_exists")
 
     def _scope_root(self) -> str:
         """The scope's plain root path."""
@@ -1809,40 +1833,75 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     def mkdirs(self, path: str) -> None:
         parts = _validate_segments(path)
-        errors = _errors()
+        # The shared chain covers the ancestors; the target's own key is
+        # exclusive, so a file and a directory cannot be created at one
+        # logical path at the same time, whichever representation each
+        # would take.
         with self._store._hold_shared_chain(
-            self._scope, parts, query_name="make_space_directories"
+            self._scope, parts[:-1], query_name="make_space_directories"
         ) as held:
             if not held:
                 raise self._store._busy()
-            snapshot, alive, _, _ = self._probe_scope(
-                self._covering(parts, include_self=True), liveness=self._alive_path()
-            )
-            if not alive and not self._create_root:
+            with self._store._hold_exclusive_dir(
+                self._scope, parts, query_name="make_space_directories"
+            ) as target:
+                if not target:
+                    raise self._store._busy()
+                self._materialize(parts)
+
+    def _materialize(self, parts: Sequence[str]) -> None:
+        errors = _errors()
+        snapshot, alive, _, _ = self._probe_scope(
+            self._covering(parts, include_self=True), liveness=self._alive_path()
+        )
+        if not alive and not self._create_root:
+            raise NotFound("Space not found")
+        resolved = self._resolve(parts, include_self=True, snapshot=snapshot, alive=alive)
+        if resolved is None:
+            if not self._create_root:
                 raise NotFound("Space not found")
-            resolved = self._resolve(parts, include_self=True, snapshot=snapshot, alive=alive)
+            # A deleted user scope: resolve without its liveness gate, so
+            # the call below materializes the live generation — reborn.
+            resolved = self._resolve(parts, include_self=True, snapshot=snapshot)
             if resolved is None:
-                if not self._create_root:
-                    raise NotFound("Space not found")
-                # A deleted user scope: resolve without its liveness gate, so
-                # the call below materializes the live generation — reborn.
-                resolved = self._resolve(parts, include_self=True, snapshot=snapshot)
-                if resolved is None:
-                    raise NotFound("Space not found")
-            directory, _ = resolved
-            # A file can occupy the same logical path while the directory's
-            # generation address leaves its physical slot free; the API only
-            # rejects the plain representation.
-            plain = f"{directory.rsplit('/', 1)[0]}/{parts[-1]}"
-            if plain != directory and self._store._file_exists(plain):
-                raise InvalidInput("A space file is in the way of that directory") from None
-            try:
-                # One call creates the deepest directory and with it every
-                # missing ancestor — including a detached ancestor's live
-                # generation, which is how a scope or directory is reborn.
-                self._store._client.files.create_directory(directory)
-            except (errors.BadRequest, errors.AlreadyExists, errors.ResourceConflict):
-                raise InvalidInput("A space file is in the way of that directory") from None
+                raise NotFound("Space not found")
+        directory, _ = resolved
+        # No logical ancestor may be a file — a file's physical slot is
+        # beside whichever generation the chain resolves to, and a chain
+        # created over one would put children under a logical file. The
+        # checks share one wave; the target's own slot is checked below.
+        blocking: list[bool] = []
+        self._store._together(
+            [
+                lambda path=path: blocking.append(self._store._file_exists(path))
+                for path in self._ancestor_files(parts, snapshot)
+            ]
+        )
+        if any(blocking):
+            raise InvalidInput("A space file is in the way of that directory") from None
+        # A file can occupy the same logical path while the directory's
+        # generation address leaves its physical slot free; the API only
+        # rejects the plain representation.
+        plain = f"{directory.rsplit('/', 1)[0]}/{parts[-1]}"
+        if plain != directory and self._store._file_exists(plain):
+            raise InvalidInput("A space file is in the way of that directory") from None
+        try:
+            # One call creates the deepest directory and with it every
+            # missing ancestor — including a detached ancestor's live
+            # generation, which is how a scope or directory is reborn.
+            self._store._client.files.create_directory(directory)
+        except (errors.BadRequest, errors.AlreadyExists, errors.ResourceConflict):
+            raise InvalidInput("A space file is in the way of that directory") from None
+
+    def _ancestor_files(self, parts: Sequence[str], snapshot: dict) -> list[str]:
+        """The physical path a file at each logical ancestor of *parts* takes."""
+        files: list[str] = []
+        for index in range(1, len(parts)):
+            prefix = self._resolve(parts[:index], include_self=True, snapshot=snapshot)
+            if prefix is None:
+                continue
+            files.append(f"{prefix[0]}/{parts[index]}")
+        return files
 
     def delete_tree(self, path: str) -> None:
         parts = _validate_segments(path)
@@ -1856,40 +1915,49 @@ class _VolumeSpaceFiles(SpaceFiles):
             self._store._delete_file(f"{parent}/{parts[-1]}")
             return
         # A directory: hide it in O(1) under the exclusive lock on it alone.
-        # The lock is the serialization point, so the current generation, the
-        # physical target and its existence are resolved under it: a stale
-        # pre-lock snapshot could otherwise roll the pointer back to an older
-        # generation, restoring deleted data and hiding acknowledged writes.
-        # The note (durable intent: the plan and the doomed physical directory)
-        # goes first; the pointer upload commits the deletion.
-        with self._store._hold_exclusive_dir(
-            self._scope, parts, query_name="delete_space_tree"
-        ) as held:
-            if not held:
+        # The shared chain on the scope root and each ancestor — the same
+        # order as a writer's — makes a whole-scope deletion wait, so this
+        # cannot publish its pointer after that deletion's cleanup already
+        # removed the scope's storage. The locks are the serialization point,
+        # so the current generation, the physical target and its existence
+        # are resolved under them: a stale pre-lock snapshot could otherwise
+        # roll the pointer back to an older generation, restoring deleted
+        # data and hiding acknowledged writes. The note (durable intent: the
+        # plan and the doomed physical directory) goes first; the pointer
+        # upload commits the deletion.
+        with self._store._hold_shared_chain(
+            self._scope, parts[:-1], query_name="delete_space_tree"
+        ) as chain:
+            if not chain:
                 raise self._store._busy()
-            resolved = self._resolve(parts, include_self=True)
-            if resolved is None:
-                return  # Deleted by another request while this one waited.
-            directory, snapshot = resolved
-            if not self._store._directory_exists(directory):
-                parent = self._resolve_parent(parts, snapshot)
-                self._store._delete_file(f"{parent}/{parts[-1]}")
-                return
-            current = snapshot.get("/".join(parts))
-            self._store._note_trash(
-                {
-                    "kind": "dir",
-                    "scope": self._scope,
-                    "parts": list(parts),
-                    "generation": current or 0,
-                    "doomed": directory,
-                }
-            )
-            self._store._upload(
-                self._store._pointer_path(self._pointer_root, parts),
-                str((current or 0) + 1).encode("utf-8"),
-                overwrite=True,
-            )
+            with self._store._hold_exclusive_dir(
+                self._scope, parts, query_name="delete_space_tree"
+            ) as held:
+                if not held:
+                    raise self._store._busy()
+                resolved = self._resolve(parts, include_self=True)
+                if resolved is None:
+                    return  # Deleted by another request while this one waited.
+                directory, snapshot = resolved
+                if not self._store._directory_exists(directory):
+                    parent = self._resolve_parent(parts, snapshot)
+                    self._store._delete_file(f"{parent}/{parts[-1]}")
+                    return
+                current = snapshot.get("/".join(parts))
+                self._store._note_trash(
+                    {
+                        "kind": "dir",
+                        "scope": self._scope,
+                        "parts": list(parts),
+                        "generation": current or 0,
+                        "doomed": directory,
+                    }
+                )
+                self._store._upload(
+                    self._store._pointer_path(self._pointer_root, parts),
+                    str((current or 0) + 1).encode("utf-8"),
+                    overwrite=True,
+                )
 
     def _resolve_parent(self, parts: Sequence[str], snapshot: dict[str, int | None]) -> str:
         """The file target's parent from an existing snapshot."""

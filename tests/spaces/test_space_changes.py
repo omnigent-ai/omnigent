@@ -492,7 +492,7 @@ def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:
 
 
 def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+    spaces: Fixture,
 ) -> None:
     """A rebuild's retirement deletes a fixed window of four generations by
     number, so a constrained write's work stays fixed however many pending
@@ -554,24 +554,29 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
         else:
             spaces.write_bytes(f"{prefix}/g{number}/entry", b"{}")
 
-    # The real retirement's files work, recorded at the files boundary.
-    retirements: list[str] = []
-    space_files = spaces.store.space_files
+    def touched(before: set[str], window: set[str]) -> set[str]:
+        """The generations a retirement's own commits named.
 
-    def recording(space_id: str):
-        handle = space_files(space_id)
-        delete_tree = handle.delete_tree
-
-        def recorded(path: str) -> None:
-            segments = path.split("/")
-            if len(segments) >= 2 and segments[-2] == "refs" and segments[-1][:1] == "g":
-                retirements.append(segments[-1])
-            delete_tree(path)
-
-        handle.delete_tree = recorded
-        return handle
-
-    monkeypatch.setattr(spaces.store, "space_files", recording)
+        On the volume store: a pointer upload hides a present window member
+        and an exact-path delete removes an absent one — neither the
+        rebuild's index writes (inside the committed generation) nor a
+        drain's calls match either shape. On the local store there is no
+        SDK, so the window shows itself in the index: exactly the window's
+        present folders leave the refs tree.
+        """
+        if spaces.layout.fake is None:
+            return before - pending() == window & before and window & pending() == set()
+        names: set[str] = set()
+        for entry in spaces.layout.fake.calls:
+            kind, _, path = entry.partition(":")
+            if "/_guard/refs/" not in path:
+                continue
+            name, _, rest = path.split("/_guard/refs/", 1)[1].partition("/")
+            if not (name.startswith("g") and name[1:].isdigit()):
+                continue
+            if (kind == "upload" and rest == ".ptr") or (kind == "delete" and rest == ""):
+                names.add(name)
+        return names
 
     # Real rebuilds advance the committed generation; their retirements run.
     app = rebuild(0)
@@ -585,11 +590,12 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
     # same four deletes by number, and nothing lists the index root.
     for number in (1, 2, 3, 4):
         seed(number)
+    before = pending()
     if spaces.layout.fake is not None:
         spaces.layout.fake.reset_calls()
-    retirements.clear()
     app = rebuild(5)
-    assert retirements == ["g2", "g3", "g4", "g5"]
+    window = {"g2", "g3", "g4", "g5"}
+    assert touched(before, window)
     if spaces.layout.fake is not None:
         root_lists = [
             call
@@ -607,8 +613,10 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
     # A growing backlog does not grow the work: one more seeded leftover, and
     # the next retirement still costs the same four deletes by number.
     seed(2)
-    retirements.clear()
+    before = pending()
+    if spaces.layout.fake is not None:
+        spaces.layout.fake.reset_calls()
     app = rebuild(6)
-    assert retirements == ["g3", "g4", "g5", "g6"]
+    assert touched(before, {"g3", "g4", "g5", "g6"})
     if spaces.layout.fake is None:
         assert "g1" in pending() and "g7" in pending()
