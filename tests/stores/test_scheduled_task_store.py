@@ -4893,3 +4893,33 @@ def test_list_failed_runs_seeks_the_task_status_index(
         assert plans and all("ix_scheduled_task_runs_task_status" in plan for plan in plans)
         assert not any("TEMP B-TREE" in plan for plan in plans), plans
     assert len(store.list_failed_runs(task_id, limit=10)) == 4
+
+
+# Guards that the in-flight read examines one page: a full page of stale runs answers busy and
+# clears a page, so the next read goes ahead; a reviewer would miss it because LIMIT 1 after a
+# time filter looks bounded.
+def test_a_full_page_of_stale_running_runs_is_busy_once_then_cleared(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task_id = _uid("st_inflight")
+    store.create(
+        scheduled_task_id=task_id,
+        name="n",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    conversation_id = _uid("conv")
+    for index in range(25):
+        store.create_run(
+            run_id=_uid(f"sr_{index}"),
+            scheduled_task_id=task_id,
+            status="running",
+            scheduled_at=100 + index,
+            conversation_id=conversation_id,
+            fired_at=100 + index,
+        )
+    assert store.get_in_flight_run_for_conversation(conversation_id, running_since=1000)
+    assert store.get_in_flight_run_for_conversation(conversation_id, running_since=1000) is None

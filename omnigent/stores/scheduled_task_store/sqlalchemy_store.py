@@ -19,7 +19,6 @@ from sqlalchemy import (
     asc,
     delete,
     desc,
-    func,
     or_,
     select,
     tuple_,
@@ -2033,7 +2032,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """
         starting_code = encode_scheduled_task_run_status("starting")
         running_code = encode_scheduled_task_run_status("running")
-        began = func.coalesce(SqlScheduledTaskRun.fired_at, SqlScheduledTaskRun.scheduled_at)
         with self._session("select_in_flight_run_by_conversation") as session:
             stmt = (
                 select(SqlScheduledTaskRun)
@@ -2041,12 +2039,23 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     SqlScheduledTaskRun.workspace_id == current_workspace_id(),
                     SqlScheduledTaskRun.conversation_id == conversation_id,
                     SqlScheduledTaskRun.status.in_((starting_code, running_code)),
-                    began > running_since,
                 )
-                .limit(1)
+                .limit(_RUNNING_RUN_READ_LIMIT)
             )
-            row = session.execute(stmt).scalars().first()
-            return _run_to_entity(row) if row is not None else None
+            rows = list(session.execute(stmt).scalars())
+            fresh = next((row for row in rows if _began(row) > running_since), None)
+            if fresh is not None:
+                return _run_to_entity(fresh)
+            if len(rows) < _RUNNING_RUN_READ_LIMIT:
+                return None
+            # A full page of stale runs could hide a fresh one: busy, and clear one page.
+            busy = _run_to_entity(rows[0])
+            stale_task = next(
+                (row.scheduled_task_id for row in rows if row.status == running_code), None
+            )
+        if stale_task is not None:
+            self.has_unfinished_run(stale_task, running_since=running_since)
+        return busy
 
     def get_running_run_by_conversation(self, conversation_id: str) -> ScheduledTaskRun | None:
         """Return the ``running`` run for a conversation, or ``None``.
