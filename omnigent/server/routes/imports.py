@@ -10,7 +10,7 @@ import logging
 import secrets
 import threading
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast, get_args
 
@@ -590,7 +590,7 @@ async def _stream_local_sessions_from_host(
     ping_interval_s: float | None = None,
     deadline_s: float | None = None,
     skip_external_session_ids: Sequence[str] = (),
-) -> AsyncIterator[dict[str, Any] | ImportProgress]:
+) -> AsyncGenerator[Mapping[str, Any] | ImportProgress, None]:
     """Yield requested local sessions one at a time as they stream in.
 
     Sends a recent or exact import frame and drains the per-request queue the
@@ -646,7 +646,7 @@ async def _stream_local_sessions_from_host(
         )
     )
     frame = encode_host_frame(request_frame)
-    queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+    queue: asyncio.Queue[tuple[str, Mapping[str, Any]]] = asyncio.Queue()
     host_conn.pending_import_local[request_id] = queue
     stream_deadline_s = deadline_s if deadline_s is not None else _LOCAL_IMPORT_STREAM_DEADLINE_S
     deadline = None if stream_deadline_s is None else time.monotonic() + stream_deadline_s
@@ -1393,7 +1393,10 @@ def create_imports_router(
         if concurrency_fn is None:
             return LOCAL_IMPORT_CONCURRENCY
         try:
-            value = int(concurrency_fn() if callable(concurrency_fn) else concurrency_fn)
+            raw = concurrency_fn() if callable(concurrency_fn) else concurrency_fn
+            if not isinstance(raw, int | float | str):
+                raise TypeError(f"expected a number, got {type(raw).__name__}")
+            value = int(raw)
         except Exception:  # a broken override must not fail the import
             _logger.warning("import_save_concurrency failed; using the default", exc_info=True)
             return LOCAL_IMPORT_CONCURRENCY

@@ -193,9 +193,10 @@ def _next_budgeted_line(handle: BinaryIO, *, used: int, have_items: bool) -> byt
     read past :data:`IMPORT_READ_BUDGET_BYTES` ends it, read only far enough to
     know.
     """
-    if not have_items:
+    budget = IMPORT_READ_BUDGET_BYTES
+    if not have_items or budget is None:
         return handle.readline()
-    remaining = max(0, IMPORT_READ_BUDGET_BYTES - used)
+    remaining = max(0, budget - used)
     raw = handle.readline(remaining + 1)
     return None if len(raw) > remaining else raw
 

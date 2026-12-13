@@ -668,7 +668,7 @@ class HostConnection:
     # per-request queue the /imports/local handler drains (vs a single future).
     # Each item is a ("session" | "progress" | "done", dict) tuple, or a terminal
     # ("disconnected", dict) the registry pushes when this connection goes away.
-    pending_import_local: dict[str, asyncio.Queue[tuple[str, dict[str, Any]]]] = field(
+    pending_import_local: dict[str, asyncio.Queue[tuple[str, Mapping[str, Any]]]] = field(
         default_factory=dict,
     )
 
