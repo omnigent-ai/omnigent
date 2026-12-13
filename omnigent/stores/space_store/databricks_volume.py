@@ -1914,17 +1914,9 @@ class _VolumeSpaceFiles(SpaceFiles):
             parent = self._resolve_parent(parts, resolved[1])
             self._store._delete_file(f"{parent}/{parts[-1]}")
             return
-        # A directory: hide it in O(1) under the exclusive lock on it alone.
-        # The shared chain on the scope root and each ancestor — the same
-        # order as a writer's — makes a whole-scope deletion wait, so this
-        # cannot publish its pointer after that deletion's cleanup already
-        # removed the scope's storage. The locks are the serialization point,
-        # so the current generation, the physical target and its existence
-        # are resolved under them: a stale pre-lock snapshot could otherwise
-        # roll the pointer back to an older generation, restoring deleted
-        # data and hiding acknowledged writes. The note (durable intent: the
-        # plan and the doomed physical directory) goes first; the pointer
-        # upload commits the deletion.
+        # A directory: shared locks on its ancestors (a scope deletion waits) and an
+        # exclusive lock on it; resolve under them so a stale snapshot can't roll the
+        # pointer back. The note goes first, and the pointer upload commits.
         with self._store._hold_shared_chain(
             self._scope, parts[:-1], query_name="delete_space_tree"
         ) as chain:
