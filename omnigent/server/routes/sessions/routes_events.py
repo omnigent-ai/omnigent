@@ -130,7 +130,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.routes._auth_helpers import (
@@ -410,6 +410,12 @@ _STREAM_DELTA_EVENT_TYPES = frozenset(
         _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE,
         _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
     }
+)
+# Runner events that may reuse the session read of the batch's previous event. Neither reads
+# the session's position, which a transcript item advances, and a title it seeds lands on the
+# shared row. Every other event reads the session afresh.
+_BATCH_SHARED_READ_EVENT_TYPES = frozenset(
+    {_EXTERNAL_CONVERSATION_ITEM_TYPE, _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE}
 )
 _TRANSIENT_AUDIT_EVENT_TYPES = frozenset(
     {
@@ -1098,6 +1104,33 @@ class _RunnerEventContext:
     runner_id: str
 
 
+@dataclass
+class _RunAuthorization:
+    """What a run of events in a request or runner batch has authorized, and the read it used."""
+
+    user_id: str | None
+    conversation: Any
+    # The labels that read loaded: ``None`` for all, ``()`` for none.
+    label_keys: tuple[str, ...] | None
+    # The tunnel owner's edit access was checked earlier in this batch, which covers the rest of it.
+    edit_access_checked: bool = False
+    # The run's latest event may share its read with the event after it.
+    shareable: bool = False
+
+
+def _runner_event_batch_authorization_enabled(app: Any) -> bool:
+    """
+    Whether a runner event batch authorizes once and shares its reads.
+
+    Read at each batch and status event, so a change applies from the next one. A failing
+    read is off, which keeps the per-event reads.
+    """
+    return deployment_gate_enabled(
+        lambda: app.state.feature_flags.enabled(Feature.RUNNER_EVENT_BATCH_AUTHORIZATION),
+        "runner_event_batch_authorization",
+    )
+
+
 _RUNNER_EVENT_TYPES = frozenset(
     {
         _EXTERNAL_CONVERSATION_ITEM_TYPE,
@@ -1347,18 +1380,71 @@ def register_events_routes(
             )
         return user_id, conv
 
+    async def _batch_shared_authorization(
+        request: _RunnerEventContext,
+        session_id: str,
+        event: SessionEventInput,
+        previous: _RunAuthorization | None,
+    ) -> _RunAuthorization:
+        """
+        Authorize one event of a runner batch, sharing the batch's access check and session read.
+
+        The decisions match :func:`_authorized_conversation`: a transcript item needs only the
+        runner's binding, anything else also needs the tunnel owner's edit access. Only the reads
+        are shared, so a grant revoked or a session moved mid-batch takes effect from the
+        runner's next batch. The caller checks the binding of the session it gets.
+        """
+        shares = event.type in _BATCH_SHARED_READ_EVENT_TYPES
+        needs_edit = event.type != _EXTERNAL_CONVERSATION_ITEM_TYPE
+        # Deltas read no labels, as in a delta run; a transcript item needs them all.
+        label_keys = () if event.type in _STREAM_DELTA_EVENT_TYPES else None
+        checked = previous is not None and previous.edit_access_checked
+        if (
+            previous is not None
+            and shares
+            and previous.shareable
+            and (previous.label_keys is None or label_keys == ())
+            and (checked or not needs_edit)
+        ):
+            return _RunAuthorization(
+                request.user_id, previous.conversation, previous.label_keys, checked, True
+            )
+        if needs_edit and not checked:
+            _, conv = await _authorized_conversation(request, session_id, label_keys=label_keys)
+            return _RunAuthorization(request.user_id, conv, label_keys, True, shares)
+        conv = (
+            await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if label_keys is None
+            else await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=label_keys
+            )
+        )
+        if conv is None:
+            raise _session_not_found()
+        return _RunAuthorization(request.user_id, conv, label_keys, checked, shares)
+
     async def _delta_run_authorization(
         request: Request | _RunnerEventContext,
         session_id: str,
         event: SessionEventInput,
-        previous: tuple[str | None, Any] | None,
-    ) -> tuple[str | None, Any] | None:
-        """Reuse access only within one consecutive run of transient deltas."""
+        previous: _RunAuthorization | None,
+        *,
+        batch_shared: bool = False,
+    ) -> _RunAuthorization | None:
+        """
+        Reuse authorization within one consecutive run of transient deltas.
+
+        With ``batch_shared``, each event of a runner batch goes through
+        :func:`_batch_shared_authorization`, which shares the batch's reads.
+        """
+        if batch_shared and isinstance(request, _RunnerEventContext):
+            return await _batch_shared_authorization(request, session_id, event, previous)
         if event.type not in _STREAM_DELTA_EVENT_TYPES:
             return None
         if previous is not None:
             return previous
-        return await _authorized_conversation(request, session_id, label_keys=())
+        user_id, conv = await _authorized_conversation(request, session_id, label_keys=())
+        return _RunAuthorization(user_id, conv, label_keys=())
 
     @event_router.post("/sessions/{session_id}/recovery/admit", include_in_schema=False)
     async def admit_recovery_turn(
@@ -1499,6 +1585,7 @@ def register_events_routes(
             return EventAckFrame(batch.id, 0, "event batch exceeds count or size limit")
         request = _RunnerEventContext(app, headers, owner, runner_id)
         delta_authorization = None
+        batch_shared = _runner_event_batch_authorization_enabled(app)
         for index, payload in enumerate(batch.events):
             event_type = payload.get("type")
             if event_type not in _RUNNER_EVENT_TYPES:
@@ -1510,7 +1597,11 @@ def register_events_routes(
             try:
                 body = SessionEventInput.model_validate(payload)
                 delta_authorization = await _delta_run_authorization(
-                    request, batch.session_id, body, delta_authorization
+                    request,
+                    batch.session_id,
+                    body,
+                    delta_authorization,
+                    batch_shared=batch_shared,
                 )
                 await _post_event_impl(
                     request, batch.session_id, body, delta_authorization=delta_authorization
@@ -1670,7 +1761,7 @@ def register_events_routes(
         *,
         scope_checked: bool = False,
         manager_alias: bool = False,
-        delta_authorization: tuple[str | None, Any] | None = None,
+        delta_authorization: _RunAuthorization | None = None,
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
     ) -> dict[str, bool | str]:
@@ -1772,8 +1863,8 @@ def register_events_routes(
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
-        if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
-            user_id, conv = delta_authorization
+        if delta_authorization is not None:
+            user_id, conv = delta_authorization.user_id, delta_authorization.conversation
             if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
                 raise _RunnerNotBoundError(
                     "session is not bound to this runner", code=ErrorCode.FORBIDDEN
@@ -3592,6 +3683,12 @@ def register_events_routes(
                 session_id,
                 runner_router,
                 forward_body,
+                # Route with the session this request authorized, instead of reading it again.
+                **(
+                    {"conversation": conv}
+                    if _runner_event_batch_authorization_enabled(request.app)
+                    else {}
+                ),
             )
             if (
                 conv.kind == "sub_agent"

@@ -97,6 +97,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    RUNNER_EVENT_BATCH_AUTHORIZATION = "runner_event_batch_authorization"
 
 
 class FeatureIntent(StrEnum):
@@ -160,6 +161,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.RUNNER_EVENT_BATCH_AUTHORIZATION,
+        description=(
+            "Check a runner's event batch's edit access once, and share its session reads "
+            "across transcript items, text deltas and status forwards"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
         frontend_visible=False,
         default_enabled=False,
     ),
