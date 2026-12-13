@@ -653,13 +653,12 @@ export interface ImportFailureRef {
   retryable: boolean;
   /** Server log correlation id, when the server reported one. */
   errorId: string | null;
-  /** Shell commands that fix this failure, copyable; empty when none were sent. */
-  fixCommands: ImportFixCommand[];
 }
 
 /**
- * Why an import stopped as a whole: a stream `error` event, a pre-stream HTTP
- * error, or a body that broke before its `done` event (`stream_interrupted`).
+ * A failure of the import as a whole — a stream `error` event, a pre-stream
+ * HTTP error, or the response body breaking before its terminal `done`
+ * (client-side ``stream_interrupted``).
  */
 export interface ImportErrorInfo {
   /** Stable import code; null when an older server sent none. */
@@ -694,13 +693,16 @@ export interface LocalImportResult {
   sessions: ImportedSessionRef[];
   /** One entry per failed session, with a reason; length equals `failed`. */
   failures: ImportFailureRef[];
-  /** Sessions not imported because there was nothing to import (code `session_empty`). */
+  /**
+   * Sessions not imported because there was nothing to import (code
+   * `session_empty`: no history). Not failures: nothing was lost.
+   */
   skipped: number;
   /** One entry per skipped session; length equals `skipped`. */
   skippedSessions: ImportFailureRef[];
   /** How many sessions the host found; null when it didn't say. */
   total: number | null;
-  /** False when the import stopped early (`error` set); the tally is partial. */
+  /** False when the import stopped early (`error` set) — the tally is partial. */
   complete: boolean;
   /** Why the import stopped early; null when it ran to completion. */
   error: ImportErrorInfo | null;
@@ -709,9 +711,9 @@ export interface LocalImportResult {
 /** Client-side code for a response body that broke before its `done` event. */
 export const STREAM_INTERRUPTED_IMPORT_CODE = "stream_interrupted";
 
-// Retry semantics per import code, mirroring omnigent/session_import/errors.py.
-// A code missing here is a newer peer's: treated as retryable, since a retry that
-// fails again costs less than hiding one that would have worked.
+// Retry semantics per import code (mirrors omnigent/session_import/errors.py).
+// A code missing here is a newer peer's: treat it as retryable, since offering
+// a retry that fails again costs less than hiding one that would have worked.
 const IMPORT_CODE_RETRYABLE: Readonly<Record<string, boolean>> = {
   session_too_large: false,
   already_imported: false,
@@ -725,11 +727,10 @@ const IMPORT_CODE_RETRYABLE: Readonly<Record<string, boolean>> = {
   session_save_timeout: true,
   host_read_failed: false,
   encryption_unavailable: true,
-  session_save_denied: false,
+  time_limit_reached: true,
   stream_interrupted: true,
   invalid_request: false,
   internal: true,
-  host_not_connected: false,
 };
 
 // Codes for sessions that weren't imported because there was nothing to import.
@@ -809,7 +810,6 @@ function toImportFailureRef(evt: Record<string, unknown>): ImportFailureRef {
     code,
     retryable: typeof evt.retryable === "boolean" ? evt.retryable : importCodeIsRetryable(code),
     errorId,
-    fixCommands: fixCommandsFrom(evt.fix_commands),
   };
 }
 
@@ -867,7 +867,7 @@ export function importErrorFromException(
   options: { hostName?: string | null } = {},
 ): ImportErrorInfo {
   if (e instanceof ApiError) {
-    const hostName = stringOrNull(e.errorFields.host_name) ?? options.hostName ?? null;
+    const hostName = stringOrNull(e.details.host_name) ?? options.hostName ?? null;
     // A wrong_replica that survived the keyed/keyless re-address: the tunnel is
     // moving between replicas. Older servers send only "host is on another replica".
     if (e.code === WRONG_REPLICA_CODE && e.importCode === null) {
@@ -888,14 +888,14 @@ export function importErrorFromException(
         : e.status >= 500 || LEGACY_RETRYABLE_STATUSES.has(e.status));
     const { text: message, errorId } = splitInlineErrorId(
       e.message,
-      stringOrNull(e.errorFields.error_id),
+      stringOrNull(e.details.error_id),
     );
     return {
       code,
       message,
       retryable,
       errorId,
-      fixCommands: fixCommandsFrom(e.errorFields.fix_commands),
+      fixCommands: fixCommandsFrom(e.details.fix_commands),
       hostName,
     };
   }
@@ -910,9 +910,25 @@ export function importErrorFromException(
 }
 
 /**
- * Import local transcripts from a chosen host; already-imported ones are skipped.
- * Failures after the stream starts resolve with the partial tally and `error`;
- * pre-stream HTTP errors throw an ApiError (see importErrorFromException).
+ * Import local transcripts from a chosen host. The
+ * host reads + normalizes its own transcripts over the tunnel (they live on
+ * that machine, not the server); already-imported sessions are skipped.
+ * Passing `sessionId` loads that exact session from `source` without listing
+ * local history. Otherwise, `source` may be "all" for every harness at once.
+ *
+ * Prefers the streaming endpoint `POST /v1/imports/local/stream` (NDJSON):
+ * `onSession` fires for each newly imported session as its frame lands, so
+ * callers list sessions live instead of waiting out the whole batch, and
+ * `options.onProgress` fires per `progress` event ("7 of 20"). A failure after
+ * the stream started does NOT throw: the result keeps every session and failure
+ * received so far and carries the reason in `error` (`complete: false`) — the
+ * server's `error` event, or ``stream_interrupted`` when the body broke before
+ * its `done` event (network drop, proxy cut, truncated NDJSON). A by-ID import
+ * whose one session arrived is complete even without `done`. Pre-stream HTTP
+ * errors throw an {@link ApiError} (see {@link importErrorFromException}).
+ * Against a server too old to have the streaming endpoint (404), it falls back
+ * to the buffered `POST /v1/imports/local`, which returns the whole tally at
+ * once (`onSession` then fires for every session together).
  */
 export async function importLocalSessions(
   hostId: string,
@@ -935,8 +951,9 @@ export async function importLocalSessions(
       body: JSON.stringify(body),
     });
   } catch (e) {
-    // fetch rejects with a TypeError when no response arrived; report it as a
-    // dropped connection rather than the raw browser text.
+    // fetch rejects with a TypeError ("Failed to fetch" / "network error")
+    // when the request never got a response — report it like any other drop
+    // instead of showing the raw browser text.
     if (!(e instanceof TypeError)) throw e;
     return {
       imported: 0,
@@ -1030,8 +1047,9 @@ export async function importLocalSessions(
         // eslint-disable-next-line no-await-in-loop
         chunk = await reader.read();
       } catch {
-        // The body broke mid-read (network drop, proxy cut, tab sleep). Whatever
-        // arrived is kept; the missing `done` below makes this stream_interrupted.
+        // The body broke mid-read (network drop, proxy cut, tab sleep).
+        // Whatever arrived so far is kept; the missing `done` below turns
+        // this into `stream_interrupted`.
         readFailed = true;
         break;
       }
@@ -1055,14 +1073,13 @@ export async function importLocalSessions(
   const { done, progress } = stream;
   const listedFailures = failures.length > 0 ? failures : stream.doneFailures;
   const listedSkipped = skippedEvents.length > 0 ? skippedEvents : stream.doneSkipped;
-  // A by-ID import whose one session arrived has nothing left to do, so a body
-  // that ends without `done` still counts as finished.
-  const finishedById = done === null && sessionId !== undefined && sessions.length === 1;
   // The server always ends with `done` (even after `error`), so a body without
   // it was cut off. A server `error` that arrived first is the better reason.
+  // A by-ID import that delivered its one session did finish, even without `done`.
+  const byIdFinished = sessionId !== undefined && sessions.length === 1;
   const error =
     stream.error ??
-    (done === null && !finishedById
+    (done === null && !byIdFinished
       ? streamInterruptedError(
           Math.max(
             progress?.done ?? 0,
@@ -1092,7 +1109,8 @@ export async function importLocalSessions(
 /**
  * Buffered local import via `POST /v1/imports/local` — the pre-streaming shape,
  * kept as the fallback for a server without the streaming endpoint. Delivers
- * every imported session through `onSession` at once (no live list).
+ * every imported session through `onSession` at once (no live list) so callers
+ * behave the same as the streaming path, just without the incremental fill.
  */
 async function importLocalSessionsBuffered(
   hostId: string,

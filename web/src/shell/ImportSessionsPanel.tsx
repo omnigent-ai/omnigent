@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangleIcon, ChevronRightIcon } from "lucide-react";
 import { useHosts } from "@/hooks/useHosts";
+import { getCliServerUrl, getOmnigentConnectHostCommand } from "@/lib/host";
 import { Link } from "@/lib/routing";
+import { quoteShellArgument } from "@/lib/shell";
 import { HostLabel } from "./HostLabel";
 import { CliCommandBlock, renderTextWithInlineCode } from "./CliCommandBlock";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -20,7 +22,6 @@ import {
 import type {
   ImportErrorInfo,
   ImportFailureRef,
-  ImportFixCommand,
   ImportProgress,
   ImportSourceSelector,
   LocalImportResult,
@@ -57,8 +58,11 @@ const ROW_CLASS = "flex flex-wrap items-center justify-between gap-x-6 gap-y-3";
 
 /**
  * "Imported 12 · 2 failed" (zero parts omitted), or null when there is nothing
- * to report beside an error. A run that stopped early never reads
- * "Nothing new to import".
+ * to report beside an error. Already-imported and skipped (empty) sessions get
+ * their own lines (`alreadyImportedText`, `skippedText`), so they aren't
+ * counted here. A run that stopped early (`complete: false`) never reads
+ * "Nothing new to import": it leads with what it imported and says it stopped,
+ * e.g. "Imported 0 · stopped early".
  */
 function importSummary(result: LocalImportResult): string | null {
   const stoppedEarly = !result.complete || result.error !== null;
@@ -137,34 +141,7 @@ function ImportErrorDetails({
   );
 }
 
-/** Copyable fix commands; labels sit outside the code so Copy yields a runnable command. */
-function ImportFixCommands({
-  fixes,
-  testIdPrefix,
-}: {
-  fixes: ImportFixCommand[];
-  testIdPrefix: string;
-}) {
-  return (
-    <>
-      {fixes.map((fix, i) => (
-        <div key={`${fix.label ?? ""}:${fix.command}`} className="flex flex-col gap-0.5">
-          {fix.label !== null && (
-            <span
-              className="text-xs text-muted-foreground"
-              data-testid={`${testIdPrefix}-${i}-label`}
-            >
-              {fix.label}
-            </span>
-          )}
-          <CliCommandBlock command={fix.command} testIdPrefix={`${testIdPrefix}-${i}`} />
-        </div>
-      ))}
-    </>
-  );
-}
-
-/** One session that couldn't be imported: reason, which session, fixes, and details. */
+/** One session that couldn't be imported: reason, which session, and details. */
 function ImportFailureRow({ failure }: { failure: ImportFailureRef }) {
   const harness = sourceLabel(failure.source);
   return (
@@ -178,11 +155,6 @@ function ImportFailureRow({ failure }: { failure: ImportFailureRef }) {
           {[harness, failure.externalSessionId].filter((p) => p !== null).join(" · ")}
         </span>
       )}
-      {failure.fixCommands.length > 0 && (
-        <div className="flex flex-col gap-1.5">
-          <ImportFixCommands fixes={failure.fixCommands} testIdPrefix="import-failure-fix" />
-        </div>
-      )}
       <ImportErrorDetails
         code={failure.code}
         errorId={failure.errorId}
@@ -193,8 +165,9 @@ function ImportFailureRow({ failure }: { failure: ImportFailureRef }) {
 }
 
 /**
- * Sessions with no history (opened and closed without a prompt): a warning, not
- * a failure, since nothing was lost. Not counted as failed and no retry offered.
+ * Sessions skipped because they hold no history (opened and closed without a
+ * prompt). A warning, not an error: nothing was lost, so they are not counted
+ * as failed and offer no retry. Collapsed so a long list stays one line.
  */
 function ImportSkippedNotice({ count, sessions }: { count: number; sessions: ImportFailureRef[] }) {
   return (
@@ -245,7 +218,19 @@ function ImportErrorBanner({ error }: { error: ImportErrorInfo }) {
         <div data-testid="import-error-message">{renderTextWithInlineCode(error.message)}</div>
         {error.fixCommands.length > 0 && (
           <div className="flex flex-col gap-1.5" data-testid="import-fix-commands">
-            <ImportFixCommands fixes={error.fixCommands} testIdPrefix="import-fix" />
+            {error.fixCommands.map((fix, i) => (
+              <div key={`${fix.label ?? ""}:${fix.command}`} className="flex flex-col gap-0.5">
+                {fix.label !== null && (
+                  <span
+                    className="text-xs text-muted-foreground"
+                    data-testid={`import-fix-${i}-label`}
+                  >
+                    {fix.label}
+                  </span>
+                )}
+                <CliCommandBlock command={fix.command} testIdPrefix={`import-fix-${i}`} />
+              </div>
+            ))}
           </div>
         )}
         <ImportErrorDetails
@@ -259,16 +244,37 @@ function ImportErrorBanner({ error }: { error: ImportErrorInfo }) {
 }
 
 /**
+ * The command that brings a machine online so its sessions can be imported.
+ * A host-configured wrapper CLI (e.g. `mycli omni`) gets an explicit
+ * `--server` so the machine registers with this deployment rather than the
+ * wrapper's default; absence keeps the generic `omnigent host --server <url>`.
+ */
+export function buildImportConnectHostCommand({
+  serverUrl,
+  connectHostCommand,
+}: {
+  serverUrl: string;
+  connectHostCommand?: string | null;
+}): string {
+  const quotedServerUrl = quoteShellArgument(serverUrl);
+  if (connectHostCommand && connectHostCommand.trim() !== "") {
+    return `${connectHostCommand.trim()} --server ${quotedServerUrl}`;
+  }
+  return `omnigent host --server ${quotedServerUrl}`;
+}
+
+/**
  * Inline (non-modal) import UI for the Settings "Import sessions" section.
  * Imports recent transcripts or one known harness session through the chosen
- * host; already-imported sessions are skipped and each new one is linked.
+ * host, then refreshes the sidebar. Already-imported sessions are skipped
+ * server-side; the result links each newly imported session. The run lives in
+ * a store, so leaving Settings keeps it going and the sidebar shows its
+ * progress; returning picks the same run back up.
  */
 export function ImportSessionsPanel() {
   const queryClient = useQueryClient();
   const { data: hosts } = useHosts({ refetchOnFocus: true });
   const onlineHosts = useMemo(() => (hosts ?? []).filter((h) => h.status === "online"), [hosts]);
-  // The import run lives in a store so it survives leaving Settings; the
-  // sidebar shows the same in-flight state.
   const { importing, importedCount, streamed, progress, request, result, error, start } =
     useSessionImportStore();
   const [hostId, setHostId] = useState<string | null>(request?.hostId ?? null);
@@ -309,7 +315,7 @@ export function ImportSessionsPanel() {
   }
 
   // "Retry failed (N)" counts only failures a re-run can fix; a retryable
-  // whole-import error (a dropped connection) offers a plain re-run.
+  // whole-import error (dropped connection, time limit) offers a plain re-run.
   // Nothing retryable → no button: the messages say what to change first.
   const retryableFailures = result?.failures.filter((f) => f.retryable).length ?? 0;
   const retryLabel =
@@ -324,11 +330,19 @@ export function ImportSessionsPanel() {
   const hasOutcome = result !== null || streamed.length > 0 || importing || error !== null;
 
   const noHostsNotice = (
-    <p className="text-sm text-muted-foreground" data-testid="import-no-hosts">
-      None of your machines are online. Start one with{" "}
-      <code className="rounded bg-muted px-1 py-0.5 font-mono">omnigent host</code> from your
-      terminal, then return here.
-    </p>
+    <div className="flex flex-col gap-2" data-testid="import-no-hosts">
+      <p className="text-sm text-muted-foreground">
+        None of your machines are online. Run this on the machine you want to import from, then
+        return here:
+      </p>
+      <CliCommandBlock
+        command={buildImportConnectHostCommand({
+          serverUrl: getCliServerUrl(),
+          connectHostCommand: getOmnigentConnectHostCommand(),
+        })}
+        testIdPrefix="import-connect-host"
+      />
+    </div>
   );
 
   const outcome = hasOutcome && (
@@ -389,7 +403,12 @@ export function ImportSessionsPanel() {
       )}
       {result !== null && result.failures.length > 0 && (
         <div className="flex flex-col gap-2" data-testid="import-failures">
-          <span className="text-sm font-medium text-destructive">
+          <span
+            className="text-sm font-medium text-destructive"
+            {...settingsControlProps(IMPORT_RUN_ENTRY, "failures", {
+              runtime: String(result.failed),
+            })}
+          >
             {result.failed} couldn't be imported
           </span>
           <ul className="flex max-h-48 flex-col gap-2 overflow-y-auto">
@@ -420,8 +439,8 @@ export function ImportSessionsPanel() {
   );
 
   if (noHostsOnline) {
-    // The machine can go offline mid-import (often why it stopped); keep what was
-    // imported and why it stopped next to the offline notice.
+    // The machine can go offline mid-import (that is often why it stopped);
+    // keep what was imported and why it stopped next to the offline notice.
     if (!hasOutcome) return noHostsNotice;
     return (
       <div className="flex flex-col" data-testid="import-sessions-panel">

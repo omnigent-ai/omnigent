@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
-import { ImportSessionsPanel } from "./ImportSessionsPanel";
+import { buildImportConnectHostCommand, ImportSessionsPanel } from "./ImportSessionsPanel";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { useHosts } from "@/hooks/useHosts";
 import {
   ApiError,
@@ -128,7 +129,6 @@ function failure(overrides: Partial<ImportFailureRef> = {}): ImportFailureRef {
     code: null,
     retryable: true,
     errorId: null,
-    fixCommands: [],
     ...overrides,
   };
 }
@@ -177,7 +177,30 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  setOmnigentHostConfig({});
+});
+
+describe("buildImportConnectHostCommand", () => {
+  it("falls back to omnigent host when no wrapper is configured", () => {
+    expect(buildImportConnectHostCommand({ serverUrl: "https://ws.example/omnigent" })).toBe(
+      "omnigent host --server 'https://ws.example/omnigent'",
+    );
+    expect(
+      buildImportConnectHostCommand({ serverUrl: "https://ws.example", connectHostCommand: "  " }),
+    ).toBe("omnigent host --server 'https://ws.example'");
+  });
+
+  it("appends a quoted --server to the configured wrapper", () => {
+    expect(
+      buildImportConnectHostCommand({
+        serverUrl: "https://ws.example/api?profile=dev",
+        connectHostCommand: "mycli omni",
+      }),
+    ).toBe("mycli omni --server 'https://ws.example/api?profile=dev'");
+  });
+});
 
 describe("ImportSessionsPanel", () => {
   it("prompts to start a host when none are online", () => {
@@ -211,6 +234,23 @@ describe("ImportSessionsPanel", () => {
     renderPanel();
     expect(screen.getByText("What to import")).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "What to import" })).toBeInTheDocument();
+  });
+
+  it("shows the generic connect command when no hosts are online", () => {
+    useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+    renderPanel();
+    expect(screen.getByTestId("import-connect-host-command")).toHaveTextContent(
+      `omnigent host --server '${window.location.origin}'`,
+    );
+  });
+
+  it("shows the host-configured connect command with --server when no hosts are online", () => {
+    setOmnigentHostConfig({ connectHostCommand: "mycli omni" });
+    useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+    renderPanel();
+    expect(screen.getByTestId("import-connect-host-command")).toHaveTextContent(
+      `mycli omni --server '${window.location.origin}'`,
+    );
   });
 
   it("imports and lists each new session by title (null title falls back)", async () => {
@@ -339,6 +379,34 @@ describe("ImportSessionsPanel", () => {
         { onProgress: expect.any(Function) },
       ),
     );
+  });
+
+  it("keeps imported progress visible when the import stops early", async () => {
+    withOnlineHost();
+    const message =
+      "The connection to Omnigent dropped after 2 sessions. Import again to continue — sessions already imported are skipped.";
+    importLocalSessionsMock.mockImplementation(async (_host, _source, _limit, onSession) => {
+      onSession?.({ id: "c1", title: "First session" });
+      onSession?.({ id: "c2", title: "Second session" });
+      return result({
+        imported: 2,
+        sessions: [
+          { id: "c1", title: "First session" },
+          { id: "c2", title: "Second session" },
+        ],
+        complete: false,
+        error: importError({ code: "stream_interrupted", message }),
+      });
+    });
+
+    renderPanel();
+    fireEvent.click(screen.getByTestId("import-submit"));
+
+    await waitFor(() => expect(screen.getByTestId("import-error")).toBeInTheDocument());
+    expect(screen.getByTestId("import-error-message")).toHaveTextContent(
+      "dropped after 2 sessions",
+    );
+    expect(screen.getByTestId("import-retry")).toHaveTextContent("Import again");
   });
 
   it("keeps an in-flight import running and shows its progress after a remount", async () => {
@@ -512,6 +580,12 @@ describe("ImportSessionsPanel import outcomes", () => {
       refreshesHosts: true,
     },
     {
+      code: "time_limit_reached",
+      message: "Imported 40 of 100 before the time limit — run it again to continue.",
+      retryable: true,
+      refreshesHosts: false,
+    },
+    {
       code: "stream_interrupted",
       message: "The connection to Omnigent dropped after 3 sessions. Import again to continue.",
       retryable: true,
@@ -557,7 +631,7 @@ describe("ImportSessionsPanel import outcomes", () => {
         409,
         "conflict",
         null,
-        { importCode: "host_offline", retryable: true, errorFields: { host_name: "mac-laptop" } },
+        { importCode: "host_offline", retryable: true, details: { host_name: "mac-laptop" } },
       ),
       code: "host_offline",
       retryable: true,
@@ -649,26 +723,6 @@ describe("ImportSessionsPanel import outcomes", () => {
     }
   });
 
-  it("renders a failed session's fix commands as copyable blocks", async () => {
-    await runImport(
-      result({
-        failed: 1,
-        failures: [
-          failure({
-            code: "host_python_missing_sqlite",
-            retryable: false,
-            fixCommands: [{ label: "macOS", command: "brew install sqlite" }],
-          }),
-        ],
-      }),
-    );
-    expect(screen.getByTestId("import-failure-fix-0-label")).toHaveTextContent("macOS");
-    expect(screen.getByTestId("import-failure-fix-0-command")).toHaveTextContent(
-      "brew install sqlite",
-    );
-    expect(screen.getByTestId("import-failure-fix-0-copy")).toBeInTheDocument();
-  });
-
   it("counts only retryable failures in the retry button", async () => {
     await runImport(
       result({
@@ -691,8 +745,8 @@ describe("ImportSessionsPanel import outcomes", () => {
         failures: [failure({ code: "session_too_large", retryable: false })],
         complete: false,
         error: importError({
-          code: "stream_interrupted",
-          message: "The connection to Omnigent dropped after 5 sessions. Import again to continue.",
+          code: "time_limit_reached",
+          message: "Imported 6 of 30 before the time limit.",
         }),
       }),
     );
@@ -812,11 +866,17 @@ describe("ImportSessionsPanel import outcomes", () => {
 
   it.each([
     {
+      shape: "S12 time limit",
+      code: "time_limit_reached",
+      message: "Imported 10 of 14 before the time limit — run it again to continue.",
+    },
+    {
+      shape: "S7 host disconnected",
       code: "host_disconnected",
       message: "mac-laptop disconnected after 10 of 20 sessions.",
     },
   ])(
-    "never says 'Nothing new to import' when the run stopped early ($code)",
+    "never says 'Nothing new to import' when the run stopped early ($shape)",
     async ({ code, message }) => {
       await runImport(
         result({
@@ -841,7 +901,7 @@ describe("ImportSessionsPanel import outcomes", () => {
         imported: 3,
         alreadyImported: 2,
         complete: false,
-        error: importError({ code: "stream_interrupted" }),
+        error: importError({ code: "time_limit_reached" }),
       }),
     );
     expect(screen.getByTestId("import-result").textContent).toBe("Imported 3 · stopped early");

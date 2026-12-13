@@ -3556,7 +3556,7 @@ function ImportSection() {
   return (
     <Section
       title="Import sessions"
-      description="Import local chats from a connected machine. Already imported sessions are skipped."
+      description="Import existing agent sessions from your machine into Omnigent. Sessions that have already been imported will be skipped."
     >
       <div className="flex flex-col gap-3">
         <h2 className="text-ui font-medium">Import from a machine</h2>

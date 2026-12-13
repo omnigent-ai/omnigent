@@ -136,7 +136,6 @@ export interface SpaceRpcRequest {
  */
 export class SpaceApiError extends ApiError {
   readonly requestId?: string;
-  readonly details?: unknown;
 
   constructor({
     status,
@@ -153,10 +152,12 @@ export class SpaceApiError extends ApiError {
     details?: unknown;
     retryAfterMs?: number | null;
   }) {
-    super(message, status, code, retryAfterMs);
+    // The ApiError keeps record-shaped error details, the only shape the frame bridge reads.
+    super(message, status, code, retryAfterMs, {
+      details: isRecord(details) ? details : undefined,
+    });
     this.name = "SpaceApiError";
     this.requestId = requestId;
-    this.details = details;
   }
 }
 

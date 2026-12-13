@@ -7,16 +7,6 @@ import { parseRetryAfterMs } from "./throttleWindow";
 // Unlike runner_unavailable, wrong_replica can recover by re-addressing.
 export const WRONG_REPLICA_CODE = "wrong_replica";
 
-/** Import-route fields of the AP `error` object, beyond `code` and `message`. */
-export interface ApiErrorExtra {
-  /** Finer-grained `error.import_code` (e.g. ``host_offline``); null elsewhere. */
-  importCode?: string | null;
-  /** The server's `error.retryable` hint; null when it sent none. */
-  retryable?: boolean | null;
-  /** The `error` object's remaining fields (e.g. ``host_name``, ``error_id``). */
-  errorFields?: Record<string, unknown>;
-}
-
 /**
  * An HTTP error from an AP route, carrying the server's machine-readable
  * `code` so callers can branch on the failure kind (e.g. show a friendly
@@ -33,15 +23,25 @@ export class ApiError extends Error {
   readonly code: string | null;
   /** The response's `Retry-After`, in milliseconds, when it sent one. */
   readonly retryAfterMs: number | null;
+  /**
+   * Import routes' finer-grained `error.import_code` (e.g. ``host_offline``);
+   * null elsewhere and from servers that predate import codes.
+   */
   readonly importCode: string | null;
+  /** The server's `error.retryable` hint; null when it sent none. */
   readonly retryable: boolean | null;
-  readonly errorFields: Readonly<Record<string, unknown>>;
+  /** The `error` object's other fields (e.g. ``host_name``, ``error_id``). */
+  readonly details: Readonly<Record<string, unknown>>;
   constructor(
     message: string,
     status: number,
     code: string | null,
     retryAfterMs: number | null = null,
-    extra: ApiErrorExtra = {},
+    extra: {
+      importCode?: string | null;
+      retryable?: boolean | null;
+      details?: Record<string, unknown>;
+    } = {},
   ) {
     super(message);
     this.name = "ApiError";
@@ -50,14 +50,12 @@ export class ApiError extends Error {
     this.retryAfterMs = retryAfterMs;
     this.importCode = extra.importCode ?? null;
     this.retryable = extra.retryable ?? null;
-    this.errorFields = extra.errorFields ?? {};
+    this.details = extra.details ?? {};
   }
 }
 
-export { parseRetryAfterMs };
-
 // Keys of the AP `error` envelope that ApiError exposes as named fields; the
-// rest of the object is passed through as `errorFields`.
+// rest of the object is passed through as `details`.
 const API_ERROR_ENVELOPE_KEYS = new Set(["code", "message", "import_code", "retryable"]);
 
 // Pydantic prefixes custom-validator messages with the error kind, which reads
@@ -90,6 +88,8 @@ export function validationDetailMessage(detail: unknown): string | null {
   return null;
 }
 
+export { parseRetryAfterMs };
+
 /**
  * Build an {@link ApiError} from a non-OK response, preferring the
  * server's `error.message` / `error.code` over the bare status line.
@@ -104,19 +104,21 @@ export function validationDetailMessage(detail: unknown): string | null {
  *
  * Databricks-backed stores propagate rejections as a top-level
  * `{"error_code": "…", "message": "…"}` envelope (e.g. a title the
- * workspace storage refuses), so that shape is read as well. A FastAPI
- * structured `detail: {code, message}` envelope is read too.
+ * workspace storage refuses), so that shape is read as well. Routes such as the
+ * agent-config and terminal-upload refusals use FastAPI's structured
+ * `detail: {code, message}` envelope.
  *
- * A 422 request-validation list reads as its first message (see
- * {@link validationDetailMessage}); import routes' `import_code` and
- * `retryable` land on the ApiError.
+ * A 422 request-validation error (`detail: [{loc, msg}, ...]`) reads as its
+ * first message (see {@link validationDetailMessage}) instead of the bare
+ * "422 Unprocessable Entity". Import routes add `import_code` / `retryable`
+ * and per-code fields to the `error` object; those land on the ApiError.
  */
 export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let message = `${res.status} ${res.statusText}`.trim();
   let code: string | null = null;
   let importCode: string | null = null;
   let retryable: boolean | null = null;
-  const errorFields: Record<string, unknown> = {};
+  const details: Record<string, unknown> = {};
   try {
     const body = (await res.json()) as {
       error?: { code?: string; message?: string; import_code?: unknown; retryable?: unknown };
@@ -130,16 +132,17 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
       }
       if (typeof body.error.retryable === "boolean") retryable = body.error.retryable;
       for (const [key, value] of Object.entries(body.error)) {
-        if (!API_ERROR_ENVELOPE_KEYS.has(key)) errorFields[key] = value;
+        if (!API_ERROR_ENVELOPE_KEYS.has(key)) details[key] = value;
       }
     }
-    // Validation arrays are not a structured error detail.
+    // FastAPI request validation: only a 422 list is a validation error, so
+    // other statuses keep ignoring list-shaped details.
+    const validationMessage = res.status === 422 ? validationDetailMessage(body.detail) : null;
+    // Validation arrays are not the backend's structured error detail.
     const detail =
       body.detail !== null && typeof body.detail === "object" && !Array.isArray(body.detail)
         ? body.detail
         : {};
-    // Only a 422 list is a validation error; other statuses keep ignoring it.
-    const validationMessage = res.status === 422 ? validationDetailMessage(body.detail) : null;
     if (body.error?.message) message = body.error.message;
     else if (typeof body.detail === "string" && body.detail) message = body.detail;
     else if ("message" in detail && typeof detail.message === "string" && detail.message)
@@ -157,6 +160,6 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   return new ApiError(message, res.status, code, retryAfterMs, {
     importCode,
     retryable,
-    errorFields,
+    details,
   });
 }
