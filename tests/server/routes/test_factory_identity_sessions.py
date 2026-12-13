@@ -4696,6 +4696,26 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     assert enabled.status_code == 200, enabled.text
     started = await _start(client, pid, "orchestrator")
     assert started.status_code == 200, started.text
+    fake = FakeSandboxLauncher()
+    fake.provider = "daytona"  # type: ignore[misc]  # shadow the ClassVar per-instance
+    install_fake_daytona_launcher(monkeypatch, fake)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    stop = f"/v1/projects/{pid}/identities/orchestrator/session/stop"
+
+    def bind_sandbox(session_id: str, sandbox_id: str) -> str:
+        host_id = uuid.uuid4().hex
+        HostStore(db_uri).register_managed_host(
+            host_id=host_id,
+            name=sandbox_id,
+            user_id=ALICE,
+            token=f"token-{sandbox_id}",
+            provider="daytona",
+            sandbox_id=sandbox_id,
+            token_expires_at=2**31 - 1,
+        )
+        conversations.set_host_id(session_id, host_id, workspace="/work/app")
+        return host_id
+
     if placement == "sandbox":
         await poll_until_async(lambda: launches, timeout_s=5)
         (launch,) = launches
@@ -4704,37 +4724,22 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         ]
         assert launch["provider"] == "daytona"
         # Stopping the role releases its sandbox at the provider, unless another session uses it.
-        fake = FakeSandboxLauncher()
-        fake.provider = "daytona"  # type: ignore[misc]  # shadow the ClassVar per-instance
-        install_fake_daytona_launcher(monkeypatch, fake)
-        hosts = {}
-        for sandbox_id in ("sb-shared", "sb-lone"):
-            hosts[sandbox_id] = uuid.uuid4().hex
-            HostStore(db_uri).register_managed_host(
-                host_id=hosts[sandbox_id],
-                name=sandbox_id,
-                user_id=ALICE,
-                token=f"token-{sandbox_id}",
-                provider="daytona",
-                sandbox_id=sandbox_id,
-                token_expires_at=2**31 - 1,
-            )
-        conversations = SqlAlchemyConversationStore(db_uri)
-        stop = f"/v1/projects/{pid}/identities/orchestrator/session/stop"
-        # A host another session still binds survives the stop; a lone one is released.
         other = await _filed_session(client, pid, agent_id=PROJECT_AGENT_ID)
-        for session_id in (started.json()["session_id"], other):
-            conversations.set_host_id(session_id, hosts["sb-shared"], workspace="/work/app")
+        shared = bind_sandbox(started.json()["session_id"], "sb-shared")
+        conversations.set_host_id(other, shared, workspace="/work/app")
         assert (await client.post(stop, headers=HEADERS)).json()["stopped"] is True
         assert fake.terminated == []
         restarted = await _start(client, pid, "orchestrator")
         assert restarted.status_code == 200, restarted.text
-        lone = restarted.json()["session_id"]
-        conversations.set_host_id(lone, hosts["sb-lone"], workspace="/work/app")
+        bind_sandbox(restarted.json()["session_id"], "sb-lone")
         assert (await client.post(stop, headers=HEADERS)).json()["stopped"] is True
         assert fake.terminated == ["sb-lone"]
     else:
         assert launches == []
+        # A host the project names is the owner's choice, so stopping keeps it.
+        bind_sandbox(started.json()["session_id"], "sb-pinned")
+        assert (await client.post(stop, headers=HEADERS)).json()["stopped"] is True
+        assert fake.terminated == []
 
 
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:

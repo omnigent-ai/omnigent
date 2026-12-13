@@ -944,8 +944,10 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
             if not stopped:
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
             hosts = getattr(request.app.state, "host_store", None)
-            if session.host_id is not None and hosts is not None:
-                # A stopped role restarts in a new session, so its sandbox would only idle.
+            provisioned = uses_sandbox_placement(identity.session_overrides, caller.project.config)
+            if provisioned and session.host_id is not None and hosts is not None:
+                # A stopped role restarts in a new session and sandbox, so its own would only
+                # idle. A host the role or project names is the owner's choice and stays.
                 from omnigent.server.managed_hosts import release_stopped_session_sandbox
 
                 try:
