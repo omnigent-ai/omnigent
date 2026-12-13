@@ -40,6 +40,7 @@ async def test_attachment_probes_owner_and_preserves_offline_recovery(
     monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1")
     monkeypatch.setenv("OMNIGENT_RUNNER_SLICE_KEY", "caller")
     monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "test")
+    session_id = "1000000000000001"
     seen = []
     launch_ids: set[str] = set()
     selected_host = "owner" if online else "caller"
@@ -51,8 +52,8 @@ async def test_attachment_probes_owner_and_preserves_offline_recovery(
             launch_ids.add(request.headers["X-Omnigent-Launch-Id"])
             assert request.headers["X-Omnigent-Caller-Host-Id"] == "caller"
             assert request.headers["X-Omnigent-Launch-Mode"] == "ensure_existing"
-        if request.method == "GET" and request.url.path == "/v1/sessions/attached":
-            assert request.headers[OMNIGENT_SLICE_KEY_HEADER] == "caller"
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            assert request.headers[OMNIGENT_SLICE_KEY_HEADER] == "owner"
             return httpx.Response(
                 200, json={"runner_id": "original", "host_id": "owner", "workspace": "/owner/work"}
             )
@@ -62,38 +63,38 @@ async def test_attachment_probes_owner_and_preserves_offline_recovery(
         assert request.headers[OMNIGENT_SLICE_KEY_HEADER] == selected_host
         if request.method == "PATCH":
             assert not online
-            assert request.url.path == "/v1/sessions/attached"
+            assert request.url.path == f"/v1/sessions/{session_id}"
             assert json.loads(request.content) == {"runner_id": ""}
             return httpx.Response(200, json={})
         if request.method == "POST":
             assert not online
             assert request.url.path == "/v1/hosts/caller/runners"
             assert json.loads(request.content) == {
-                "session_id": "attached",
+                "session_id": session_id,
                 "workspace": "/caller/work",
             }
             return httpx.Response(200, json={"runner_id": "replacement"})
-        assert request.url.path == "/v1/sessions/attached/resources"
+        assert request.url.path == f"/v1/sessions/{session_id}/resources"
         return httpx.Response(200, json={"data": []})
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
     url = "http://127.0.0.1"
-    set_session_host("attached", "owner")
+    set_session_host(session_id, "owner")
     try:
         async with open_daemon_client(
             url, {}, "caller", auth=_DatabricksTokenAuth(server_url=url)
         ) as client:
             runner = await launch_or_reuse_daemon_runner(
-                client, host_id="caller", session_id="attached", workspace="/caller/work"
+                client, host_id="caller", session_id=session_id, workspace="/caller/work"
             )
             assert runner == ("original" if online else "replacement")
-            await client.get("/v1/sessions/attached/resources")
+            await client.get(f"/v1/sessions/{session_id}/resources")
         assert len(launch_ids) == 1
-        assert get_session_host("attached") == selected_host
+        assert get_session_host(session_id) == selected_host
         writes = [method for method, _ in seen if method in {"PATCH", "POST"}]
         assert writes == ([] if online else ["PATCH", "POST"])
     finally:
-        set_session_host("attached", None)
+        set_session_host(session_id, None)
 
 
 @pytest.fixture(autouse=True)
@@ -442,10 +443,8 @@ async def test_open_daemon_client_pins_slice_key_on_workspace_mount() -> None:
     """On the workspace mount the client is pinned to the host's replica.
 
     The host_id routing header is baked into the client's default headers, so
-    every request it makes — the launch, runner-status polls, and the
-    session/terminal ops (including a resume reattach check that runs before
-    the launch) — reaches the replica holding the host's tunnels. Base headers
-    are preserved.
+    the launch and runner-status polls reach the replica holding the host's
+    tunnels. Base headers are preserved.
     """
     async with open_daemon_client(
         "https://ws.example.com/api/2.0/omnigent",
