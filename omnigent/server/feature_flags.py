@@ -545,7 +545,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Owner-side space cache: the process that owns a space serves its data from memory, "
             "requests carry a space routing key, and a non-owner refuses with wrong_replica. "
-            "Off keeps every space request on the uncached path"
+            'Off keeps every space request on the uncached path. Read "Before enabling" in '
+            "omnigent/spaces/ownership.py first"
         ),
         owner="server",
         review_by_release="0.27.0",

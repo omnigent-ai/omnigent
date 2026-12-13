@@ -302,10 +302,13 @@ async def test_a_refusal_drops_the_cache_off_the_event_loop(
         app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     )
     drops: list[bool] = []
+    real_drop = SpaceCache.drop_space
 
     def slow_drop(self: SpaceCache, space_id: str) -> None:
+        # The real invalidation runs; only its wait for the cache lock is simulated.
         drops.append(threading.current_thread() is threading.main_thread())
         time.sleep(0.3)
+        real_drop(self, space_id)
 
     monkeypatch.setattr(SpaceCache, "drop_space", slow_drop)
     ticks = 0
@@ -1148,23 +1151,13 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
     import asyncio
 
     from omnigent.spaces import changes as changes_module
-    from omnigent.stores.space_store import cache as cache_module
 
     real_monotonic = time.monotonic
     offset = [0.0]
     monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
     owner = _Ownership(True)
-    transport = httpx.ASGITransport(
-        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    )
-    cached: list[str] = []
-    original_files = cache_module.SpaceCache.files
-
-    def spy(self, inner, space_id, scope):  # type: ignore[no-untyped-def]
-        cached.append(space_id)
-        return original_files(self, inner, space_id, scope)
-
-    monkeypatch.setattr(cache_module.SpaceCache, "files", spy)
+    owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    other_app = _app(stores, tmp_path, features="spaces")
     reading = threading.Event()
     release = threading.Event()
     original_read = changes_module.ChangeLog.read
@@ -1176,14 +1169,26 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         return original_read(self, after)
 
     monkeypatch.setattr(changes_module.ChangeLog, "read", held_read)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
         space = await _published(client)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
         owner.notify_acquired(space["id"])
         offset[0] += 46
         catching = asyncio.create_task(
-            client.post(
-                f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
-            )
+            client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
         )
         while not reading.is_set():
             await asyncio.sleep(0.01)
@@ -1192,12 +1197,30 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         owner.notify_acquired(space["id"])
         release.set()
         await catching
-        cached.clear()
-        await client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+
+        # Still inside the newer acquisition's grace period: the owner reads the store.
+        first = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert first.json()["result"]["value"] == {"title": "v1"}
+        replaced = await other.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r2",
+            ),
+            headers=_as(ALICE),
+        )
+        assert replaced.status_code == 200, replaced.text
+        second = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
 
-    assert cached == []  # the new acquisition is still inside its own grace period
+    assert second.json()["result"]["value"] == {"title": "v2"}
 
 
 def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
@@ -1205,19 +1228,20 @@ def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
 ) -> None:
     import threading
 
-    from omnigent.spaces.service import SpaceService
+    from omnigent.stores.space_store.local import LocalSpaceFiles
 
-    original_rpc = SpaceService.rpc
+    original_read = LocalSpaceFiles.read_json
     listing = threading.Event()
     release = threading.Event()
 
-    def held_list(self, app_id, revision_id, method, params):  # type: ignore[no-untyped-def]
-        if method == "data.v1.list":
+    def held_read(self, path: str) -> dict:
+        if "cards" in path and not listing.is_set():
+            # The snapshot's first storage read of the collection; the real read is held.
             listing.set()
             release.wait(10)
-        return original_rpc(self, app_id, revision_id, method, params)
+        return original_read(self, path)
 
-    monkeypatch.setattr(SpaceService, "rpc", held_list)
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", held_read)
     owner = _Ownership(True)
     with _client_for(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
@@ -1236,38 +1260,61 @@ def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
     assert closed.value.code == 4409
 
 
-async def test_the_cache_is_not_served_until_the_flag_has_been_on_for_the_warm_up(
+async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.stores.space_store import cache as cache_module
+    from omnigent.server import spaces as spaces_routes
 
     real_monotonic = time.monotonic
     offset = [0.0]
-    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    monkeypatch.setattr(
+        spaces_routes, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + offset[0])
+    )
     monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 300.0)
     owner = _Ownership(True)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    cached: list[str] = []
-    original_files = cache_module.SpaceCache.files
-
-    def spy(self, inner, space_id, scope):  # type: ignore[no-untyped-def]
-        cached.append(space_id)
-        return original_files(self, inner, space_id, scope)
-
-    monkeypatch.setattr(cache_module.SpaceCache, "files", spy)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    other_app = _app(stores, tmp_path, features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
         space = await _published(client)
-        cached.clear()
-        await client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
         )
-        assert cached == []  # just turned on: not yet warm
+        record = created.json()["result"]
+        # Read during the warm-up: must go to the store, and must leave nothing to be served later.
+        during = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert during.json()["result"]["value"] == {"title": "v1"}
+        replaced = await other.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r2",
+            ),
+            headers=_as(ALICE),
+        )
+        assert replaced.status_code == 200, replaced.text
+
         offset[0] += 301
-        await client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        after = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
-        assert cached and set(cached) == {space["id"]}
+
+    assert after.json()["result"]["value"] == {"title": "v2"}
 
 
 async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_on_again(

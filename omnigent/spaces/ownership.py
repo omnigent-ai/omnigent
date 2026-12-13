@@ -9,6 +9,21 @@ it owns a space; a process that does not own it refuses the space's requests wit
 OSS runs one process, so the default :class:`SingleProcessOwnership` owns every space. A
 deployment that routes spaces replaces it through ``create_app(space_ownership=...)``, and may
 override :meth:`SpaceOwnership.routing_key` to match its own router.
+
+Before enabling ``space_owner_cache``:
+
+1. Serve each space from one process at a time: the default :class:`SingleProcessOwnership`
+   (one server process with exclusive access to the space storage), or a provider that
+   guarantees exclusive ownership and reports a cache epoch. Do not enable it when several
+   processes share one local store.
+2. Run a build with this feature on every process that serves the deployment, then turn the
+   flag on.
+3. To roll back, turn the flag off and wait for the drain to end (epoch 0), then roll back. A
+   process without the feature, or with the flag off, must not write Spaces data while an
+   epoch is positive.
+4. A flag change must reach every process within the warm-up and the drain, 5 minutes each by
+   default.
+5. Clients that send the routing key ship first; that is the API break.
 """
 
 from __future__ import annotations

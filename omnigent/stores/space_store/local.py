@@ -59,7 +59,7 @@ from omnigent.stores.space_store import (
     SpaceStore,
     validate_relative_path,
 )
-from omnigent.stores.space_store.deadline import check_write_fence
+from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, check_write_fence
 
 # Any store's ID form is read; this store creates 32 hex digits.
 _SPACE_ID = SPACE_ID_PATTERN
@@ -126,8 +126,10 @@ def _replace_file(tmp_dir: Path, target: Path, value: dict) -> None:
     check_write_fence()
     tmp = _staged(tmp_dir, _encode(value))
     try:
+        # Staging takes time: the replace is the commit, so the fence is checked again here.
+        check_write_fence()
         os.replace(tmp, target)
-    except OSError:
+    except (OSError, WriteDeadlineExceeded):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
@@ -278,6 +280,8 @@ class LocalSpaceFiles(SpaceFiles):
             raise NotFound("Space directory not found")
         tmp = _staged(self._tmp_dir, _encode(value))
         try:
+            # Checked again after staging: the link is the commit. A refusal removes tmp.
+            check_write_fence()
             # A link into a directory a deletion moved away fails here.
             os.link(tmp, target)
         except FileExistsError:
