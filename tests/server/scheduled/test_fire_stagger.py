@@ -547,3 +547,46 @@ async def test_without_a_usable_policy_every_trigger_uses_the_default_delay(
     later = _CREATED_AT + 1000
     assert await scheduler._next_occurrence(task, later) == later + TRIGGER_POLL_SECONDS
     assert scheduler.trigger_poll_seconds(task) == TRIGGER_POLL_SECONDS
+
+
+def _unreadable_delay(task: ScheduledTask) -> int:
+    raise RuntimeError("delay unavailable")
+
+
+@pytest.mark.parametrize(
+    "delay",
+    [lambda task: 0, lambda task: -60, lambda task: 0.5, lambda task: True, _unreadable_delay],
+    ids=["zero", "negative", "fractional", "bool", "raises"],
+)
+async def test_an_unusable_trigger_delay_falls_back_to_the_default(
+    store: SqlAlchemyScheduledTaskStore, delay
+) -> None:
+    # A delay of zero or less would save each next check as already due, and the
+    # claim would never run it.
+    clock = FakeClock(_CREATED_AT)
+    fired: list[str] = []
+
+    async def fire(snapshot, lease) -> None:
+        fired.append(snapshot.id)
+        await lease.finish("running")
+
+    scheduler = PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(),
+        now=clock.now,
+        busy_until=AsyncMock(return_value=None),
+        trigger_poll_policy=lambda: delay,
+    )
+    await _poll(scheduler)
+    task = _trigger_task(store)
+    assert task.next_run_at == _CREATED_AT + TRIGGER_POLL_SECONDS
+
+    clock.advance(TRIGGER_POLL_SECONDS)
+    await _poll(scheduler)
+
+    assert fired == [task.id]
+    [run] = store.list_runs(task.id)[0]
+    assert (run.scheduled_at, run.status) == (task.next_run_at, "running")
+    assert store.get(task.id).next_run_at == run.fired_at + TRIGGER_POLL_SECONDS
+    await scheduler.stop()

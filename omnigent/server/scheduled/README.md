@@ -1077,6 +1077,9 @@ give each its own offset.
   trigger adopts the new delay when its next check is calculated.
 - A `trigger_poll_policy()` that raises, or returns something that is not
   callable, means `TRIGGER_POLL_SECONDS` for every trigger until the next poll.
+- A delay that raises, or is not a positive whole number of seconds, means
+  `TRIGGER_POLL_SECONDS` for that trigger, since zero or less would leave it
+  overdue at every poll.
 
 ### Writing an executor
 

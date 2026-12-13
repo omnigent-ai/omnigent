@@ -814,7 +814,7 @@ class PersistentTaskScheduler:
                 )
                 if self._busy_until is not None:
                     # Writes until the next scan use these delays without reading the policy.
-                    self._store.configure_trigger_polling(self._trigger_poll_seconds)
+                    self._store.configure_trigger_polling(self.trigger_poll_seconds)
             if self._recovery is None or self._recovery.done():
                 self._recovery = asyncio.create_task(
                     self._recover(), name="scheduled-task-recovery"
@@ -1046,7 +1046,7 @@ class PersistentTaskScheduler:
         """
         occurrence = await asyncio.to_thread(next_scheduled_time, task, now)
         if occurrence is not None and self._busy_until is not None and is_trigger_automation(task):
-            delay = await asyncio.to_thread(self._trigger_poll_seconds, task)
+            delay = await asyncio.to_thread(self.trigger_poll_seconds, task)
             return min(occurrence, now + delay)
         return occurrence
 
@@ -1374,8 +1374,28 @@ class PersistentTaskScheduler:
         )
 
     def trigger_poll_seconds(self, task: ScheduledTask) -> int:
-        """Seconds until a trigger automation's next check, from the latest scan's policy."""
-        return self._trigger_poll_seconds(task)
+        """Seconds until a trigger automation's next check, from the latest scan's policy.
+
+        A delay that raises, or is not a positive whole number of seconds, is
+        ``TRIGGER_POLL_SECONDS``: zero or less would leave the trigger overdue at every poll.
+        """
+        try:
+            seconds = self._trigger_poll_seconds(task)
+        except Exception:
+            _logger.warning(
+                "Could not read the trigger poll delay of task %s; using its default",
+                task.id,
+                exc_info=True,
+            )
+            return TRIGGER_POLL_SECONDS
+        if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0:
+            return seconds
+        _logger.warning(
+            "Ignoring trigger poll delay %r of task %s, which is not a positive whole number",
+            seconds,
+            task.id,
+        )
+        return TRIGGER_POLL_SECONDS
 
     def _fire_stagger_seconds(self) -> float:
         """Return the live fire-stagger window, or 0 if there is none or it is unusable."""
