@@ -155,13 +155,12 @@ def _task(
     seed: str = "trigger-check",
     session_id: str = SESSION_ID,
     user_id: str | None = None,
-    rrule: str = "FREQ=MINUTELY;INTERVAL=10",
 ):
     task = store.create(
         uuid.uuid5(uuid.NAMESPACE_DNS, seed).hex,
         seed,
         prompt,
-        rrule,
+        "FREQ=MINUTELY;INTERVAL=10",
         user_id,
         AGENT_ID,
         "UTC",
