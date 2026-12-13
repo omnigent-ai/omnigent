@@ -446,7 +446,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   can be steered into the running turn. Mod+Enter inverts Always steer for one
   message: with it on, the draft waits in the queue until the turn ends; with it
   off, the draft and the whole queue are steered. Side-chat composers queue and
-  steer the same way, with their own queue strip.
+  steer the same way, with their own queue strip. In a native session, a message
+  sent while an automation's prompts wait for the turn to end goes ahead of them.
   A message sent mid-turn to a native session stays at 70% opacity until the
   agent reads it. On desktop, hovering or focusing the message reveals its
   timestamp, actions, and a right-aligned note above them explaining that the
