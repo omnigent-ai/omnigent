@@ -89,6 +89,10 @@ KIMI_KEY = "kimi"
 # installer, not an npm package managed by ``omni setup``.
 KIRO_KEY = "kiro"
 
+# DeepSeek Harness ships as the ``@deepseek-ai/dsh`` npm package; the binary is
+# ``dsh``. It accepts an Omnigent gateway, a DeepSeek API key, or its own login.
+DEEPSEEK_KEY = "deepseek"
+
 # Minimum CLI versions for native harnesses where the runtime has a known
 # feature floor. These are intentionally conservative: the runtime may
 # gracefully degrade on older CLIs, but setup enforces the floor so a user
@@ -234,6 +238,12 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         # 0.145.0, but it is gated at its own registration site so it degrades
         # to "no spawn gate" instead of blocking every codex launch.
         min_version=_CODEX_MIN_VERSION,
+    ),
+    DEEPSEEK_KEY: HarnessInstallSpec(
+        "DeepSeek Harness",
+        "dsh",
+        "@deepseek-ai/dsh",
+        login_args=("login",),
     ),
     PI_KEY: HarnessInstallSpec(
         "Pi",
@@ -385,6 +395,11 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     # returns its install spec and ``missing_harness_cli`` fails loud
     # before a subagent spawn.
     KIMI_KEY: KIMI_KEY,
+    # Binary-gated like kimi: no ``dsh`` on PATH means no launch, so the
+    # missing-CLI check fails loud before a spawn.
+    DEEPSEEK_KEY: DEEPSEEK_KEY,
+    "dsh": DEEPSEEK_KEY,
+    "deepseek-harness": DEEPSEEK_KEY,
     "cursor-native": CURSOR_KEY,
     "native-cursor": CURSOR_KEY,
     "kiro-native": KIRO_KEY,
@@ -440,6 +455,7 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
 _UI_INSTALLABLE_HARNESS_TO_KEY: dict[str, str] = {
     "claude": ANTHROPIC_FAMILY,
     "codex": OPENAI_FAMILY,
+    DEEPSEEK_KEY: DEEPSEEK_KEY,
     PI_KEY: PI_KEY,
     OPENCODE_KEY: OPENCODE_KEY,
     QWEN_KEY: QWEN_KEY,
@@ -580,6 +596,14 @@ _UI_AUTH_STEP_BY_KEY: dict[str, SetupStep] = {
         action="command",
         command="opencode auth login",
         status_key=None,
+    ),
+    DEEPSEEK_KEY: SetupStep(
+        kind="auth",
+        title="Set up authentication",
+        detail="Add a gateway or a DeepSeek API key, or sign in with ``dsh login`` on the host.",
+        action="auth",
+        command=None,
+        status_key="authed",
     ),
     PI_KEY: SetupStep(
         kind="auth",

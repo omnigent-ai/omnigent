@@ -46,6 +46,42 @@ def test_scan_flags_gemini_release_ids(tmp_path: Path, model: str) -> None:
     assert [(hit.line, hit.model) for hit in scan(dirty)] == [(1, model)]
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek-flash",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "deepseek-r1",
+        "deepseek-v3",
+        "deepseek-v4-pro",
+    ],
+)
+def test_scan_flags_deepseek_model_ids(tmp_path: Path, model: str) -> None:
+    dirty = tmp_path / "dirty.py"
+    dirty.write_text(f'MODEL = "{model}"\n')
+
+    assert [(hit.line, hit.model) for hit in scan(dirty)] == [(1, model)]
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "@deepseek-ai/dsh",
+        "@deepseek-ai/dsh-mcp-manager/server",
+        "deepseek-harness",
+        "deepseek-official",
+    ],
+)
+def test_scan_ignores_deepseek_package_harness_and_provider_names(
+    tmp_path: Path, identifier: str
+) -> None:
+    clean = tmp_path / "clean.py"
+    clean.write_text(f'NAME = "{identifier}"\n')
+
+    assert scan(clean) == []
+
+
 def test_scan_flags_python_bare_collection(tmp_path: Path) -> None:
     dirty = tmp_path / "dirty.py"
     dirty.write_text('("databricks-claude-sonnet-4-6", "gpt-oss-120b")\n')

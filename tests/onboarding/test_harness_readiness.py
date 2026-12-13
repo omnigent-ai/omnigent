@@ -602,6 +602,11 @@ def test_configured_harness_map_covers_all_spellings(
         "hermes",
         "hermes-native",
         "native-hermes",
+        # DeepSeek Harness — headless subprocess harness gating on the dsh CLI,
+        # under both vendor spellings.
+        "deepseek",
+        "deepseek-harness",
+        "dsh",
         # Generic ACP is config-gated; the empty fixture has no slug keys.
         "acp",
         # Builtin ACP CLI harnesses: every catalog row + alias, derived so a new

@@ -170,7 +170,15 @@ _logger = logging.getLogger(__name__)
 
 
 AgentHarnessType = Literal[
-    "claude-sdk", "codex", "pi", "openai-agents-sdk", "antigravity", "kimi", "qwen", "goose"
+    "claude-sdk",
+    "codex",
+    "deepseek",
+    "pi",
+    "openai-agents-sdk",
+    "antigravity",
+    "kimi",
+    "qwen",
+    "goose",
 ]
 
 
@@ -503,6 +511,8 @@ _PROVIDER_HARNESS_FAMILY: dict[AgentHarnessType, str] = {
     "antigravity": OPENAI_FAMILY,
     # Qwen Code routes through OpenAI-compatible providers (like Kimi v1).
     "qwen": OPENAI_FAMILY,
+    # dsh mounts an OpenAI-compatible route in its session overlay.
+    "deepseek": OPENAI_FAMILY,
 }
 
 # Maps harnesses that gate the vendor-neutral gateway transport on a
@@ -773,6 +783,8 @@ def configure_agent_harness_with_provider(
         )
     if harness_type == "openai-agents-sdk":
         _apply_provider_to_openai_agents(env, family)
+    elif harness_type == "deepseek":
+        _apply_provider_to_deepseek(env, family)
     else:
         _apply_provider_family(env, harness_type, family)
 
@@ -924,6 +936,27 @@ def _apply_provider_to_openai_agents(env: dict[str, str], family: FamilyConfig) 
         env["HARNESS_OPENAI_AGENTS_USE_RESPONSES"] = (
             "true" if family.wire_api == RESPONSES_WIRE_API else "false"
         )
+
+
+def _apply_provider_to_deepseek(env: dict[str, str], family: FamilyConfig) -> None:
+    """Apply a provider family to the DeepSeek harness.
+
+    Like openai-agents, dsh takes the endpoint and key directly: the harness
+    wrap turns them into a provider route in the session overlay, so there is
+    no gateway enable flag.
+
+    :param env: Mutable spawn-env dict, modified in place.
+    :param family: The resolved ``openai`` provider family.
+    """
+    env["HARNESS_DEEPSEEK_BASE_URL"] = family.base_url
+    if family.api_key:
+        env["HARNESS_DEEPSEEK_API_KEY"] = family.api_key
+    if family.wire_api is not None:
+        env["HARNESS_DEEPSEEK_WIRE_API"] = (
+            "openai-responses" if family.wire_api == RESPONSES_WIRE_API else "openai-completions"
+        )
+    if "HARNESS_DEEPSEEK_MODEL" not in env and family.default_model:
+        env["HARNESS_DEEPSEEK_MODEL"] = family.default_model
 
 
 def _optional_provider_family(
@@ -1889,6 +1922,40 @@ def _build_pi_spawn_env(
     if os_env_payload is not None:
         env["HARNESS_PI_OS_ENV"] = os_env_payload
     _apply_harness_path_override(env, "pi")
+    return env
+
+
+def _build_deepseek_spawn_env(
+    spec: AgentSpec,
+    *,
+    cwd: Path | None = None,
+    workdir: Path | None = None,
+) -> dict[str, str]:
+    """
+    Build the env-var dict the DeepSeek harness wrap reads.
+
+    Maps ``spec.executor`` fields onto the ``HARNESS_DEEPSEEK_*`` vars defined
+    in ``omnigent/inner/deepseek_harness.py``, mirroring
+    :func:`_build_pi_spawn_env`.
+
+    :param spec: The agent spec.
+    :param cwd: Session workspace recorded on every dsh session.
+    :param workdir: The bundle path; unused, dsh reads no bundle resources.
+    :returns: Env-var overrides for the harness process.
+    """
+    env: dict[str, str] = {}
+    model = _resolve_bound_launch_model(spec, "deepseek")
+    if model is not None:
+        env["HARNESS_DEEPSEEK_MODEL"] = model
+    provider = _resolve_provider_for_build(spec, harness_type="deepseek", for_launch=True)
+    if provider is not None:
+        configure_agent_harness_with_provider(env, provider, harness_type="deepseek")
+    if cwd is not None:
+        env["HARNESS_DEEPSEEK_CWD"] = str(cwd)
+    os_env_payload = _serialize_os_env(spec.os_env)
+    if os_env_payload is not None:
+        env["HARNESS_DEEPSEEK_OS_ENV"] = os_env_payload
+    _apply_harness_path_override(env, "deepseek")
     return env
 
 
