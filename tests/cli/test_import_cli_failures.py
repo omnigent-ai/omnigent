@@ -22,6 +22,8 @@ from omnigent.cli_diagnostics import suppresses_recovery_hint
 from omnigent.session_import.errors import ImportErrorCode
 
 _BASE = "http://localhost:6767"
+# Harness home overrides that would point discovery away from the throwaway HOME.
+_HARNESS_HOME_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "QWEN_HOME", "PI_CODING_AGENT_DIR")
 
 
 _IDS = (
@@ -75,11 +77,19 @@ class ImportCliTestCase(unittest.TestCase):
 
         self.enterContext(mock.patch("httpx.post", side_effect=_post))
 
+    def env(self) -> dict[str, str | None]:
+        """A throwaway HOME, with the harness home overrides an ambient shell may set unset."""
+        return {
+            "HOME": str(self.home),
+            "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent"),
+            **dict.fromkeys(_HARNESS_HOME_VARS),
+        }
+
     def run_cli(self, *args: str) -> Result:
         return CliRunner().invoke(
             cli,
             ["import", "--harness", "claude", *args],
-            env={"HOME": str(self.home), "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent")},
+            env=self.env(),
         )
 
 
@@ -258,7 +268,7 @@ class ImportCliStaleHostHintTest(ImportCliTestCase):
         result = CliRunner().invoke(
             cli,
             ["import", "--harness", "claude", *args],
-            env={"HOME": str(self.home), "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent")},
+            env=self.env(),
             standalone_mode=False,
         )
         assert result.exception is not None, result.output
