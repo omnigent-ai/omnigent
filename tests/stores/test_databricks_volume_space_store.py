@@ -134,13 +134,29 @@ def test_construction_touches_no_storage() -> None:
 
 def test_a_collision_the_sdk_reports_as_a_logger_failure_still_conflicts() -> None:
     # Some SDK versions fail reporting a lost create race with a TypeError from
-    # the request logger; the file the winner wrote decides the outcome.
-    store, _, _ = make_volume_space_store(upload_conflict_raises=TypeError)
+    # the request logger; the file the winner wrote decides the outcome. The
+    # collision is set at the SDK boundary — the pre-existence probe misses,
+    # so the upload itself meets the winner's file — and the differing bytes
+    # answer Conflict with the winner's file standing.
+    from databricks.sdk.errors import NotFound as SdkNotFound
+
+    store, files_api, _ = make_volume_space_store(upload_conflict_raises=TypeError)
     files = store.space_files(store.create(ALICE, "Board").id)
     files.mkdirs("data")
     files.create_json("data/x.json", {"n": 1})
+    real_metadata = files_api.get_metadata
+    missed = {"once": False}
+
+    def missing_once_metadata(path: str) -> None:  # type: ignore[no-untyped-def]
+        if not missed["once"] and path.endswith("/data/x.json"):
+            missed["once"] = True  # The probe misses; the upload collides.
+            raise SdkNotFound(f"no file at {path}")
+        return real_metadata(path)
+
+    files_api.get_metadata = missing_once_metadata  # type: ignore[method-assign]
     with pytest.raises(Conflict):
         files.create_json("data/x.json", {"n": 2})
+    files_api.get_metadata = real_metadata
     assert files.read_json("data/x.json") == {"n": 1}
 
 
@@ -384,28 +400,6 @@ def test_an_empty_owner_listing_never_waits_behind_the_owner_index() -> None:
         release.set()
         thread.join(10)
     assert store.owns_any(ALICE) is False
-
-
-def test_a_stale_marker_older_than_the_grace_is_repaired() -> None:
-    from omnigent.stores.space_store import _user_key
-
-    store, files_api, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    store.delete(space.id)
-    key = _user_key(ALICE, None)
-    # A stopped deletion leaves the marker behind, aged past the grace.
-    files_api.write_raw(
-        f"{VOLUME_ROOT}/owners/{key}/s00000000/{space.id}",
-        b"",
-        last_modified_ms=1,
-    )
-    assert store.list_owned_page(ALICE, limit=10) == ([], None)
-    assert store.owns_any(ALICE) is False
-    # Reclamation removed the aged marker, not only the page's answer.
-    assert f"{VOLUME_ROOT}/owners/{key}/s00000000/{space.id}" not in files_api.tree()
-
-
-# ── Deletion and the deferred drain ────────────────────────
 
 
 def test_a_delete_that_fails_keeps_the_space_and_drops_its_intent() -> None:
@@ -1067,63 +1061,38 @@ def test_a_batch_racing_a_committed_delete_answers_what_the_tree_is_now(
 
 
 def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
-    # The document store's data.v1.list reads its pages through a store's
-    # batch hooks when the store declares the capability; the volume store
-    # does, so a page's reads fly together instead of one path at a time.
-    import tests.spaces.conftest as spaces_conftest
-    from tests.spaces.test_space_viewer_scope import publish
+    # The document store's listing reads its pages through the volume
+    # store's batch hooks, so a page's record downloads fly together.
+    from omnigent.spaces.documents import ImmutableDocumentStore
+    from tests.stores.fake_databricks_files import FakeWorkspaceClient
 
     files_api = FakeDatabricksFiles()
     locks = InProcessLocks()
-    store = spaces_conftest.HookedVolumeStore(
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+
+    store = DatabricksVolumeSpaceStore(
         VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files_api)
     )
-    fixture = spaces_conftest.Fixture(
-        store, spaces_conftest.StoreLayout(fake=files_api, locks=locks)
-    )
-    service = fixture.service(1)
-    app = publish(
-        service,
-        collections={"cards": {"type": "object", "properties": {"title": {"type": "string"}}}},
-        scopes={},
-    )
+    files = store.space_files(store.create(ALICE, "Board").id)
+    documents = ImmutableDocumentStore(files, "data")
     for number in range(12):
-        service.rpc(
-            app["id"],
-            app["published_revision"],
-            "data.v1.create",
-            {
-                "collection": "cards",
-                "id": f"c{number:02d}",
-                "value": {"title": f"Card {number}"},
-                "operation_id": f"o{number}",
-            },
+        documents.create(
+            "cards", f"c{number:02d}", {"title": f"Card {number}"}, f"o{number}", ALICE
         )
 
-    # The page's record downloads fly together: a window of eight is in
-    # flight at the SDK at once — one path at a time never gets there.
+    # Eight downloads arrive together — one window, not one path at a time.
     arrived, resume = files_api.gate_calls("/data/cards/", count=8)
     listed: list = []
 
     def reader() -> None:
-        listed.append(
-            service.rpc(
-                app["id"],
-                app["published_revision"],
-                "data.v1.list",
-                {"collection": "cards", "limit": 100},
-            )["items"]
-        )
+        listed.append(documents.list("cards", limit=100, bulk=True))
 
     thread = threading.Thread(target=reader)
     thread.start()
     assert arrived.wait(10), "the window's downloads never flew together"
     resume.set()
     thread.join(10)
-    assert [item["id"] for item in listed[0]] == [f"c{number:02d}" for number in range(12)]
-
-
-# ── Deletion-intent validation ─────────────────────────────
+    assert [item.id for item in listed[0].items] == [f"c{number:02d}" for number in range(12)]
 
 
 def test_a_failed_directory_delete_keeps_its_files_and_its_fence() -> None:
@@ -1628,12 +1597,16 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
 
     removed: list[int] = []
     steps = 0
+    note_deletes: list[str] = []
     files.reset_calls()
     while True:
         before = len(held())
         store._drain_step()
         removed.append(before - len(held()))
         assert len(files.calls) <= volume_module._DRAIN_READS_PER_STEP
+        note_deletes.extend(
+            call for call in files.calls if call.startswith("delete:") and "/.trash/" in call
+        )
         files.reset_calls()
         steps += 1
         if not held():
@@ -1642,11 +1615,9 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
     assert steps > 1  # the call budget really bounded each step
     assert max(removed) <= 64  # the removal allowance bounded it too
     # A completed note is deleted exactly once: the duplicate deletion the
-    # step once made beside the drain's own is gone.
-    note_deletes = [
-        call for call in files.calls if call.startswith("delete:") and "/.trash/" in call
-    ]
-    assert len(set(note_deletes)) == len(note_deletes) or not note_deletes
+    # step once made beside the drain's own is gone. The traces collected
+    # across the loop carry the evidence.
+    assert len(set(note_deletes)) == len(note_deletes), note_deletes
 
 
 def test_a_file_over_a_retired_directory_too_big_for_one_step_is_busy() -> None:
@@ -1671,6 +1642,44 @@ def test_a_file_over_a_retired_directory_too_big_for_one_step_is_busy() -> None:
     assert not [
         path for path in files.tree() if "/big/" in path and ".json" in path and "/.p/" not in path
     ]
+
+
+def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:
+    # A branch deeper than one step's call budget: every step saves its
+    # frontier, so the next resumes inside the tree and the chain drains.
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Chain")
+    handle = store.space_files(space.id)
+    branch = "/".join(f"d{number:02d}" for number in range(18))
+    handle.mkdirs(f"docs/{branch}")
+    handle.create_json(f"docs/{branch}/leaf.json", {"n": 1})
+    handle.delete_tree("docs")
+
+    def doomed_left() -> list[str]:
+        return [p for p in files.tree() if "/files/docs" in p and "/.p/" not in p]
+
+    steps = 0
+    resumed = False
+    while doomed_left():
+        note = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+        assert note, "the note must stay while its tree stands"
+        # The frontier the last step saved is what this one resumes from:
+        # a saved plan without a frontier restarts at the root, and a
+        # zero-progress step would loop forever — the loop bound catches it.
+        store._drain_step(budget=10, reads=6, notes=1)
+        steps += 1
+        assert steps < 120, "the drain made no progress"
+        # After a partial step, the reloaded note carries the frontier.
+        note = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+        if note and doomed_left():
+            import json
+
+            plan = json.loads(store._download(note[0]))
+            if isinstance(plan.get("frontier"), list) and len(plan["frontier"]) > 1:
+                resumed = True
+    assert resumed, "a partial step saved its frontier into the note"
+    assert steps > 1  # the branch really was deeper than one step
+    assert not doomed_left()  # the chain is physically gone
 
 
 def test_a_partway_create_failure_leaves_no_visible_space() -> None:
@@ -1720,9 +1729,10 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
 
 def test_a_drain_steps_whole_sdk_trace_stays_under_its_call_budget() -> None:
     # Every Files API call a step makes — the trash listing, the note's
-    # download and validation, the subtree's walk, and the note's
-    # write-back — spends one of the step's call budget, so the trace a
-    # step leaves never exceeds it, however the budget is sized.
+    # download and validation, the subtree's walk, the note's write-back,
+    # failed directory deletions and SDK upload retries — spends one of the
+    # step's call budget, so the trace a step leaves never exceeds it,
+    # however the budget is sized, and the cleanup still finishes.
     store, files, _ = make_volume_space_store(maintain=False)
     space = store.create(ALICE, "Board")
     handle = store.space_files(space.id)
@@ -1743,6 +1753,81 @@ def test_a_drain_steps_whole_sdk_trace_stays_under_its_call_budget() -> None:
     assert not [
         p for p in files.tree() if f"/spaces/{space.id}/files/docs" in p and "/.p/" not in p
     ]
+
+    # A reference-index-shaped tree — guard directories each holding a few
+    # entries, deeper than the flat case — also stays inside the budget,
+    # for both a space deletion and a user-scope deletion.
+    def guarded_tree(handle) -> None:  # type: ignore[no-untyped-def]
+        handle.mkdirs("refs/g0/rules/x")
+        for number in range(4):
+            handle.create_json(f"refs/g0/rules/x/{number}.json", {"n": number})
+        handle.mkdirs("refs/g0/retired")
+        for number in range(4):
+            handle.create_json(f"refs/g0/retired/{number}.json", {"n": number})
+
+    for scope_kind in ("space", "user"):
+        if scope_kind == "space":
+            doomed = store.create(ALICE, "Index")
+            guarded_tree(store.space_files(doomed.id))
+            assert store.delete(doomed.id) is True
+        else:
+            doomed_user = store.user_files("index@example.com")
+            guarded_tree(doomed_user)
+            store.delete_user_files("index@example.com")
+        for total in (12, 22):
+            if not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
+                break  # drained within an earlier budget
+            files.reset_calls()
+            store._drain_step(budget=10, reads=total, notes=1)
+            assert len(files.calls) <= total, (scope_kind, total, files.calls)
+        while store._drain_step():
+            pass
+        assert not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+
+    # A failing directory delete and an upload retry are calls too: their
+    # attempts spend the budget, and the cleanup still finishes.
+    doomed = store.create(ALICE, "Flaky")
+    handle = store.space_files(doomed.id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/a.json", {"n": 1})
+    handle.delete_tree("docs")
+    real_delete_directory = files.delete_directory
+    failing = {"left": 4}
+
+    def sometimes_failing_delete_directory(path: str) -> None:
+        from databricks.sdk.errors import BadRequest
+
+        if failing["left"] > 0:
+            failing["left"] -= 1
+            raise BadRequest("the directory still holds entries")
+        return real_delete_directory(path)
+
+    files.delete_directory = sometimes_failing_delete_directory  # type: ignore[method-assign]
+    real_upload = files.upload
+    retried = {"left": 2}
+
+    def sometimes_unreported_upload(path: str, contents, *, overwrite=False):  # type: ignore[no-untyped-def]
+        if retried["left"] > 0 and "/.trash/" not in path:
+            retried["left"] -= 1
+            real_upload(path, contents, overwrite=overwrite)
+            raise TypeError("the request logger failed")
+        return real_upload(path, contents, overwrite=overwrite)
+
+    files.upload = sometimes_unreported_upload  # type: ignore[method-assign]
+    try:
+        for total in (6, 8, 22):
+            if not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
+                break
+            files.reset_calls()
+            store._drain_step(budget=10, reads=total, notes=1)
+            assert len(files.calls) <= total, (total, files.calls)
+        while store._drain_step():
+            pass
+    finally:
+        files.delete_directory = real_delete_directory  # type: ignore[method-assign]
+        files.upload = real_upload  # type: ignore[method-assign]
+    assert not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+    assert not [p for p in files.tree() if f"/spaces/{doomed.id}/files/docs" in p]
 
 
 def test_maintenance_follows_the_off_and_on_of_its_live_flag() -> None:
@@ -1803,29 +1888,42 @@ def test_cleanup_runs_once_per_request_after_its_outermost_write(
 ) -> None:
     # The piggybacked cleanup is a per-request cost: the outermost
     # successful write runs exactly one bounded step — a nested lock's exit
-    # and a failed acquisition run none.
-    store, _, _ = make_volume_space_store(maintain=True)
+    # and a failed acquisition run none. The outcomes are the pending
+    # note, the retained content and the SDK trace.
+    store, files, _ = make_volume_space_store(maintain=True)
     space = store.create(ALICE, "Board")
     handle = store.space_files(space.id)
     handle.mkdirs("data/old")
     handle.create_json("data/old/x.json", {"n": 1})
     handle.delete_tree("data/old")  # one pending note, the space stays live
-    steps: list[int] = []
-    real_step = store._drain_step
 
-    def counting(budget=None, *, reads=None, notes=None):  # type: ignore[no-untyped-def]
-        steps.append(1)
-        return real_step(budget, reads=reads, notes=notes)
+    def notes_left() -> list[str]:
+        return [
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        ]
 
-    store._drain_step = counting
-    steps.clear()
+    def docs_left() -> list[str]:
+        return [path for path in files.tree() if "/files/data/old" in path]
+
+    assert notes_left() and docs_left()
+    # A nested successful lock pair: the inner exit cleans nothing, the
+    # outermost exit drains exactly one bounded step — measured by the
+    # trace it leaves, not by any internal hook.
+    files.reset_calls()
     with handle.exclusive("records/r1") as outer:
         assert outer
         with handle.exclusive("records/r1") as inner:
             assert inner
             handle.create_json("data/y.json", {"n": 2})
-        assert steps == [], "the inner exit must not run cleanup"
-    assert steps == [1], "the outermost successful exit runs one step"
+        assert not any("/.trash/" in call for call in files.calls), (
+            "the inner exit must not run cleanup"
+        )
+        assert docs_left(), "the tree stands while the step has not run"
+    assert any("/.trash/" in call for call in files.calls), "the outer exit ran one step"
+    assert len(files.calls) <= volume_module._DRAIN_PIGGYBACK_READS
+    assert handle.read_json("data/y.json") == {"n": 2}  # the write stands
 
     # A failed acquisition runs nothing, even at the outermost exit.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
@@ -1839,13 +1937,14 @@ def test_cleanup_runs_once_per_request_after_its_outermost_write(
     thread = threading.Thread(target=holder)
     thread.start()
     assert held.wait(10)
-    steps.clear()
+    files.reset_calls()
+    before = notes_left()
     with handle.exclusive("records/r1") as got:
         assert got is False
-    assert steps == [], "a failed acquisition runs no cleanup"
+    assert not any("/.trash/" in call for call in files.calls), "no cleanup ran"
+    assert notes_left() == before, "the pending note is untouched"
     release.set()
     thread.join(10)
-    store._drain_step = real_step
 
 
 def test_a_backlog_of_notes_never_stalls_the_piggyback() -> None:

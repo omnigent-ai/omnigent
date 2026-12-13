@@ -24,6 +24,7 @@ locks' yield-``False`` timeout semantics for one process.
 from __future__ import annotations
 
 import io
+import os
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -541,6 +542,35 @@ class SpaceStoreCase:
             for path, entry in self.fake.tree().items()
             if not entry.is_directory and f"/spaces/{space_id}/" in path
         ]
+
+    def age_stale_marker(self, space_id: str, owner_id: str, registration: str | None) -> None:
+        """Age a stale marker past the reclamation grace."""
+        key = _user_key(owner_id, registration)
+        if self.kind == "local":
+            marker = self.root / "owners" / key / "s00000000" / space_id
+            os.utime(marker, (1, 1))
+            return
+        assert self.fake is not None
+        for path, entry in list(self.fake.tree().items()):
+            if path.endswith(f"/{space_id}") and f"/owners/{key}/" in path:
+                entry.last_modified_ms = 1
+
+    def owner_markers(self, owner_id: str, registration: str | None = None) -> set[str]:
+        """The owner's marker names, whichever segment holds them."""
+        key = _user_key(owner_id, registration)
+        if self.kind == "local":
+            markers: set[str] = set()
+            for segment in (self.root / "owners" / key).iterdir():
+                if segment.is_dir():
+                    markers.update(child.name for child in segment.iterdir())
+            return markers
+        assert self.fake is not None
+        prefix = f"{VOLUME_ROOT}/owners/{key}/"
+        return {
+            path.rsplit("/", 1)[1]
+            for path, entry in self.fake.tree().items()
+            if path.startswith(prefix) and not entry.is_directory
+        }
 
     def leave_stale_marker(self, space_id: str, owner_id: str, registration: str | None) -> None:
         """Put a deleted space's owner marker back, as a deletion that stopped."""

@@ -591,6 +591,11 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
         else:
             spaces.write_bytes(f"{prefix}/g{number}/entry", b"{}")
 
+    def live_generation(rebuilt_number: int) -> None:
+        """The rebuild's own generation exists and reads: the enforced rule
+        holds after each rebuild, not only at the end."""
+        assert f"g{rebuilt_number + 1}" in pending(), rebuilt_number
+
     def touched(before: set[str]) -> set[str]:
         """The generations this retirement's own commits named.
 
@@ -631,6 +636,7 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
     if spaces.layout.fake is not None:
         spaces.layout.fake.reset_calls()
     app = rebuild(5)
+    live_generation(5)
     window = {"g2", "g3", "g4", "g5"}
     assert touched(before) == (window if spaces.layout.fake is not None else window & before)
     if spaces.layout.fake is not None:
@@ -654,6 +660,7 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
     if spaces.layout.fake is not None:
         spaces.layout.fake.reset_calls()
     app = rebuild(6)
+    live_generation(6)
     later = {"g3", "g4", "g5", "g6"}
     assert touched(before) == (later if spaces.layout.fake is not None else later & before)
     if spaces.layout.fake is None:

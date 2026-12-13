@@ -146,12 +146,13 @@ def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
     assert not user_folder(spaces, 2, app)
     if spaces.layout.fake is not None:
         # The deferred cleanup removes the folders physically, not just
-        # from the logical view.
-        while any(
-            "/.trash/" in path and not entry.is_directory
-            for path, entry in spaces.layout.fake.tree().items()
-        ):
-            spaces.store._drain_step()
+        # from the logical view — through the bounded drain helper, so a
+        # stalled cleanup fails rather than hanging.
+        from tests.stores.fake_databricks_files import SpaceStoreCase
+
+        SpaceStoreCase(
+            kind="volume", store=spaces.store, fake=spaces.layout.fake
+        ).drain_to_completion()
         from tests.spaces.conftest import _user_key
 
         key = _user_key(person(2), None)

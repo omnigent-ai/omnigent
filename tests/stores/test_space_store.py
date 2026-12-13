@@ -654,6 +654,13 @@ def test_owned_spaces_page_through_once_and_skip_markers_left_by_a_deletion(
     seen = [space_id for page in _owned_pages(store, ALICE, limit=2) for space_id in page]
     assert seen == [space_id for space_id in made if space_id != stale]
     assert sorted(space.id for space in store.iter_owned(ALICE)) == seen
+    # A marker aged past the grace is reclaimed under the owner lock —
+    # removed physically, not only skipped by the page's answer.
+    case.leave_stale_marker(stale, ALICE, None)
+    case.age_stale_marker(stale, ALICE, None)
+    kept = [space_id for space_id in made if space_id != stale]
+    assert [space.id for space in store.list_owned_page(ALICE, limit=10)[0]] == kept
+    assert stale not in case.owner_markers(ALICE)
     with pytest.raises(InvalidInput):
         store.list_owned_page(ALICE, limit=0)
     for cursor in ("../x", "s00000000", "s1/abc", made[0]):
@@ -946,6 +953,15 @@ def test_batch_reads_answer_each_path_as_reading_it_alone_does(
         (None, NotFound),
         (None, InvalidInput),
     ]
+
+    # A re-created directory — the live generation address — reads back
+    # as corrupt data, matching a directory read on either store.
+    files.delete_tree("data/swap")
+    files.mkdirs("data/swap")
+    with pytest.raises(CorruptData, match="found a directory"):
+        files.read_json("data/swap")
+    batched = files.read_json_batch(["data/swap"])[0]
+    assert isinstance(batched.error, CorruptData)
 
     # A deleted directory answers the same both ways, before the deferred
     # cleanup removes it and after.
