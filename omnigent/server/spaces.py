@@ -277,6 +277,9 @@ SPACE_UPDATES_COALESCE_SECONDS = 0.25
 SPACE_UPDATES_HEARTBEAT_SECONDS = 30.0
 # How often a socket re-reads the feature flag, so it closes soon after the flag turns off.
 SPACE_UPDATES_FLAG_CHECK_SECONDS = 1.0
+# How often a socket waiting on readiness re-checks it. A waiting socket costs one such in-memory
+# check per interval, plus the flag watcher above: no store I/O, no timer while the feature is off.
+SPACE_UPDATES_READY_CHECK_SECONDS = 0.25
 # Bounds on what a client may ask for in one subscribe.
 SPACE_UPDATES_MAX_MESSAGE_BYTES = 4096
 SPACE_UPDATES_MAX_COLLECTIONS = 64
@@ -367,6 +370,14 @@ def _coalesce(
             }
         )
     return frames
+
+
+def _frames_for(
+    batch: list[dict[str, Any]], names: frozenset[str], incarnation: str
+) -> list[dict[str, Any]]:
+    """The change frames for a batch of captured log entries: sorted and coalesced off the loop."""
+    batch.sort(key=lambda event: event["seq"])
+    return _coalesce(batch, names, incarnation)
 
 
 def _single_flight(
@@ -858,6 +869,9 @@ def create_spaces_router(
         with acquisition_lock:
             acquired_at[space_id] = (next(generations), clock())
         owner_cache.drop_space(space_id)
+        # Sockets opened while ownership was unknown or before the grace sit on cursors that
+        # can miss a former owner's late commit; each re-subscribes and waits out the grace.
+        hub.reconnect_space(space_id)
 
     ownership.on_acquired(_on_acquired)
 
@@ -950,6 +964,16 @@ def create_spaces_router(
                 owner_private=True,
             )
             _bind_agent_source_session(request)
+
+            def push(space_id: str, scope: str, change: dict[str, Any], user_id: str) -> None:
+                # Re-read per push: a write that outlives the flag turning off pushes nothing.
+                if space_owner_cache_enabled(request.app.state):
+                    hub.publish(space_id, scope, change, user_id)
+
+            def deny(space_id: str) -> None:
+                if space_owner_cache_enabled(request.app.state):
+                    hub.revoke_user(space_id, viewer.user_id)
+
             service = SpaceService(
                 space_store,
                 space_access,
@@ -957,12 +981,8 @@ def create_spaces_router(
                 _sessions(viewer.user_id),
                 _display_names,
                 cache=cache,
-                publish=hub.publish if pushing else None,
-                denied=(
-                    (lambda space_id: hub.revoke_user(space_id, viewer.user_id))
-                    if pushing
-                    else None
-                ),
+                publish=push if pushing else None,
+                denied=deny if pushing else None,
                 on_repair=owner_cache.drop_space,
                 on_commit=owner_cache.drop_space,
                 on_gone=_space_gone,
@@ -1506,9 +1526,10 @@ def create_spaces_router(
         ``snapshot`` (the first ``limit`` records of each collection, as ``{id, version}``, with
         the sequence ``seq`` it reflects), ``changed`` (a coalesced burst of writes after that
         sequence, scope ``shared`` or ``viewer``), ``revoked``, and ``heartbeat``.
-        Close codes: 4404 when the feature is off, the space is unknown or unreadable,
-        4403 when read access ends, 4409 when this process loses the space (reconnect with the
-        routing key), and 4429 past the per-viewer socket cap.
+        Close codes: 4404 when the feature is off, or the space is unknown or unreadable to a
+        new subscriber, 4403 when an established subscription's read access ends, 4409 when this
+        process loses the space (reconnect with the routing key), and 4429 past the per-viewer
+        socket cap.
         """
         await websocket.accept()
         state = websocket.app.state
@@ -1541,13 +1562,29 @@ def create_spaces_router(
                 hub.evict_if_idle(app_id)
 
     async def _until_warm(app_id: str, feature_on: Callable[[], bool]) -> SpaceCache | None:
-        """Waits out the space's grace period, then returns the cache to read through.
+        """Waits until this process may snapshot the space for a stream, then returns its cache.
 
-        Checks the feature live at each step, so a snapshot or catch-up stops once it is off.
+        A snapshot needs ownership known and held, and the acquisition grace over — for a
+        provider without a cache epoch too, since a former owner's in-flight write may commit
+        after an earlier snapshot and reach only its own hub. The flag warm-up and a pending
+        catch-up are waited out as well. Checks the feature live at each step, so a snapshot or
+        catch-up stops once it is off.
         """
         while True:
             if not feature_on():
                 raise _Close(4404)
+            owns = ownership.owns(app_id)
+            if owns is False:
+                raise _Close(CLOSE_MOVED)
+            acquired = acquired_at.get(app_id)
+            if owns is None or (
+                acquired is not None
+                and (clock() - acquired[1] < owner_grace_seconds or app_id in catching_up)
+            ):
+                # Ownership may still settle to this process, or a former owner's write may
+                # still commit; a snapshot taken now could miss either.
+                await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
+                continue
             decision = _decide(True, app_id)
             if decision.routing_key is not None:
                 # Another process owns the space now; this socket must reconnect there.
@@ -1562,11 +1599,17 @@ def create_spaces_router(
             if decision.catch_up is not None:
                 if await asyncio.to_thread(decision.catch_up, app_id):
                     return decision.cache
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
+                continue
+            if decision.flag_warming:
+                # The warm-up's end is known, so this waits until it instead of re-checking.
+                started = flag_on_since[0]
+                remaining = warmup_seconds - (clock() - started) if started is not None else 0.0
+                await asyncio.sleep(max(remaining, SPACE_UPDATES_READY_CHECK_SECONDS))
                 continue
             if not decision.warming:
                 return decision.cache
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
 
     async def _snapshot_of(
         app_id: str,
@@ -1576,12 +1619,15 @@ def create_spaces_router(
         cache: SpaceCache | None,
         *,
         shared: bool,
+        feature_on: Callable[[], bool],
     ) -> tuple[dict[str, Any], Cursor]:
         """The first records of each collection as ``{id, version}``, and the cursor they reflect.
 
         The cursor is taken before the records are read, so every change at or below it is in
         them. One service answers every collection, so the viewer's access is resolved once. With
-        *shared*, concurrent subscribes with the same set share one load.
+        *shared*, concurrent subscribes with the same set share one load. A page can stop before
+        its limit (a byte or scan budget, deleted entries), so the pages are followed until the
+        collection's limit or its end.
         """
 
         # The cursor is taken on the loop, before the store is read, so the snapshot covers it.
@@ -1602,25 +1648,38 @@ def create_spaces_router(
                 memoize_access=True,
             )
             if not service.can_read(app_id):
-                # A space that does not exist is unknown (4404); one whose read access ended is
-                # refused with 4403, as a revocation is.
-                raise _Close(4404 if space_store.get(app_id) is None else 4403)
+                # Missing and unreadable answer a new subscriber alike, so a subscribe cannot
+                # probe whether a space exists; 4403 ends an established subscription.
+                raise _Close(4404)
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
+                if not feature_on():
+                    raise _Close(4404)
                 if limit > SPACE_UPDATES_MAX_LIST:
                     errors[name] = InvalidInput.__name__
                     continue
+                records: list[dict[str, Any]] = []
+                page_cursor: str | None = None
                 try:
-                    items = service.rpc(
-                        app_id, revision_id, "data.v1.list", {"collection": name, "limit": limit}
-                    )
+                    while len(records) < limit:
+                        page = service.rpc(
+                            app_id,
+                            revision_id,
+                            "data.v1.list",
+                            {"collection": name, "limit": limit, "cursor": page_cursor},
+                        )
+                        records.extend(
+                            {"id": item["id"], "version": item["version"]}
+                            for item in page["items"]
+                        )
+                        page_cursor = page.get("next_cursor")
+                        if page_cursor is None:
+                            break
                 except InvalidInput as error:
                     errors[name] = error.__class__.__name__
                     continue
-                answers[name] = [
-                    {"id": item["id"], "version": item["version"]} for item in items["items"]
-                ]
+                answers[name] = records
             return {"collections": answers, "errors": errors}, cursor
 
         if not shared:
@@ -1698,6 +1757,7 @@ def create_spaces_router(
                     state["collections"],
                     cache,
                     shared=True,
+                    feature_on=feature_on,
                 )
 
             try:
@@ -1805,13 +1865,17 @@ def create_spaces_router(
                     # A replacement subscribe arrived meanwhile; its snapshot covers this batch.
                     continue
                 head = cursor.space.head
+                # Only bounded references to the logs' entries are taken on the loop; the
+                # frames are sorted and built off it, in the existing worker-thread path.
                 batch = [
                     event
                     for log in (cursor.space, cursor.viewer)
                     for event in _entries_after(log, cursor.seq)
                 ]
-                batch.sort(key=lambda event: event["seq"])
-                for frame in _coalesce(batch, state["names"], cursor.space.incarnation):
+                frames = await asyncio.to_thread(
+                    _frames_for, batch, state["names"], cursor.space.incarnation
+                )
+                for frame in frames:
                     await raced(send(frame))
                 state["resynced"] = False
                 state["cursor"] = Cursor(space=cursor.space, viewer=cursor.viewer, seq=head)
