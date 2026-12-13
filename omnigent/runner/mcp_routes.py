@@ -124,15 +124,18 @@ def _parse_launch_json(value: str, launch_cwd: Path | None) -> dict[str, object]
     return parsed if isinstance(parsed, dict) else None
 
 
-def _claude_cli_pid(pane_pid: int | None, session_id: str) -> int | None:
+def _claude_cli_pid(pane_pid: int | None) -> int | None:
     """The Claude CLI process of one session terminal, from its pane's process tree.
 
     The pane's foreground process may be a wrapper chain, so descendants are scanned
-    for the one whose arguments carry this session's ``--resume``/``--session-id``
-    value. ``None`` when the pane pid is unknown, the tree is unreadable, or no
-    single candidate carries it.
+    for the process the terminal owns: its executable is ``claude``. A fresh launch
+    carries no session argument at all, and a resumed one carries Claude's own
+    external session id — neither names the Omnigent conversation — so ownership of
+    the pane, not any argument value, selects the process. Exactly one such process
+    resolves; none, or several, declines.
 
-    Only process ids and argument positions are read; no argument value is logged.
+    Only process ids and executable names are read; no argument or environment value
+    is logged.
     """
     if pane_pid is None:
         return None
@@ -177,19 +180,13 @@ def _claude_cli_pid(pane_pid: int | None, session_id: str) -> int | None:
             continue
         seen.add(pid)
         tokens = cmdline(pid)
-        # Wrapper chains (launchers, env and gateway wrappers) also name the
-        # session in their argv, so a candidate is the Claude CLI itself: its
-        # executable is ``claude`` and its arguments carry this session's id.
-        carries_session_id = any(
-            token in (b"--resume", b"--session-id")
-            and index + 1 < len(tokens)
-            and tokens[index + 1].decode("utf-8", "replace") == session_id
-            for index, token in enumerate(tokens)
-        )
+        # The terminal owns exactly one Claude CLI: the process whose executable
+        # is ``claude``. Wrapper launchers have their own executable names, and
+        # no session argument is required — a fresh launch carries none.
         is_claude_cli = bool(tokens) and (
             os.path.basename(tokens[0].decode("utf-8", "replace")) == "claude"
         )
-        if carries_session_id and is_claude_cli:
+        if is_claude_cli:
             candidates.append(pid)
         pending.extend(children_of(pid))
     return candidates[0] if len(candidates) == 1 else None
@@ -360,7 +357,7 @@ async def _session_claude_launch(
         pane_pid = instance.pane_pid_sync()
     except Exception:  # noqa: BLE001 — a dead pane only declines the check
         pane_pid = None
-    cli_pid = _claude_cli_pid(pane_pid, session_id)
+    cli_pid = _claude_cli_pid(pane_pid)
     if cli_pid is None:
         # No single Claude CLI process carries this session's id: the pane is
         # gone, the tree is unreadable, or more than one candidate matched.

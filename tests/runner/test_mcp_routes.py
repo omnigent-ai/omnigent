@@ -701,20 +701,27 @@ def harness_stub(tmp_path: Path) -> Any:
 
 
 @pytestmark_procfs
+@pytest.mark.parametrize(
+    "resume",
+    [None, "3f9d2b1a-7c44-4a91-9b0e-5d1f6a2c8e10"],
+    ids=["fresh-launch", "resumed-external-session"],
+)
 async def test_a_harness_listing_and_call_serve_one_check(
-    harness_home, harness_stub, tmp_path
+    harness_home, harness_stub, tmp_path, resume
 ) -> None:
     # The full path runs for real: route, session context, the live Claude process's
     # procfs context, inventory, connection and the external server; only the server's
-    # reply is scripted. The terminal's wrapper changes the environment (HOME) and
-    # the stub carries the session's flags through a wrapper chain.
+    # reply is scripted. A fresh launch carries no session flag at all and a resumed
+    # one carries Claude's own external session UUID — neither names the Omnigent
+    # conversation — so the route selects the CLI by terminal ownership in both
+    # shapes, through the wrapper chain that changes the environment (HOME).
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": harness_stub.entry()}})
     )
     harness_stub.set_mode("output", "stub-output")
     h = Harness(runtime_cwd=tmp_path, harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path, resume=resume
     )
     try:
         _, listed = await h.execute(
@@ -798,7 +805,7 @@ async def test_a_failing_external_server_is_reported_not_leaked(
     h = Harness(runtime_cwd=tmp_path, harness_name="claude-native", workspace=tmp_path)
     h.resolved_spec = _spec()
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     status, listed = await h.execute(
         {"method": "tools/list", "harness_tools": {"source": "github"}}
@@ -817,7 +824,7 @@ async def test_a_harness_call_failure_is_a_generic_error(harness_home, tmp_path)
     h = Harness(runtime_cwd=tmp_path, harness_name="claude-native", workspace=tmp_path)
     h.resolved_spec = _spec()
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     status, body = await h.execute(
         {
@@ -1231,7 +1238,7 @@ async def test_a_claude_launch_directory_override_selects_its_project(
     # The terminal's wrapper changes into project b before running the stub, and
     # the CLI's argv names the configuration file relative to that directory.
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, ["--mcp-config", "local-mcp.json"], cwd=project_b
+        harness_home, tmp_path, ["--mcp-config", "local-mcp.json"], cwd=project_b
     )
     try:
         _, called = await h.execute(
@@ -1316,7 +1323,7 @@ async def test_an_mcp_server_restriction_excludes_its_server(
     )
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1340,7 +1347,7 @@ async def test_an_allowlist_admits_only_its_servers(harness_home, harness_stub, 
     settings.write_text(json.dumps({"allowedMcpServers": [{"serverName": "elsewhere"}]}))
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1361,7 +1368,7 @@ async def test_an_unevaluable_restriction_declines(harness_home, harness_stub, t
     settings.write_text(json.dumps({"deniedMcpServers": [{"serverLabel": "x"}]}))
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1394,7 +1401,6 @@ async def test_a_normal_launch_with_relay_arguments_still_lists_its_source(
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
         harness_home,
         tmp_path,
-        SESSION,
         [
             "--mcp-config",
             relay,
@@ -1445,7 +1451,6 @@ async def test_an_env_separator_wrapper_cannot_hide_the_launch_selection(
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
         harness_home,
         tmp_path,
-        SESSION,
         ["--settings", str(settings)],
         cwd=tmp_path,
         separator=True,
@@ -1471,7 +1476,6 @@ async def test_a_split_string_wrapper_cannot_hide_the_launch_selection(
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
         harness_home,
         tmp_path,
-        SESSION,
         ["--settings", json.dumps({"deniedMcpServers": [{"serverName": "github"}]})],
         cwd=tmp_path,
         split_command=True,
@@ -1490,7 +1494,7 @@ async def test_an_unparsable_settings_declines(harness_home, harness_stub, tmp_p
     )
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, ["--settings", "{not json"], cwd=tmp_path
+        harness_home, tmp_path, ["--settings", "{not json"], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1512,7 +1516,6 @@ async def test_a_mcp_config_redefining_the_source_server_declines(
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
         harness_home,
         tmp_path,
-        SESSION,
         ["--mcp-config", json.dumps({"mcpServers": {"github": {"command": "/bin/other"}}})],
         cwd=tmp_path,
     )
@@ -1552,7 +1555,7 @@ async def test_two_claude_processes_for_one_session_decline(
     )
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path, extra_claude=1
+        harness_home, tmp_path, [], cwd=tmp_path, extra_claude=1
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1586,7 +1589,7 @@ async def test_a_managed_drop_in_denial_excludes_the_server(
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.resolved_spec = _spec()
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1616,7 +1619,7 @@ async def test_a_plugin_restriction_matches_the_canonical_identity(
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.resolved_spec = _spec()
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1636,7 +1639,7 @@ async def test_a_plugin_restriction_matches_the_canonical_identity(
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.resolved_spec = _spec()
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1650,9 +1653,9 @@ async def test_a_plugin_restriction_matches_the_canonical_identity(
 def _claude_terminal(
     harness_home: Path,
     tmp_path: Path,
-    session_id: str,
     argv: list[str],
     *,
+    resume: str | None = None,
     cwd: Path | None = None,
     env_extra: dict[str, str] | None = None,
     env_unset: list[str] | None = None,
@@ -1663,9 +1666,12 @@ def _claude_terminal(
     """A live terminal whose wrapper chain runs a ``claude``-named stub process.
 
     The wrapper's own environment changes (``HOME`` and ``env_extra``) reach the stub,
-    which carries ``argv`` after its session flags — the same shape a native terminal's
-    launcher chain produces. The returned terminal's pane pid is the wrapper's, so the
-    route resolves the stub through its process tree, as it does a real session.
+    which carries ``argv`` — the same shape a native terminal's launcher chain
+    produces. ``resume`` names Claude's own external session id, as a resumed
+    launch carries it; a fresh launch (``resume=None``) carries no session flag at
+    all, so the route must select the stub by terminal ownership alone. The
+    returned terminal's pane pid is the wrapper's, so the route resolves the stub
+    through its process tree, as it does a real session.
     """
     import os
     import shlex
@@ -1687,7 +1693,9 @@ def _claude_terminal(
         lines.append(f"export {key}={shlex.quote(value)}")
     for key in env_unset or []:
         lines.append(f"unset {key}")
-    stub_argv = ["-c", "import time; time.sleep(60)", "--resume", session_id, *argv]
+    stub_argv = ["-c", "import time; time.sleep(60)", *argv]
+    if resume is not None:
+        stub_argv = ["-c", "import time; time.sleep(60)", "--resume", resume, *argv]
     quoted = " ".join(shlex.quote(part) for part in stub_argv)
     if separator:
         # ``env -- <claude ...>``: the separator ends env's own options, and the
@@ -1726,12 +1734,7 @@ def _claude_terminal(
                     tokens = [part for part in handle.read().split(b"\0") if part]
             except OSError:
                 continue
-            joined = b"\0".join(tokens)
-            if (
-                tokens
-                and os.path.basename(tokens[0].decode("utf-8", "replace")) == "claude"
-                and session_id.encode() in joined
-            ):
+            if tokens and os.path.basename(tokens[0].decode("utf-8", "replace")) == "claude":
                 found += 1
             try:
                 with open(f"/proc/{pid}/task/{pid}/children", "rb") as handle:
@@ -1792,7 +1795,7 @@ async def test_a_runner_only_secret_never_reaches_a_claude_transport(
     # The session's launch chain strips the runner-only variable: whatever the
     # runner carries, the CLI process does not.
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path, env_unset=["RUNNER_ONLY_SECRET"]
+        harness_home, tmp_path, [], cwd=tmp_path, env_unset=["RUNNER_ONLY_SECRET"]
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1863,7 +1866,7 @@ async def test_a_name_entry_never_admits_past_a_command_entry(
     )
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1905,7 +1908,7 @@ async def test_a_variadic_mcp_config_never_hides_a_conflict(
     )
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, ["--mcp-config", str(first), str(second)], cwd=tmp_path
+        harness_home, tmp_path, ["--mcp-config", str(first), str(second)], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -1931,7 +1934,7 @@ async def test_a_variadic_mcp_config_reads_every_file(
     second.write_text(json.dumps({"mcpServers": {"github": other.stdio_entry()}}))
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, ["--mcp-config", str(first), str(second)], cwd=tmp_path
+        harness_home, tmp_path, ["--mcp-config", str(first), str(second)], cwd=tmp_path
     )
     try:
         _, called = await h.execute(
@@ -1975,7 +1978,7 @@ async def test_a_managed_only_mcp_layer_declines_the_check(
     )
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+        harness_home, tmp_path, [], cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -2010,7 +2013,7 @@ async def test_a_launch_that_changes_plugin_enablement_declines(
     )
     h = Harness(harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, SESSION, argv, cwd=tmp_path
+        harness_home, tmp_path, argv, cwd=tmp_path
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
@@ -2035,7 +2038,6 @@ async def test_a_normal_launch_still_resolves_with_inline_settings(
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
         harness_home,
         tmp_path,
-        SESSION,
         ["--settings", json.dumps({"model": "x"})],
         cwd=tmp_path,
     )
