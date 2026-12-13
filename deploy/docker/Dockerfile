@@ -122,7 +122,7 @@ WORKDIR /build
 
 # Manifests + SDK path-deps first so the install layer caches across
 # pure source edits.
-COPY pyproject.toml setup.py ./
+COPY pyproject.toml setup.py uv.lock ./
 # License + third-party attribution travel into the published images (the host
 # and runtime targets COPY /build below), since the image redistributes the
 # dependency bytes baked in by the install step.
@@ -147,7 +147,19 @@ ENV VIRTUAL_ENV=/opt/venv \
 # pyproject.toml declares the sibling SDKs as editable path deps via
 # [tool.uv.sources]. The runtime stages preserve /build/ so the venv's
 # .pth references stay valid.
-RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -e .
+# Pin every dependency to uv.lock (the versions CI tests) so a rebuild cannot pull
+# a newer release. A mirror that embargoes new releases may not serve the locked
+# versions: build with --build-arg USE_UV_LOCK=false to install from pyproject.toml.
+ARG USE_UV_LOCK=true
+RUN if [ "${USE_UV_LOCK}" = "true" ]; then \
+        uv export --frozen --no-hashes --no-dev --no-emit-project --no-emit-workspace \
+            --no-emit-package omnigent-client --no-emit-package omnigent-ui-sdk \
+            -o /tmp/lock-constraints.txt \
+        && uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} \
+            -c /tmp/lock-constraints.txt -e .; \
+    else \
+        uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -e .; \
+    fi
 
 # ── Server builder ──────────────────────────────────────
 # Server-only additions on top of the shared builder: the SPA bundle

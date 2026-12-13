@@ -469,6 +469,7 @@ trusts whatever value reaches it.
 | `OMNIGENT_SEEDED_AGENTS` | unset (keep all) | Comma-separated allowlist of packaged built-in agent names to keep. Empty value keeps none. Never filters `OMNIGENT_BUILTIN_AGENT_DIRS` agents. See [Trimming the packaged built-in agents](#trimming-the-packaged-built-in-agents). |
 | `OMNIGENT_HIDE_COST` | unset (show cost) | `1` reports sessions as unpriced in the session view (agent-info popover, per-model breakdown): token counts stay, USD cost is hidden. For deployments where neither the model catalog nor the harness cost is authoritative. Cost-budget policies still enforce against the recorded cost, and the `omnigent usage` / `/v1/usage` spend report is unchanged. |
 | `PYPI_INDEX_URL` | `https://pypi.org/simple` | Build-time PyPI index — override only behind a corporate proxy. |
+| `USE_UV_LOCK` | `true` | Build-time: install the exact versions in `uv.lock`. Set `false` behind a mirror that embargoes new releases and does not serve them; dependencies then resolve from `pyproject.toml`. |
 
 `DATABASE_URL` and `ARTIFACT_DIR` are computed by compose and
 injected into the container.
