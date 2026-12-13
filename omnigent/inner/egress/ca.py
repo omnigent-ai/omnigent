@@ -12,6 +12,7 @@ import datetime
 import logging
 import os
 import ssl
+import tempfile
 from pathlib import Path
 
 from cryptography import x509
@@ -88,7 +89,7 @@ def ensure_ca_bundle(
 
     parts.append(ca_cert_path.read_bytes())
 
-    bundle_path.write_bytes(b"\n".join(parts))
+    _atomic_write(bundle_path, b"\n".join(parts))
     logger.debug("Wrote combined CA bundle to %s", bundle_path)
     return bundle_path
 
@@ -96,6 +97,30 @@ def ensure_ca_bundle(
 # ------------------------------------------------------------------
 # Internal helpers
 # ------------------------------------------------------------------
+
+
+def _atomic_write(path: Path, content: bytes) -> None:
+    """Write ``content`` to ``path`` atomically via a same-dir temp + replace.
+
+    The default cache directory is shared by every session on the host, and
+    each sandboxed session start rewrites the bundle while other starts load
+    it. Replacing the file keeps a concurrent reader on a complete bundle,
+    old or new, instead of a truncated one.
+
+    :param path: Destination file, e.g. ``~/.cache/omnigent-egress/ca-bundle.pem``.
+    :param content: Full file contents to write.
+    """
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        # mkstemp creates the file 0600; the bundle holds public certificates
+        # only and stays world-readable, as under the default umask.
+        temp_path.chmod(0o644)
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def _generate_ca(cert_path: Path, key_path: Path) -> None:

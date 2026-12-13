@@ -69,6 +69,40 @@ def test_ensure_ca_bundle_includes_system_and_custom_ca(tmp_path: Path) -> None:
     )
 
 
+def test_ensure_ca_bundle_rewrite_keeps_open_reader_on_complete_bundle(tmp_path: Path) -> None:
+    """A reader that opened the bundle before a rewrite still reads all of it.
+
+    Every sandboxed session start rewrites the bundle in the shared cache
+    directory while other starts load it. An in-place rewrite truncates the
+    file under those readers; a replace leaves them on the old, complete one.
+    """
+    cert_path, _key_path = ensure_ca(cache_dir=tmp_path)
+    bundle_path = ensure_ca_bundle(cert_path, cache_dir=tmp_path)
+    old_bundle = bundle_path.read_bytes()
+    extra_cert, _extra_key = ensure_ca(cache_dir=tmp_path / "extra")
+
+    with bundle_path.open("rb") as reader:
+        rewritten = ensure_ca_bundle(
+            cert_path, cache_dir=tmp_path, extra_ca_certs=[str(extra_cert)]
+        )
+        seen_by_reader = reader.read()
+
+    assert rewritten == bundle_path
+    new_bundle = bundle_path.read_bytes()
+    assert extra_cert.read_bytes() in new_bundle
+    assert new_bundle != old_bundle
+    # The reader's file is the one it opened: untouched by the rewrite.
+    assert seen_by_reader == old_bundle
+    # The new bundle loads, and no temporary file is left beside it.
+    ssl.create_default_context(cafile=str(bundle_path))
+    assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == [
+        "ca-bundle.pem",
+        "ca-key.pem",
+        "ca.pem",
+    ]
+    assert bundle_path.stat().st_mode & 0o777 == 0o644
+
+
 def test_ensure_ca_key_permissions(tmp_path: Path) -> None:
     """The CA private key file has restrictive permissions (0600)."""
     _cert_path, key_path = ensure_ca(cache_dir=tmp_path)
