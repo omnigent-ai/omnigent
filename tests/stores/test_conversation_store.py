@@ -137,8 +137,7 @@ def test_replace_label_if_changes_only_the_expected_value(
     assert not conversation_store.replace_label_if(source.id, "absent", expected="x", value="y")
 
 
-# Guards the absent-label write that a saved input carries, on every store dialect; a reviewer
-# would miss a dialect-only branch because SQLite never takes the conflict-safe insert.
+# Saving an input also creates its previously absent label, on every store dialect.
 def test_a_saved_input_writes_its_absent_label_in_the_same_transaction(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

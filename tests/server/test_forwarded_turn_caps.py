@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 from types import SimpleNamespace
 
@@ -577,9 +578,7 @@ async def test_full_cap_rolls_back_claim_and_leaves_input_retryable(capped_input
     )
 
 
-# Guards that a claim cancelled after its transaction commits puts its input back in the queue,
-# unless a stop won first; a reviewer would miss it because the thread finishes the claim before
-# the cancel is raised, and the stop can commit between the decision and the requeue.
+# A committed claim cancelled before submission requeues unless Stop has settled startup.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("cap", "race"),
@@ -591,9 +590,7 @@ async def test_full_cap_rolls_back_claim_and_leaves_input_retryable(capped_input
     ],
     ids=["capped", "uncapped", "requeue-fails", "stop-wins-the-race"],
 )
-async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
-    capped_input, monkeypatch, cap, race
-):
+async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(capped_input, cap, race):
     import sqlalchemy as sa
     from sqlalchemy.exc import OperationalError
 
@@ -609,20 +606,25 @@ async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
     context = StartupInputContext(
         _forwarded_caps_app(), Headers(), None, saved.id, factory_level_cap=cap
     )
-    if race == "stop-wins-the-race":
-        transition = store.transition_pending_input
-
-        def stop_first(*args: object, **kwargs: object) -> bool:
-            if kwargs.get("expected") == "incomplete" and kwargs.get("status") == "in_progress":
-                # Another replica's Stop commits between the cleanup's decision and its requeue.
-                store.settle_pending_inputs(sid, cancel=True)
-            return transition(*args, **kwargs)
-
-        monkeypatch.setattr(store, "transition_pending_input", stop_first)
     reached, release = threading.Event(), threading.Event()
     updates: list[str] = []
+    claim_committed: list[bool] = []
+    stopped: list[bool] = []
+
+    def after_claim_commits(_conn: object) -> None:
+        if updates and not claim_committed:
+            claim_committed.append(True)
 
     def hold_claim(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        # Another replica's Stop commits just before the requeue's transaction starts.
+        if (
+            race == "stop-wins-the-race"
+            and claim_committed
+            and not stopped
+            and _opens_conversation_write(statement)
+        ):
+            stopped.append(True)
+            store.settle_pending_inputs(sid, cancel=True)
         # Pause the claim's own transition, so the cancel lands while its thread still runs.
         if statement.lstrip().upper().startswith("UPDATE") and "conversation_items" in statement:
             updates.append(statement)
@@ -633,6 +635,7 @@ async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
                 raise OperationalError(statement, {}, Exception("the requeue write failed"))
 
     db_event.listen(sa.Engine, "before_cursor_execute", hold_claim)
+    db_event.listen(sa.Engine, "commit", after_claim_commits)
     try:
         claim = asyncio.create_task(context.claim(store, sid))
         assert await asyncio.to_thread(reached.wait, 30)
@@ -642,6 +645,7 @@ async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
             await claim
     finally:
         db_event.remove(sa.Engine, "before_cursor_execute", hold_claim)
+        db_event.remove(sa.Engine, "commit", after_claim_commits)
     if race is None:
         assert store.get_item(sid, saved.id).status == "in_progress"
         assert await context.claim(store, sid)
@@ -651,7 +655,15 @@ async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
     assert store.get_item(sid, saved.id).status == "incomplete"
     assert not await context.claim(store, sid)
     if race == "stop-wins-the-race":
-        assert store.get_labels(sid, (STARTUP_LABEL,))[STARTUP_LABEL] == "cancelled"
+        assert stopped and store.get_labels(sid, (STARTUP_LABEL,))[STARTUP_LABEL] == "cancelled"
+
+
+def _opens_conversation_write(statement: str) -> bool:
+    """Whether *statement* starts a write transaction: SQLite's BEGIN, or a row lock elsewhere."""
+    upper = statement.upper().strip()
+    return upper == "BEGIN IMMEDIATE" or (
+        re.search(r"\bFROM CONVERSATIONS\b", upper) is not None and "FOR UPDATE" in upper
+    )
 
 
 @pytest.mark.asyncio
