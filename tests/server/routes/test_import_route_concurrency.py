@@ -253,6 +253,8 @@ class ImportConcurrencyTest(ImportPatchTestCase):
         super().setUp()
         # Overlap is the gated path; the off path has its own test below.
         self.setattr(imports_module, "import_concurrent_saves_enabled", lambda: True)
+        # Remembered ids are probed only while their gate is on.
+        self.setattr(imports_module, "import_skip_known_enabled", lambda: True)
 
     def test_default_is_serial_and_capped_at_thirty_two(self) -> None:
         assert imports_module.LOCAL_IMPORT_CONCURRENCY == 1

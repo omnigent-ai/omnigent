@@ -17,9 +17,12 @@ from fastapi.responses import JSONResponse
 
 from omnigent.db.utils import builtin_agent_id
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host.frames import HostImportLocalFrame
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import feature_flags
 from omnigent.server.app import _ensure_default_agents
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import imports as imports_module
 from omnigent.server.routes.imports import (
@@ -34,6 +37,8 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers import import_host_harness as harness
+from tests._helpers.statements import recorded_statements
 
 
 def _render_omnigent_errors(app: FastAPI) -> FastAPI:
@@ -1920,3 +1925,50 @@ async def test_local_import_stream_ends_with_the_classified_host_error(
     assert "stopped unexpectedly" not in error["message"]
     assert events[-1]["event"] == "done"
     assert events[-1]["imported"] == 1
+
+
+async def test_remembered_ids_are_probed_only_while_the_skip_gate_is_on(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-run probes remembered ids only for a host that can skip them, with the gate on.
+
+    The gate is read from the live feature provider, as a deployment sets it, so
+    turning it off between re-runs stops the probes at the next one. Turning it
+    on restores the skip that re-runs had before the gate existed.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_external_session_id(store.create_conversation(title="s0").id, "s0")
+    off = resolve_feature_flags({})
+    on = resolve_feature_flags({FEATURES_ENV_VAR: "import_skip_known"})
+    assert not off.enabled(feature_flags.Feature.IMPORT_SKIP_KNOWN)
+    assert on.enabled(feature_flags.Feature.IMPORT_SKIP_KNOWN)
+    current = {"flags": off}
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: current["flags"])
+    imports_module._CONTINUE_SKIP_IDS.clear()
+
+    async def rerun(*, legacy_host: bool = False) -> tuple[int, list[str]]:
+        """One re-run of an interrupted batch; the probes it runs and the ids it sends."""
+        imports_module._remember_continue_skip_ids(None, harness.HOST_ID, ["s0"])
+        pair = harness.TunnelPair(legacy_host=legacy_host)
+        app = harness.imports_app(store, host_registry=pair.registry, host=harness.host_record())
+        with harness.patch_local_sessions({"s0": harness.local_session("s0")}):
+            async with pair:
+                async with harness.client(app) as http:
+                    with recorded_statements(engines=[store._conv_engine]) as statements:
+                        response = await http.post(
+                            "/v1/imports/local/stream",
+                            json={"host_id": harness.HOST_ID, "source": "all", "limit": 10},
+                        )
+        assert response.status_code == 200, response.text
+        assert harness.ndjson(response)[-1]["complete"] is True
+        (request,) = [f for f in pair.to_host if isinstance(f, HostImportLocalFrame)]
+        probes = [s for s in statements if "external_session_id" in s and "LIMIT" in s]
+        return len(probes), request.skip_external_session_ids
+
+    assert await rerun() == (0, [])
+    current["flags"] = on
+    assert await rerun() == (1, ["s0"])
+    current["flags"] = off
+    assert await rerun() == (0, [])
+    current["flags"] = on
+    assert await rerun(legacy_host=True) == (0, [])

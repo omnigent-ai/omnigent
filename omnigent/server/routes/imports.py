@@ -36,7 +36,11 @@ from omnigent.host.frames import (
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
-from omnigent.server.feature_flags import import_concurrent_saves_enabled, import_progress_enabled
+from omnigent.server.feature_flags import (
+    import_concurrent_saves_enabled,
+    import_progress_enabled,
+    import_skip_known_enabled,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
@@ -493,6 +497,16 @@ def _host_skips_known(host_conn: object) -> bool:
     """Whether the host can skip sessions the server already has, unread."""
     capabilities = getattr(getattr(host_conn, "hello", None), "capabilities", None) or ()
     return CAP_IMPORT_SKIP_KNOWN in capabilities
+
+
+def _skips_known_imports(host_conn: object) -> bool:
+    """Whether a re-run skips the sessions the server already has.
+
+    Needs the host's capability and the live import_skip_known gate. The import
+    route asks this before any store probe, so a host that cannot use the answer,
+    or a deployment that has not turned the gate on, costs no database reads.
+    """
+    return _host_skips_known(host_conn) and import_skip_known_enabled()
 
 
 def _host_label(host: object) -> str:
@@ -1480,11 +1494,13 @@ def create_imports_router(
         # has them: already imported, folded into the tally as they're reported.
         host_skipped = 0
         # Keyed by the registry's canonical id, whatever spelling the client used.
+        # The one place remembered ids are probed: only for a re-run whose host can
+        # skip them, while the import_skip_known gate is on.
         skip_ids = (
             await _still_imported_ids(
                 conversation_store, _continue_skip_ids(user_id, host_conn.host_id)
             )
-            if body.session_id is None
+            if body.session_id is None and _skips_known_imports(host_conn)
             else []
         )
         # External ids this run confirmed are in the store (imported or
@@ -1822,7 +1838,7 @@ def create_imports_router(
                 imported=counts["imported"],
                 already_imported=counts["already_imported"],
                 total=total,
-                host_skips_known=_host_skips_known(host_conn),
+                host_skips_known=_skips_known_imports(host_conn),
             ) from stream_error
         _note_skipped(int(stats.get("host_skipped", 0)))
         if body.session_id is None:

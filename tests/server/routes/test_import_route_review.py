@@ -52,6 +52,11 @@ def _requests(pair: TunnelPair) -> list[HostImportLocalFrame]:
 
 
 class ContinueSkipCacheTest(ImportPatchTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Remembered ids are probed only while the import_skip_known gate is on.
+        self.setattr(imports_module, "import_skip_known_enabled", lambda: True)
+
     def test_cache_is_a_bounded_ttl_cache(self) -> None:
         for index in range(imports_module._CONTINUE_SKIP_MAX_ENTRIES + 10):
             imports_module._remember_continue_skip_ids(None, f"host-{index}", ["s0"])

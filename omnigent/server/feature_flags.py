@@ -43,6 +43,7 @@ class Feature(StrEnum):
     IMPORT_REVIEW = "import_review"
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
+    IMPORT_SKIP_KNOWN = "import_skip_known"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
     CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
@@ -414,6 +415,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.IMPORT_CONCURRENT_SAVES,
         description=(
             "Local session imports save several sessions at once, up to import_save_concurrency"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_SKIP_KNOWN,
+        description=(
+            "A re-run of an interrupted local import checks the sessions it remembers against "
+            "the store and has the host skip those still recorded"
         ),
         owner="server",
         review_by_release="0.32.0",
@@ -857,6 +868,23 @@ def import_concurrent_saves_enabled() -> bool:
         _logger.warning(
             "Couldn't read import_concurrent_saves; saving one session at a time", exc_info=True
         )
+        return False
+
+
+def import_skip_known_enabled() -> bool:
+    """
+    Whether a re-run of an interrupted local import checks remembered sessions against the store.
+
+    Read once per import request, before any store probe. A failing provider answers off:
+    the re-run reads every session, and the server dedupes them.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(Feature.IMPORT_SKIP_KNOWN)
+    except Exception:  # off re-reads the batch, which is always correct
+        _logger.warning("Couldn't read import_skip_known; re-reading the batch", exc_info=True)
         return False
 
 
