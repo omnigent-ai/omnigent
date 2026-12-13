@@ -3,6 +3,8 @@ import {
   DEFAULT_SESSION_FILTER,
   readSessionFilter,
   writeSessionFilter,
+  readSidebarOwnerFilter,
+  writeSidebarOwnerFilter,
 } from "./sessionFilterPreferences";
 
 afterEach(() => {
@@ -21,6 +23,14 @@ describe("sessionFilterPreferences", () => {
     for (const filter of ["all", "mine", "shared", "archived"] as const) {
       writeSessionFilter(filter);
       expect(readSessionFilter(true)).toBe(filter);
+      expect(readSidebarOwnerFilter(true)).toBe(filter === "archived" ? "all" : filter);
+    }
+    // Migration and remount must not silently lose the owner scope on an archived view.
+    for (const owner of ["mine", "shared", "all", "none"] as const) {
+      writeSidebarOwnerFilter(owner);
+      writeSessionFilter("archived");
+      expect(readSidebarOwnerFilter(true)).toBe(owner);
+      expect(readSessionFilter(true)).toBe("archived");
     }
   });
 
@@ -35,7 +45,7 @@ describe("sessionFilterPreferences", () => {
   });
 
   it('ignores a stored "shared" on a single-user server', () => {
-    // A loopback-only server drops "Shared sessions" from the menu, so honoring
+    // A loopback-only server drops "Shared with me" from the menu, so honoring
     // it would show an empty list the viewer has no control to leave.
     writeSessionFilter("shared");
     expect(readSessionFilter(false)).toBe("mine");

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -42,7 +43,7 @@ def _valid_hostname(host: str) -> bool:
     )
 
 
-def _gh_config_dir() -> str:
+def gh_config_dir() -> str:
     """Return the gh CLI config dir, chosen in gh's own order.
 
     ``GH_CONFIG_DIR``, else ``$XDG_CONFIG_HOME/gh``, else ``%AppData%\\GitHub CLI``
@@ -62,13 +63,23 @@ def _gh_config_dir() -> str:
     return os.path.join(Path.home(), ".config", "gh")
 
 
+def _open_without_blocking(path: str, flags: int) -> int:
+    """Open *path* so a FIFO's open returns at once; Windows has no ``O_NONBLOCK``."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
 def _read_gh_hosts(hosts_path: str) -> frozenset[str]:
     """Return the lower-cased top-level host keys of the ``hosts.yml`` at *hosts_path*.
 
     An unreadable file names no hosts.
     """
     try:
-        with open(hosts_path, encoding="utf-8", errors="replace") as hosts_file:
+        with open(
+            hosts_path, encoding="utf-8", errors="replace", opener=_open_without_blocking
+        ) as hosts_file:
+            # A FIFO or device in its place would block the read or never end.
+            if not stat.S_ISREG(os.fstat(hosts_file.fileno()).st_mode):
+                return frozenset()
             text = hosts_file.read()
     except OSError:
         return frozenset()
@@ -92,7 +103,7 @@ def _gh_signed_in_hosts() -> frozenset[str]:
     """
     global _hosts_cache
     try:
-        hosts_path = os.path.join(_gh_config_dir(), "hosts.yml")
+        hosts_path = os.path.join(gh_config_dir(), "hosts.yml")
     except RuntimeError:
         # Path.home() found no home directory.
         return frozenset()

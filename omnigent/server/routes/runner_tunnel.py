@@ -529,6 +529,7 @@ def create_runner_tunnel_router(
         # across concurrent runners.
         set_current_user_id(tunnel_owner)
         await ws.accept()
+        accepted_at = time.monotonic()
         session: RunnerSession | None = None
         ended_by: str | None = None
         peer_close_code: int | None = None
@@ -574,6 +575,7 @@ def create_runner_tunnel_router(
             raw = await receive_tunnel_hello(ws, peer_kind="runner", peer_id=runner_id)
             if raw is None:
                 return
+            hello_received_at = time.monotonic()
             frame = decode_frame(raw)
             if not isinstance(frame, HelloFrame):
                 await ws.close(code=4001, reason="expected hello frame")
@@ -603,6 +605,9 @@ def create_runner_tunnel_router(
             ):
                 await ws.close(code=4004, reason="runner binding was replaced")
                 return
+            # Durable before the tunnel takes work, so another replica cannot settle
+            # this runner's running sessions as orphaned once it is accepted here.
+            await session_live_state.stamp_runner_liveness(runner_id)
             session = registry.register(runner_id, ws, frame, owner=tunnel_owner)
             session.diagnostics.settings.update(
                 tunnel_side="server",
@@ -611,16 +616,26 @@ def create_runner_tunnel_router(
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             session.diagnostics.frame_received()
+            # Splits the time since accept: waiting on the runner, then registering it here.
+            hello_wait_ms = round((hello_received_at - accepted_at) * 1000)
+            registration_ms = round((time.monotonic() - hello_received_at) * 1000)
             _logger.info(
-                "Runner %s connected (version=%s, harnesses=%s)",
+                "Runner %s connected (version=%s, harnesses=%s, process_age_ms=%s, "
+                "hello_wait_ms=%s, registration_ms=%s)",
                 runner_id,
                 frame.runner_version,
                 frame.harnesses,
+                frame.process_age_ms,
+                hello_wait_ms,
+                registration_ms,
                 extra=debug_event(
                     "runner_tunnel",
                     phase="connected",
                     runner_id=runner_id,
                     version=frame.runner_version,
+                    process_age_ms=frame.process_age_ms,
+                    hello_wait_ms=hello_wait_ms,
+                    registration_ms=registration_ms,
                     connection_id=frame.connection_id,
                     **session.diagnostics.snapshot(),
                 ),
@@ -843,8 +858,12 @@ async def _sender_loop(ws: WebSocket, session: RunnerSession) -> None:
         if frame is None:
             return
         session.diagnostics.dequeued(frame)
+        data = frame.data
+        if not data:
+            # Its request closed before it was written, as an abandoned upload's does.
+            continue
         try:
-            await session.diagnostics.send(ws.send_text, frame.data, app_ping_ts=frame.app_ping_ts)
+            await session.diagnostics.send(ws.send_text, data, app_ping_ts=frame.app_ping_ts)
         except RuntimeError:
             if WebSocketState.DISCONNECTED in (ws.application_state, ws.client_state):
                 # A local close (ping timeout, retire) or the peer's close won the
@@ -1004,6 +1023,8 @@ async def _receive_loop(
                     runner_id,
                     int(time.time() * 1000) - resp_frame.ts,
                 )
+                # Gates managed-sandbox refreshes on the runner's own report.
+                managed_host_keepalive.record_pong(runner_id, resp_frame.keep_warm)
                 continue
             if isinstance(resp_frame, (WSFrame, WSCloseFrame)):
                 registry.route_ws_inbound(runner_id, resp_frame, session=session)
@@ -1024,24 +1045,48 @@ async def _keepalive_loop(runner_id: str) -> None:
     Separate from :func:`_ping_loop` (fixed ``PING_INTERVAL_S``) so a deployment
     can refresh a managed sandbox faster than the 30s liveness ping (which is
     what lets the sandbox's shutdown window be short) or slower to save calls.
-    Fires once immediately so a freshly connected (or reconnected) runner
-    extends its sandbox right away, then every
-    :func:`managed_host_keepalive.keepalive_interval_s`. Best-effort:
-    :func:`managed_host_keepalive.touch` swallows its own errors and no-ops when
-    the host has no extendable sandbox, so this loop only ever ends when it is
-    cancelled at tunnel teardown.
+    Ticks at once, then every :func:`managed_host_keepalive.keepalive_interval_s`;
+    :func:`managed_host_keepalive.touch` refreshes only once the runner's pongs
+    allow it (see :func:`managed_host_keepalive.record_pong`). A pong that makes
+    a refresh due wakes the loop early; a refresh it makes restarts the
+    schedule, so the next one is still a full interval later. Best-effort:
+    ``touch`` swallows its own errors and no-ops when the host has no extendable
+    sandbox, so this loop only ever ends when it is cancelled at tunnel teardown.
 
     :param runner_id: Runner whose bound sandbox to keep warm.
     :returns: None (runs until cancelled).
     """
-    while True:
-        try:
-            managed_host_keepalive.touch(runner_id)
-        except Exception:
-            # touch is already fail-safe, but a bug here must not silently stop
-            # refreshes for the tunnel's remaining life.
-            _logger.exception("managed keepalive touch failed for runner %s", runner_id)
-        await asyncio.sleep(managed_host_keepalive.keepalive_interval_s(runner_id))
+    report = managed_host_keepalive.open_report(runner_id)
+    loop = asyncio.get_running_loop()
+    try:
+        while True:
+            _touch_keepalive(runner_id)
+            deadline = loop.time() + managed_host_keepalive.keepalive_interval_s(runner_id)
+            while (remaining := deadline - loop.time()) > 0:
+                try:
+                    await asyncio.wait_for(report.wake.wait(), remaining)
+                except TimeoutError:
+                    break
+                report.wake.clear()
+                if _touch_keepalive(runner_id):
+                    deadline = loop.time() + managed_host_keepalive.keepalive_interval_s(runner_id)
+    finally:
+        managed_host_keepalive.close_report(runner_id, report)
+
+
+def _touch_keepalive(runner_id: str) -> bool:
+    """Call :func:`managed_host_keepalive.touch`, never raising.
+
+    :param runner_id: Runner whose bound sandbox to keep warm.
+    :returns: Whether a refresh was submitted.
+    """
+    try:
+        return managed_host_keepalive.touch(runner_id)
+    except Exception:
+        # touch is already fail-safe, but a bug here must not silently stop
+        # refreshes for the tunnel's remaining life.
+        _logger.exception("managed keepalive touch failed for runner %s", runner_id)
+        return False
 
 
 async def _ping_loop(
@@ -1051,6 +1096,10 @@ async def _ping_loop(
     registry: TunnelRegistry,
 ) -> None:
     """Send pings every PING_INTERVAL_S; declare dead after misses.
+
+    With managed sandboxes configured the first ping goes out at once: its pong
+    carries the runner's first keep-warm report, which the keepalive waits for
+    before refreshing, and a short sandbox window cannot wait 30s for it.
 
     Each tick that the runner is still alive also re-stamps
     ``runner_last_seen`` (``session_live_state.touch_runner_liveness``)
@@ -1071,8 +1120,9 @@ async def _ping_loop(
     :returns: None when the session goes stale or the runner is
         declared dead.
     """
-    while True:
+    if not managed_host_keepalive.is_enabled():
         await asyncio.sleep(PING_INTERVAL_S)
+    while True:
         # Check if any frame arrived recently (not just pongs).
         elapsed = registry.seconds_since_last_frame(session)
         if elapsed is None:
@@ -1126,3 +1176,4 @@ async def _ping_loop(
             )
         except Exception:  # noqa: BLE001 -- any send failure ends the ping loop cleanly.
             return
+        await asyncio.sleep(PING_INTERVAL_S)

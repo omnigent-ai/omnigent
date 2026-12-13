@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import math
+import weakref
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from fastapi import (
@@ -69,6 +72,7 @@ from omnigent.server.routes._content_type import (
     require_json_content_type,
 )
 from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_EDIT_TOOLS,
     _EVALUATE_HOOK_ELICITATION_ID_RE,
     _TURN_ACTOR_LABEL,
     _llm_response_denied_turns,
@@ -117,8 +121,87 @@ from omnigent.stores.policy_store import PolicyStore
 _NATIVE_POLICY_VENDORS: dict[str, str] = {"antigravity": "agy"}
 
 
+# Serializes same-session policy-engine builds: each build seeds declared label initial
+# values with a read-then-write that can overwrite a value an evaluation already updated.
+# Evaluations' store writes take it too (see _write_policy_state_serialized).
+# custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
+_policy_engine_build_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _policy_engine_build_lock(session_id: str) -> asyncio.Lock:
+    """
+    Return the lock serializing policy-engine builds for one session.
+
+    Get-or-create is race-free because there is no ``await`` between the
+    lookup and the insert (single event loop). Entries disappear once no
+    caller holds the lock.
+
+    :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
+    :returns: The :class:`asyncio.Lock` shared by concurrent builds for ``session_id``.
+    """
+    lock = _policy_engine_build_locks.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _policy_engine_build_locks[session_id] = lock
+    return lock
+
+
+async def _build_policy_engine_serialized[T](
+    session_id: str,
+    build: Callable[..., T],
+    *args: Any,
+) -> T:
+    """
+    Run ``build`` on a worker thread while holding the session's build lock.
+
+    The locked build runs in its own task behind :func:`asyncio.shield`, so a
+    cancelled request keeps the lock until its worker thread finishes instead of
+    letting the next same-session build overlap it.
+
+    :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
+    :param build: Synchronous engine factory, e.g. the handler's ``_build_engine``.
+    :param args: Positional arguments for ``build``.
+    :returns: ``build``'s result, e.g. the built :class:`PolicyEngine`.
+    """
+
+    async def locked_build() -> T:
+        async with _policy_engine_build_lock(session_id):
+            return await asyncio.to_thread(build, *args)
+
+    task = asyncio.ensure_future(locked_build())
+    # Retrieve the outcome even if the caller was cancelled, so a failure isn't reported as
+    # an unretrieved task exception.
+    task.add_done_callback(lambda done: done.cancelled() or done.exception())
+    return await asyncio.shield(task)
+
+
+async def _write_policy_state_serialized(
+    session_id: str,
+    write: Callable[..., None],
+    *args: Any,
+) -> None:
+    """
+    Run an evaluation's label and session-state writes on a worker thread, under the build lock.
+
+    Off the event loop the writes no longer hold back every other request. Holding the
+    session's build lock keeps the order they had on the loop: a later same-session write
+    or build waits until this one commits, so writes land in the order evaluations made
+    them and a later build reads the committed state.
+
+    :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
+    :param write: Synchronous store write, e.g. one the engine passes to its ``run_writes``.
+    :param args: Positional arguments for ``write``.
+    """
+    await _build_policy_engine_serialized(session_id, write, *args)
+
+
 def _no_policy_allow_body(
-    caps: RuntimeCaps, session_id: str, policy_store: PolicyStore | None
+    caps: RuntimeCaps,
+    session_id: str,
+    policy_store: PolicyStore | None,
+    root_session_id: str | None = None,
 ) -> dict[str, object]:
     """Build the ALLOW body for an evaluation where no policies apply.
 
@@ -130,6 +213,8 @@ def _no_policy_allow_body(
     :param caps: The server's runtime caps.
     :param session_id: The evaluated session, e.g. ``"conv_abc123"``.
     :param policy_store: The policy store the no-policy answer read.
+    :param root_session_id: The session's tree root, e.g. ``"conv_root"``,
+        whose inherited policy list the answer also read.
     :returns: The response body, e.g.
         ``{"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 42.5}``.
     """
@@ -146,7 +231,7 @@ def _no_policy_allow_body(
         _logger.warning("native hook allow-cache window %r is not finite; not caching", seconds)
         return body
     seconds = min(seconds, MAX_ALLOW_CACHE_SECONDS)
-    seconds -= policy_specs_cache_age(session_id, policy_store)
+    seconds -= policy_specs_cache_age(session_id, policy_store, root_session_id)
     if seconds > 0:
         body[ALLOW_CACHE_FIELD] = seconds
     return body
@@ -415,6 +500,14 @@ def register_hooks_routes(
             and tool_input
         ):
             extras["exit_plan_mode"] = tool_input
+        # The full input lets the UI show an edit as a diff; content_preview is truncated.
+        if (
+            is_claude
+            and tool_name in _CLAUDE_NATIVE_EDIT_TOOLS
+            and isinstance(tool_input, dict)
+            and tool_input
+        ):
+            extras["file_edit"] = {"tool_name": tool_name, "tool_input": tool_input}
         asking_name = native_agent.display_name if native_agent is not None else hook_label
         asking_vendor = (
             _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)
@@ -905,7 +998,9 @@ def register_hooks_routes(
                 content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
                 media_type="application/json",
             )
-        agent = agent_store.get(conv.agent_id) if conv.agent_id else None
+        # A native harness calls this hook once per tool call. Keep the
+        # synchronous store reads below off the event loop shared by all sessions.
+        agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
         if agent is None:
             # No agent — no policies. Return unspecified (pass-through).
             return Response(
@@ -913,8 +1008,13 @@ def register_hooks_routes(
                 media_type="application/json",
             )
 
-        loaded = _sf.get_agent_cache().load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        # Warm-cache loads are in-memory; the thread hop covers the cold path
+        # that extracts the bundle from disk.
+        loaded = await asyncio.to_thread(
+            _sf.get_agent_cache().load,
+            agent.id,
+            agent.bundle_location,
+            expand_env=agent.operator_authored,
         )
 
         _caps = _sf.get_caps()
@@ -922,13 +1022,14 @@ def register_hooks_routes(
         # Fast path: if no policies would fire (no agent guardrails, no
         # session policies, no server-wide defaults), skip the engine build
         # entirely. This avoids conversation-store reads for labels/state/usage
-        # on every tool call for the common no-policy case. Session policies are
-        # LRU-cached so this check is cheap after the first call per session.
-        # Mutations invalidate that cache, so a newly added policy applies on
-        # the next call, or once a native hook's allow window (see
-        # _no_policy_allow_body) expires.
+        # on every tool call for the common no-policy case. Mutations invalidate
+        # the policy caches, so a newly added policy applies on the next call,
+        # or once a native hook's allow window (see _no_policy_allow_body)
+        # expires. The caches expire every 30 s and start empty after a restart,
+        # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
-        if not any_policies_apply(
+        if not await asyncio.to_thread(
+            any_policies_apply,
             spec=loaded.spec,
             conversation_id=session_id,
             default_policies=_caps.default_policies,
@@ -941,12 +1042,19 @@ def register_hooks_routes(
             conversation=conv,
         ):
             return Response(
-                content=json.dumps(_no_policy_allow_body(_caps, session_id, policy_store)),
+                content=json.dumps(
+                    _no_policy_allow_body(
+                        _caps, session_id, policy_store, conv.root_conversation_id
+                    )
+                ),
                 media_type="application/json",
             )
 
+        # A deployment's connection factory may fetch credentials over the network.
         _host_conn = (
-            _caps.policy_llm_connection_factory() if _caps.policy_llm_connection_factory else None
+            await asyncio.to_thread(_caps.policy_llm_connection_factory)
+            if _caps.policy_llm_connection_factory
+            else None
         )
 
         def _build_engine(preloaded_conv: Conversation | None = None) -> PolicyEngine:
@@ -979,7 +1087,10 @@ def register_hooks_routes(
                 host_connection=_host_conn,
             )
 
-        engine = _build_engine(conv)
+        # The build makes several synchronous store reads.
+        engine = await _build_policy_engine_serialized(session_id, _build_engine, conv)
+        # The evaluation's store writes run off the event loop, under the build lock.
+        run_writes = functools.partial(_write_policy_state_serialized, session_id)
         # Use the turn-initiating human's identity (persisted at forward time)
         # so per-user policies gate on the correct actor even when the HTTP
         # caller is the runner's service-account credential.  Falls back to
@@ -996,7 +1107,7 @@ def register_hooks_routes(
         ctx = _build_evaluation_context(
             phase, data, event, actor=_build_actor(turn_actor or user_id)
         )
-        result = await engine.evaluate(ctx, read_only=is_read_only)
+        result = await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes)
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
         # LLM_REQUEST ASK, hold the gate server-side rather than
@@ -1033,8 +1144,12 @@ def register_hooks_routes(
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
                 async with _native_ask_gate_lock(session_id, deciding_policy):
-                    engine = _build_engine()
-                    result = await engine.evaluate(ctx, read_only=is_read_only)
+                    # The build lock is taken after the gate lock and never held
+                    # while waiting for it, so the two can't deadlock.
+                    engine = await _build_policy_engine_serialized(session_id, _build_engine)
+                    result = await engine.evaluate(
+                        ctx, read_only=is_read_only, run_writes=run_writes
+                    )
                     if result.action == PolicyAction.ASK and phase in (
                         Phase.TOOL_CALL,
                         Phase.LLM_REQUEST,
@@ -1103,12 +1218,16 @@ def register_hooks_routes(
                 # below with the rebuilt engine and updated result.
 
         if result.set_labels and not is_read_only:
-            engine.apply_label_writes(result.set_labels)
+            await _write_policy_state_serialized(
+                session_id, engine.apply_label_writes, result.set_labels
+            )
 
         resp_body: dict[str, Any] = {
             "result": _PHASE_TO_PROTO_ACTION.get(result.action, "POLICY_ACTION_UNSPECIFIED"),
         }
-        if result.reason:
+        if result.action == PolicyAction.DENY:
+            resp_body["reason"] = result.denial_reason
+        elif result.reason:
             resp_body["reason"] = result.reason
         if result.data is not None:
             resp_body["data"] = result.data
@@ -1152,7 +1271,7 @@ def register_hooks_routes(
         # (claude/codex already show a clean UserPromptSubmit block). Best-effort.
         if result.action == PolicyAction.DENY and phase == Phase.REQUEST and not is_read_only:
             _spawn_native_blocked_notice_forward(
-                session_id, result.reason or "Blocked by policy.", result.deciding_policy
+                session_id, result.denial_reason, result.deciding_policy
             )
         # A tool-call DENY is decided synchronously here, so nothing else on the
         # stream reflects that the native tool was blocked. Publish a positive
@@ -1160,7 +1279,7 @@ def register_hooks_routes(
         # than infer it from the blocked tool's absence. Observational, so it is
         # not gated on write access.
         if result.action == PolicyAction.DENY and phase == Phase.TOOL_CALL:
-            _publish_policy_denied(session_id, result.reason or "Blocked by policy.", phase.value)
+            _publish_policy_denied(session_id, result.denial_reason, phase.value)
         # An LLM_RESPONSE DENY reaches the harness only after the assistant
         # text already streamed through the runner relay, whose terminal
         # flush would persist it as a normal assistant message. Mark the
@@ -1175,7 +1294,7 @@ def register_hooks_routes(
         if result.action == PolicyAction.DENY and phase == Phase.LLM_RESPONSE and not is_read_only:
             _relay = _runner_relay_tasks.get(session_id)
             if _relay is not None and not _relay.task.done():
-                _llm_response_denied_turns[session_id] = result.reason or "Denied by policy"
+                _llm_response_denied_turns[session_id] = result.denial_reason
         return Response(
             content=json.dumps(resp_body),
             media_type="application/json",
@@ -1250,7 +1369,7 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
+        if result.action == "decline" and codex_request.interrupts_on_decline:
             # Explicit user decline: interrupt Codex before returning the
             # deny response, same as the Claude-native path. The await
             # ensures the abort signal reaches Codex before it processes

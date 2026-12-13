@@ -33,6 +33,7 @@ from omnigent.runner.mcp_execution_registry import (
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -374,6 +375,63 @@ async def test_call_tool_happy_path_returns_text() -> None:
 
 
 @pytest.mark.asyncio
+async def test_call_tool_raises_relay_budget_to_the_servers_own_timeout() -> None:
+    """A relayed call to an MCP server with ``timeout: 900`` may run 900 s plus margin."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    transport = _StubTransport([_json_resp(result), _json_resp(result)])
+    manager = _make_manager(transport)
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="slow", transport="stdio", command="slow-mcp", timeout=900),
+            MCPServerConfig(name="fast", transport="stdio", command="fast-mcp"),
+        ],
+    )
+    slow = ToolCallDeadline(300, margin=15, limit=7215)
+    fast = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(slow):
+        await manager.call_tool(spec, "slow__wait", {})
+    with bind_tool_call_deadline(fast):
+        await manager.call_tool(spec, "fast__wait", {})
+
+    assert slow.seconds == 915
+    assert fast.seconds == 300
+
+
+@pytest.mark.parametrize(
+    ("servers", "tool_name", "expected"),
+    [
+        ([("team", 900), ("team__fast", None)], "team__fast__wait", 300),
+        ([("team", None), ("team__slow", 900)], "team__slow__wait", 915),
+        ([("team_", 900)], "team___wait", 915),
+    ],
+)
+@pytest.mark.asyncio
+async def test_call_tool_takes_the_timeout_of_the_server_routing_picks(
+    servers: list[tuple[str, int | None]], tool_name: str, expected: int
+) -> None:
+    """As in runner routing, the longest ``<server>__`` prefix owns the tool, timeout or not."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    manager = _make_manager(_StubTransport([_json_resp(result)]))
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name=name, transport="stdio", command=f"{name}-mcp", timeout=timeout)
+            for name, timeout in servers
+        ],
+    )
+    deadline = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(deadline):
+        await manager.call_tool(spec, tool_name, {})
+
+    assert deadline.seconds == expected
+
+
+@pytest.mark.asyncio
 async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
     """A reconnect discards stale requestState and repeats the original call."""
     old_elicitation = "elicit_old_server"
@@ -585,9 +643,19 @@ async def test_call_tool_minus_32000_returns_json_error_not_raises() -> None:
         }
     )
     transport = _StubTransport([rpc_error])
-    manager = _make_manager(transport)
 
-    output = await manager.call_tool(_make_spec("github"), "github__push", {})
+    def unexpected_reattach() -> httpx.AsyncClient:
+        raise AssertionError("Application errors must not open a reattachment connection")
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap-server") as client:
+        manager = ProxyMcpManager(
+            "conv_test",
+            client,
+            execution_registry=McpExecutionRegistry(),
+            reattach_client_factory=unexpected_reattach,
+        )
+        output = await manager.call_tool(_make_spec("github"), "github__push", {})
+    assert len(transport.calls) == 1
 
     parsed = json.loads(output)
     assert parsed == {"error": "Policy DENIED: push to main blocked"}, (
@@ -759,6 +827,7 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
 
 def test_proxy_call_timeout_exceeds_forward_timeout() -> None:
     """The outer MCP proxy timeout must exceed the AP→runner timeout."""
+    from omnigent.harnesses.claude_native.bridge import _TOOL_CALL_MAX_TIMEOUT_S
     from omnigent.runner.tool_dispatch import (
         _OS_ENV_SHELL_DEFAULT_TIMEOUT_S,
         _RUNNER_EXECUTION_TIMEOUT_S,
@@ -778,6 +847,10 @@ def test_proxy_call_timeout_exceeds_forward_timeout() -> None:
     assert MCP_PROXY_FORWARD_TIMEOUT_S < MCP_PROXY_CALL_TIMEOUT_S, (
         "Runner→AP outer timeout must exceed AP→runner forwarding timeout so "
         "the inner hop fails first with the useful runner-side error."
+    )
+    assert _RUNNER_EXECUTION_TIMEOUT_S < _TOOL_CALL_MAX_TIMEOUT_S < MCP_PROXY_FORWARD_TIMEOUT_S, (
+        "A native relay call raised to its tool's own timeout must still end "
+        "before the runner forwarding hop, after the runner's own execution limit."
     )
 
 
@@ -812,3 +885,147 @@ async def test_call_tool_uses_configured_read_timeout() -> None:
         "otherwise call_tool may regress to httpx's shorter default."
     )
     assert timeout["connect"] == 10.0, "Connect timeout stays short to fail fast on a dead server"
+
+
+@pytest.mark.asyncio
+async def test_reattach_uses_new_connection_without_disrupting_shared_requests() -> None:
+    """A retained tool survives a replica change while an old HTTP socket stays live."""
+    from contextlib import suppress
+
+    from omnigent.cli_auth import open_server_client
+
+    registry = McpExecutionRegistry()
+    pending_approvals.reset_for_tests()
+    moved = False
+    started = asyncio.Event()
+    detached = asyncio.Event()
+    reattached = asyncio.Event()
+    release_tool = asyncio.Event()
+    unrelated_started = asyncio.Event()
+    release_unrelated = asyncio.Event()
+    calls: list[tuple[str, dict[str, Any]]] = []
+    executions = 0
+    work: list[asyncio.Task[McpExecutionResult]] = []
+    handlers: set[asyncio.Task[None]] = set()
+
+    async def retained_tool() -> McpExecutionResult:
+        nonlocal executions
+        executions += 1
+        started.set()
+        await release_tool.wait()
+        return McpExecutionResult(status_code=200, content={"result": {"output": "done"}})
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        replica = "B" if moved else "A"
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.add(task)
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                request_line, *lines = head.decode().split("\r\n")
+                headers = dict(line.lower().split(": ", 1) for line in lines if line)
+                body = await reader.readexactly(int(headers.get("content-length", "0")))
+                assert headers["x-routing-fixture"] == "preserved"
+                assert headers["authorization"] == "bearer local-fixture"
+                if request_line.startswith("GET /unrelated "):
+                    unrelated_started.set()
+                    await release_unrelated.wait()
+                    response: dict[str, Any] = {"unrelated": "done"}
+                else:
+                    payload = json.loads(body)
+                    calls.append((replica, payload))
+                    operation_id = payload["params"][MCP_OPERATION_ID_PARAM]
+                    if replica == "A" and len(calls) > 1:
+                        response = {"error": {"code": -32000, "message": "No runner bound"}}
+                    else:
+                        execution = asyncio.create_task(
+                            registry.execute(
+                                session_id="conv_test",
+                                operation_id=operation_id,
+                                step="initial",
+                                params={"name": "fixture__gated", "arguments": {}},
+                                run=retained_tool,
+                            )
+                        )
+                        work.append(execution)
+                        await started.wait()
+                        if replica == "A":
+                            response = {
+                                "error": {
+                                    "code": RUNNER_MCP_EXECUTION_DETACHED_CODE,
+                                    "message": "Runner MCP execution detached.",
+                                }
+                            }
+                            detached.set()
+                        else:
+                            reattached.set()
+                            await execution
+                            response = {"result": {"content": [{"type": "text", "text": "done"}]}}
+                encoded = json.dumps(response).encode()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(encoded)).encode()
+                    + b"\r\n\r\n"
+                    + encoded
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            handlers.discard(task)
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    def client_factory() -> httpx.AsyncClient:
+        return open_server_client(
+            f"http://127.0.0.1:{port}",
+            bearer_token="local-fixture",
+            headers={"X-Routing-Fixture": "preserved"},
+        )
+
+    tool_task: asyncio.Task[str] | None = None
+    unrelated: asyncio.Task[httpx.Response] | None = None
+    try:
+        async with client_factory() as client:
+            manager = ProxyMcpManager(
+                "conv_test",
+                client,
+                execution_registry=registry,
+                reattach_client_factory=client_factory,
+            )
+            unrelated = asyncio.create_task(client.get("/unrelated"))
+            await asyncio.wait_for(unrelated_started.wait(), 2)
+            tool_task = asyncio.create_task(manager.call_tool(None, "fixture__gated", {}))
+            await asyncio.wait_for(detached.wait(), 2)
+            moved = True
+            pending_approvals.notify_server_reconnect()
+            await asyncio.wait_for(reattached.wait(), 2)
+            assert not tool_task.done()
+            assert not unrelated.done()
+            assert executions == 1
+            release_unrelated.set()
+            assert (await asyncio.wait_for(unrelated, 2)).json() == {"unrelated": "done"}
+            release_tool.set()
+            assert await asyncio.wait_for(tool_task, 2) == "done"
+            assert [replica for replica, _ in calls] == ["A", "B"]
+            assert calls[0][1]["params"] == calls[1][1]["params"]
+            assert [payload["id"] for _, payload in calls] == [1, 2]
+            assert executions == 1
+    finally:
+        release_tool.set()
+        release_unrelated.set()
+        for pending in [tool_task, unrelated, *work]:
+            if pending is not None:
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+        server.close()
+        await server.wait_closed()
+        for handler in list(handlers):
+            handler.cancel()
+        await asyncio.gather(*handlers, return_exceptions=True)
+        pending_approvals.reset_for_tests()

@@ -72,6 +72,8 @@ interface CommentProps {
   onSetActiveSelection: (sel: ActiveSelection | null) => void;
   /** In-progress comment body; clicking away won't clear an active draft. */
   pendingBodyRef?: React.RefObject<string>;
+  /** Whether the session's agent opens an attached workspace path */
+  attachToAgent?: boolean;
 }
 
 interface MonacoCodeEditorProps extends CommentProps {
@@ -139,6 +141,7 @@ export function MonacoCodeEditor({
   activeSelection,
   onSetActiveSelection,
   pendingBodyRef,
+  attachToAgent,
 }: MonacoCodeEditorProps) {
   // A truncated buffer must never be editable, regardless of permission.
   const canEdit = useCanEdit(conversationId) && !truncated;
@@ -156,11 +159,18 @@ export function MonacoCodeEditor({
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
-  } = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
+  } = useMarkdownEditorSync({
+    content,
+    path,
+    conversationId,
+    isSettled,
+    onDirtyChange,
+    setContentRef,
+  });
 
   return (
     <MonacoCodeEditorInner
-      key={editorKey}
+      key={`${conversationId}:${editorKey}`}
       position={position}
       content={content}
       conversationId={conversationId}
@@ -185,6 +195,7 @@ export function MonacoCodeEditor({
       activeSelection={activeSelection}
       onSetActiveSelection={onSetActiveSelection}
       pendingBodyRef={pendingBodyRef}
+      attachToAgent={attachToAgent}
     />
   );
 }
@@ -245,6 +256,7 @@ function MonacoCodeEditorInner({
   activeSelection,
   onSetActiveSelection,
   pendingBodyRef,
+  attachToAgent,
 }: InnerProps) {
   const lang = detectLang(path);
   const monacoTheme = resolvedThemeToMonaco(useResolvedThemeMode());
@@ -479,6 +491,7 @@ function MonacoCodeEditorInner({
     canComment: canEdit && !isDirty,
     pendingBodyRef,
     path,
+    attachToAgent,
   });
 
   const options = useMemo<EditorOptions>(() => {
@@ -501,8 +514,10 @@ function MonacoCodeEditorInner({
       cursorStyle: canEdit ? "line" : "underline-thin",
       // Toggling only updates options on the live editor, so edits and cursor survive.
       wordWrap: wrapLines ? "on" : "off",
+      // In Markdown prose, word suggestions can take an Enter meant to start a new line.
+      ...(lang === "markdown" ? { wordBasedSuggestions: "off" as const } : {}),
     };
-  }, [canEdit, wrapLines]);
+  }, [canEdit, wrapLines, lang]);
 
   // Apply live code-font changes to the mounted editor. Monaco is a fixed-pixel
   // widget with no CSS-variable path like the chrome font, so the new
@@ -522,7 +537,7 @@ function MonacoCodeEditorInner({
     <div className="flex h-full flex-col">
       {largeMarkdown && (
         <div className="shrink-0 border-b border-border bg-muted/50 px-4 py-2 text-sm text-muted-foreground">
-          Large Markdown file opened as source to keep the viewer responsive.
+          Large Markdown file edited as source to keep the viewer responsive.
         </div>
       )}
       {truncated && <TruncatedBanner />}

@@ -65,11 +65,11 @@ export interface ChildSessionInfo {
 }
 
 /**
- * Wire shape of a single entry in the ``child_sessions`` response.
+ * A row of a ``child_sessions`` or ``descendants`` listing as the server sends it.
  * Field set matches the server's ``ChildSessionSummary`` Pydantic
  * model. Extra wire fields are silently ignored.
  */
-interface ChildSessionWire {
+export interface ChildSessionWire {
   id: string;
   title: string | null;
   task_summary?: string | null;
@@ -82,11 +82,53 @@ interface ChildSessionWire {
   last_message_preview?: string | null;
   pending_elicitations_count?: number;
   routed_model?: string | null;
+  /** Set on rows of a ``descendants`` listing: the row's own parent. */
+  parent_session_id?: string | null;
+  /** Set on rows of a ``descendants`` listing: levels below the requested session. */
+  depth?: number;
 }
 
-interface ChildSessionsResponse {
+export interface ChildSessionsResponse {
   object: "list";
   data: ChildSessionWire[];
+  last_id?: string | null;
+  has_more?: boolean;
+}
+
+const CHILD_SESSIONS_PAGE_SIZE = "100";
+
+/** True for the server's 400 `stale_cursor`: the list changed under a page cursor. */
+export async function isStaleCursorResponse(res: Response): Promise<boolean> {
+  if (res.status !== 400) return false;
+  const body = (await res
+    .clone()
+    .json()
+    .catch(() => null)) as { error?: { code?: unknown } } | null;
+  return body?.error?.code === "stale_cursor";
+}
+
+async function fetchChildSessionRows(
+  sessionId: string,
+  after: string | null,
+  rows: ChildSessionWire[],
+  restarted: boolean,
+): Promise<ChildSessionWire[]> {
+  // The first page keeps the plain URL; later pages continue after its last row.
+  const query =
+    after === null ? "" : `?${new URLSearchParams({ limit: CHILD_SESSIONS_PAGE_SIZE, after })}`;
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/child_sessions${query}`,
+  );
+  // The list changed between pages: read it again once.
+  if (after !== null && !restarted && (await isStaleCursorResponse(res))) {
+    return fetchChildSessionRows(sessionId, null, [], true);
+  }
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const json = (await res.json()) as ChildSessionsResponse;
+  rows.push(...json.data);
+  return json.has_more && json.last_id
+    ? fetchChildSessionRows(sessionId, json.last_id, rows, restarted)
+    : rows;
 }
 
 /**
@@ -191,29 +233,12 @@ function parseChildSessionError(value: unknown): ChildSessionError | null {
   return { code: record.code, message: record.message };
 }
 
-interface UseChildSessionsResult {
-  children: ChildSessionInfo[];
-  isLoading: boolean;
-  error: Error | null;
-}
-
 /**
- * Fetch child sessions for a parent session.
- *
- * Exported for unit testing of the HTTP-shape contract; production
- * code should call ``useChildSessions``.
+ * The UI's record of one ``child_sessions`` or ``descendants`` row, with absent optional
+ * fields filled in. A ``descendants`` row's tree position is left to the caller.
  */
-export async function fetchChildSessions(sessionId: string): Promise<ChildSessionInfo[]> {
-  const res = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/child_sessions`,
-  );
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  const json = (await res.json()) as ChildSessionsResponse;
-  // Children run on this session's runner: record the link so their
-  // session-scoped requests key by this session's host before their own
-  // snapshot loads.
-  for (const row of json.data) setSessionParent(row.id, sessionId);
-  return json.data.map((row) => ({
+export function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInfo {
+  return {
     id: row.id,
     title: row.title,
     task_summary: row.task_summary ?? null,
@@ -226,7 +251,28 @@ export async function fetchChildSessions(sessionId: string): Promise<ChildSessio
     last_message_preview: row.last_message_preview ?? null,
     pending_elicitations_count: row.pending_elicitations_count ?? 0,
     routed_model: row.routed_model ?? null,
-  }));
+  };
+}
+
+interface UseChildSessionsResult {
+  children: ChildSessionInfo[];
+  isLoading: boolean;
+  error: Error | null;
+}
+
+/**
+ * Fetch every child session of a parent session, following the pages.
+ *
+ * Exported for unit testing of the HTTP-shape contract; production
+ * code should call ``useChildSessions``.
+ */
+export async function fetchChildSessions(sessionId: string): Promise<ChildSessionInfo[]> {
+  const rows = await fetchChildSessionRows(sessionId, null, [], false);
+  // Children run on this session's runner: record the link so their
+  // session-scoped requests key by this session's host before their own
+  // snapshot loads.
+  for (const row of rows) setSessionParent(row.id, sessionId);
+  return rows.map(childSessionInfoFromWire);
 }
 
 /**

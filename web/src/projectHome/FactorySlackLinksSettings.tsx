@@ -1,0 +1,407 @@
+import { useId, useState, type KeyboardEvent } from "react";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+} from "@tanstack/react-query";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import { useProjects } from "@/hooks/useConversations";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
+import {
+  factoryKeys,
+  getFactoryOptInSettings,
+  linkSlackChannel,
+  listSlackLinks,
+  repairSlackManager,
+  setSlackWatcherPaused,
+  unlinkSlackChannel,
+  writeErrorMessage,
+  type FactorySettings,
+  type SlackLinkInput,
+} from "@/lib/factoryApi";
+import { Link } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
+
+function slackChannelInput(value: string, teamInferred: boolean) {
+  const link = value.trim();
+  const client =
+    /^https:\/\/app\.slack\.com\/client\/([TE][A-Z0-9]{2,30})\/([CG][A-Z0-9]{2,30})\/?(?:[?#].*)?$/i.exec(
+      link,
+    );
+  if (client) {
+    return {
+      channel_id: client[2].toUpperCase(),
+      team_id: client[1].toUpperCase(),
+      teamInferred: true,
+    };
+  }
+  const archive =
+    /^https:\/\/(?:[a-z0-9-]+\.)+slack\.com\/archives\/([CG][A-Z0-9]{2,30})\/?(?:[?#].*)?$/i.exec(
+      link,
+    );
+  return {
+    channel_id: archive ? archive[1].toUpperCase() : value,
+    ...(teamInferred ? { team_id: "", teamInferred: false } : {}),
+  };
+}
+
+/** Mount Slack-link requests only for an owner whose Factory rollout and project are on. */
+export function FactorySlackLinksSettings({ projectId }: { projectId: string }) {
+  const featureOn = isFeatureEnabled(useServerInfo(), "factory");
+  const projects = useProjects({ enabled: featureOn });
+  const own = projects.data?.some((project) => project.id === projectId) === true;
+  return featureOn && own ? <OwnerSlackLinksSettings projectId={projectId} /> : null;
+}
+
+function OwnerSlackLinksSettings({ projectId }: { projectId: string }) {
+  const settings = useQuery({
+    queryKey: factoryKeys.optIn(projectId),
+    queryFn: () => getFactoryOptInSettings(projectId),
+    retry: false,
+  });
+  if (settings.isPending) {
+    return (
+      <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
+        <Spinner className="size-4" aria-hidden="true" /> Loading Slack channel settings…
+      </div>
+    );
+  }
+  if (settings.isError && settings.data === undefined) {
+    return (
+      <div className="flex flex-col items-start gap-2 text-sm">
+        <p role="alert">Couldn’t load Slack channel settings.</p>
+        <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+  if (settings.data?.enabled !== true || settings.data.beta_available !== true) {
+    return <p role="status">Slack channel management is unavailable for this project.</p>;
+  }
+  return <EnabledSlackLinksSettings projectId={projectId} />;
+}
+
+function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
+  const queryClient = useQueryClient();
+  const linksKey = factoryKeys.slackLinks(projectId);
+  const titleId = useId();
+  const linkErrorId = useId();
+  const [draft, setDraft] = useState({
+    channel_id: "",
+    team_id: "",
+    channel_name: "",
+    teamInferred: false,
+  });
+  const links = useInfiniteQuery({
+    queryKey: linksKey,
+    queryFn: ({ pageParam }) => {
+      const current = queryClient.getQueryData<FactorySettings | null>(
+        factoryKeys.optIn(projectId),
+      );
+      if (current?.enabled !== true || current.beta_available !== true) {
+        const cached =
+          queryClient.getQueryData<
+            InfiniteData<Awaited<ReturnType<typeof listSlackLinks>>, string | null>
+          >(linksKey);
+        const pageIndex = cached?.pageParams.indexOf(pageParam) ?? -1;
+        const cachedPage = pageIndex >= 0 ? cached?.pages[pageIndex] : undefined;
+        if (cachedPage) return cachedPage;
+        throw new Error("Slack links are unavailable while Factory is off");
+      }
+      return listSlackLinks(projectId, pageParam);
+    },
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const refresh = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: linksKey }),
+      queryClient.invalidateQueries({ queryKey: ["scheduled-tasks"] }),
+      queryClient.invalidateQueries({ queryKey: ["scheduled-task"] }),
+    ]);
+  const desiredState = useMutation({
+    mutationFn: ({ id, paused }: { id: string; paused: boolean }) =>
+      setSlackWatcherPaused(projectId, id, paused),
+    onSettled: refresh,
+  });
+  const link = useMutation({
+    mutationFn: (submitted: SlackLinkInput) => linkSlackChannel(projectId, submitted),
+    onSuccess: async (_created, submitted) => {
+      await refresh();
+      setDraft((current) =>
+        current.channel_id.trim() === submitted.channel_id &&
+        current.team_id.trim() === (submitted.team_id ?? "") &&
+        current.channel_name.trim() === (submitted.channel_name ?? "")
+          ? { channel_id: "", team_id: "", channel_name: "", teamInferred: false }
+          : current,
+      );
+    },
+  });
+  const unlink = useMutation({
+    mutationFn: async (linkId: string) => {
+      try {
+        return await unlinkSlackChannel(projectId, linkId);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) return;
+        throw error;
+      }
+    },
+    onSettled: refresh,
+  });
+  const repair = useMutation({
+    mutationFn: (linkId: string) => repairSlackManager(projectId, linkId),
+    onSettled: refresh,
+  });
+  const stateLabels = {
+    active: "Active",
+    paused: "Paused",
+    needs_repair: "Needs repair",
+    lead_not_started: "Lead not started",
+  };
+  const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
+  const channelId = draft.channel_id.trim();
+  const submit = () => {
+    if (!channelId || link.isPending) return;
+    link.mutate({
+      channel_id: channelId,
+      ...(draft.team_id.trim() ? { team_id: draft.team_id.trim() } : {}),
+      ...(draft.channel_name.trim() ? { channel_name: draft.channel_name.trim() } : {}),
+    });
+  };
+  const linkOnEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter" || isImeCompositionKeyEvent(event)) return;
+    event.preventDefault();
+    submit();
+  };
+
+  if (links.error instanceof ApiError && links.error.status === 404) return null;
+
+  return (
+    <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby={titleId}>
+      <div>
+        <h3 id={titleId} className="flex items-center gap-2 font-medium text-ui">
+          Slack channels <Badge variant="outline">Beta</Badge>
+        </h3>
+        <p className="text-muted-foreground text-sm">
+          Link channels that should belong to this project. A channel can belong to only one
+          project. Linking sets up a private Slack watcher; unlinking stops it. Changes save
+          immediately.
+        </p>
+      </div>
+
+      <p className="text-muted-foreground text-sm">
+        Manage the watcher here. Open watcher shows its status and history. Start the Lead to
+        receive requests.
+      </p>
+      {links.isPending ? (
+        <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
+          <Spinner className="size-4" /> Loading linked channels…
+        </div>
+      ) : links.isError && links.data === undefined ? (
+        <div className="flex flex-col items-start gap-2">
+          <p role="alert" className="text-destructive text-sm">
+            {writeErrorMessage(links.error)}
+          </p>
+          <Button type="button" size="sm" variant="outline" onClick={() => void links.refetch()}>
+            Try again
+          </Button>
+        </div>
+      ) : currentLinks.length === 0 ? (
+        <p className="text-muted-foreground text-sm">No Slack channels linked.</p>
+      ) : (
+        <ul className="flex flex-col gap-2" aria-label="Linked Slack channels">
+          {currentLinks.map((current) => (
+            <li
+              key={current.id}
+              className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
+            >
+              <div className="min-w-0 text-sm">
+                <p className="truncate font-medium">
+                  {current.channel_name ? `#${current.channel_name}` : current.channel_id}
+                </p>
+                {(current.channel_name || current.team_id) && (
+                  <p className="truncate text-muted-foreground">
+                    {current.channel_name ? current.channel_id : current.team_id}
+                    {current.channel_name && current.team_id ? ` · ${current.team_id}` : ""}
+                  </p>
+                )}
+                {current.manager_reason && (
+                  <p className="text-muted-foreground text-xs">{current.manager_reason}</p>
+                )}
+                {current.manager_state === "needs_repair" && (
+                  <p className="text-xs text-muted-foreground">
+                    Connect a host, then use Repair. Repair preserves the link's paused or active
+                    state.
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {current.manager_state && (
+                  <Badge variant="outline">{stateLabels[current.manager_state]}</Badge>
+                )}
+                {current.manager_state === "needs_repair" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={repair.isPending || unlink.isPending || desiredState.isPending}
+                    onClick={() => repair.mutate(current.id)}
+                    aria-label={`Repair ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                  >
+                    Repair
+                  </Button>
+                )}
+                {current.manager_task_id && (
+                  <Link
+                    to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
+                    className="text-sm underline"
+                  >
+                    Open watcher
+                  </Link>
+                )}
+                {current.desired_state && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={desiredState.isPending || repair.isPending || unlink.isPending}
+                    onClick={() =>
+                      desiredState.mutate({
+                        id: current.id,
+                        paused: current.desired_state !== "paused",
+                      })
+                    }
+                    aria-label={`${current.desired_state === "paused" ? "Resume" : "Pause"} ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                  >
+                    {current.desired_state === "paused" ? "Resume" : "Pause"}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={unlink.isPending || repair.isPending || desiredState.isPending}
+                  onClick={() => unlink.mutate(current.id)}
+                  aria-label={`Unlink ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                >
+                  Unlink
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {links.hasNextPage && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          loading={links.isFetchingNextPage}
+          onClick={() => void links.fetchNextPage()}
+        >
+          Show more
+        </Button>
+      )}
+      {links.isError && links.data !== undefined && (
+        <div className="flex flex-col items-start gap-2">
+          <p role="alert" className="text-destructive text-sm">
+            Couldn’t refresh linked channels: {writeErrorMessage(links.error)}
+          </p>
+          <Button type="button" size="sm" variant="outline" onClick={() => void links.refetch()}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {desiredState.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {writeErrorMessage(desiredState.error)}
+        </p>
+      )}
+      {repair.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {writeErrorMessage(repair.error)}
+        </p>
+      )}
+      {unlink.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {writeErrorMessage(unlink.error)}
+        </p>
+      )}
+
+      <div className="grid gap-2 sm:grid-cols-2">
+        <label className="flex flex-col gap-1 text-sm">
+          <span>Channel link or ID</span>
+          <Input
+            value={draft.channel_id}
+            onChange={(event) =>
+              setDraft((current) => ({
+                ...current,
+                ...slackChannelInput(event.target.value, current.teamInferred),
+              }))
+            }
+            placeholder="https://example.slack.com/archives/C0123ABCD"
+            maxLength={512}
+            onKeyDown={linkOnEnter}
+            aria-describedby={link.isError ? linkErrorId : undefined}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-sm">
+          <span>Workspace ID (optional)</span>
+          <Input
+            value={draft.team_id}
+            onChange={(event) =>
+              setDraft((current) => ({
+                ...current,
+                team_id: event.target.value,
+                teamInferred: false,
+              }))
+            }
+            placeholder="T0123ABCD"
+            maxLength={32}
+            onKeyDown={linkOnEnter}
+            aria-describedby={link.isError ? linkErrorId : undefined}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-sm sm:col-span-2">
+          <span>Channel name (optional)</span>
+          <Input
+            value={draft.channel_name}
+            onChange={(event) =>
+              setDraft((current) => ({ ...current, channel_name: event.target.value }))
+            }
+            placeholder="project-updates"
+            maxLength={80}
+            onKeyDown={linkOnEnter}
+            aria-describedby={link.isError ? linkErrorId : undefined}
+          />
+        </label>
+      </div>
+      {link.isError && (
+        <p id={linkErrorId} role="alert" className="text-destructive text-sm">
+          {writeErrorMessage(link.error)}
+        </p>
+      )}
+      <div>
+        <Button
+          type="button"
+          size="sm"
+          disabled={!channelId}
+          loading={link.isPending}
+          onClick={submit}
+        >
+          Link channel
+        </Button>
+      </div>
+    </section>
+  );
+}

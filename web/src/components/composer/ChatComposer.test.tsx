@@ -1,12 +1,14 @@
 import { createRef, useState, type FormEvent, type ReactNode } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { createPortal } from "react-dom";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ChatComposer,
   ComposerTextarea,
   ComposerSendButton,
   COMPOSER_LABELS_MIN_GAP_PX,
 } from "./ChatComposer";
+import { composerTargetOf } from "./engine/composerInput";
 
 describe("ChatComposer", () => {
   function renderEditor(initial: string, submitWithModEnter = false) {
@@ -44,6 +46,11 @@ describe("ChatComposer", () => {
     caretToEnd(input);
     fireEvent.keyDown(input, { key: " " });
     expect(input).toHaveValue(expected);
+  });
+
+  it("marks its textarea as a composer input target", () => {
+    const { input } = renderEditor("draft");
+    expect(composerTargetOf(input)).toBe(input);
   });
 
   it("leaves markers after other text alone", () => {
@@ -158,10 +165,11 @@ describe("ChatComposer", () => {
       </form>,
     );
     expect(screen.getByTestId("shared-composer")).toHaveAttribute("data-composer-card");
+    expect(screen.getByTestId("shared-composer")).not.toHaveAttribute("data-mobile-composer");
     expect(inputRef.current).toBe(screen.getByRole("textbox"));
     expect(inputRef.current?.parentElement).toHaveClass("relative", "overflow-hidden");
     expect(screen.getByText("Context controls").parentElement?.parentElement).toHaveClass(
-      "@container/composer-actions",
+      "group/composer-actions",
     );
     fireEvent.change(inputRef.current!, { target: { value: "Keep this draft" } });
     expect(onChange).toHaveBeenCalledOnce();
@@ -182,6 +190,27 @@ describe("ChatComposer", () => {
     expect(input.parentElement).toHaveClass("composer-input-text", "text-ui");
     expect(input).not.toHaveClass("text-[13px]", "leading-[20.8px]");
     expect(screen.getByText("Composer actions").closest(".composer-input-text")).toBeNull();
+  });
+
+  it("backs only the glass composer with the palette surface behind its text", () => {
+    const composer = (appearance: "default" | "glass") => (
+      <ChatComposer
+        appearance={appearance}
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        actions={{ leading: null, trailing: null }}
+      />
+    );
+    const { container, rerender } = render(composer("glass"));
+    const card = container.querySelector("[data-composer-card]")!;
+    const surface = card.querySelector<HTMLElement>(":scope > [aria-hidden] > .omni-glass-surface");
+    expect(surface?.style.background).toBe(
+      "var(--omni-glass-background, color-mix(in srgb, var(--card-solid) 94%, transparent))",
+    );
+
+    rerender(composer("default"));
+    expect(card).toHaveClass("composer-reference-surface");
+    expect(card.querySelector(".omni-glass-surface")).toBeNull();
   });
 
   it("preserves interrupt and pending-creation states", () => {
@@ -242,10 +271,13 @@ describe("ChatComposer", () => {
       input,
       screen.getByText("Skills"),
     ]);
+    // Attachment rows sit in one region a host can cap as a whole.
+    const attachments = screen.getByText("Attachment").parentElement!;
+    expect(attachments).toHaveAttribute("data-composer-attachments");
     expect(Array.from(cardRef.current!.children)).toEqual([
       screen.getByText("Quote"),
       inputArea,
-      screen.getByText("Attachment"),
+      attachments,
       screen.getByText("Add").parentElement!.parentElement,
     ]);
     expect(input).toBeDisabled();
@@ -366,19 +398,134 @@ describe("ChatComposer", () => {
     expect(fireEvent.keyDown(input, { key: "Enter", altKey: true })).toBe(true);
     expect(input).toHaveValue("draft");
   });
+
+  describe("mobile expansion", () => {
+    beforeEach(() => {
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: query === "(max-width: 1180.98px)",
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }));
+    });
+
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("expands on focus and collapses after leaving an empty composer", () => {
+      const { input } = renderEditor("");
+      const card = input.closest("[data-composer-card]")!;
+      expect(card).toHaveAttribute("data-mobile-composer", "collapsed");
+      fireEvent.focus(input);
+      expect(card).toHaveAttribute("data-mobile-composer", "expanded");
+      fireEvent.blur(input, { relatedTarget: document.body });
+      expect(card).toHaveAttribute("data-mobile-composer", "collapsed");
+      expect(screen.getByRole("textbox")).toBe(input);
+    });
+
+    it("keeps a draft and its caret when focus leaves, then collapses after clearing it", () => {
+      const { input } = renderEditor("");
+      const card = input.closest("[data-composer-card]")!;
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value: "Keep this draft" } });
+      input.setSelectionRange(4, 4);
+      fireEvent.blur(input, { relatedTarget: document.body });
+      expect(card).toHaveAttribute("data-mobile-composer", "expanded");
+      expect(screen.getByRole("textbox")).toBe(input);
+      expect(input.selectionStart).toBe(4);
+      fireEvent.change(input, { target: { value: "" } });
+      expect(card).toHaveAttribute("data-mobile-composer", "collapsed");
+    });
+
+    it("retains expansion between local controls and ignores focus in portaled header controls", () => {
+      const onFocus = vi.fn();
+      const onBlur = vi.fn();
+      render(
+        <ChatComposer
+          keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+          input={{ "aria-label": "Draft", onFocus, onBlur }}
+          actions={{
+            leading: createPortal(<button type="button">Header model</button>, document.body),
+            trailing: <ComposerSendButton label="Send" />,
+          }}
+        />,
+      );
+      const input = screen.getByRole("textbox");
+      const card = input.closest("[data-composer-card]")!;
+      const send = screen.getByRole("button", { name: "Send" });
+      fireEvent.focus(input);
+      fireEvent.blur(input, { relatedTarget: send });
+      fireEvent.focus(send, { relatedTarget: input });
+      expect(card).toHaveAttribute("data-mobile-composer", "expanded");
+      fireEvent.blur(send, { relatedTarget: document.body });
+      fireEvent.focus(screen.getByRole("button", { name: "Header model" }));
+      expect(card).toHaveAttribute("data-mobile-composer", "collapsed");
+      expect(onFocus).toHaveBeenCalledOnce();
+      expect(onBlur).toHaveBeenCalledOnce();
+    });
+
+    it.each(["attachment", "quote"])("keeps a %s expanded until removed", (content) => {
+      const composer = (hasContent: boolean) => (
+        <ChatComposer
+          hasContent={content === "attachment" && hasContent}
+          keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+          input={{ "aria-label": "Draft", value: "", readOnly: true }}
+          slots={{
+            inputPrefix: content === "quote" && hasContent ? <span>Quoted reply</span> : undefined,
+            attachments: (
+              <>
+                <input type="file" hidden />
+                {content === "attachment" && hasContent && <span>File</span>}
+              </>
+            ),
+          }}
+          actions={{ leading: null, trailing: null }}
+        />
+      );
+      const { rerender } = render(composer(true));
+      const card = screen.getByRole("textbox").closest("[data-composer-card]")!;
+      expect(card).toHaveAttribute("data-mobile-composer", "expanded");
+      rerender(composer(false));
+      expect(card).toHaveAttribute("data-mobile-composer", "collapsed");
+    });
+
+    it("also retains an uncontrolled draft after blur", () => {
+      render(
+        <ChatComposer
+          keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+          input={{ "aria-label": "Draft" }}
+          actions={{ leading: null, trailing: null }}
+        />,
+      );
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: "Uncontrolled draft" } });
+      fireEvent.blur(input, { relatedTarget: document.body });
+      expect(input.closest("[data-composer-card]")).toHaveAttribute(
+        "data-mobile-composer",
+        "expanded",
+      );
+    });
+  });
 });
 
 describe("ChatComposer label collapse", () => {
   class StubResizeObserver {
     static callbacks: ResizeObserverCallback[] = [];
+    static targets = new Map<Element, ResizeObserverCallback>();
+    callback: ResizeObserverCallback;
     constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
       StubResizeObserver.callbacks.push(callback);
     }
-    observe(): void {}
+    observe(target: Element): void {
+      StubResizeObserver.targets.set(target, this.callback);
+    }
     unobserve(): void {}
     disconnect(): void {}
   }
-  const fireResize = () => {
+  const fireResize = (target?: Element) => {
+    if (target) {
+      StubResizeObserver.targets.get(target)?.([], {} as ResizeObserver);
+      return;
+    }
     for (const callback of StubResizeObserver.callbacks) callback([], {} as ResizeObserver);
   };
   // Width of a group once its label is hidden and only the icon remains.
@@ -387,6 +534,7 @@ describe("ChatComposer label collapse", () => {
 
   afterEach(() => {
     StubResizeObserver.callbacks = [];
+    StubResizeObserver.targets.clear();
     vi.unstubAllGlobals();
   });
 
@@ -452,6 +600,65 @@ describe("ChatComposer label collapse", () => {
     expect(row).not.toHaveAttribute("data-labels");
   });
 
+  it.each(["resize", "class"])(
+    "restores labels after a control group settles without changing the row width (%s)",
+    async (change) => {
+      const { row, layout } = renderMeasuredComposer({
+        leading: <span>Manual</span>,
+        trailing: <span>Sonnet</span>,
+      });
+      layout.rowWidth = 300;
+      const leading = screen.getByTestId("leading");
+      let naturalWidth = 350;
+      Object.defineProperty(leading, "scrollWidth", {
+        configurable: true,
+        get: () => naturalWidth,
+      });
+      fireResize();
+      expect(row).toHaveAttribute("data-labels", "collapsed");
+      naturalWidth = 80;
+      if (change === "resize") fireResize(leading);
+      else leading.firstElementChild!.classList.add("desktop-control");
+      await waitFor(() => expect(row).not.toHaveAttribute("data-labels"));
+    },
+  );
+
+  it("re-measures after crossing the mobile breakpoint without a row resize", () => {
+    let mobile = false;
+    const listeners = new Set<() => void>();
+    vi.stubGlobal("matchMedia", () => ({
+      matches: mobile,
+      addEventListener: (_event: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_event: string, listener: () => void) => listeners.delete(listener),
+    }));
+    const { row, layout } = renderMeasuredComposer({
+      leading: <span>Manual</span>,
+      trailing: <span>Sonnet</span>,
+    });
+    layout.rowWidth = 300;
+    let naturalWidth = 80;
+    for (const id of ["leading", "trailing"]) {
+      Object.defineProperty(screen.getByTestId(id), "scrollWidth", {
+        configurable: true,
+        get: () => naturalWidth,
+      });
+    }
+    fireResize();
+    expect(row).not.toHaveAttribute("data-labels");
+    act(() => {
+      naturalWidth = 200;
+      mobile = true;
+      listeners.forEach((listener) => listener());
+    });
+    expect(row).toHaveAttribute("data-labels", "collapsed");
+    act(() => {
+      naturalWidth = 80;
+      mobile = false;
+      listeners.forEach((listener) => listener());
+    });
+    expect(row).not.toHaveAttribute("data-labels");
+  });
+
   it("re-measures when the controls inside the row change", async () => {
     const { row, layout, rerender } = renderMeasuredComposer({
       leading: <span>Manual</span>,
@@ -464,5 +671,73 @@ describe("ChatComposer label collapse", () => {
     await waitFor(() => expect(row).toHaveAttribute("data-labels", "collapsed"));
     rerender({ leading: <span>Manual</span>, trailing: <span>Sonnet 5</span> });
     await waitFor(() => expect(row).not.toHaveAttribute("data-labels"));
+  });
+});
+
+describe("ChatComposer body clicks", () => {
+  it("focuses the input when the empty body is clicked", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const body = document.querySelector("[data-composer-input-area]")!;
+    fireEvent.mouseDown(body);
+    expect(document.activeElement).toBe(screen.getByRole("textbox"));
+  });
+
+  it("leaves a control in the body to handle its own click", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        slots={{ inputPrefix: <button type="button">Skill</button> }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    // fireEvent returns false when the handler called preventDefault.
+    expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Skill" }))).toBe(true);
+  });
+
+  it("leaves text in the body, such as a quoted reply, selectable", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        slots={{ inputPrefix: <blockquote>quoted reply</blockquote> }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    expect(fireEvent.mouseDown(screen.getByText("quoted reply"))).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole("textbox"));
+  });
+
+  it("leaves a right-click on the empty body to the browser", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const body = document.querySelector("[data-composer-input-area]")!;
+    expect(fireEvent.mouseDown(body, { button: 2 })).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole("textbox"));
+  });
+
+  it("focuses the caller's input ref through the body click", () => {
+    const ref = createRef<HTMLTextAreaElement>();
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft", ref }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    expect(ref.current).toBe(screen.getByRole("textbox"));
+    fireEvent.mouseDown(document.querySelector("[data-composer-input-area]")!);
+    expect(document.activeElement).toBe(ref.current);
   });
 });

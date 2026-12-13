@@ -36,6 +36,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     xdg_config_home_for_bridge_dir,
     xdg_data_home_for_bridge_dir,
 )
+from tests._helpers.native_bridge import write_dead_owner_marker
 
 
 @pytest.fixture
@@ -468,7 +469,9 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("bridge_owner")
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").splitlines()[0] == str(
+        os.getpid()
+    )
 
 
 def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
@@ -481,7 +484,7 @@ def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
     bridge_dir = bridge_dir_for_bridge_id("same-session")
     bridge_dir.mkdir(parents=True)
     owner_marker = bridge_dir / "owner.pid"
-    owner_marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(owner_marker)
     session_data = xdg_data_home_for_bridge_dir(bridge_dir) / "storage" / "session.json"
     session_data.parent.mkdir(parents=True)
     session_data.write_text("preserve me", encoding="utf-8")
@@ -524,7 +527,7 @@ def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
     assert prepared_paths == [bridge_dir]
     assert bridge_dir.is_dir()
     assert session_data.read_text(encoding="utf-8") == "preserve me"
-    assert owner_marker.read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert owner_marker.read_text(encoding="utf-8").splitlines()[0] == str(os.getpid())
 
 
 def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
@@ -532,18 +535,13 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prune removes only provably-dead-owner dirs; live and unmarked survive."""
-    import subprocess
-    import sys
-
     root = tmp_path / "opencode-native"
     root.mkdir(parents=True)
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", root)
 
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / "owner.pid").write_text(str(dead.pid), encoding="utf-8")
+    write_dead_owner_marker(dead_dir / "owner.pid")
 
     live_dir = root / "liveowner"
     live_dir.mkdir()

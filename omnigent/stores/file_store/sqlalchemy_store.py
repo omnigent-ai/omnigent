@@ -6,17 +6,20 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import and_, asc, desc, func, or_, select
+from sqlalchemy import Engine, asc, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
+    SchemaPolicy,
     generate_file_id,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import PagedList, StoredFile
 from omnigent.stores.file_store import FileStore
@@ -48,6 +51,65 @@ def _effective_blob_key(row: SqlFile) -> str:
     return row.blob_key if row.blob_key is not None else row.id
 
 
+def _delete_rows_returning_orphans(
+    session: Session, rows: builtins.list[SqlFile]
+) -> builtins.list[str]:
+    """Delete *rows* and return the blob keys no surviving row (any session) still uses."""
+    blob_keys = {_effective_blob_key(row) for row in rows}
+    for row in rows:
+        session.delete(row)
+    session.flush()
+    orphaned: builtins.list[str] = []
+    for blob_key in blob_keys:
+        with query_name_scope("omnigent.file_store.count_blob_key_refs"):
+            still_referenced = session.execute(
+                select(SqlFile.id)
+                .where(
+                    SqlFile.workspace_id == current_workspace_id(),
+                    func.coalesce(SqlFile.blob_key, SqlFile.id, type_=Uuid16())
+                    == normalize_uuid(blob_key),
+                )
+                .limit(1)
+            ).first()
+        if still_referenced is None:
+            orphaned.append(blob_key)
+    return orphaned
+
+
+def merge_file_metadata(
+    session: Session,
+    file_id: str,
+    session_id: str,
+    key: str,
+    changes: dict[str, Any],
+    *,
+    max_bytes: int,
+) -> StoredFile | None:
+    """Merge metadata in the caller's transaction after a locked scope check."""
+    with query_name_scope("omnigent.file_store.lock_file_by_id"):
+        row = session.scalar(
+            select(SqlFile)
+            .where(
+                SqlFile.workspace_id == current_workspace_id(),
+                SqlFile.id == file_id,
+                SqlFile.session_id == normalize_uuid(session_id),
+            )
+            .with_for_update()
+        )
+    if row is None or row.session_id != normalize_uuid(session_id):
+        return None
+    metadata = json.loads(row.source_metadata) if row.source_metadata else {}
+    nested = metadata.get(key)
+    merged = dict(nested) if isinstance(nested, dict) else {}
+    merged.update(changes)
+    metadata[key] = {name: value for name, value in merged.items() if value is not None}
+    encoded = json.dumps(metadata)
+    if len(encoded.encode("utf-8")) > max_bytes:
+        raise ValueError("The file's metadata is too large to store")
+    row.source_metadata = encoded
+    return _to_entity(row)
+
+
 class SqlAlchemyFileStore(FileStore):
     """
     SQLAlchemy-backed implementation of :class:`FileStore`.
@@ -56,7 +118,7 @@ class SqlAlchemyFileStore(FileStore):
     SQLAlchemy ORM.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the SQLAlchemy file store.
 
@@ -64,7 +126,7 @@ class SqlAlchemyFileStore(FileStore):
             e.g. ``"sqlite:///files.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.file_store",
@@ -74,6 +136,11 @@ class SqlAlchemyFileStore(FileStore):
             query_name_prefix="omnigent.file_store",
             immediate=True,
         )
+
+    @property
+    def transaction_engine(self) -> Engine:
+        """Expose the engine for coordinated writes to core file rows."""
+        return self._engine
 
     def create(
         self,
@@ -213,30 +280,20 @@ class SqlAlchemyFileStore(FileStore):
                 )
             else:
                 stmt = stmt.where(SqlFile.session_id == session_id)
-            if after:
-                sub = (
-                    select(SqlFile.created_at)
-                    .where(
-                        SqlFile.workspace_id == current_workspace_id(),
-                        SqlFile.id == after,
+            for cursor_id, descending in ((after, is_desc), (before, not is_desc)):
+                if not cursor_id:
+                    continue
+                cursor = session.get(SqlFile, (current_workspace_id(), cursor_id))
+                if cursor is None:
+                    return PagedList(data=[], first_id=None, last_id=None, has_more=False)
+                stmt = stmt.where(
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlFile.created_at, SqlFile.id),
+                        (cursor.created_at, cursor.id),
+                        descending=descending,
                     )
-                    .scalar_subquery()
                 )
-                ts_cmp = SqlFile.created_at < sub if is_desc else SqlFile.created_at > sub
-                id_cmp = SqlFile.id < after if is_desc else SqlFile.id > after
-                stmt = stmt.where(or_(ts_cmp, and_(SqlFile.created_at == sub, id_cmp)))
-            if before:
-                sub = (
-                    select(SqlFile.created_at)
-                    .where(
-                        SqlFile.workspace_id == current_workspace_id(),
-                        SqlFile.id == before,
-                    )
-                    .scalar_subquery()
-                )
-                ts_cmp = SqlFile.created_at > sub if is_desc else SqlFile.created_at < sub
-                id_cmp = SqlFile.id > before if is_desc else SqlFile.id < before
-                stmt = stmt.where(or_(ts_cmp, and_(SqlFile.created_at == sub, id_cmp)))
             stmt = stmt.order_by(
                 sort_fn(SqlFile.created_at),
                 sort_fn(SqlFile.id),
@@ -302,26 +359,41 @@ class SqlAlchemyFileStore(FileStore):
             )
             with query_name_scope("omnigent.file_store.list_session_files_for_delete"):
                 rows = list(session.execute(stmt).scalars().all())
-            blob_keys = {_effective_blob_key(row) for row in rows}
-            for row in rows:
-                session.delete(row)
-            session.flush()
-            # After the rows are gone, a blob is orphaned only if no surviving
-            # row (any session) still references it.
-            orphaned: builtins.list[str] = []
-            for blob_key in blob_keys:
-                with query_name_scope("omnigent.file_store.count_blob_key_refs"):
-                    still_referenced = session.execute(
-                        select(SqlFile.id)
-                        .where(
-                            SqlFile.workspace_id == current_workspace_id(),
-                            func.coalesce(SqlFile.blob_key, SqlFile.id, type_=Uuid16())
-                            == normalize_uuid(blob_key),
-                        )
-                        .limit(1)
-                    ).first()
-                if still_referenced is None:
-                    orphaned.append(blob_key)
-            return orphaned
+            return _delete_rows_returning_orphans(session, rows)
 
         return run_write_transaction(self._session_immediate, "delete_session_files", write)
+
+    def delete_session_files_batch(
+        self, session_id: str, *, limit: int
+    ) -> tuple[int, builtins.list[str]]:
+        """
+        Delete up to *limit* of a session's file rows, oldest first, in one transaction.
+
+        Reads them through the session/creation-time index, so each call
+        examines at most *limit* of the session's rows.
+
+        :param session_id: Owning session/conversation id.
+        :param limit: Most rows to delete, e.g. ``100``.
+        :returns: The number of rows deleted and their blob keys.
+        """
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+
+        def write(session: Session) -> tuple[int, builtins.list[str]]:
+            stmt = (
+                select(SqlFile)
+                .where(
+                    SqlFile.workspace_id == current_workspace_id(),
+                    SqlFile.session_id == session_id,
+                )
+                .order_by(asc(SqlFile.created_at), asc(SqlFile.id))
+                .limit(limit)
+            )
+            with query_name_scope("omnigent.file_store.list_session_files_batch_for_delete"):
+                rows = list(session.execute(stmt).scalars().all())
+            blob_keys = sorted({_effective_blob_key(row) for row in rows})
+            for row in rows:
+                session.delete(row)
+            return len(rows), blob_keys
+
+        return run_write_transaction(self._session_immediate, "delete_session_files_batch", write)

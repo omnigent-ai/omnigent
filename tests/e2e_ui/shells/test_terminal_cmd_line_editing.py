@@ -8,13 +8,15 @@ did nothing useful:
   ``0x01``),
 - **Cmd+Right** should move the cursor to the end of the line (Ctrl-E,
   ``0x05``),
+- **Option+Left / Option+Right** should move back and forward a word (ESC b /
+  ESC f), as Ghostty and iTerm send them on macOS,
 
 because ``terminalKeyEventPayload`` (``web/src/components/blocks/
 TerminalSession.ts``) used to map only Shift+Enter, and xterm.js has no
 default binding for ``metaKey`` combos: Cmd+Left/Right produced no bytes at
-all, and Cmd+Backspace fell through to a plain single-char DEL. The Option
-(Alt) equivalents always worked because xterm encodes Alt-modified keys as
-ESC-prefixed sequences.
+all, and Cmd+Backspace fell through to a plain single-char DEL. Option+Left/Right
+reach xterm.js, which sends the modified cursor keys (ESC [1;3D / ESC [1;3C)
+that a default bash or zsh prompt doesn't bind, so the cursor didn't move a word.
 
 Each test drives the real journey: open a shell from the workspace rail's
 "+" menu, type a command line, press the Cmd shortcut, and finish the line so
@@ -40,10 +42,13 @@ Ctrl-A / Ctrl-E / Ctrl-U — exactly what the fix is expected to send.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import time
 from pathlib import Path
 
+import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests.e2e_ui.conftest import open_right_rail
@@ -52,6 +57,28 @@ from tests.e2e_ui.conftest import open_right_rail
 CTRL_A = b"\x01"  # cursor to line start (Cmd+Left)
 CTRL_E = b"\x05"  # cursor to line end   (Cmd+Right)
 CTRL_U = b"\x15"  # kill to line start   (Cmd+Backspace)
+ESC_B = b"\x1bb"  # back a word          (Option+Left, macOS)
+ESC_F = b"\x1bf"  # forward a word       (Option+Right, macOS)
+
+
+def _switch_to_default_zsh(page: Page, textarea: Locator, tmp_path: Path) -> None:
+    """Replace the shell with zsh as it starts with no rc files, in its emacs keymap.
+
+    macOS's default shell. Unlike bash's readline, its keymap binds the word moves only to
+    ESC b / ESC f, not to the modified cursor keys xterm.js sends for Option+Left/Right.
+    """
+    if shutil.which("zsh") is None:
+        pytest.skip("zsh isn't installed where the runner starts its shells")
+    page.keyboard.type("exec zsh -f")
+    page.keyboard.press("Enter")
+    _await_shell_ready(page, textarea, tmp_path, prefix="bindkey -e; ", name="zsh_ready.txt")
+
+
+# The page reports macOS, where the terminal sends Option+Left/Right as word moves.
+_AS_MACOS = """
+Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
+Object.defineProperty(navigator, "userAgentData", { get: () => ({ platform: "macOS" }) });
+"""
 
 
 def _open_new_shell(page: Page) -> None:
@@ -143,7 +170,9 @@ def _wait_for_file(path: Path, timeout_s: float) -> bool:
     return False
 
 
-def _await_shell_ready(page: Page, textarea: Locator, tmp_path: Path) -> None:
+def _await_shell_ready(
+    page: Page, textarea: Locator, tmp_path: Path, prefix: str = "", name: str = "shell_ready.txt"
+) -> None:
     """Prove the PTY's shell is accepting and executing typed input.
 
     The xterm attach connects before bash finishes starting, so keystrokes
@@ -154,14 +183,16 @@ def _await_shell_ready(page: Page, textarea: Locator, tmp_path: Path) -> None:
     :param page: Playwright page with the shell focused.
     :param textarea: The shell's xterm input textarea.
     :param tmp_path: Pytest temp dir shared with the runner-local shell.
+    :param prefix: Typed before the ``touch``, such as switching the shell's keymap.
+    :param name: The readiness file, new for each shell this proves ready.
     """
-    ready = tmp_path / "shell_ready.txt"
+    ready = tmp_path / name
     for _ in range(4):
         textarea.focus()
         # Ctrl+C aborts any partially-delivered previous attempt so retries
         # always start from a clean prompt line.
         page.keyboard.press("Control+c")
-        page.keyboard.type(f"touch {ready}")
+        page.keyboard.type(f"{prefix}touch {ready}")
         page.keyboard.press("Enter")
         if _wait_for_file(ready, timeout_s=8.0):
             return
@@ -265,3 +296,75 @@ def test_cmd_right_moves_cursor_to_line_end(
     page.keyboard.press("Meta+ArrowRight")
     page.keyboard.type(".ok")
     _run_line_and_expect_file(page, marker, frames, CTRL_E, "Cmd+Right")
+
+
+def test_option_left_moves_back_a_word_on_macos(
+    page: Page, terminal_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """Option+Left moves the cursor back a word (ESC b) on macOS.
+
+    Journey: open a shell, as macOS's default zsh → type ``touch optleft`` in the test's
+    folder → press Option+Left → type a prefix → Enter. Only if Option+Left moved the
+    cursor to the start of that last word does the prefix land in front of it
+    and the marker appear; a cursor that stays put, or stray bytes, name
+    another file.
+    """
+    base_url, session_id = terminal_session
+    page.add_init_script(_AS_MACOS)
+    frames = _capture_attach_frames(page)
+    page.goto(f"{base_url}/c/{session_id}")
+    textarea = _connected_shell_textarea(page)
+    _await_shell_ready(page, textarea, tmp_path)
+    _switch_to_default_zsh(page, textarea, tmp_path)
+
+    marker = tmp_path / "wordoptleft"
+    # A plain last word: zsh counts "/" and "." as part of a word, as bash doesn't.
+    page.keyboard.type(f"cd {tmp_path} && touch optleft")
+    page.keyboard.press("Alt+ArrowLeft")
+    page.keyboard.type("word")
+    _capture_shell_both_schemes(page, "option-left-word")
+    _run_line_and_expect_file(page, marker, frames, ESC_B, "Option+Left")
+
+
+def test_option_right_moves_forward_a_word_on_macos(
+    page: Page, terminal_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """Option+Right moves the cursor forward a word (ESC f) on macOS.
+
+    Journey: open a shell, as macOS's default zsh → type ``touch wordright`` in the test's
+    folder → Option+Left to the start of that last word → press Option+Right →
+    type ``.ok`` → Enter. Only if Option+Right moved the cursor past the word, to
+    the line's end, does the marker appear; a cursor left before the word names
+    ``.okwordright``.
+    """
+    base_url, session_id = terminal_session
+    page.add_init_script(_AS_MACOS)
+    frames = _capture_attach_frames(page)
+    page.goto(f"{base_url}/c/{session_id}")
+    textarea = _connected_shell_textarea(page)
+    _await_shell_ready(page, textarea, tmp_path)
+    _switch_to_default_zsh(page, textarea, tmp_path)
+
+    marker = tmp_path / "wordright.ok"
+    # zsh's forward-word stops at the next word's start, bash's at this one's end: with no
+    # word after it, both reach the line's end.
+    page.keyboard.type(f"cd {tmp_path} && touch wordright")
+    page.keyboard.press("Alt+ArrowLeft")
+    page.keyboard.press("Alt+ArrowRight")
+    page.keyboard.type(".ok")
+    _run_line_and_expect_file(page, marker, frames, ESC_F, "Option+Right")
+
+
+def _capture_shell_both_schemes(page: Page, name: str) -> None:
+    """Save the shell as ``name``-light/-dark.png under OMNIGENT_E2E_CAPTURES, when it's set."""
+    target = os.environ.get("OMNIGENT_E2E_CAPTURES")
+    if not target:
+        return
+    shell = (
+        page.get_by_role("complementary", name="Workspace").get_by_test_id("terminal-view").last
+    )
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        page.wait_for_timeout(300)
+        shell.screenshot(path=str(Path(target, f"{name}-{scheme}.png")))
+    page.emulate_media(color_scheme="light")

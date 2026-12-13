@@ -28,7 +28,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.registry import is_registered_handler, validate_factory_params
 from omnigent.runtime import get_caps
 from omnigent.runtime.policies.builder import invalidate_default_policy_specs_cache
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import AuthProvider, effective_admin
 from omnigent.server.routes._auth_helpers import get_user_id
 from omnigent.server.schemas import (
     _DOTTED_PATH_RE,
@@ -142,7 +142,7 @@ async def _require_admin(
             code=ErrorCode.UNAUTHORIZED,
         )
     is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
-    if not is_admin:
+    if not effective_admin(is_admin):
         raise OmnigentError(
             "Admin privileges required to manage default policies",
             code=ErrorCode.FORBIDDEN,
@@ -171,6 +171,7 @@ def create_default_policies_router(
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
+    # Store reads run in a worker so a slow database doesn't stall the event loop.
 
     @router.post("/policies")
     async def create_policy(
@@ -209,8 +210,11 @@ def create_default_policies_router(
                 f"config so it appears in the policy registry.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        # Validate factory_params against the registry schema.
-        validation_error = validate_factory_params(body.handler, body.factory_params)
+        # Validate factory_params against the registry schema. Off the event
+        # loop: a handler's validator can evaluate user code (CEL dry runs).
+        validation_error = await asyncio.to_thread(
+            validate_factory_params, body.handler, body.factory_params
+        )
         if validation_error:
             raise OmnigentError(validation_error, code=ErrorCode.INVALID_INPUT)
         policy_id = _generate_default_policy_id()
@@ -273,7 +277,16 @@ def create_default_policies_router(
                 "Authentication required",
                 code=ErrorCode.UNAUTHORIZED,
             )
-        policies = store.list_defaults()
+        # Backends may restrict who can see server-wide (global) policies; the
+        # default allows everyone. Run off-loop as the check may do I/O.
+        if permission_store is not None and not await asyncio.to_thread(
+            permission_store.can_list_default_policies, user_id
+        ):
+            raise OmnigentError(
+                "Not permitted to list default policies",
+                code=ErrorCode.FORBIDDEN,
+            )
+        policies = await asyncio.to_thread(store.list_defaults)
         data = [_entity_to_response(p) for p in policies]
         data.extend(_config_policies_to_response())
         return {"object": "list", "data": data}
@@ -301,7 +314,7 @@ def create_default_policies_router(
                 "Authentication required",
                 code=ErrorCode.UNAUTHORIZED,
             )
-        policy = store.get_default(policy_id)
+        policy = await asyncio.to_thread(store.get_default, policy_id)
         if policy is None:
             raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
         return _entity_to_response(policy)
@@ -330,7 +343,7 @@ def create_default_policies_router(
         user_id = await _require_admin(request, auth_provider, permission_store)
         # Validate handler against the existing policy's type.
         if body.handler is not None:
-            existing = store.get_default(policy_id)
+            existing = await asyncio.to_thread(store.get_default, policy_id)
             if existing is None:
                 raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
             if existing.type == "url" and not body.handler.startswith("https://"):

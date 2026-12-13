@@ -296,9 +296,7 @@ def test_steering_during_multi_tool_iterations(
 
     reset_mock_llm(mock_llm_server_url)
     agent_name, model = _mock_agent(http_client, mock_llm_server_url)
-    # 1. sys_read_inbox → blocks on inbox
-    # 2. (steer arrives, inbox returns) → sys_read_inbox again
-    # 3. Final text with PINEAPPLE
+    # Hold the second model response after the first inbox read completes.
     configure_mock_llm(
         mock_llm_server_url,
         [
@@ -312,6 +310,7 @@ def test_steering_during_multi_tool_iterations(
                 ],
             },
             {
+                "block": True,
                 "tool_calls": [
                     {
                         "call_id": "call_inbox2",
@@ -335,13 +334,23 @@ def test_steering_during_multi_tool_iterations(
         content="Call sys_read_inbox twice, then respond.",
     )
 
-    _wait_for_session_running(http_client, session_id, timeout=60)
-
-    send_user_message_to_session(
-        http_client,
-        session_id=session_id,
-        content="STOP ALL STEPS. Say only: PINEAPPLE",
-    )
+    steer = "STOP ALL STEPS. Say only: PINEAPPLE"
+    try:
+        if mock_llm_server_url is not None:
+            _wait_for_mock_gate(mock_llm_server_url)
+            requests = get_mock_requests(mock_llm_server_url, key=model)
+            assert any(
+                item.get("type") == "function_call_output" and item.get("call_id") == "call_inbox1"
+                for item in requests[-1]["input"]
+            ), "Steering must arrive after the first tool result"
+        _wait_for_session_running(http_client, session_id, timeout=60)
+        send_user_message_to_session(
+            http_client,
+            session_id=session_id,
+            content=steer,
+        )
+    finally:
+        release_mock_gate(mock_llm_server_url)
 
     body = poll_session_until_terminal(
         http_client,
@@ -358,6 +367,12 @@ def test_steering_during_multi_tool_iterations(
         f"Tool calls: {tool_count}. Output: {all_text[:500]}"
     )
     assert tool_count >= 1, "Expected at least 1 tool call before the steer was processed"
+
+    if mock_llm_server_url is not None:
+        requests = get_mock_requests(mock_llm_server_url, key=model)
+        assert any(steer in json.dumps(request["input"]) for request in requests[2:]), (
+            "The model never received the steering message after its tool results"
+        )
 
 
 def _extract_all_text(body: dict[str, Any]) -> str:

@@ -1,3 +1,5 @@
+import { RateLimitBanner } from "@/components/RateLimitBanner";
+import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { appConfig, type SidebarConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
@@ -25,6 +27,7 @@ import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 // rspack then ingests the single intermediate module and emits the final chunks.
 
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { APP_QUERY_DEFAULTS } from "./lib/queryRetry";
 import { ThemeProvider } from "./components/theme/ThemeProvider";
 import { useResolvedThemeMode } from "./components/theme/useResolvedThemeMode";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
@@ -33,7 +36,7 @@ import { TooltipProvider } from "./components/ui/tooltip";
 import { ImageLightboxProvider } from "./components/ImageLightbox";
 import { RunnerHealthProvider } from "./hooks/RunnerHealthProvider";
 import { CapabilitiesContext } from "./lib/CapabilitiesContext";
-import { createBootServerInfo } from "./lib/bootCapabilities";
+import { createBootServerInfo, followServerInfo } from "./lib/bootCapabilities";
 import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { EmbeddedProvider } from "./lib/embedded";
 import {
@@ -44,6 +47,7 @@ import {
 } from "./lib/host";
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { resolveIdentity, setSessionHostResolver } from "./lib/identity";
+import { keepsDesktopLayout } from "./lib/desktopAppLayout";
 import { isMacElectronShell, isNativeShell } from "./lib/nativeBridge";
 import {
   applyStoredUiFontSize,
@@ -81,7 +85,7 @@ export { setOmnigentHostConfig } from "./lib/host";
 // refetch, which is noisy for chat).
 const queryClient = new QueryClient({
   defaultOptions: {
-    queries: { staleTime: 30_000, refetchOnWindowFocus: false },
+    queries: APP_QUERY_DEFAULTS,
   },
 });
 
@@ -142,11 +146,11 @@ function EmbedCapabilitiesProvider({ children }: { children: ReactNode }) {
     void boot.initial.then((resolved) => {
       if (alive) setInfo(resolved);
     });
-    void boot.settled.then((resolved) => {
-      if (alive) setInfo(resolved);
-    });
+    // A throttled boot read renders on the fallback until a retry answers.
+    const stopFollowing = followServerInfo(boot.settled, setInfo);
     return () => {
       alive = false;
+      stopFollowing();
     };
   }, []);
   return <CapabilitiesContext.Provider value={info}>{children}</CapabilitiesContext.Provider>;
@@ -219,6 +223,7 @@ function OmnigentProviders({
       ref={scopeRootRef}
       className="omnigent-app"
       data-electron-mac={isMacElectronShell() ? "true" : undefined}
+      data-desktop-app={keepsDesktopLayout() ? "true" : undefined}
       style={{ height: "100%", width: "100%" }}
     >
       <div
@@ -227,6 +232,8 @@ function OmnigentProviders({
         className={cn(isDarkMode && "dark", "text-foreground")}
         style={{ height: "100%", width: "100%", colorScheme: isDarkMode ? "dark" : "light" }}
       >
+        <ServerRestartBanner />
+        <RateLimitBanner />
         <TooltipProvider>
           <ImageLightboxProvider>
             <RoutingProvider value={routing}>

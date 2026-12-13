@@ -78,6 +78,8 @@ class HelloFrame:
     :param connection_id: Runner-minted identifier for this connection
         attempt, stamped on both ends' tunnel debug-log rows. ``None``
         from runners that predate it.
+    :param process_age_ms: Age of the runner process at its first hello, e.g.
+        ``850``. ``None`` on a reconnect, or from an older runner.
     """
 
     runner_version: str
@@ -89,6 +91,7 @@ class HelloFrame:
     direct_attach_token: str | None = None
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
+    process_age_ms: int | None = None
 
 
 @dataclass
@@ -154,9 +157,16 @@ class PingFrame:
 
 @dataclass
 class PongFrame:
-    """Either direction: keepalive response — echoes the ping's ts."""
+    """Either direction: keepalive response — echoes the ping's ts.
+
+    :param ts: The ping's timestamp, echoed back.
+    :param keep_warm: Runner-to-server only. Whether the runner wants its managed
+        sandbox kept warm (it is working, or within its idle timeout of the last
+        work). ``None`` (omitted on the wire) means the runner does not report it.
+    """
 
     ts: int
+    keep_warm: bool | None = None
 
 
 @dataclass
@@ -274,6 +284,8 @@ def encode_frame(frame: Frame) -> str:
             payload["capabilities"] = list(frame.capabilities)
         if frame.connection_id:
             payload["connection_id"] = frame.connection_id
+        if frame.process_age_ms is not None:
+            payload["process_age_ms"] = frame.process_age_ms
         # Emitted only when the listener is actually up, so old servers
         # (which ignore unknown keys) and advert-less runners share one
         # wire shape.
@@ -329,7 +341,10 @@ def encode_frame(frame: Frame) -> str:
     if isinstance(frame, PingFrame):
         return json.dumps({"kind": FrameKind.PING.value, "ts": frame.ts})
     if isinstance(frame, PongFrame):
-        return json.dumps({"kind": FrameKind.PONG.value, "ts": frame.ts})
+        pong: dict[str, object] = {"kind": FrameKind.PONG.value, "ts": frame.ts}
+        if frame.keep_warm is not None:
+            pong["keep_warm"] = frame.keep_warm
+        return json.dumps(pong)
     if isinstance(frame, WSOpenFrame):
         return json.dumps(
             {
@@ -453,7 +468,11 @@ def _decode_known_frame(kind: FrameKind, msg: _JsonObject) -> Frame:
         case FrameKind.PING:
             return PingFrame(ts=_required_int(msg, "ts"))
         case FrameKind.PONG:
-            return PongFrame(ts=_required_int(msg, "ts"))
+            keep_warm = msg.get("keep_warm")
+            return PongFrame(
+                ts=_required_int(msg, "ts"),
+                keep_warm=keep_warm if isinstance(keep_warm, bool) else None,
+            )
         case FrameKind.WS_OPEN:
             return _decode_ws_open(msg)
         case FrameKind.WS_FRAME:
@@ -521,6 +540,8 @@ def _decode_hello(msg: _JsonObject) -> HelloFrame:
         direct_attach_token=direct_token,
         capabilities=_optional_str_list(msg, "capabilities"),
         connection_id=_optional_str(msg, "connection_id", "") or None,
+        # Diagnostic only: a malformed value must not refuse the runner.
+        process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
     )
 
 
@@ -759,10 +780,14 @@ def is_text_content_type(content_type: str) -> bool:
 def encode_body(body: bytes, content_type: str) -> tuple[str, str]:
     """Return ``(encoded_body, encoding)`` for a body+content-type pair.
 
-    Picks utf-8 inline for text-shaped content, base64 otherwise.
+    Picks utf-8 inline for valid text-shaped content, base64 otherwise.
     """
     if is_text_content_type(content_type):
-        return body.decode("utf-8", errors="replace"), "utf-8"
+        try:
+            return body.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            # Byte ranges and streaming chunks can split a UTF-8 character.
+            pass
     return base64.b64encode(body).decode("ascii"), "base64"
 
 

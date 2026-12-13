@@ -9,6 +9,7 @@ function with a stub async client returning controlled snapshots.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -25,6 +26,8 @@ from omnigent.runner.session_init_protocol import (
     parse_runner_session_init_envelope,
 )
 from omnigent.util import http_retry
+
+_UPSTREAM_CANCELLED_BODY = {"error": {"code": "upstream_cancelled"}}
 
 
 @pytest.fixture(autouse=True)
@@ -119,6 +122,37 @@ class _SequenceClient:
 
 async def _run(client: _Client | None, session_id: str = "conv_1") -> Any:
     return await _codex_native_launch_config(session_id=session_id, server_client=client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+@pytest.mark.parametrize("forbidden", [False, True])
+async def test_role_relaunch_checks_the_persisted_mode(harness: str, forbidden: bool) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    args = ["--plugin-dir", "/tmp/plugin"] if forbidden else None
+    client = _Client(
+        _Resp(
+            200,
+            {
+                "labels": {PROJECT_IDENTITY_LABEL_KEY: "reviewer"},
+                "terminal_launch_args": args,
+                "workspace": "/tmp/repo",
+            },
+        )
+    )
+    loader = (
+        _orchestration._load_legacy_claude_launch_metadata
+        if harness == "claude-native"
+        else _codex_native_launch_config
+    )
+    if forbidden:
+        with pytest.raises(OmnigentError, match="launch args"):
+            await loader(server_client=client, session_id="role-session")
+    else:
+        config = await loader(server_client=client, session_id="role-session")
+        assert config.terminal_launch_args == role_permission_args(harness, None)
 
 
 def _init_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -312,6 +346,18 @@ async def test_happy_path_parses_full_config(
     assert cfg.workspace.name == "repo", (
         f"Workspace path should resolve from snapshot, got {cfg.workspace}."
     )
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    snapshot["labels"][PROJECT_IDENTITY_LABEL_KEY] = "reviewer"
+    snapshot["terminal_launch_args"] = role_permission_args("codex-native", None)
+    envelope = parse_runner_session_init_envelope(_init_payload(snapshot))
+    with pytest.raises(OmnigentError, match="label that skips approval"):
+        await _codex_native_launch_config(
+            session_id="conv_1",
+            server_client=_Client(_Resp(200, snapshot)),
+            session_init=envelope if use_envelope else None,
+        )
 
 
 @pytest.mark.asyncio
@@ -470,17 +516,31 @@ async def test_persistent_transient_failure_raises_after_attempt_cap(
 
 
 @pytest.mark.asyncio
-async def test_retryable_status_recovers_on_retry(retry_sleeps: list[float]) -> None:
-    """A retryable upstream status (503) is retried, and a follow-up 200 succeeds."""
+@pytest.mark.parametrize(
+    "status,payload",
+    [
+        (429, None),
+        pytest.param(499, _UPSTREAM_CANCELLED_BODY, id="upstream-cancelled"),
+        (500, None),
+        (502, None),
+        (503, None),
+        (504, None),
+    ],
+)
+async def test_retryable_status_recovers_on_retry(
+    retry_sleeps: list[float], status: int, payload: Any
+) -> None:
+    """A transient snapshot rejection recovers before any terminal is launched."""
     snapshot = {"workspace": "/tmp/repo"}
-    client = _SequenceClient([_Resp(503, None), _Resp(200, snapshot)])
+    client = _SequenceClient([_Resp(status, payload), _Resp(200, snapshot)])
     cfg = await _codex_native_launch_config(session_id="conv_1", server_client=client)
     assert cfg.workspace.name == "repo"
-    assert client.calls == 2, "A 503 should be retried, not surfaced immediately."
+    assert client.calls == 2
+    assert retry_sleeps == [0.5]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 403, 404])
+@pytest.mark.parametrize("status", [401, 403, 404, 499])
 async def test_non_retryable_status_fails_without_retry(
     retry_sleeps: list[float], status: int
 ) -> None:
@@ -490,6 +550,69 @@ async def test_non_retryable_status_fails_without_retry(
         await _codex_native_launch_config(session_id="conv_1", server_client=client)
     assert client.calls == 1
     assert retry_sleeps == [], "No backoff on a non-retryable status."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _Resp(499, None, json_raises=True),
+        _Resp(499, []),
+        _Resp(499, {}),
+        _Resp(499, {"error": "upstream_cancelled"}),
+        _Resp(499, {"error": {"code": "request_cancelled"}}),
+    ],
+)
+async def test_uncoded_or_unrelated_499_fails_without_retry(
+    retry_sleeps: list[float], response: _Resp
+) -> None:
+    client = _SequenceClient([response])
+
+    with pytest.raises(RuntimeError, match="returned 499"):
+        await _codex_native_launch_config(session_id="conv_1", server_client=client)
+
+    assert client.calls == 1
+    assert retry_sleeps == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["read", "backoff"])
+async def test_launch_config_caller_cancellation_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    entered = asyncio.Event()
+    client = _SequenceClient(
+        [_Resp(499, _UPSTREAM_CANCELLED_BODY), _Resp(200, {"workspace": "/tmp/repo"})]
+    )
+    original_get = client.get
+
+    async def blocked_get(*args: Any, **kwargs: Any) -> _Resp:
+        response = await original_get(*args, **kwargs)
+        entered.set()
+        await asyncio.Event().wait()
+        return response
+
+    async def blocked_sleep(_delay: float) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    if stage == "read":
+        monkeypatch.setattr(client, "get", blocked_get)
+    else:
+        monkeypatch.setattr(_orchestration, "_launch_config_retry_sleep", blocked_sleep)
+    operation = asyncio.create_task(
+        _codex_native_launch_config(session_id="conv_1", server_client=client)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+    finally:
+        operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)
+
+    assert client.calls == 1
 
 
 @pytest.mark.asyncio
@@ -510,11 +633,15 @@ async def test_non_transient_transport_error_fails_without_retry(
     [
         pytest.param([httpx.ReadTimeout("slow")] * 3, id="persistent-read-timeout"),
         pytest.param([_Resp(503, None)] * 3, id="persistent-503"),
-        pytest.param([_Resp(500, None)], id="internal-500"),
+        pytest.param([_Resp(500, None)] * 3, id="persistent-500"),
+        pytest.param(
+            [_Resp(499, _UPSTREAM_CANCELLED_BODY)] * 3, id="persistent-upstream-cancelled"
+        ),
     ],
 )
 async def test_server_side_launch_config_failure_is_server_blocking(
     actions: list[Any],
+    retry_sleeps: list[float],
 ) -> None:
     """A server that never serves the launch config is a blocking platform fault.
 
@@ -538,6 +665,8 @@ async def test_server_side_launch_config_failure_is_server_blocking(
     assert attrs["error_category"] == "server"
     assert attrs["error_impact"] == "blocking"
     assert attrs["error_phase"] == "harness_setup"
+    assert client.calls == 3
+    assert retry_sleeps == [0.5, 1.0]
 
 
 @pytest.mark.asyncio
@@ -550,6 +679,7 @@ async def test_client_side_launch_config_failure_stays_unattributed() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 499, 500])
 @pytest.mark.parametrize(
     "reader",
     [
@@ -560,11 +690,15 @@ async def test_client_side_launch_config_failure_stays_unattributed() -> None:
     ],
 )
 async def test_rate_limit_honors_retry_after(
-    retry_sleeps: list[float], reader: Callable[..., Awaitable[Any]]
+    retry_sleeps: list[float], reader: Callable[..., Awaitable[Any]], status: int
 ) -> None:
     client = _SequenceClient(
         [
-            _Resp(429, None, headers={"Retry-After": "3"}),
+            _Resp(
+                status,
+                _UPSTREAM_CANCELLED_BODY if status == 499 else None,
+                headers={"Retry-After": "3"},
+            ),
             _Resp(200, {"workspace": "/tmp/repo"}),
         ]
     )

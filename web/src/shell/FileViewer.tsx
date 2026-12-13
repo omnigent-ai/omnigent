@@ -1,3 +1,5 @@
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import { anchorStartIn } from "./commentAnchoring";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
 // Layout:
@@ -9,9 +11,16 @@
 //   │  - gutter icon → add comment    │                  │
 //   └──────────────────────────────────┴──────────────────┘
 
+import { DEFAULT_FILES_PANEL_PREFERENCES } from "@/lib/filesPanelPreferences";
 import { FileViewerContext, useWorkspacePaths, type FilePosition } from "./FileViewerContext";
-import { revealInFileManager, revealLabel, useRevealTarget } from "./RevealInFileManager";
-import { OpenInSplitButton, useOpenInActions } from "./OpenInMenu";
+import {
+  revealInFileManager,
+  revealLabel,
+  useRevealTarget,
+  useSessionHostId,
+} from "./RevealInFileManager";
+import { copyLinkWithToast } from "./copyLinkWithToast";
+import { useOpenInActions } from "./OpenInMenu";
 import {
   dismissFilePosition,
   isFilePositionDismissed,
@@ -38,28 +47,29 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  CloudOffIcon,
   CodeIcon,
   Columns2Icon,
   DownloadIcon,
+  ExternalLinkIcon,
   EyeIcon,
   EyeOffIcon,
   FileDiffIcon,
   FolderOpenIcon,
   Link2Icon,
   ListIcon,
-  Loader2Icon,
   MessageSquareTextIcon,
   MoreHorizontalIcon,
   PencilLineIcon,
   RowsIcon,
   SearchIcon,
+  Share2Icon,
   SquareArrowOutUpRightIcon,
   Trash2Icon,
   WrapTextIcon,
 } from "lucide-react";
 import { useSearchParams, useRebasePath } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
+import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import {
   Dialog,
   DialogContent,
@@ -78,9 +88,28 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  ALT_KEY,
+  ARROW_LEFT_KEY,
+  ARROW_RIGHT_KEY,
+  CompactShortcutKeys,
+  ESC_KEY,
+  KeyboardShortcutTooltip,
+  MOD_KEY,
+} from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { downloadWorkspaceFile, useFileContent } from "@/hooks/useFileContent";
+import { downloadApiFile, downloadWorkspaceFile, useFileContent } from "@/hooks/useFileContent";
+import { useHostSshTarget } from "@/hooks/useHostSshTarget";
+import { useRepositoryContext } from "@/hooks/useRepositoryContext";
+import { useSessionPullRequests } from "@/hooks/useSessionPullRequests";
+import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
+import { workspaceFileLink } from "./fileCommands/codeHostFileLink";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { workspaceSocketBridge } from "@/lib/nativeBridge";
 import { isVideoFile } from "@/lib/video";
+import type { ComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import { useFileDiff } from "@/hooks/useFileDiff";
 import { useInertRef } from "@/hooks/useInertRef";
 import {
@@ -93,16 +122,31 @@ import {
 import { CommentSenderProvider, useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useChatStore } from "@/store/chatStore";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
 import { cn } from "@/lib/utils";
+import { SaveStatusChip } from "./SaveStatusChip";
+import {
+  WORKSPACE_SIDEBAR_LAYOUT,
+  WORKSPACE_TOOLBAR_CLASS,
+} from "./workspaceTabs/WorkspaceSidebarLayout";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
+import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import {
+  readFileViewPreferences,
+  useFileViewPreference,
+  writeFileViewPreference,
+  writeFileViewPreferences,
+} from "@/lib/fileViewPreferences";
+import { isComponentFindActive } from "@/lib/findRouting";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
+import { usePendingWork } from "@/hooks/usePendingWork";
+import { pendingFileName } from "@/lib/pendingWork";
 import { CodeViewer } from "./CodeViewer";
 import {
   MONACO_SPLIT_BREAKPOINT,
@@ -110,15 +154,20 @@ import {
   detectLang,
   isBinaryPath,
   isImageFile,
+  isMarkdownTooLargeForPreview,
   isMarkdownTooLargeForRichView,
+  type PreviewableViewMode,
+  resolveFileViewMode,
   isModelFile,
   isNotebookPath,
   isPdfFile,
   openHtmlArtifactInNewTab,
 } from "./codeViewerHelpers";
 import { CommentsPanel, type ActiveSelection } from "./CommentsPanel";
+import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { useScrollRestore } from "./useScrollRestore";
-import { isPdfAnchor } from "./pdfCommentHelpers";
+import { decodePdfAnchor, isPdfAnchor, pdfAnchorMatchesPage } from "./pdfCommentHelpers";
 
 // Load the editor on diff intent, in parallel with the file requests.
 const loadMonacoDiffViewer = () => import("./MonacoDiffViewer");
@@ -153,34 +202,36 @@ export function classifyAndRemapComments(
   comments: Comment[],
   fileContent: string,
   remapFormatted?: ((comment: Comment, content: string) => Comment) | null,
+  remapAddressed = false,
 ): { open: Comment[]; addressed: Comment[] } {
   const open: Comment[] = [];
   const addressed: Comment[] = [];
 
   for (const c of comments) {
-    if (c.status === "addressed") {
+    const bucket = c.status === "addressed" ? addressed : open;
+    if (c.status === "addressed" && !remapAddressed) {
       addressed.push(c);
       continue;
     }
     // Draft with no anchor — keep as-is.
     if (!c.anchor_content) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // PDF anchors store geometry in anchor_content; byte-offset remapping does
     // not apply to binary PDF content.
     if (isPdfAnchor(c.anchor_content)) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // File not yet loaded — keep at stored offsets rather than dropping.
     if (!fileContent) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // Keep raw spans while loading; a failed import (null) uses legacy search.
     if (isFormattedMarkdownAnchor(c) && remapFormatted !== null) {
-      open.push(remapFormatted?.(c, fileContent) ?? c);
+      bucket.push(remapFormatted?.(c, fileContent) ?? c);
       continue;
     }
     // Search near the stored offset first to handle the common case of a
@@ -207,14 +258,14 @@ export function classifyAndRemapComments(
     const idx = nearbyIdx !== -1 ? nearbyIdx : fileContent.indexOf(c.anchor_content);
     if (idx === -1) {
       // Anchor not found anywhere — keep at stored offsets rather than dropping.
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     if (idx !== c.start_index) {
       // Text moved — update offsets.
-      open.push({ ...c, start_index: idx, end_index: idx + c.anchor_content.length });
+      bucket.push({ ...c, start_index: idx, end_index: idx + c.anchor_content.length });
     } else {
-      open.push(c);
+      bucket.push(c);
     }
   }
 
@@ -266,6 +317,7 @@ function useToolbarOverflow(actionsKey: string): {
   navRef: React.RefObject<HTMLDivElement | null>;
   pathMeasureRef: React.RefObject<HTMLSpanElement | null>;
   chipRef: React.RefObject<HTMLSpanElement | null>;
+  trailingRef: React.RefObject<HTMLDivElement | null>;
   measureRef: React.RefObject<HTMLDivElement | null>;
   collapsed: boolean;
 } {
@@ -274,6 +326,7 @@ function useToolbarOverflow(actionsKey: string): {
   const navRef = useRef<HTMLDivElement | null>(null);
   const pathMeasureRef = useRef<HTMLSpanElement | null>(null);
   const chipRef = useRef<HTMLSpanElement | null>(null);
+  const trailingRef = useRef<HTMLDivElement | null>(null);
   const measureRef = useRef<HTMLDivElement | null>(null);
   const [collapsed, setCollapsed] = useState(false);
 
@@ -290,6 +343,7 @@ function useToolbarOverflow(actionsKey: string): {
       const backWidth = backRef.current?.offsetWidth ?? 0;
       const navWidth = navRef.current?.offsetWidth ?? 0;
       const chipWidth = chipRef.current?.offsetWidth ?? 0;
+      const trailingWidth = trailingRef.current?.offsetWidth ?? 0;
       const buttonsWidth = measure.scrollWidth;
       // Path-aware reserve: the label's intrinsic text width, clamped. Measured
       // from an OFFSCREEN, unconstrained clone of the label — NOT the live
@@ -301,7 +355,8 @@ function useToolbarOverflow(actionsKey: string): {
         TOOLBAR_MAX_TITLE_PX,
       );
       // ~12px covers the inter-group flex gaps.
-      const required = backWidth + navWidth + titleReserve + chipWidth + buttonsWidth + 12;
+      const required =
+        backWidth + navWidth + titleReserve + chipWidth + buttonsWidth + trailingWidth + 12;
       setCollapsed(available < required);
     };
     evaluate();
@@ -313,15 +368,40 @@ function useToolbarOverflow(actionsKey: string): {
     return () => ro.disconnect();
   }, [actionsKey]);
 
-  return { headerRef, backRef, navRef, pathMeasureRef, chipRef, measureRef, collapsed };
+  return {
+    headerRef,
+    backRef,
+    navRef,
+    pathMeasureRef,
+    chipRef,
+    trailingRef,
+    measureRef,
+    collapsed,
+  };
 }
 
 // ---------------------------------------------------------------------------
 // FileViewer
 // ---------------------------------------------------------------------------
 
+/** The Unsaved changes dialog's pending choice; `answersHost` marks a host's leave question. */
+interface PendingLeave {
+  apply: () => void;
+  cancel?: () => void;
+  answersHost?: boolean;
+}
+
 interface FileViewerProps {
+  onDirtyChange?: (dirty: boolean) => void;
+  onManageProjectFile?: () => void;
+  projectFallback?: ReactNode;
+  title?: string;
+  labelledActions?: boolean;
+  fileLink?: string;
+  onOpenInNewTab?: () => void;
   syncUrl?: boolean;
+  /** A comment whose thread opens with the file, as a `?comment=` link asks for. */
+  linkedCommentId?: string;
   agentId?: string | null;
   position?: FilePosition;
   open: boolean;
@@ -333,6 +413,9 @@ interface FileViewerProps {
 
   /** Called when the user navigates to a different file via the prev/next buttons. */
   onNavigateTo?: (path: string) => void;
+  /** Opens session sharing with a fullscreen link to this file. */
+  onShare?: () => void;
+  shareDisabledReason?: string;
   /**
    * Numeric permission level for the current user on this session
    * (1 = read, 2 = edit, 3 = manage, 4 = owner). ``null`` means
@@ -340,25 +423,58 @@ interface FileViewerProps {
    */
   permissionLevel?: number | null;
   /**
+   * The file's diff under the session's chosen comparison, for a viewer that shows what the
+   * Changes review shows. Without it, the diff is against the last commit, as it always was.
+   */
+  comparisonDiff?: ComparisonFileDiff;
+  /**
    * Frameless mode: renders as a flex-1 div filling the parent instead
    * of a push-panel aside with its own width and slide animation. Used
    * when the viewer is embedded inside the inline right panel.
    */
   frameless?: boolean;
+  /** Shown in place of the header's path, such as the tabs sidebar's breadcrumbs. */
+  pathHeader?: ReactNode;
+  /**
+   * Inside a ``WorkspaceSidebarLayout`` page: the toolbar spans the page and the content
+   * sits beside the sidebar. Needs ``frameless``.
+   */
+  besideSidebar?: boolean;
+  /** Shown first in the toolbar, such as a sidebar's toggle. */
+  toolbarLeading?: ReactNode;
+  /** Shown last in the toolbar, such as the toggle of a sidebar docked below it at the right. */
+  toolbarTrailing?: ReactNode;
+  /**
+   * Shows the file's changes in the Changes review, as the tabs sidebar's text files do:
+   * the toolbar's diff button then reads "Show changes", and "Open file" in a diff.
+   */
+  onShowChanges?: () => void;
   /** The same frameless viewer fills the mobile viewport without remounting. */
   mobileOverlay?: boolean;
   /** Only the active viewport mounts the diff editor and synchronizes the URL. */
   viewport?: "desktop" | "mobile";
-  /** Called when the user presses Escape to close the active file tab. */
+  /** Called after confirming unsaved edits when closing the active file tab. */
   onCloseTab?: () => void;
+  /**
+   * Registers the question a host asks before it leaves this file, while the editor has
+   * unsaved edits. It asks this viewer's own Unsaved changes dialog; returns the unregister.
+   */
+  registerLeaveGuard?: (guard: () => Promise<"leave" | "cancel">) => () => void;
+  /** Set while the viewer fills the workspace full screen; Escape then exits full screen. */
+  onExitFullScreen?: () => void;
   /** Called when the comments panel opens or closes inside the viewer. */
   onCommentsOpenChange?: (open: boolean) => void;
   /**
    * Sort order for the prev/next navigation. Must match the order the
    * Changes list (`FilesPanel` → `FlatFileList`) is sorted by, or the
-   * "X/N" index won't line up with the list. Defaults to "recent".
+   * "X/N" index won't line up with the list. Defaults to the panel's default sort.
    */
   sort?: ChangedSort;
+}
+
+/** The preview can't show comment anchors, so a linked or picked comment opens Source. */
+function previewHidesComments(path: string): boolean {
+  return isDataTablePath(path) || isVegaLitePath(path);
 }
 
 /**
@@ -383,8 +499,26 @@ export function FileViewer(props: FileViewerProps) {
   );
 }
 
+/** Beside a sidebar, the banner and content share the grid cell next to it; elsewhere, no wrapper. */
+function BesideSidebarContent({ beside, children }: { beside: boolean; children: ReactNode }) {
+  if (!beside) return children;
+  return (
+    <div className={cn("flex min-h-0 flex-1 flex-col", WORKSPACE_SIDEBAR_LAYOUT.content)}>
+      {children}
+    </div>
+  );
+}
+
 function FileViewerBody({
+  onDirtyChange,
+  onManageProjectFile,
+  title,
+  labelledActions = false,
+  fileLink,
+  onOpenInNewTab,
+  projectFallback,
   syncUrl = true,
+  linkedCommentId,
   position,
   open,
   mediaActive = true,
@@ -392,17 +526,41 @@ function FileViewerBody({
   path,
   onClose,
   onCloseTab,
+  registerLeaveGuard,
+  onExitFullScreen,
   onNavigateTo,
+  onShare,
+  shareDisabledReason,
   permissionLevel,
+  comparisonDiff,
   frameless,
+  pathHeader,
+  besideSidebar = false,
+  toolbarLeading,
+  toolbarTrailing,
+  onShowChanges,
   mobileOverlay = false,
   viewport,
   onCommentsOpenChange,
-  sort = "recent",
+  sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
   // LEVEL_EDIT = 2; levels below 2 are read-only.
-  const canEdit = permissionLevel == null || permissionLevel >= 2;
+  const project = useProjectFileScope(conversationId);
+  const projectDocument = project !== null;
+  const permissionCanEdit = project
+    ? project.level >= 2
+    : permissionLevel == null || permissionLevel >= 2;
+  // Same gate as the composer's "@"-mention menu, so "Attach to agent" only
+  // shows when the session's agent will open the attached path.
+  const sessionHarness = useChatStore((s) => s.sessionHarness);
+  const sessionHostId = useSessionHostId(conversationId);
+  const attachToAgent = useSessionFileMentions(
+    conversationId,
+    sessionHarness,
+    sessionHostId,
+    !project,
+  );
   const [searchParams, setSearchParams] = useSearchParams();
   const rebasePath = useRebasePath();
   const isMobile = useIsMobileViewport();
@@ -412,12 +570,14 @@ function FileViewerBody({
   // param writes to re-run the initialization logic.
   const initialDiffRef = useRef(syncUrl && searchParams.get("diff") === "1");
   const linkedFileRef = useRef(initialDiffRef.current ? { conversationId, path } : null);
-  const initialCommentIdRef = useRef(syncUrl ? searchParams.get("comment") : null);
+  const initialCommentIdRef = useRef(
+    linkedCommentId ?? (syncUrl ? searchParams.get("comment") : null),
+  );
   // Seeded from the parent's persisted state on remount (e.g. returning to a
   // tab); defaults closed on a fresh open. The linked-comment / fresh-open
   // effects below only force it open, never closed, so a restored-open value
   // survives and a restored-closed value can still be opened by ?comment=.
-  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [commentsOpen, setCommentsOpen] = useState(!!project);
   // In frameless mode the panel is embedded in the parent aside — no own
   // width or slide animation. Still call the hook unconditionally to
   // satisfy Rules of Hooks; just pass false so it never animates.
@@ -438,14 +598,27 @@ function FileViewerBody({
   const keyboardInset = useIOSNativeKeyboardInset((!frameless || mobileOverlay) && open);
   const onScreen = open && isActiveViewport && mediaActive;
   const changedFiles = useWorkspaceChangedFiles(conversationId);
+  // A chosen comparison's listing says which files changed; otherwise the last commit's does.
+  const comparisonListing = comparisonDiff?.base === "comparison" ? comparisonDiff : null;
+  // Whether the file is gone from the workspace, so there's nothing to read or open. A
+  // comparison ending at a commit can delete a file that's still here, so only one ending at
+  // the working copy answers that; otherwise the last commit's listing does.
   const isDeletedFile =
-    changedFiles.data?.data.some((f) => f.path === path && f.status === "deleted") ?? false;
+    comparisonListing?.headIsWorkingCopy === true
+      ? comparisonListing.deleted
+      : (changedFiles.data?.data.some((f) => f.path === path && f.status === "deleted") ?? false);
+  const serverInfo = useServerInfo();
+  // The host's SSH alias lets the desktop read a host on another machine directly.
+  const directReads =
+    workspaceSocketBridge() !== null && isFeatureEnabled(serverInfo, "workspace_direct_access");
+  const sshTarget = useHostSshTarget(directReads ? sessionHostId : null, conversationId);
   // Video playback reads the complete binary on demand, never the capped JSON preview.
   const fileQuery = useFileContent(
     conversationId,
-    isVideoFile(path) || isDeletedFile ? null : path,
+    (!project && isVideoFile(path)) || isDeletedFile || projectFallback ? null : path,
     {
       visible: onScreen,
+      ...(sshTarget ? { sshTarget } : {}),
     },
   );
 
@@ -467,14 +640,46 @@ function FileViewerBody({
       ? navigableFiles[currentNavIdx + 1]
       : null;
   const commentsQuery = useComments(conversationId, path);
+  const sessionCommentsQuery = useComments(conversationId);
   const addComment = useAddComment(conversationId);
   const updateComment = useUpdateComment(conversationId);
   const deleteComment = useDeleteComment(conversationId);
+  const [projectCommentError, setProjectCommentError] = useState<Error | null>(null);
+  useEffect(() => setProjectCommentError(null), [conversationId, path]);
+  const writeProjectComment = async (write: () => Promise<unknown>): Promise<boolean> => {
+    setProjectCommentError(null);
+    try {
+      await write();
+      return true;
+    } catch (error) {
+      setProjectCommentError(error instanceof Error ? error : new Error(String(error)));
+      return false;
+    }
+  };
+  const rereadProjectFile = project?.onReadDenied;
+  const readRecoveryPending = project?.readRecoveryPending ?? false;
+  useEffect(() => {
+    if (
+      !readRecoveryPending &&
+      [fileQuery.error, commentsQuery.error].some(
+        (error) => error && "status" in error && [401, 403, 404].includes(Number(error.status)),
+      )
+    )
+      rereadProjectFile?.(Math.max(fileQuery.errorUpdatedAt, commentsQuery.errorUpdatedAt));
+  }, [
+    rereadProjectFile,
+    readRecoveryPending,
+    fileQuery.error,
+    commentsQuery.error,
+    fileQuery.errorUpdatedAt,
+    commentsQuery.errorUpdatedAt,
+  ]);
   const commentsInitializedRef = useRef(false);
   const linkedCommentAppliedRef = useRef(false);
   const viewModeInitializedRef = useRef(false);
   const prevOpenRef = useRef(open);
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
+  const [viewedSelection, setViewedSelection] = useState<ActiveSelection | null>(null);
   // Measured width of the code/diff content area. Drives whether the
   // split/unified toggle is offered: split is only usable at >= the Monaco
   // breakpoint, so below it we hide the toggle to avoid a no-op control.
@@ -493,32 +698,55 @@ function FileViewerBody({
   // Tracks the in-progress comment textarea body. Used by MarkdownCommentPlugin
   // to decide whether to preserve the pending mark when the user clicks away.
   const pendingBodyRef = useRef("");
+  const selectionRef = useRef(activeSelection);
+  selectionRef.current = activeSelection;
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
-  const handleDirtyChange = useCallback((dirty: boolean) => {
-    isEditorDirtyRef.current = dirty;
-    setIsEditorDirty(dirty);
-  }, []);
+  const handleDirtyChange = useCallback(
+    (dirty: boolean) => {
+      isEditorDirtyRef.current = dirty;
+      setIsEditorDirty(dirty);
+      onDirtyChange?.(dirty);
+    },
+    [onDirtyChange],
+  );
   // Auto-save lifecycle reported up from the Monaco editor, shown as a status
   // chip in the toolbar (the editor itself no longer has a Save button).
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
-  // Brief "copied" feedback for the copy-link button.
-  const [linkCopied, setLinkCopied] = useState(false);
-  const linkCopiedTimerRef = useRef<number>(0);
-  const [pendingAction, setPendingAction] = useState<{
-    apply: () => void;
-    cancel?: () => void;
-  } | null>(null);
+  const [projectDownloadError, setProjectDownloadError] = useState<Error | null>(null);
+  useEffect(() => {
+    if (project?.readRecoveryRevision) setProjectDownloadError(null);
+  }, [project?.readRecoveryRevision]);
+  const projectReadError = project
+    ? (project.readRefusalError ??
+      [fileQuery.error, commentsQuery.error, projectDownloadError].find(
+        (error) => error && "status" in error && [401, 403].includes(Number(error.status)),
+      ))
+    : undefined;
+  const projectReadDenied = !!projectReadError;
+  const canEdit = permissionCanEdit && !projectReadDenied;
+  const reportReadRefusal = project?.onReadRefusal;
+  useEffect(() => {
+    reportReadRefusal?.(projectReadDenied);
+  }, [reportReadRefusal, projectReadDenied]);
+  const [pendingAction, setPendingAction] = useState<PendingLeave | null>(null);
+  // Mirrors the dialog's action, so a newer request can answer the one it replaces.
+  const pendingActionRef = useRef<PendingLeave | null>(null);
+  const showPendingAction = useCallback((next: PendingLeave | null) => {
+    pendingActionRef.current = next;
+    setPendingAction(next);
+  }, []);
   // TOC panel state (for markdown preview)
   const [tocOpen, setTocOpen] = useState(false);
   // Reset selection state whenever the file changes.
   useEffect(() => {
-    setActiveSelection(null);
+    if (!projectDocument) setActiveSelection(null);
+    setViewedSelection(null);
     handleDirtyChange(false);
     setSaveStatus("idle");
     setTocOpen(false);
-  }, [path, handleDirtyChange]);
+  }, [path, handleDirtyChange, projectDocument]);
   // Reset comments initialization when the viewer transitions from closed to open,
   // so the panel state is derived from the freshly-opened file's comments.
   // When navigating via < > arrows (path changes while already open), the
@@ -547,41 +775,70 @@ function FileViewerBody({
   // marked seen too.
   useEffect(() => {
     if (!open || !commentsOpen || commentsQuery.data === undefined) return;
-    markCommentsSeen(commentsQuery.data.map((c) => c.id));
+    markCommentsSeen(commentsQuery.data.filter(isFileComment).map((c) => c.id));
   }, [open, commentsOpen, commentsQuery.data]);
   // Notify parent when comments panel opens or closes (e.g. so the parent
   // can widen the inline panel to fit both the code viewer and comments).
   useEffect(() => {
     onCommentsOpenChange?.(commentsOpen);
   }, [commentsOpen, onCommentsOpenChange]);
-  // Warn on browser close/refresh while there are unsaved changes.
-  useEffect(() => {
-    if (!isEditorDirty) return;
-    const handler = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [isEditorDirty]);
+  // Reloading or closing the page asks first while there are unsaved changes.
+  usePendingWork(isEditorDirty ? { kind: "file", name: pendingFileName(path) } : null);
 
-  const guardDirty = useCallback((action: () => void, cancel?: () => void) => {
-    if (isEditorDirtyRef.current) {
-      setPendingAction({ apply: action, cancel });
-      return;
-    }
-    action();
-  }, []);
-
-  useEffect(
-    () => () => {
-      window.clearTimeout(linkCopiedTimerRef.current);
+  const guardDirty = useCallback(
+    (action: () => void, cancel?: () => void, answersHost = false) => {
+      if (isEditorDirtyRef.current) {
+        const replaced = pendingActionRef.current;
+        showPendingAction({ apply: action, cancel, answersHost });
+        // A host still waiting on the dialog hears "cancel": a newer request took its place.
+        if (replaced?.answersHost) replaced.cancel?.();
+        return;
+      }
+      action();
     },
-    [],
+    [showPendingAction],
   );
 
+  // A host leaving the file, such as a tab closing, asks the same question first.
+  useEffect(() => {
+    if (!isEditorDirty || !registerLeaveGuard) return undefined;
+    const waiting = new Set<(answer: "leave" | "cancel") => void>();
+    const unregister = registerLeaveGuard(
+      () =>
+        new Promise((resolve) => {
+          const answer = (choice: "leave" | "cancel") => {
+            waiting.delete(answer);
+            resolve(choice);
+          };
+          waiting.add(answer);
+          guardDirty(
+            () => answer("leave"),
+            () => answer("cancel"),
+            true,
+          );
+        }),
+    );
+    return () => {
+      unregister();
+      // Unmounting, or the edits going away, answers a question still open.
+      if (waiting.size > 0 && pendingActionRef.current?.answersHost) showPendingAction(null);
+      for (const answer of [...waiting]) answer("cancel");
+    };
+  }, [isEditorDirty, registerLeaveGuard, guardDirty, showPendingAction]);
+
   const downloadFile = useCallback(() => {
-    downloadWorkspaceFile(conversationId, path).catch(() => toast.error("Download failed"));
-  }, [conversationId, path]);
+    if (project) setProjectDownloadError(null);
+    (project
+      ? downloadApiFile(project.file.url, project.file.filename)
+      : downloadWorkspaceFile(conversationId, path)
+    ).catch((error: unknown) => {
+      if (project && error instanceof Error) {
+        setProjectDownloadError(error);
+        if ("status" in error && [401, 403, 404].includes(Number(error.status)))
+          project.onReadDenied();
+      } else toast.error("Download failed");
+    });
+  }, [conversationId, path, project]);
 
   // Pop the HTML artifact into its own browser tab. The artifact is rendered in
   // a sandboxed, opaque-origin iframe (see `openHtmlArtifactInNewTab`), so it
@@ -598,29 +855,21 @@ function FileViewerBody({
   }, [fileQuery.data, path]);
 
   const copyFileLink = useCallback(() => {
-    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-    const url = new URL(window.location.href);
-    if (!syncUrl) {
+    const url = new URL(fileLink ?? window.location.href);
+    if (!syncUrl && !fileLink) {
       url.pathname = rebasePath(`/c/${conversationId}`);
       url.search = "";
       url.searchParams.set("file", path);
     }
     if (!activeSelection) url.searchParams.delete("comment");
-    navigator.clipboard.writeText(url.toString()).then(
-      () => {
-        setLinkCopied(true);
-        window.clearTimeout(linkCopiedTimerRef.current);
-        linkCopiedTimerRef.current = window.setTimeout(() => setLinkCopied(false), 2000);
-      },
-      (err) => console.warn("Failed to copy file link", err),
-    );
-  }, [activeSelection, syncUrl, rebasePath, conversationId, path]);
+    copyLinkWithToast(url.toString());
+  }, [activeSelection, syncUrl, rebasePath, conversationId, path, fileLink]);
 
   const copyCommentLink = useCallback(
     (commentId: string) => {
       if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-      const url = new URL(window.location.href);
-      if (!syncUrl) {
+      const url = new URL(fileLink ?? window.location.href);
+      if (!syncUrl && !fileLink) {
         url.pathname = rebasePath(`/c/${conversationId}`);
         url.search = "";
         url.searchParams.set("file", path);
@@ -630,18 +879,22 @@ function FileViewerBody({
         .writeText(url.toString())
         .then(undefined, (err) => console.warn("Failed to copy comment link", err));
     },
-    [syncUrl, rebasePath, conversationId, path],
+    [syncUrl, rebasePath, conversationId, path, fileLink],
   );
 
   const sender = useOptionalCommentSender();
 
-  const allComments = useMemo(() => commentsQuery.data ?? [], [commentsQuery.data]);
+  const allComments = useMemo(
+    () => (commentsQuery.data ?? []).filter(isFileComment),
+    [commentsQuery.data],
+  );
   const fileContent = useMemo(() => fileQuery.data?.content ?? "", [fileQuery.data]);
   const [remapFormatted, setRemapFormatted] = useState<
     ((comment: Comment, content: string) => Comment) | null
   >();
   const needsMarkdownRemap = allComments.some(
-    (comment) => comment.status !== "addressed" && isFormattedMarkdownAnchor(comment),
+    (comment) =>
+      (comment.status !== "addressed" || projectDocument) && isFormattedMarkdownAnchor(comment),
   );
   useEffect(() => {
     if (!needsMarkdownRemap || remapFormatted !== undefined) return;
@@ -660,27 +913,309 @@ function FileViewerBody({
       cancelled = true;
     };
   }, [needsMarkdownRemap, remapFormatted]);
-  const { open: openComments, addressed: addressedComments } = useMemo(
-    () => classifyAndRemapComments(allComments, fileContent, remapFormatted),
-    [allComments, fileContent, remapFormatted],
+  const [projectAnchorMatch, setProjectAnchorMatch] = useState<{
+    content: string;
+    match: (comment: Comment) => boolean;
+    originalRangeMatches: (comment: Comment) => boolean;
+    remap: (comment: Comment) => Comment | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!projectDocument || detectLang(path) !== "markdown" || !fileQuery.data) return;
+    let cancelled = false;
+    const sourceAnchor = (comment: Comment): Comment | null => {
+      if (!comment.anchor_content || isFormattedMarkdownAnchor(comment)) return null;
+      const start = anchorStartIn(fileContent, comment.anchor_content, comment.start_index);
+      return start < 0
+        ? null
+        : {
+            ...comment,
+            start_index: start,
+            end_index: start + comment.anchor_content.length,
+          };
+    };
+    void Promise.all([
+      import("@tiptap/core"),
+      import("@tiptap/markdown"),
+      import("./markdownDocumentExtensions"),
+      import("./TipTapEditorHelpers"),
+      import("./tiptapMarkdownPatches"),
+    ])
+      .then(([core, markdown, extensions, helpers, patches]) => {
+        patches.installMarkdownParserPatch();
+        const configured = extensions.createMarkdownDocumentExtensions("", "");
+        const manager = new markdown.MarkdownManager({ extensions: configured });
+        const doc = core.getSchema(configured).nodeFromJSON(manager.parse(fileContent));
+        const remap = (comment: Comment) =>
+          sourceAnchor(comment) ??
+          (helpers.findPmRangeForComment(doc, comment, fileContent, manager)
+            ? helpers.remapMarkdownComment(doc, comment, fileContent, manager)
+            : null);
+        if (!cancelled)
+          setProjectAnchorMatch({
+            content: fileContent,
+            match: (comment) =>
+              helpers.findPmRangeForComment(doc, comment, fileContent, manager) !== null ||
+              sourceAnchor(comment) !== null,
+            remap,
+            originalRangeMatches: (comment) => {
+              const moved = remap(comment);
+              return (
+                moved?.start_index === comment.start_index && moved.end_index === comment.end_index
+              );
+            },
+          });
+      })
+      .catch(() => {
+        if (!cancelled)
+          setProjectAnchorMatch({
+            content: fileContent,
+            match: (comment) => sourceAnchor(comment) !== null,
+            originalRangeMatches: (comment) =>
+              fileContent.slice(comment.start_index, comment.end_index) === comment.anchor_content,
+            remap: sourceAnchor,
+          });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectDocument, path, fileQuery.data, fileContent]);
+  const markdownAnchorPending =
+    !!project && detectLang(path) === "markdown" && projectAnchorMatch?.content !== fileContent;
+  // Confirm cached byte changes before retiring geometry; a refetch alone is not a change.
+  const pdfBlob =
+    project && fileQuery.data?.content_type === "application/pdf" ? fileQuery.data.blob : undefined;
+  const [pdfTextPages, setPdfTextPages] = useState({
+    blob: pdfBlob,
+    pages: new Map<number, HTMLElement>(),
+  });
+  const handlePdfTextLayerReady = useCallback(
+    (page: number, element: HTMLElement) =>
+      setPdfTextPages((current) => ({
+        blob: pdfBlob,
+        pages: new Map(current.blob === pdfBlob ? current.pages : []).set(page, element),
+      })),
+    [pdfBlob],
   );
+  const [pdfAnchorVersion, setPdfAnchorVersion] = useState<{
+    blob: Blob;
+    bytes: Uint8Array;
+    generation: number;
+    currentIds: Set<string>;
+    selection: ActiveSelection | null;
+  } | null>(null);
+  const firstPdfBlobRef = useRef(pdfBlob);
+  if (!firstPdfBlobRef.current && pdfBlob) firstPdfBlobRef.current = pdfBlob;
+  const pdfAnchorVersionRef = useRef(pdfAnchorVersion);
+  pdfAnchorVersionRef.current = pdfAnchorVersion;
+  const pdfSelectionRef = useRef(activeSelection);
+  pdfSelectionRef.current = activeSelection;
+  useEffect(() => {
+    if (!pdfBlob) return;
+    let cancelled = false;
+    const previous = pdfAnchorVersionRef.current;
+    const captured = pdfSelectionRef.current;
+    const currentBytes = pdfBlob.arrayBuffer().then((buffer) => new Uint8Array(buffer));
+    const baselineBytes = previous
+      ? Promise.resolve(previous.bytes)
+      : firstPdfBlobRef.current === pdfBlob
+        ? currentBytes
+        : firstPdfBlobRef.current!.arrayBuffer().then((buffer) => new Uint8Array(buffer));
+    void Promise.all([currentBytes, baselineBytes]).then(([bytes, baseline]) => {
+      if (cancelled) return;
+      const changed =
+        baseline.length !== bytes.length || bytes.some((byte, index) => byte !== baseline[index]);
+      setPdfAnchorVersion((current) => ({
+        blob: pdfBlob,
+        bytes,
+        generation: (previous?.generation ?? 0) + (changed ? 1 : 0),
+        currentIds: changed ? new Set() : (current?.currentIds ?? new Set()),
+        selection: changed ? captured : (current?.selection ?? null),
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfBlob]);
+  const pdfAnchorPending = !!pdfBlob && pdfAnchorVersion?.blob !== pdfBlob;
+  const stalePdfSelection = pdfAnchorVersion?.selection;
+  const unanchoredIds = useMemo(
+    () =>
+      new Set(
+        project && fileQuery.data
+          ? allComments
+              .filter((comment) => {
+                if (!comment.anchor_content)
+                  return comment.start_index !== 0 || comment.end_index !== 0;
+                if (isPdfAnchor(comment.anchor_content)) {
+                  const anchor = decodePdfAnchor(comment.anchor_content);
+                  const page =
+                    pdfTextPages.blob === pdfBlob
+                      ? pdfTextPages.pages.get(anchor?.page ?? 0)
+                      : undefined;
+                  return (
+                    fileQuery.data.content_type !== "application/pdf" ||
+                    !anchor ||
+                    !page ||
+                    !pdfAnchorMatchesPage(anchor, page) ||
+                    pdfAnchorPending
+                  );
+                }
+                if (detectLang(path) === "markdown")
+                  return !markdownAnchorPending && !projectAnchorMatch?.match(comment);
+                return anchorStartIn(fileContent, comment.anchor_content, comment.start_index) < 0;
+              })
+              .map((comment) => comment.id)
+          : [],
+      ),
+    [
+      project,
+      fileQuery.data,
+      allComments,
+      fileContent,
+      path,
+      projectAnchorMatch,
+      markdownAnchorPending,
+      pdfAnchorPending,
+      pdfBlob,
+      pdfTextPages,
+    ],
+  );
+  const viewerSelection = useMemo(() => {
+    if (!projectDocument || !activeSelection) return activeSelection;
+    if (activeSelection.comment_id && unanchoredIds.has(activeSelection.comment_id)) return null;
+    if (!fileQuery.data || markdownAnchorPending) return null;
+    const anchor = activeSelection.anchor_content;
+    if (!anchor) return activeSelection;
+    if (isPdfAnchor(anchor))
+      return fileQuery.data.content_type !== "application/pdf" ||
+        !decodePdfAnchor(anchor) ||
+        pdfAnchorPending ||
+        activeSelection === stalePdfSelection
+        ? null
+        : activeSelection;
+    const comment: Comment = {
+      ...activeSelection,
+      id: "",
+      conversation_id: conversationId,
+      path,
+      body: "",
+      status: "draft",
+      created_at: 0,
+      updated_at: 0,
+      created_by: null,
+    };
+    if (detectLang(path) === "markdown") {
+      const moved = projectAnchorMatch?.remap(comment);
+      if (!moved) return null;
+      return moved.start_index === activeSelection.start_index &&
+        moved.end_index === activeSelection.end_index
+        ? activeSelection
+        : { ...activeSelection, start_index: moved.start_index, end_index: moved.end_index };
+    }
+    const start = anchorStartIn(fileContent, anchor, activeSelection.start_index);
+    if (start < 0) return null;
+    return start === activeSelection.start_index
+      ? activeSelection
+      : { ...activeSelection, start_index: start, end_index: start + anchor.length };
+  }, [
+    projectDocument,
+    activeSelection,
+    fileQuery.data,
+    markdownAnchorPending,
+    unanchoredIds,
+    stalePdfSelection,
+    pdfAnchorPending,
+    conversationId,
+    path,
+    projectAnchorMatch,
+    fileContent,
+  ]);
+  const draftAnchorStale = !!(
+    project &&
+    activeSelection?.anchor_content &&
+    fileQuery.data &&
+    !markdownAnchorPending &&
+    !viewerSelection
+  );
+  const { open: openComments, addressed: addressedComments } = useMemo(
+    () =>
+      classifyAndRemapComments(
+        allComments.filter((c) => !unanchoredIds.has(c.id)),
+        fileContent,
+        remapFormatted,
+        projectDocument,
+      ),
+    [allComments, fileContent, remapFormatted, unanchoredIds, projectDocument],
+  );
+  const documentSelection = useMemo(() => {
+    if (!viewedSelection) return viewerSelection;
+    const comment = [...openComments, ...addressedComments].find(
+      (candidate) => candidate.id === viewedSelection.comment_id,
+    );
+    return comment
+      ? {
+          ...viewedSelection,
+          start_index: comment.start_index,
+          end_index: comment.end_index,
+          anchor_content: comment.anchor_content ?? "",
+        }
+      : null;
+  }, [viewedSelection, viewerSelection, openComments, addressedComments]);
+  // Address All sends Files drafts across paths; this file's own query supplies its drafts.
+  // Until both lists load, a send would silently skip the unloaded list's drafts.
+  const { ids: addressableCommentIds, fileCount: addressableFileCount } = useMemo(() => {
+    if (!commentsQuery.data || !sessionCommentsQuery.data) return { ids: [], fileCount: 0 };
+    const ids = new Set(openComments.map((c) => c.id));
+    const paths = new Set(openComments.length > 0 ? [path] : []);
+    for (const c of sessionCommentsQuery.data) {
+      if (isFileComment(c) && c.status === "draft" && c.path !== path) {
+        ids.add(c.id);
+        paths.add(c.path);
+      }
+    }
+    return { ids: [...ids], fileCount: paths.size };
+  }, [openComments, commentsQuery.data, sessionCommentsQuery.data, path]);
 
-  const handleSetActiveSelection = (selection: ActiveSelection | null) => {
-    // Comment navigation supersedes a citation, including clicks outside the editor.
-    if (selection && filePosition) stopFilePosition(filePosition);
-    let nextSelection = selection;
-    if (selection && selection.comment_id == null) {
-      const comment = openComments.find(
-        (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
-      );
-      if (comment) nextSelection = { ...selection, comment_id: comment.id };
-    }
-    setActiveSelection(nextSelection);
-    if (selection !== null) {
-      commentsInitializedRef.current = true;
-      setCommentsOpen(true);
-    }
-  };
+  // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
+  const [dismissedPosition, setDismissedPosition] = useState<FilePosition>();
+  const [appliedNavigation, setAppliedNavigation] = useState({ conversationId, path, position });
+  const lastNavigationRef = useRef(appliedNavigation);
+  const appliedPosition =
+    appliedNavigation.conversationId === conversationId && appliedNavigation.path === path
+      ? appliedNavigation.position
+      : undefined;
+  const filePosition =
+    appliedPosition !== dismissedPosition && !isFilePositionDismissed(appliedPosition)
+      ? appliedPosition
+      : undefined;
+  const handleSetActiveSelection = useCallback(
+    (selection: ActiveSelection | null, explicitSelection = false) => {
+      // Comment navigation supersedes a citation, including clicks outside the editor.
+      if (selection && filePosition) stopFilePosition(filePosition);
+      let nextSelection = selection;
+      if (selection && selection.comment_id == null) {
+        const comment = openComments.find(
+          (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
+        );
+        if (comment) nextSelection = { ...selection, comment_id: comment.id };
+      }
+      if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
+      // Reading another comment must not move an unsent draft's anchor.
+      if (
+        project &&
+        !explicitSelection &&
+        pendingBodyRef.current &&
+        (nextSelection === null || nextSelection.comment_id)
+      )
+        nextSelection = selectionRef.current;
+      setActiveSelection(nextSelection);
+      if (selection !== null) {
+        commentsInitializedRef.current = true;
+        setCommentsOpen(true);
+      }
+    },
+    [filePosition, openComments, project],
+  );
 
   // Apply the linked comment (from ?comment= URL param) once per lifecycle.
   // Waits for fileQuery.data so classifyAndRemapComments has run with real content,
@@ -708,6 +1243,13 @@ function FileViewerBody({
   // input) when the widget is already open and `searchOpen` can't change.
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const findFromMenuRef = useRef(false);
+  const closeFindMenu = (event: Event) => {
+    if (!findFromMenuRef.current) return;
+    findFromMenuRef.current = false;
+    event.preventDefault();
+    searchInputRef.current?.focus();
+  };
   const openSearch = useCallback(() => {
     setSearchOpen((prev) => {
       if (prev) return false;
@@ -743,11 +1285,13 @@ function FileViewerBody({
     return () => window.removeEventListener("keydown", handler);
   }, [syncUrl, open, onNavigateTo, currentNavIdx, prevPath, nextPath, guardDirty]);
 
-  // Escape closes the active file tab (when search is not open).
+  // Escape exits full screen, keeping the tab open, or else closes the active
+  // file tab (when search is not open).
   useEffect(() => {
-    if (!open || !onCloseTab) return;
+    if (!open || (!onCloseTab && !onExitFullScreen)) return;
     const handler = (e: KeyboardEvent) => {
-      if (!syncUrl && !viewerIsActiveSurfaceRef.current) return;
+      // Full screen hides the chat, so the viewer keeps Escape wherever the user clicked last.
+      if (!syncUrl && !viewerIsActiveSurfaceRef.current && !onExitFullScreen) return;
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (searchOpen) return;
       const target = e.target;
@@ -758,11 +1302,13 @@ function FileViewerBody({
         return;
       }
       e.preventDefault();
-      guardDirty(onCloseTab);
+      // Leaving full screen keeps the file and its edits, so it needs no confirmation.
+      if (onExitFullScreen) onExitFullScreen();
+      else if (onCloseTab) guardDirty(onCloseTab);
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [syncUrl, open, onCloseTab, searchOpen, guardDirty]);
+  }, [syncUrl, open, onCloseTab, onExitFullScreen, searchOpen, guardDirty]);
 
   // View mode toggle — markdown defaults to the rich-text editor, HTML and
   // notebooks to their rendered preview, and everything else to source.
@@ -771,10 +1317,19 @@ function FileViewerBody({
     conversationId: string;
     path: string;
     source: boolean | undefined;
-  }>({ conversationId, path, source: undefined });
+    noPreview: boolean;
+  }>({ conversationId, path, source: undefined, noPreview: false });
+  // Large Markdown has no rich editor, so its Preview/Edit choice lasts only for
+  // this file visit; persisting it would change how every small file opens.
+  const [largeMarkdownMode, setLargeMarkdownMode] = useState<{
+    conversationId: string;
+    path: string;
+    mode: "preview" | "source";
+  } | null>(null);
   // Choose once per file visit so an autosave crossing the limit cannot
   // replace the editor while it contains newer unsaved edits.
   let markdownSourceFallback = markdownRouting.source;
+  let markdownPreviewFallback = markdownRouting.noPreview;
   if (
     markdownRouting.conversationId !== conversationId ||
     markdownRouting.path !== path ||
@@ -783,10 +1338,29 @@ function FileViewerBody({
     markdownSourceFallback = fileQuery.data
       ? isMarkdownTooLargeForRichView(lang, fileContent)
       : undefined;
-    setMarkdownRouting({ conversationId, path, source: markdownSourceFallback });
+    markdownPreviewFallback =
+      !!fileQuery.data &&
+      lang === "markdown" &&
+      (!!fileQuery.data.truncated || isMarkdownTooLargeForPreview(lang, fileContent));
+    setMarkdownRouting({
+      conversationId,
+      path,
+      source: markdownSourceFallback,
+      noPreview: markdownPreviewFallback,
+    });
+    // Reset the per-visit Preview/Edit choice when the file changes.
+    if (markdownRouting.conversationId !== conversationId || markdownRouting.path !== path) {
+      setLargeMarkdownMode(null);
+    }
   }
+  // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
+  const isChartFile = isFeatureEnabled(useServerInfo(), "vega_lite_charts") && isVegaLitePath(path);
   const isPreviewable =
-    (lang === "markdown" && !markdownSourceFallback) || lang === "html" || isNotebookPath(path);
+    (lang === "markdown" && !markdownPreviewFallback) ||
+    lang === "html" ||
+    isNotebookPath(path) ||
+    isDataTablePath(path) ||
+    isChartFile;
   // Images and PDFs render through CodeViewer's own viewers regardless of view
   // mode; they have no source/diff representation, so diff is suppressed for
   // them (Monaco would otherwise render the base64 payload as garbage text).
@@ -797,18 +1371,38 @@ function FileViewerBody({
   // they have no meaningful source/diff/preview text representation, so diff is
   // suppressed and they always resolve to the (viewer-owning) source surface.
   const isModel = isModelFile(path, fileQuery.data?.content_type);
+  // Excel and Parquet open only on the table: no source, diff or line view.
+  const isSpreadsheet = isSpreadsheetPath(path);
   // Binary/base64 files render CodeViewer's "Preview not available" notice, not
   // Monaco — mirrors CodeViewer's own base64/binary-path check.
   const isBinary = fileQuery.data?.encoding === "base64" || isBinaryPath(path);
-  // Show Δ button only when the file appears in the session's changed-files list.
+  // Whether the file appears in the comparison's listing, or else the session's changed files.
+  const isChangedFile = comparisonListing
+    ? comparisonListing.changed
+    : (changedFiles.data?.data.some((f) => f.path === path) ?? false);
+  // Show Δ button only for a changed file that has a text diff to show.
   const isDiffAvailable =
-    !isImage &&
-    !isPdf &&
-    !isVideo &&
-    !isModel &&
-    (changedFiles.data?.data.some((f) => f.path === path) ?? false);
+    !isImage && !isPdf && !isVideo && !isModel && !isSpreadsheet && isChangedFile;
+  // A page with a Changes review shows a changed file's changes there, media included. A
+  // deleted file already opens in its diff.
+  const showsChangesAction =
+    !isDeletedFile && (onShowChanges ? isChangedFile : !isPdf && isDiffAvailable);
   const revealTarget = useRevealTarget(path);
   const openInActions = useOpenInActions(isDeletedFile ? null : path);
+  const repositoryContext = useRepositoryContext(conversationId, open && !isDeletedFile);
+  const sessionPullRequests = useSessionPullRequests(conversationId);
+  const codeHostLink = useMemo(
+    () =>
+      workspaceFileLink({
+        context: repositoryContext.data,
+        path,
+        // A session PR on a host is evidence that it serves GitHub Enterprise.
+        githubHosts: sessionPullRequests.data?.prs
+          .filter((pr) => !pr.provider || pr.provider === "github")
+          .map((pr) => pr.host),
+      }),
+    [repositoryContext.data, path, sessionPullRequests.data],
+  );
 
   // Diff is a global toggle — turning it on/off on any file carries over as you
   // navigate to the next file. Source ↔ preview is also shared across previewable
@@ -825,7 +1419,9 @@ function FileViewerBody({
   const [diffActive, setDiffActive] = useState(
     () => initialDiffRef.current || persistedPrefsRef.current.diffActive,
   );
-  const effectiveDiffActive = diffActive || isDeletedFile;
+  // A comment link shows the file its thread is on, this visit only; the saved preference stays.
+  const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
+  const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
   const requestedDiff =
     open && isActiveViewport && effectiveDiffActive && !isImage && !isPdf && !isVideo && !isModel;
   // A saved preference also applies to unchanged files; only explicit links skip discovery.
@@ -833,7 +1429,10 @@ function FileViewerBody({
     requestedDiff &&
     linkedFileRef.current?.conversationId === conversationId &&
     linkedFileRef.current?.path === path;
-  const diffQuery = useFileDiff(conversationId, isVideo ? null : path, { requested: linkedDiff });
+  const lastCommitDiff = useFileDiff(conversationId, isVideo || comparisonListing ? null : path, {
+    requested: linkedDiff,
+  });
+  const diffQuery = comparisonListing ? comparisonListing.query : lastCommitDiff;
   const prepareDiff =
     requestedDiff &&
     (isDiffAvailable || (linkedDiff && changedFiles.data === undefined && !changedFiles.isError));
@@ -845,15 +1444,17 @@ function FileViewerBody({
         // The mounted viewer retries initialization and surfaces load errors.
       });
   }, [prepareDiff, lang]);
-  const [diffLayout, setDiffLayout] = useState<"unified" | "split">(
-    () => persistedPrefsRef.current.diffLayout,
-  );
-  const [hideWhitespace, setHideWhitespace] = useState(
-    () => persistedPrefsRef.current.hideWhitespace,
-  );
-  const [wrapLines, setWrapLines] = useState(() => persistedPrefsRef.current.wrapLines);
+  // Shared live with every review, so a choice made in Diffs shows here and isn't written back over.
+  const diffLayout = useFileViewPreference("diffLayout");
+  const hideWhitespace = useFileViewPreference("hideWhitespace");
+  const wrapLines = useFileViewPreference("wrapLines");
   const [previewableViewMode, setPreviewableViewMode] = useState<"editor" | "preview" | "source">(
-    () => persistedPrefsRef.current.previewableViewMode,
+    () =>
+      project
+        ? lang === "markdown"
+          ? "editor"
+          : "preview"
+        : persistedPrefsRef.current.previewableViewMode,
   );
   // A ?comment= deep link to a markdown file must open on the rich-text editor
   // so the comment's anchor highlight is visible in context — the whole point
@@ -873,6 +1474,16 @@ function FileViewerBody({
   const [deepLinkBiasPath, setDeepLinkBiasPath] = useState<string | null>(() =>
     initialCommentIdRef.current ? path : null,
   );
+  // A data table's or chart's pull toward Source (from a picked comment) belongs
+  // to one visit: opening another file or conversation ends it, so coming back
+  // opens the preview again. Other files keep their deep-link bias as before.
+  const [biasVisit, setBiasVisit] = useState({ conversationId, path });
+  if (biasVisit.conversationId !== conversationId || biasVisit.path !== path) {
+    setBiasVisit({ conversationId, path });
+    if (deepLinkBiasPath !== null && previewHidesComments(deepLinkBiasPath)) {
+      setDeepLinkBiasPath(null);
+    }
+  }
 
   // Switch a markdown file to the rich-text editor — the surface where text-
   // selection commenting works. Used by the preview's "switch to edit mode"
@@ -880,51 +1491,64 @@ function FileViewerBody({
   // directly (mirrors the toolbar's switchTo for the non-editor case).
   const handleRequestEditMode = useCallback(() => {
     setDeepLinkBiasPath(null);
-    setPreviewableViewMode("editor");
-  }, []);
+    if (markdownSourceFallback) {
+      setLargeMarkdownMode({ conversationId, path, mode: "source" });
+    } else {
+      setPreviewableViewMode("editor");
+    }
+  }, [markdownSourceFallback, conversationId, path]);
 
-  // Persist the global view preferences so they survive a refresh. commentsOpen
+  // Persist this viewer's own preferences so they survive a refresh. commentsOpen
   // is intentionally excluded — it's contextual (per-open), not a sticky
-  // preference. Idempotent on mount (writes back the seeded values).
+  // preference. Idempotent on mount (writes back the seeded values). The rest, such as the
+  // layout another view just chose, keep their saved value.
   useEffect(() => {
-    writeFileViewPreferences({
-      diffActive,
-      diffLayout,
-      previewableViewMode,
-      hideWhitespace,
-      wrapLines,
-    });
-  }, [diffActive, diffLayout, previewableViewMode, hideWhitespace, wrapLines]);
+    if (projectDocument) return;
+    writeFileViewPreferences({ ...readFileViewPreferences(), diffActive, previewableViewMode });
+  }, [diffActive, previewableViewMode, projectDocument]);
   // Markdown supports all three previewable modes (preview / editor / source).
   // HTML and notebooks have no rich-text editor, so their "editor" preference
   // falls back to the rendered preview; "preview" / "source" pass through. The shared
   // preference still carries across file types — opening markdown in source
   // then switching to an HTML file keeps you in source, etc.
-  const fileViewMode: "editor" | "preview" | "source" = isPreviewable
-    ? lang === "markdown"
-      ? deepLinkBiasPath === path
-        ? "editor"
-        : previewableViewMode
-      : previewableViewMode === "editor"
-        ? "preview"
-        : previewableViewMode
-    : "source";
-  // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
-  const [dismissedPosition, setDismissedPosition] = useState<FilePosition>();
-  const [appliedNavigation, setAppliedNavigation] = useState({ conversationId, path, position });
-  const lastNavigationRef = useRef(appliedNavigation);
-  const appliedPosition =
-    appliedNavigation.conversationId === conversationId && appliedNavigation.path === path
-      ? appliedNavigation.position
+  const largeMarkdownVisitMode =
+    largeMarkdownMode?.conversationId === conversationId && largeMarkdownMode.path === path
+      ? largeMarkdownMode.mode
       : undefined;
-  const filePosition =
-    appliedPosition !== dismissedPosition && !isFilePositionDismissed(appliedPosition)
-      ? appliedPosition
-      : undefined;
+  const fileViewMode = resolveFileViewMode({
+    isPreviewable,
+    lang,
+    largeMarkdown: markdownSourceFallback ?? false,
+    largeMarkdownVisitMode,
+    deepLinkedComment: deepLinkBiasPath === path && (!projectDocument || lang !== "markdown"),
+    previewHidesComments: previewHidesComments(path),
+    preference: previewableViewMode,
+  });
   // Citations preserve diff mode; previewable files need source to expose line numbers.
   const viewMode: "editor" | "preview" | "source" | "diff" =
-    effectiveDiffActive && isDiffAvailable ? "diff" : filePosition ? "source" : fileViewMode;
+    project && !isPdf && !isImage && !isVideo
+      ? !isPreviewable || filePosition
+        ? "source"
+        : fileViewMode === "editor"
+          ? "preview"
+          : fileViewMode
+      : effectiveDiffActive && isDiffAvailable
+        ? "diff"
+        : isSpreadsheet
+          ? "preview"
+          : filePosition
+            ? "source"
+            : fileViewMode;
   const diffViewActive = viewMode === "diff";
+  // Keep cited chart and large Markdown source for the visit so clearing the
+  // citation cannot drop unsaved edits by returning to Preview.
+  const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
+  useEffect(() => {
+    if (citedPreviewSource) {
+      if (markdownSourceFallback) setLargeMarkdownMode({ conversationId, path, mode: "source" });
+      else if (isChartFile) setDeepLinkBiasPath(path);
+    }
+  }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {
@@ -1000,11 +1624,16 @@ function FileViewerBody({
   // file makes it active) and flipped by clicks / focus moves. When the user
   // works in the chat/composer, Cmd+F falls through to the browser's find.
   const viewerIsActiveSurfaceRef = useRef(true);
+  const ownsFindShortcut = useCallback(() => viewerIsActiveSurfaceRef.current, []);
+  // Mirrors the ref for rendering, which marks the viewer as owning Escape.
+  const [viewerIsActiveSurface, setViewerIsActiveSurface] = useState(true);
   useEffect(() => {
     // Opening the viewer (or switching files within it) makes it the active
     // surface again. Keyed on `open` too, so reopening the same path after the
     // user had clicked into the chat re-seeds the ref instead of staying stale.
-    if (open) viewerIsActiveSurfaceRef.current = true;
+    if (!open) return;
+    viewerIsActiveSurfaceRef.current = true;
+    setViewerIsActiveSurface(true);
   }, [open, path]);
   useEffect(() => {
     if (!open) return;
@@ -1013,6 +1642,7 @@ function FileViewerBody({
       const target = e.target;
       if (root !== null && target instanceof Node) {
         viewerIsActiveSurfaceRef.current = root.contains(target);
+        setViewerIsActiveSurface(viewerIsActiveSurfaceRef.current);
       }
     };
     window.addEventListener("mousedown", track, true);
@@ -1027,6 +1657,8 @@ function FileViewerBody({
     const handler = (e: KeyboardEvent) => {
       if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
       if (!viewerIsActiveSurfaceRef.current) return;
+      // A focused terminal's or review's find takes the key, even after a link in it opened this file.
+      if (e.defaultPrevented || isComponentFindActive()) return;
       e.preventDefault();
       e.stopPropagation();
       setSearchOpen(true);
@@ -1078,18 +1710,22 @@ function FileViewerBody({
     if (viewMode !== "editor") handleDirtyChange(false);
     // Skip on mount — only clear when the user actively switches modes.
     // Clearing on mount would race with the linked-comment effect.
-    if (viewModeInitializedRef.current && (viewMode === "editor" || viewMode === "preview")) {
+    if (
+      !projectDocument &&
+      viewModeInitializedRef.current &&
+      (viewMode === "editor" || viewMode === "preview")
+    ) {
       setActiveSelection(null);
     }
     viewModeInitializedRef.current = true;
-  }, [viewMode, handleDirtyChange]);
+  }, [viewMode, handleDirtyChange, projectDocument]);
 
   // Sync diff state to URL. Skip when already in sync to avoid clobbering ?file=
   // that AppShell writes (React Router v7 BrowserRouter defers via startTransition,
   // so stale searchParams seen here could emit a navigate("?") that strips it).
   useEffect(() => {
     if (!syncUrl || !open || !isActiveViewport) return;
-    const wantDiff = diffActive && isDiffAvailable;
+    const wantDiff = diffActive && !commentLinkFileView && isDiffAvailable;
     const hasDiff = searchParams.has("diff");
     if (wantDiff === hasDiff) return; // already in sync — no navigate needed
     setSearchParams(
@@ -1104,7 +1740,16 @@ function FileViewerBody({
       },
       { replace: true },
     );
-  }, [syncUrl, diffActive, isDiffAvailable, open, isActiveViewport, searchParams, setSearchParams]);
+  }, [
+    syncUrl,
+    diffActive,
+    commentLinkFileView,
+    isDiffAvailable,
+    open,
+    isActiveViewport,
+    searchParams,
+    setSearchParams,
+  ]);
 
   // Toolbar actions, declared once and rendered two ways: inline icon buttons
   // when there's room, or rows in an overflow ("⋯") menu when there isn't.
@@ -1130,6 +1775,12 @@ function FileViewerBody({
     /** Suppress the active check mark — for toggles whose icon already reflects
      * state (e.g. the whitespace eye flips open/closed). */
     noActiveCheck?: boolean;
+    /** Chord shown beside the item; omit when the viewer surface doesn't bind it. */
+    shortcut?: readonly string[];
+    /** Shown, but not selectable, with this reason as its tooltip. */
+    disabledReason?: string;
+    /** Makes the row a link that opens `href` itself, in place of `onSelect`. */
+    link?: { href: string; follow: (event: MouseEvent) => void };
   }
   interface ToolbarAction {
     key: string;
@@ -1142,6 +1793,8 @@ function FileViewerBody({
     icon: ReactNode;
     onSelect?: () => void;
     active?: boolean;
+    disabled?: boolean;
+    disabledLabel?: string;
     /** When set, render a picker (dropdown/submenu) over these mutually
      * exclusive choices instead of a single button. `onSelect` is ignored. */
     options?: ToolbarOption[];
@@ -1149,76 +1802,125 @@ function FileViewerBody({
      * single trigger. Unlike `options`, these are not mutually exclusive and
      * carry no "selected choice" semantics. `onSelect` is ignored. */
     menu?: ToolbarOption[];
-    /** Keep the default action directly available beside its app picker. */
-    splitMenu?: boolean;
+    /** Called when `menu` opens, inline or in the collapsed "⋯" overflow. */
+    onMenuOpen?: () => void;
   }
   const toolbarActions: ToolbarAction[] = [];
-  if (lang === "markdown" && !markdownSourceFallback && viewMode !== "diff") {
-    // Markdown is a segmented control over three reachable modes: the rich-text
-    // Editor (default), the rendered Preview, and raw Source. Switching away
-    // from the editor must guard unsaved edits; the read-only preview/source
-    // surfaces carry no edits, so they switch freely.
-    const switchTo = (mode: "preview" | "editor" | "source") => {
-      // No-op when already on this surface — re-selecting the active tab must
-      // not run the dirty guard (which would pop a discard dialog for nothing).
+  if (onOpenInNewTab)
+    toolbarActions.push({
+      key: "project-new-tab",
+      label: "Open in new tab",
+      icon: <SquareArrowOutUpRightIcon className="size-4" />,
+      onSelect: onOpenInNewTab,
+    });
+  if (labelledActions)
+    toolbarActions.push({
+      key: "project-download",
+      disabled: projectReadDenied,
+      label: "Download",
+      textLabel: "Download",
+      icon: <DownloadIcon className="size-4" />,
+      onSelect: downloadFile,
+    });
+  if (
+    ((lang === "markdown" && isPreviewable) ||
+      (project && !isPdf && !isImage && !isVideo && !projectFallback)) &&
+    viewMode !== "diff"
+  ) {
+    // Markdown is a "view mode" picker over Preview, the rich-text Editor, and raw
+    // Source. Large Markdown has no rich editor: Edit opens editable source for
+    // this visit. Leaving the editable surface guards its unsaved edits.
+    const largeMarkdown = !!markdownSourceFallback;
+    const editableMode = largeMarkdown ? "source" : "editor";
+    const switchTo = (mode: PreviewableViewMode) => {
+      // Re-selecting the active mode must not pop a discard dialog for nothing.
       if (mode === viewMode) return;
-      // Clear the deep-link bias and set the absolute mode together, and only
-      // when the switch actually proceeds — so a guarded (dirty) switch the user
-      // cancels leaves both the bias and the editor intact.
+      // Apply only when the switch proceeds, so a cancelled guard keeps the bias and editor.
       const apply = () => {
         setDeepLinkBiasPath(null);
         dismissFilePosition(position);
         setDismissedPosition(position);
-        setPreviewableViewMode(mode);
+        if (largeMarkdown) {
+          setLargeMarkdownMode({
+            conversationId,
+            path,
+            mode: mode === "preview" ? "preview" : "source",
+          });
+        } else {
+          setPreviewableViewMode(mode);
+        }
       };
-      if (viewMode === "editor") {
+      if (viewMode === editableMode) {
         guardDirty(apply);
       } else {
         apply();
       }
     };
-    // One toolbar slot: a "view mode" picker rather than three side-by-side
-    // buttons (the toolbar is tight once nav/diff/comment actions are present).
-    // The trigger shows the current surface's icon so the active mode reads at
-    // a glance; the menu lets the user pick another.
+    const modeOption = (
+      key: string,
+      label: string,
+      tooltip: string,
+      icon: ReactNode,
+      mode: PreviewableViewMode,
+    ): ToolbarOption => ({
+      key,
+      label,
+      tooltip,
+      icon,
+      active: viewMode === mode,
+      onSelect: () => switchTo(mode),
+    });
+    const editIcon = <PencilLineIcon className="size-4" />;
     const modeOptions: ToolbarOption[] = [
-      {
-        key: "md-preview",
-        label: "Preview",
-        tooltip: "Rendered preview",
-        icon: <EyeIcon className="size-4" />,
-        active: viewMode === "preview",
-        onSelect: () => switchTo("preview"),
-      },
-      {
-        key: "md-edit",
-        label: "Edit",
-        tooltip: "Rich text editor",
-        icon: <PencilLineIcon className="size-4" />,
-        active: viewMode === "editor",
-        onSelect: () => switchTo("editor"),
-      },
-      {
-        key: "md-source",
-        label: "Source",
-        tooltip: "Raw Markdown source",
-        icon: <CodeIcon className="size-4" />,
-        active: viewMode === "source",
-        onSelect: () => switchTo("source"),
-      },
+      modeOption(
+        "md-preview",
+        "Preview",
+        "Rendered preview",
+        <EyeIcon className="size-4" />,
+        "preview",
+      ),
+      largeMarkdown
+        ? modeOption(
+            project ? "md-source" : "md-edit",
+            project ? "Source" : "Edit",
+            project
+              ? "Raw Markdown source"
+              : "Edit Markdown source (too large for the rich text editor)",
+            project ? <CodeIcon className="size-4" /> : editIcon,
+            "source",
+          )
+        : modeOption("md-edit", "Edit", "Rich text editor", editIcon, "editor"),
+      ...(largeMarkdown
+        ? []
+        : [
+            modeOption(
+              "md-source",
+              "Source",
+              "Raw Markdown source",
+              <CodeIcon className="size-4" />,
+              "source",
+            ),
+          ]),
     ];
-    const activeMode = modeOptions.find((o) => o.active) ?? modeOptions[0];
+    const offeredModes = project
+      ? modeOptions.filter((option) => option.key !== "md-edit")
+      : modeOptions;
+    const activeMode = offeredModes.find((o) => o.active) ?? offeredModes[0];
     toolbarActions.push({
       key: "md-view-mode",
       label: `View mode: ${activeMode.label}`,
       textLabel: activeMode.label,
       tooltip: "View mode",
       icon: activeMode.icon,
-      options: modeOptions,
+      options: offeredModes,
     });
-  } else if ((lang === "html" || isNotebookPath(path)) && viewMode !== "diff") {
-    // HTML and notebooks have no rich-text editor — a single toggle flips
-    // preview ↔ source.
+  } else if (
+    !projectFallback &&
+    (lang === "html" || isNotebookPath(path) || isDataTablePath(path) || isChartFile) &&
+    viewMode !== "diff"
+  ) {
+    // HTML, notebooks, data tables and charts have no rich-text editor — a single
+    // toggle flips preview ↔ source.
     toolbarActions.push({
       key: "preview",
       label: viewMode === "preview" ? "View source" : "View preview",
@@ -1229,11 +1931,14 @@ function FileViewerBody({
       // file) resolves to "preview" for HTML, so a functional updater keyed on
       // "editor" would no-op the first click. Keying on viewMode makes one click
       // always reach the other surface.
-      onSelect: () => {
-        dismissFilePosition(position);
-        setDismissedPosition(position);
-        setPreviewableViewMode(viewMode === "preview" ? "source" : "preview");
-      },
+      onSelect: () =>
+        guardDirty(() => {
+          dismissFilePosition(position);
+          setDismissedPosition(position);
+          // An explicit choice ends a ?comment= link's pull toward source.
+          setDeepLinkBiasPath(null);
+          setPreviewableViewMode(viewMode === "preview" ? "source" : "preview");
+        }),
     });
   }
   // HTML artifacts can be popped out into their own browser tab for full-window
@@ -1248,7 +1953,7 @@ function FileViewerBody({
     });
   }
   // Table of contents for markdown preview
-  if (lang === "markdown" && viewMode === "preview") {
+  if (!projectDocument && lang === "markdown" && viewMode === "preview") {
     toolbarActions.push({
       key: "toc",
       label: tocOpen ? "Hide table of contents" : "Show table of contents",
@@ -1261,6 +1966,7 @@ function FileViewerBody({
   toolbarActions.push({
     key: "comments",
     label: commentsOpen ? "Hide comments" : "Show comments",
+    textLabel: labelledActions ? "Comments" : undefined,
     icon: <MessageSquareTextIcon className="size-4" />,
     active: commentsOpen,
     onSelect: () => {
@@ -1268,18 +1974,24 @@ function FileViewerBody({
       setCommentsOpen((prev) => !prev);
     },
   });
-  if (!isPdf && !isDeletedFile && isDiffAvailable) {
+  if (showsChangesAction) {
+    const toggleDiff = () =>
+      guardDirty(() => {
+        dismissFilePosition(position);
+        setDismissedPosition(position);
+        setCommentLinkFileView(false);
+        setDiffActive(viewMode !== "diff");
+      });
+    // Where the page has a Changes review, the file's changes open there.
+    const diffLabels = onShowChanges
+      ? { diff: "Open file", file: "Show changes" }
+      : { diff: "Exit diff view", file: "Show diff" };
     toolbarActions.push({
       key: "diff",
-      label: viewMode === "diff" ? "Exit diff view" : "Show diff",
+      label: viewMode === "diff" ? diffLabels.diff : diffLabels.file,
       icon: <FileDiffIcon className="size-4" />,
       active: viewMode === "diff",
-      onSelect: () =>
-        guardDirty(() => {
-          dismissFilePosition(position);
-          setDismissedPosition(position);
-          setDiffActive(viewMode !== "diff");
-        }),
+      onSelect: onShowChanges && viewMode !== "diff" ? () => guardDirty(onShowChanges) : toggleDiff,
     });
   }
   if (viewMode === "diff" && splitToggleAvailable) {
@@ -1292,20 +2004,41 @@ function FileViewerBody({
         ) : (
           <RowsIcon className="size-4" />
         ),
-      onSelect: () => setDiffLayout((l) => (l === "unified" ? "split" : "unified")),
+      onSelect: () =>
+        writeFileViewPreference("diffLayout", diffLayout === "unified" ? "split" : "unified"),
     });
   }
-  // One "⋯" menu holds Find, Download, Wrap lines (Monaco views) and the diff-only
-  // whitespace toggle to save toolbar width; toggles keep the menu open.
+  // Secondary actions and view toggles share one "⋯" menu to keep the toolbar short; toggles
+  // keep it open.
   const settingsMenu: ToolbarOption[] = [
     {
       key: "search",
       label: "Find in file",
       icon: <SearchIcon className="size-4" />,
       active: false,
-      onSelect: openSearch,
+      onSelect: () => {
+        findFromMenuRef.current = !searchOpen;
+        openSearch();
+      },
+      // Cmd+F only opens find on the Monaco and code surfaces (see isMonacoFindSurface).
+      shortcut: isMonacoFindSurface ? [MOD_KEY, "F"] : undefined,
+    },
+    {
+      key: "copy-link",
+      label: "Copy link to file",
+      icon: <Link2Icon className="size-4" />,
+      active: false,
+      onSelect: copyFileLink,
     },
   ];
+  if (onManageProjectFile && !projectReadDenied)
+    settingsMenu.push({
+      key: "manage-project-file",
+      label: "Manage file…",
+      icon: <FolderOpenIcon className="size-4" />,
+      active: false,
+      onSelect: onManageProjectFile,
+    });
   if (revealTarget && !isDeletedFile) {
     settingsMenu.push({
       key: "reveal",
@@ -1315,7 +2048,7 @@ function FileViewerBody({
       onSelect: () => revealInFileManager(revealTarget),
     });
   }
-  if (!isDeletedFile && (fileQuery.data || isVideo)) {
+  if (!labelledActions && !isDeletedFile && (fileQuery.data || isVideo)) {
     settingsMenu.push({
       key: "download",
       label: "Download file",
@@ -1323,6 +2056,29 @@ function FileViewerBody({
       icon: <DownloadIcon className="size-4" />,
       active: false,
       onSelect: downloadFile,
+    });
+  }
+  // The menu already shows the file in the file manager, so only the editors join it.
+  for (const editor of openInActions) {
+    if (editor.key === "reveal") continue;
+    settingsMenu.push({ ...editor, label: `Open in ${editor.label}`, active: false });
+  }
+  if (codeHostLink && !isDeletedFile) {
+    const { url, unavailableReason } = codeHostLink;
+    settingsMenu.push({
+      key: "open-on-code-host",
+      label: codeHostLink.label,
+      icon: <ExternalLinkIcon className="size-4" />,
+      active: false,
+      disabledReason: unavailableReason,
+      link: url
+        ? {
+            href: url,
+            follow: (event) => followLinkWithPopupFallback(event, url, conversationId),
+          }
+        : undefined,
+      // The link row opens it; a disabled row ignores selection.
+      onSelect: () => {},
     });
   }
   // One wrap preference covers the source editor and the diff. Other views
@@ -1335,7 +2091,7 @@ function FileViewerBody({
       icon: <WrapTextIcon className="size-4" />,
       active: wrapLines,
       keepOpen: true,
-      onSelect: () => setWrapLines((prev) => !prev),
+      onSelect: () => writeFileViewPreference("wrapLines", !wrapLines),
     });
   }
   if (viewMode === "diff") {
@@ -1347,34 +2103,29 @@ function FileViewerBody({
       keepOpen: true,
       // The eye icon already flips open/closed to show state — no check needed.
       noActiveCheck: true,
-      onSelect: () => setHideWhitespace((prev) => !prev),
+      onSelect: () => writeFileViewPreference("hideWhitespace", !hideWhitespace),
     });
   }
   toolbarActions.push({
     key: "view-settings",
-    label: "View settings",
-    tooltip: "View settings",
+    label: project ? "File actions" : "View settings",
+    tooltip: labelledActions ? "More" : "View settings",
     icon: <MoreHorizontalIcon className="size-4" />,
     menu: settingsMenu,
+    // A push, commit or checkout since the last read changes where Open in GitHub goes.
+    onMenuOpen: repositoryContext.refresh,
   });
-  toolbarActions.push({
-    key: "copy-link",
-    label: "Copy link to file",
-    tooltip: linkCopied ? "Copied!" : "Copy link",
-    icon: linkCopied ? (
-      <CheckIcon className="size-4 text-green-500" />
-    ) : (
-      <Link2Icon className="size-4" />
-    ),
-    onSelect: copyFileLink,
-  });
-  if (openInActions.length) {
+  if (onShare) {
     toolbarActions.push({
-      key: "open-in",
-      label: "Open in…",
-      icon: null,
-      menu: openInActions,
-      splitMenu: true,
+      key: "share-file",
+      label: "Share file",
+      tooltip: shareDisabledReason ?? "Share file",
+      disabledLabel: shareDisabledReason
+        ? `Share file disabled: ${shareDisabledReason}`
+        : undefined,
+      icon: <Share2Icon className="size-4" />,
+      disabled: !!shareDisabledReason,
+      onSelect: onShare,
     });
   }
 
@@ -1385,216 +2136,281 @@ function FileViewerBody({
     navRef: toolbarNavRef,
     pathMeasureRef: toolbarPathMeasureRef,
     chipRef: toolbarChipRef,
+    trailingRef: toolbarTrailingRef,
     measureRef: toolbarMeasureRef,
     collapsed: toolbarCollapsed,
   } = useToolbarOverflow(
     // Re-measure when anything that contributes to the required width changes:
     // the action set (per view mode), the save chip's presence, the prev/next
-    // nav cluster's presence, or the file path (its intrinsic width feeds the
-    // path-aware title reserve). Each shifts the constants the effect reads.
+    // nav cluster's presence, a trailing control's presence, or the file path (its
+    // intrinsic width feeds the path-aware title reserve). Each shifts the constants
+    // the effect reads.
     [
       toolbarActions.map((a) => a.key).join(","),
       `back:${!frameless || mobileOverlay}`,
       `chip:${saveStatus !== "idle"}`,
       `nav:${showNavButtons}`,
+      `trailing:${toolbarTrailing !== undefined}`,
       `path:${path}`,
     ].join("|"),
   );
+
+  // A link row opens with the popup fallback; a disabled row keeps its reason readable.
+  const renderLinkOrDisabledMenuItem = (item: ToolbarOption) => (
+    <SessionActionMenuItem
+      key={item.key}
+      className="whitespace-nowrap"
+      disabledReason={item.disabledReason}
+      link={item.link}
+      onSelect={item.onSelect}
+    >
+      {item.icon}
+      {item.label}
+    </SessionActionMenuItem>
+  );
+
+  const renderActionButton = (action: ToolbarAction, interactive: boolean) => {
+    const button = (
+      <Button
+        type="button"
+        variant={action.active ? "default" : "ghost"}
+        size="icon-sm"
+        aria-label={action.disabledLabel ?? action.label}
+        disabled={action.disabled}
+        tabIndex={interactive ? undefined : -1}
+        onClick={interactive ? action.onSelect : undefined}
+      >
+        {action.icon}
+      </Button>
+    );
+    return action.disabled ? <span className="inline-flex">{button}</span> : button;
+  };
 
   // The expanded inline row — rendered both offscreen (for measurement) and,
   // when it fits, as the visible toolbar. `interactive` is false for the
   // measurement clone so it stays out of the tab order / a11y tree.
   const renderActionButtons = (interactive: boolean) =>
-    toolbarActions.map((action) =>
-      action.splitMenu && action.menu ? (
-        <OpenInSplitButton key={action.key} actions={action.menu} interactive={interactive} />
-      ) : action.menu ? (
-        // A settings menu: one trigger opening a list of independent items
-        // (toggles + actions). Toggles carry `keepOpen` so the menu stays open
-        // as the user flips them; actions close it on select.
-        <DropdownMenu key={action.key}>
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={action.label}
-                    tabIndex={interactive ? undefined : -1}
-                  >
-                    {action.icon}
-                  </Button>
-                </DropdownMenuTrigger>
-              </TooltipTrigger>
-              <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-          <DropdownMenuContent align="end" className="w-auto min-w-40">
-            {action.menu.map((item) => (
-              <DropdownMenuItem
-                key={item.key}
-                className="whitespace-nowrap"
-                onSelect={
-                  interactive
-                    ? (e) => {
-                        if (item.keepOpen) e.preventDefault();
-                        item.onSelect();
+    project?.readRefusalError
+      ? null
+      : toolbarActions.map((action) =>
+          action.menu ? (
+            // A settings menu: one trigger opening a list of independent items
+            // (toggles + actions). Toggles carry `keepOpen` so the menu stays open
+            // as the user flips them; actions close it on select.
+            <DropdownMenu
+              key={action.key}
+              onOpenChange={(isOpen) => {
+                if (isOpen) action.onMenuOpen?.();
+              }}
+            >
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={action.label}
+                        tabIndex={interactive ? undefined : -1}
+                      >
+                        {action.icon}
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+              <DropdownMenuContent
+                align="end"
+                className="w-auto min-w-40"
+                onCloseAutoFocus={closeFindMenu}
+              >
+                {action.menu.map((item) =>
+                  item.link || item.disabledReason ? (
+                    renderLinkOrDisabledMenuItem(item)
+                  ) : (
+                    <DropdownMenuItem
+                      key={item.key}
+                      className="whitespace-nowrap"
+                      onSelect={
+                        interactive
+                          ? (e) => {
+                              if (item.keepOpen) e.preventDefault();
+                              item.onSelect();
+                            }
+                          : undefined
                       }
-                    : undefined
-                }
-              >
-                {item.icon}
-                {item.label}
-                {item.active && !item.noActiveCheck && <CheckIcon className="ml-auto size-4" />}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      ) : action.options ? (
-        // A picker: one trigger opening a menu of mutually-exclusive choices.
-        <DropdownMenu key={action.key}>
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size={action.textLabel ? "sm" : "icon-sm"}
-                    aria-label={action.label}
-                    tabIndex={interactive ? undefined : -1}
+                    >
+                      {item.icon}
+                      {item.label}
+                      {item.shortcut && (
+                        <CompactShortcutKeys keys={item.shortcut} className="ml-auto pl-4" />
+                      )}
+                      {item.active && !item.noActiveCheck && (
+                        <CheckIcon className="ml-auto size-4" />
+                      )}
+                    </DropdownMenuItem>
+                  ),
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : action.options ? (
+            // A picker: one trigger opening a menu of mutually-exclusive choices.
+            <DropdownMenu key={action.key}>
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size={action.textLabel ? "sm" : "icon-sm"}
+                        aria-label={action.label}
+                        tabIndex={interactive ? undefined : -1}
+                      >
+                        {action.icon}
+                        {action.textLabel}
+                        <ChevronDownIcon />
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+              <DropdownMenuContent align="end" className="w-auto min-w-40">
+                <DropdownMenuLabel>{action.tooltip ?? action.label}</DropdownMenuLabel>
+                {action.options.map((option) => (
+                  <DropdownMenuItem
+                    key={option.key}
+                    className={cn("whitespace-nowrap")}
+                    onSelect={interactive ? option.onSelect : undefined}
                   >
-                    {action.icon}
-                    {action.textLabel}
-                    <ChevronDownIcon />
-                  </Button>
-                </DropdownMenuTrigger>
-              </TooltipTrigger>
-              <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-          <DropdownMenuContent align="end" className="w-auto min-w-40">
-            <DropdownMenuLabel>{action.tooltip ?? action.label}</DropdownMenuLabel>
-            {action.options.map((option) => (
-              <DropdownMenuItem
-                key={option.key}
-                className={cn("whitespace-nowrap")}
-                onSelect={interactive ? option.onSelect : undefined}
-              >
-                {option.icon}
-                {option.label}
-                {option.active && <CheckIcon className="ml-auto size-4" />}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      ) : (
-        <TooltipProvider key={action.key}>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                variant={action.active ? "default" : "ghost"}
-                size="icon-sm"
-                aria-label={action.label}
-                tabIndex={interactive ? undefined : -1}
-                onClick={interactive ? action.onSelect : undefined}
-              >
-                {action.icon}
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
-      ),
-    );
+                    {option.icon}
+                    {option.label}
+                    {option.active && <CheckIcon className="ml-auto size-4" />}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : (
+            <TooltipProvider key={action.key}>
+              <Tooltip>
+                <TooltipTrigger asChild>{renderActionButton(action, interactive)}</TooltipTrigger>
+                <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          ),
+        );
 
   const innerContent = (
     <>
       <div
         ref={toolbarHeaderRef}
-        className="flex min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3"
+        hidden={!!project?.readRefusalError}
+        style={project?.readRefusalError ? { display: "none" } : undefined}
+        className={
+          besideSidebar
+            ? cn(
+                WORKSPACE_TOOLBAR_CLASS,
+                "min-w-0 justify-between gap-2",
+                WORKSPACE_SIDEBAR_LAYOUT.toolbar,
+              )
+            : "flex min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3"
+        }
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
+          {toolbarLeading}
           {/* Back button is the dismiss affordance for the mobile full-screen
               overlay only. On desktop the viewer is embedded in the tabbed
               Files rail, where tabs (and their x buttons) own open/close, so
               the back button would be a redundant "exit viewer" mode. */}
           {(!frameless || mobileOverlay) && (
             <div ref={toolbarBackRef} className="shrink-0">
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label="Close file viewer"
-                      onClick={() => guardDirty(onClose)}
-                    >
-                      <ArrowLeftIcon className="size-4" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Close</TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
+              {/* Esc runs onCloseTab unless Find is open or it exits full screen; the
+                  hint applies only when the back button runs that same handler. */}
+              <KeyboardShortcutTooltip
+                label="Close"
+                keys={
+                  onCloseTab !== undefined &&
+                  onClose === onCloseTab &&
+                  !searchOpen &&
+                  onExitFullScreen === undefined
+                    ? [ESC_KEY]
+                    : undefined
+                }
+              >
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Close file viewer"
+                  onClick={() => guardDirty(onClose)}
+                >
+                  <ArrowLeftIcon className="size-4" />
+                </Button>
+              </KeyboardShortcutTooltip>
             </div>
           )}
           {showNavButtons && (
             <div ref={toolbarNavRef} className="flex items-center gap-0.5 shrink-0">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label="Previous file"
-                disabled={!prevPath}
-                onClick={() => prevPath && guardDirty(() => onNavigateTo(prevPath))}
-              >
-                <ChevronLeftIcon className="size-4" />
-              </Button>
+              <KeyboardShortcutTooltip label="Previous file" keys={[ALT_KEY, ARROW_LEFT_KEY]}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Previous file"
+                  disabled={!prevPath}
+                  onClick={() => prevPath && guardDirty(() => onNavigateTo(prevPath))}
+                >
+                  <ChevronLeftIcon className="size-4" />
+                </Button>
+              </KeyboardShortcutTooltip>
               <span className="text-[10px] text-muted-foreground tabular-nums">
                 {currentNavIdx + 1}/{navigableFiles.length}
               </span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label="Next file"
-                disabled={!nextPath}
-                onClick={() => nextPath && guardDirty(() => onNavigateTo(nextPath))}
-              >
-                <ChevronRightIcon className="size-4" />
-              </Button>
+              <KeyboardShortcutTooltip label="Next file" keys={[ALT_KEY, ARROW_RIGHT_KEY]}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Next file"
+                  disabled={!nextPath}
+                  onClick={() => nextPath && guardDirty(() => onNavigateTo(nextPath))}
+                >
+                  <ChevronRightIcon className="size-4" />
+                </Button>
+              </KeyboardShortcutTooltip>
             </div>
           )}
           {/* Always show the file path/name in the toolbar, in every view. */}
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={`Copy file path: ${path}`}
-                  className="min-w-0 cursor-pointer truncate rounded text-left font-mono text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={() => {
-                    const absolutePath = absoluteWorkspacePath(path, workspaceRoot);
-                    if (absolutePath === null) {
-                      toast.error("Workspace path unavailable");
-                      return;
-                    }
-                    void copyText(absolutePath).then(
-                      () => toast.success("File path copied"),
-                      () => toast.error("Failed to copy file path"),
-                    );
-                  }}
-                >
-                  {path}
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>Copy file path</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
+          {pathHeader ?? (
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={`Copy file path: ${path}`}
+                    className="min-w-0 cursor-pointer truncate rounded text-left font-mono text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => {
+                      const absolutePath = absoluteWorkspacePath(path, workspaceRoot);
+                      if (absolutePath === null) {
+                        toast.error("Workspace path unavailable");
+                        return;
+                      }
+                      void copyText(absolutePath).then(
+                        () => toast.success("File path copied"),
+                        () => toast.error("Failed to copy file path"),
+                      );
+                    }}
+                  >
+                    {title ?? path}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>Copy file path</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          )}
         </div>
         <div
           className="relative flex min-w-0 items-center justify-end gap-1"
@@ -1603,104 +2419,42 @@ function FileViewerBody({
           {/* Auto-save status chip (replaces the editor's old Save button).
               Non-idle implies an editable Monaco buffer, so no extra gating.
               Kept outside the responsive switcher — always inline. */}
-          {saveStatus !== "idle" && (
-            <span
-              ref={toolbarChipRef}
-              aria-live="polite"
-              title={
-                saveStatus === "offline"
-                  ? "Runner offline — your changes will save when it reconnects"
-                  : undefined
-              }
-              className={cn(
-                "mr-1 flex shrink-0 items-center gap-1 whitespace-nowrap text-sm",
-                saveStatus === "error" ? "text-destructive" : "text-muted-foreground",
-              )}
-            >
-              {saveStatus === "unsaved" && (
-                <>
-                  <span className="size-1.5 rounded-full bg-muted-foreground/70" />
-                  Unsaved
-                </>
-              )}
-              {saveStatus === "saving" && (
-                <>
-                  <Loader2Icon className="size-3 animate-spin" />
-                  Saving…
-                </>
-              )}
-              {saveStatus === "saved" && (
-                <>
-                  <CheckIcon className="size-3 text-green-500" />
-                  Saved
-                </>
-              )}
-              {saveStatus === "error" && (
-                <>
-                  <AlertTriangleIcon className="size-3" />
-                  Save failed
-                </>
-              )}
-              {saveStatus === "offline" && (
-                <>
-                  <CloudOffIcon className="size-3" />
-                  Unsaved
-                </>
-              )}
-            </span>
-          )}
-          {/* Collapse overflowing actions into "⋯", keeping the Open in split
-              button visible. The offscreen clone measures the full row. */}
+          <SaveStatusChip status={saveStatus} chipRef={toolbarChipRef} />
+          {/* Collapse overflowing actions into "⋯". The offscreen clone measures the full row. */}
           <div className="flex items-center justify-end gap-1">
-            {toolbarCollapsed ? (
-              <>
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button type="button" variant="ghost" size="icon-sm" aria-label="More actions">
-                      <MoreHorizontalIcon className="size-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-auto min-w-40">
-                    {toolbarActions
-                      .filter((action) => !action.splitMenu)
-                      .map((action) =>
-                        action.options ? (
-                          // Keep view-mode choices grouped in a submenu.
-                          <DropdownMenuSub key={action.key}>
-                            <DropdownMenuSubTrigger className="whitespace-nowrap">
-                              {action.icon}
-                              {action.tooltip ?? action.label}
-                            </DropdownMenuSubTrigger>
-                            <DropdownMenuSubContent>
-                              {action.options.map((option) => (
-                                <DropdownMenuItem
-                                  key={option.key}
-                                  className={cn(
-                                    "whitespace-nowrap",
-                                    option.active && "bg-muted dark:bg-muted/50",
-                                  )}
-                                  onSelect={(e) => {
-                                    if (option.keepOpen) e.preventDefault();
-                                    option.onSelect();
-                                  }}
-                                >
-                                  {option.icon}
-                                  {option.label}
-                                  {option.active && !option.noActiveCheck && (
-                                    <CheckIcon className="ml-auto size-4" />
-                                  )}
-                                </DropdownMenuItem>
-                              ))}
-                            </DropdownMenuSubContent>
-                          </DropdownMenuSub>
-                        ) : action.menu ? (
-                          // The settings menu's items are already independent
-                          // toggles/actions, so flatten them straight into this "⋯"
-                          // overflow rather than nesting a "⋯"-in-"⋯" submenu.
-                          action.menu.map((option) => (
+            {toolbarCollapsed && !project?.readRefusalError ? (
+              <DropdownMenu
+                onOpenChange={(isOpen) => {
+                  // The overflow shows every menu's items, so each one opening applies.
+                  if (isOpen) for (const action of toolbarActions) action.onMenuOpen?.();
+                }}
+              >
+                <DropdownMenuTrigger asChild>
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label="More actions">
+                    <MoreHorizontalIcon className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="end"
+                  className="w-auto min-w-40"
+                  onCloseAutoFocus={closeFindMenu}
+                >
+                  {toolbarActions.map((action) =>
+                    action.options ? (
+                      // Keep view-mode choices grouped in a submenu.
+                      <DropdownMenuSub key={action.key}>
+                        <DropdownMenuSubTrigger className="whitespace-nowrap">
+                          {action.icon}
+                          {action.tooltip ?? action.label}
+                        </DropdownMenuSubTrigger>
+                        <DropdownMenuSubContent>
+                          {action.options.map((option) => (
                             <DropdownMenuItem
                               key={option.key}
-                              className="whitespace-nowrap"
+                              className={cn(
+                                "whitespace-nowrap",
+                                option.active && "bg-muted dark:bg-muted/50",
+                              )}
                               onSelect={(e) => {
                                 if (option.keepOpen) e.preventDefault();
                                 option.onSelect();
@@ -1712,26 +2466,73 @@ function FileViewerBody({
                                 <CheckIcon className="ml-auto size-4" />
                               )}
                             </DropdownMenuItem>
-                          ))
+                          ))}
+                        </DropdownMenuSubContent>
+                      </DropdownMenuSub>
+                    ) : action.menu ? (
+                      // The settings menu's items are already independent
+                      // toggles/actions, so flatten them straight into this "⋯"
+                      // overflow rather than nesting a "⋯"-in-"⋯" submenu.
+                      action.menu.map((option) =>
+                        option.link || option.disabledReason ? (
+                          renderLinkOrDisabledMenuItem(option)
                         ) : (
                           <DropdownMenuItem
-                            key={action.key}
+                            key={option.key}
                             className="whitespace-nowrap"
-                            onSelect={action.onSelect}
+                            onSelect={(e) => {
+                              if (option.keepOpen) e.preventDefault();
+                              option.onSelect();
+                            }}
                           >
-                            {action.icon}
-                            {action.tooltip ?? action.label}
+                            {option.icon}
+                            {option.label}
+                            {option.active && !option.noActiveCheck && (
+                              <CheckIcon className="ml-auto size-4" />
+                            )}
                           </DropdownMenuItem>
                         ),
-                      )}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-                <OpenInSplitButton actions={openInActions} />
-              </>
+                      )
+                    ) : action.disabled ? (
+                      <TooltipProvider key={action.key}>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="block">
+                              <DropdownMenuItem
+                                disabled
+                                aria-label={action.disabledLabel ?? action.label}
+                                className="whitespace-nowrap"
+                              >
+                                {action.icon}
+                                {action.label}
+                              </DropdownMenuItem>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
+                        </Tooltip>
+                      </TooltipProvider>
+                    ) : (
+                      <DropdownMenuItem
+                        key={action.key}
+                        className="whitespace-nowrap"
+                        onSelect={action.onSelect}
+                      >
+                        {action.icon}
+                        {action.tooltip ?? action.label}
+                      </DropdownMenuItem>
+                    ),
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             ) : (
               renderActionButtons(true)
             )}
           </div>
+          {toolbarTrailing !== undefined && (
+            <div ref={toolbarTrailingRef} className="flex shrink-0 items-center">
+              {toolbarTrailing}
+            </div>
+          )}
           {/* Offscreen measurement clones — rendered out of flow and out of the
               a11y tree purely so the overflow hook can read intrinsic widths
               that don't depend on the live (flex-coupled) layout:
@@ -1755,195 +2556,348 @@ function FileViewerBody({
         </div>
       </div>
 
-      {fileQuery.isRefetchError && !isDeletedFile && (
-        <div
-          role="status"
-          className="flex shrink-0 items-center gap-2 border-b border-border bg-warning/10 px-4 py-1.5 text-sm text-foreground"
-        >
-          <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" />
-          <span>
-            Couldn&apos;t refresh this file (
-            {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
-            ). Showing the last loaded version.
-          </span>
-        </div>
-      )}
-      <div className="min-h-0 flex-1 flex flex-col md:flex-row overflow-hidden">
-        <div
-          ref={contentAreaRef}
-          onScroll={handleContentScroll}
-          className="flex-1 overflow-y-auto min-w-0"
-        >
-          {isDeletedFile && viewMode !== "diff" ? (
-            <div className="flex flex-col items-center justify-center gap-2 p-8 text-ui text-muted-foreground">
-              <Trash2Icon className="size-5 opacity-40" />
-              <span>This file has been deleted.</span>
-              {isDiffAvailable && (
-                <span className="text-sm">
-                  Click <FileDiffIcon className="inline size-3.5 align-text-bottom" /> to view its
-                  previous content.
-                </span>
-              )}
-            </div>
-          ) : viewMode === "diff" ? (
-            // A failed diff fetch (e.g. the diff endpoint returned a
-            // git_status_failed 500) surfaces the server's reason instead of
-            // hanging on "Loading diff…" forever — diffQuery.data stays
-            // undefined on error, which would otherwise read as still-loading.
-            diffQuery.isError ? (
-              <div className="flex items-center justify-center p-8 text-destructive text-ui">
-                Failed to load:{" "}
-                {diffQuery.error instanceof Error
-                  ? diffQuery.error.message
-                  : String(diffQuery.error)}
-              </div>
-            ) : // Wait for the diff payload before mounting Monaco. useFileDiff uses
-            // null to mean new (before=null) / deleted (after=null) file, so
-            // collapsing the not-yet-loaded state into null would mount with the
-            // wrong content and mis-set EOL (onMount runs once). Once data is
-            // present, pass the real before/after through (legitimate nulls and all).
-            !diffQuery.data ? (
-              <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
-                Loading diff…
-              </div>
-            ) : diffQuery.data.baseline_state === "unknown" ? (
-              <div
-                role="status"
-                className="flex items-center justify-center p-8 text-muted-foreground text-ui"
+      <BesideSidebarContent beside={besideSidebar}>
+        {fileQuery.isRefetchError && !isDeletedFile && (
+          <div
+            role="status"
+            className="flex shrink-0 items-center gap-2 border-b border-border bg-warning/10 px-4 py-1.5 text-sm text-foreground"
+          >
+            <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" />
+            <span>
+              Couldn&apos;t refresh this file (
+              {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
+              ). Showing the last loaded version.
+            </span>
+          </div>
+        )}
+        {projectReadDenied && (
+          <div>
+            <p role="alert">{projectReadError?.message}</p>
+            {project?.onRetryRead && (
+              <Button
+                variant="outline"
+                disabled={project.readRecoveryPending}
+                onClick={project.onRetryRead}
               >
-                Original content unavailable
-              </div>
-            ) : (
-              // Keep viewer state on resize without computing the CSS-hidden copy's diff.
-              isActiveViewport && (
-                <Suspense
-                  fallback={
-                    <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
-                      Loading diff…
-                    </div>
-                  }
-                >
-                  {/* key={path} remounts per file so onMount re-runs (EOL + comment
-                  wiring re-applied) and `ready` resets while the new grammar loads. */}
-                  <MonacoDiffViewer
+                Retry file
+              </Button>
+            )}
+          </div>
+        )}
+        <div className="min-h-0 flex-1 flex flex-col md:flex-row overflow-hidden">
+          <div
+            ref={contentAreaRef}
+            hidden={projectReadDenied}
+            inert={projectReadDenied || undefined}
+            role={project ? "region" : undefined}
+            aria-label={project ? "File preview" : undefined}
+            onScroll={handleContentScroll}
+            className={cn("flex-1 overflow-y-auto min-w-0", projectReadDenied && "hidden")}
+          >
+            <RenderErrorBoundary
+              name="this file"
+              resetKey={JSON.stringify([conversationId, path, viewMode])}
+            >
+              {projectReadDenied && !isEditorDirty ? null : isDeletedFile && viewMode !== "diff" ? (
+                <div className="flex flex-col items-center justify-center gap-2 p-8 text-ui text-muted-foreground">
+                  <Trash2Icon className="size-5 opacity-40" />
+                  <span>This file has been deleted.</span>
+                  {isDiffAvailable && (
+                    <span className="text-sm">
+                      Click <FileDiffIcon className="inline size-3.5 align-text-bottom" /> to view
+                      its previous content.
+                    </span>
+                  )}
+                </div>
+              ) : viewMode === "diff" ? (
+                // A failed diff fetch (e.g. the diff endpoint returned a
+                // git_status_failed 500) surfaces the server's reason instead of
+                // hanging on "Loading diff…" forever — diffQuery.data stays
+                // undefined on error, which would otherwise read as still-loading.
+                diffQuery.isError ? (
+                  <div className="flex items-center justify-center p-8 text-destructive text-ui">
+                    Failed to load:{" "}
+                    {diffQuery.error instanceof Error
+                      ? diffQuery.error.message
+                      : String(diffQuery.error)}
+                  </div>
+                ) : // Wait for the diff payload before mounting Monaco. useFileDiff uses
+                // null to mean new (before=null) / deleted (after=null) file, so
+                // collapsing the not-yet-loaded state into null would mount with the
+                // wrong content and mis-set EOL (onMount runs once). Once data is
+                // present, pass the real before/after through (legitimate nulls and all).
+                !diffQuery.data ? (
+                  <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+                    Loading diff…
+                  </div>
+                ) : diffQuery.data.baseline_state === "unknown" ? (
+                  <div
+                    role="status"
+                    className="flex items-center justify-center p-8 text-muted-foreground text-ui"
+                  >
+                    Original content unavailable
+                  </div>
+                ) : (
+                  // Keep viewer state on resize without computing the CSS-hidden copy's diff.
+                  isActiveViewport && (
+                    <Suspense
+                      fallback={
+                        <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+                          Loading diff…
+                        </div>
+                      }
+                    >
+                      {/* key={path} remounts per file so onMount re-runs (EOL + comment
+                    wiring re-applied) and `ready` resets while the new grammar loads. */}
+                      <MonacoDiffViewer
+                        position={filePosition}
+                        key={path}
+                        before={diffQuery.data.before}
+                        after={diffQuery.data.after}
+                        path={path}
+                        layout={diffLayout}
+                        hideWhitespace={hideWhitespace}
+                        wrapLines={wrapLines}
+                        conversationId={conversationId}
+                        comments={openComments}
+                        activeSelection={documentSelection}
+                        onSetActiveSelection={handleSetActiveSelection}
+                        pendingBodyRef={pendingBodyRef}
+                        attachToAgent={attachToAgent}
+                        commentable={comparisonListing?.headIsWorkingCopy ?? true}
+                        searchOpen={searchOpen}
+                        searchFocusNonce={searchFocusNonce}
+                        onSearchHandled={handleSearchHandled}
+                      />
+                    </Suspense>
+                  )
+                )
+              ) : (
+                (!isEditorDirty && projectFallback) || (
+                  <CodeViewer
+                    onPdfTextLayerReady={project ? handlePdfTextLayerReady : undefined}
                     position={filePosition}
-                    key={path}
-                    before={diffQuery.data.before}
-                    after={diffQuery.data.after}
-                    path={path}
-                    layout={diffLayout}
-                    hideWhitespace={hideWhitespace}
-                    wrapLines={wrapLines}
                     conversationId={conversationId}
+                    path={path}
+                    fileQuery={fileQuery}
+                    onDirtyChange={handleDirtyChange}
+                    onSaveStatusChange={setSaveStatus}
                     comments={openComments}
-                    activeSelection={activeSelection}
+                    addressedComments={addressedComments}
+                    activeSelection={documentSelection}
                     onSetActiveSelection={handleSetActiveSelection}
                     pendingBodyRef={pendingBodyRef}
+                    panelOpen={open}
+                    mediaActive={onScreen}
                     searchOpen={searchOpen}
+                    setSearchOpen={setSearchOpen}
+                    ownsFindShortcut={ownsFindShortcut}
                     searchFocusNonce={searchFocusNonce}
-                    onSearchHandled={handleSearchHandled}
+                    searchInputRef={searchInputRef}
+                    viewMode={viewMode}
+                    markdownSourceFallback={markdownSourceFallback ?? false}
+                    wrapLines={wrapLines}
+                    tocOpen={tocOpen}
+                    onTocToggle={() => setTocOpen((prev) => !prev)}
+                    onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
+                    attachToAgent={attachToAgent}
                   />
-                </Suspense>
-              )
-            )
-          ) : (
-            <CodeViewer
-              position={filePosition}
-              conversationId={conversationId}
-              path={path}
-              fileQuery={fileQuery}
-              onDirtyChange={handleDirtyChange}
-              onSaveStatusChange={setSaveStatus}
-              comments={openComments}
-              addressedComments={addressedComments}
+                )
+              )}
+            </RenderErrorBoundary>
+          </div>
+          {projectDownloadError && !projectReadDenied && (
+            <p role="alert">{projectDownloadError.message}</p>
+          )}
+          {project && projectCommentError && <p role="alert">{projectCommentError.message}</p>}
+          {draftAnchorStale && (
+            <p role="status" className="p-2 text-muted-foreground">
+              Draft is unanchored: the selected text is no longer available. Your comment text is
+              kept.
+            </p>
+          )}
+          {(commentsOpen || projectDocument) && !projectReadDenied && (
+            <CommentsPanel
+              hidden={!commentsOpen}
+              comments={
+                project
+                  ? [
+                      ...openComments,
+                      ...allComments.filter((c) => c.status === "draft" && unanchoredIds.has(c.id)),
+                    ]
+                  : openComments
+              }
+              addressedComments={
+                project
+                  ? [
+                      ...addressedComments,
+                      ...allComments.filter(
+                        (c) => c.status === "addressed" && unanchoredIds.has(c.id),
+                      ),
+                    ]
+                  : addressedComments
+              }
+              projectOptions={
+                project
+                  ? {
+                      level: project.level,
+                      selectionTooLong: (activeSelection?.anchor_content.length ?? 0) > 2000,
+                      selectionUnavailable: activeSelection !== null && viewerSelection === null,
+                      paging: commentsQuery.projectPaging,
+                      onClearSelection: () => handleSetActiveSelection(null, true),
+                      unanchoredIds,
+                      onReply: (comment) =>
+                        handleSetActiveSelection(
+                          {
+                            start_index: comment.start_index,
+                            end_index: comment.end_index,
+                            anchor_content: comment.anchor_content ?? "",
+                            comment_id: comment.id,
+                          },
+                          true,
+                        ),
+                      onStatus: (comment) => {
+                        void writeProjectComment(() =>
+                          updateComment.mutateAsync({
+                            commentId: comment.id,
+                            status: comment.status === "draft" ? "addressed" : "draft",
+                          }),
+                        );
+                      },
+                    }
+                  : undefined
+              }
               activeSelection={activeSelection}
-              onSetActiveSelection={handleSetActiveSelection}
+              viewedSelection={viewedSelection ?? activeSelection}
               pendingBodyRef={pendingBodyRef}
-              panelOpen={open}
-              mediaActive={onScreen}
-              searchOpen={searchOpen}
-              setSearchOpen={setSearchOpen}
-              searchFocusNonce={searchFocusNonce}
-              searchInputRef={searchInputRef}
-              viewMode={viewMode}
-              markdownSourceFallback={markdownSourceFallback ?? false}
-              wrapLines={wrapLines}
-              tocOpen={tocOpen}
-              onTocToggle={() => setTocOpen((prev) => !prev)}
-              onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
+              onCopyCommentLink={project ? undefined : copyCommentLink}
+              onAddComment={(body) => {
+                if (project) {
+                  if (activeSelection !== null && viewerSelection === null)
+                    return Promise.resolve(false);
+                  const selection = viewerSelection;
+                  if ((selection?.anchor_content.length ?? 0) > 2000) return Promise.resolve(false);
+                  const submittedPdfGeneration = pdfAnchorPending
+                    ? undefined
+                    : pdfAnchorVersion?.generation;
+                  return writeProjectComment(() =>
+                    addComment
+                      .mutateAsync({
+                        path,
+                        body,
+                        start_index: selection?.start_index ?? 0,
+                        end_index: selection?.end_index ?? 0,
+                        anchor_content: selection?.anchor_content || null,
+                      })
+                      .then((created) => {
+                        if (
+                          selection &&
+                          isPdfAnchor(selection.anchor_content) &&
+                          submittedPdfGeneration !== undefined
+                        )
+                          setPdfAnchorVersion((current) =>
+                            current?.generation === submittedPdfGeneration
+                              ? {
+                                  ...current,
+                                  currentIds: new Set([...current.currentIds, created.id]),
+                                }
+                              : current,
+                          );
+                        return true;
+                      }),
+                  ).then((saved) => {
+                    if (saved)
+                      setActiveSelection((current) =>
+                        current === activeSelection ? null : current,
+                      );
+                    return saved;
+                  });
+                }
+                if (activeSelection == null) return undefined;
+                addComment.mutate(
+                  {
+                    path,
+                    start_index: activeSelection.start_index,
+                    end_index: activeSelection.end_index,
+                    body,
+                    anchor_content: activeSelection.anchor_content,
+                  },
+                  { onSuccess: () => setActiveSelection(null) },
+                );
+                return undefined;
+              }}
+              canAddress={canEdit && sender !== null && !project}
+              addressCount={addressableCommentIds.length}
+              addressFileCount={addressableFileCount}
+              onAddressAll={() => {
+                if (!sender || addressableCommentIds.length === 0) return;
+                sender.mutate({ comment_ids: addressableCommentIds });
+              }}
+              onClickComment={(comment) => {
+                if (unanchoredIds.has(comment.id)) return;
+                if (project && detectLang(path) === "markdown") {
+                  setPreviewableViewMode("source");
+                  setLargeMarkdownMode({ conversationId, path, mode: "source" });
+                }
+                // A data table or chart can't show comment anchors, so picking a comment
+                // opens Source as a ?comment= link does; the toggle still reaches the preview.
+                if (project || previewHidesComments(path)) setDeepLinkBiasPath(path);
+                handleSetActiveSelection({
+                  start_index: comment.start_index,
+                  end_index: comment.end_index,
+                  anchor_content: comment.anchor_content ?? "",
+                  comment_id: comment.id,
+                });
+                // Sync the selected comment into the URL so the address bar is
+                // always shareable. AppShell clears this param when the viewer closes.
+                if (syncUrl)
+                  setSearchParams(
+                    (prev) => {
+                      const next = new URLSearchParams(prev);
+                      if (comment.status === "draft") next.set("comment", comment.id);
+                      else next.delete("comment");
+                      return next;
+                    },
+                    { replace: true },
+                  );
+              }}
+              onEditComment={(id, body) => {
+                if (project)
+                  return writeProjectComment(() =>
+                    updateComment.mutateAsync({ commentId: id, body }),
+                  );
+                updateComment.mutate({ commentId: id, body });
+                return undefined;
+              }}
+              onDeleteComment={(id) => {
+                if (viewedSelection?.comment_id === id) setViewedSelection(null);
+                if (project) void writeProjectComment(() => deleteComment.mutateAsync(id));
+                else deleteComment.mutate(id);
+                const deleted = [...openComments, ...addressedComments].find((c) => c.id === id);
+                if (
+                  deleted &&
+                  (activeSelection?.comment_id === deleted.id ||
+                    (activeSelection?.comment_id == null &&
+                      activeSelection?.start_index === deleted.start_index &&
+                      activeSelection?.end_index === deleted.end_index))
+                )
+                  setActiveSelection(null);
+              }}
+              addressPending={sender?.isPending ?? false}
+              canEdit={canEdit}
+              readOnlyMessage={
+                project ? "You have read-only access to this project's files." : undefined
+              }
             />
           )}
         </div>
-        {commentsOpen && (
-          <CommentsPanel
-            comments={openComments}
-            addressedComments={addressedComments}
-            activeSelection={activeSelection}
-            pendingBodyRef={pendingBodyRef}
-            onCopyCommentLink={copyCommentLink}
-            onAddComment={(body) => {
-              if (activeSelection == null) return;
-              addComment.mutate(
-                {
-                  path,
-                  start_index: activeSelection.start_index,
-                  end_index: activeSelection.end_index,
-                  body,
-                  anchor_content: activeSelection.anchor_content,
-                },
-                { onSuccess: () => setActiveSelection(null) },
-              );
-            }}
-            canAddress={canEdit && sender !== null}
-            onAddressAll={() => {
-              if (!sender) return;
-              const ids = openComments.map((c) => c.id);
-              sender.mutate({ comment_ids: ids });
-            }}
-            onClickComment={(comment) => {
-              handleSetActiveSelection({
-                start_index: comment.start_index,
-                end_index: comment.end_index,
-                anchor_content: comment.anchor_content ?? "",
-                comment_id: comment.id,
-              });
-              // Sync the selected comment into the URL so the address bar is
-              // always shareable. AppShell clears this param when the viewer closes.
-              if (syncUrl)
-                setSearchParams(
-                  (prev) => {
-                    const next = new URLSearchParams(prev);
-                    if (comment.status === "draft") next.set("comment", comment.id);
-                    else next.delete("comment");
-                    return next;
-                  },
-                  { replace: true },
-                );
-            }}
-            onEditComment={(id, body) => updateComment.mutate({ commentId: id, body })}
-            onDeleteComment={(id) => {
-              deleteComment.mutate(id);
-              const deleted = [...openComments, ...addressedComments].find((c) => c.id === id);
-              if (
-                deleted &&
-                (activeSelection?.comment_id === deleted.id ||
-                  (activeSelection?.comment_id == null &&
-                    activeSelection?.start_index === deleted.start_index &&
-                    activeSelection?.end_index === deleted.end_index))
-              )
-                setActiveSelection(null);
-            }}
-            addressPending={sender?.isPending ?? false}
-            canEdit={canEdit}
-          />
-        )}
-      </div>
+      </BesideSidebarContent>
       <Dialog
         open={pendingAction !== null}
         onOpenChange={(isOpen) => {
           if (!isOpen) {
             pendingAction?.cancel?.();
-            setPendingAction(null);
+            showPendingAction(null);
           }
         }}
       >
@@ -1959,7 +2913,7 @@ function FileViewerBody({
               variant="outline"
               onClick={() => {
                 pendingAction?.cancel?.();
-                setPendingAction(null);
+                showPendingAction(null);
               }}
             >
               Keep editing
@@ -1969,7 +2923,7 @@ function FileViewerBody({
               onClick={() => {
                 handleDirtyChange(false);
                 pendingAction?.apply();
-                setPendingAction(null);
+                showPendingAction(null);
               }}
             >
               Discard changes
@@ -1980,14 +2934,24 @@ function FileViewerBody({
     </>
   );
 
+  // While the viewer is the surface last used, Escape closes its Find bar, or else exits
+  // full screen or closes its tab (see above), so page-wide Escape shortcuts leave it alone.
+  const ownsEscape =
+    open &&
+    (onExitFullScreen !== undefined ||
+      (viewerIsActiveSurface && (searchOpen || onCloseTab !== undefined)));
+
   if (frameless) {
     return (
       <div
         ref={setViewerRoot}
         data-testid="file-viewer"
+        data-escape-owner={ownsEscape ? "" : undefined}
         style={{ paddingBottom: keyboardInset || undefined }}
         className={cn(
-          "flex flex-col flex-1 min-h-0 overflow-hidden bg-card",
+          besideSidebar
+            ? cn("bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)
+            : "flex flex-col flex-1 min-h-0 overflow-hidden bg-card",
           mobileOverlay && "fixed inset-0 z-50 shadow-lg",
         )}
       >
@@ -2000,6 +2964,7 @@ function FileViewerBody({
     <aside
       ref={setFramedViewerRoot}
       data-testid="file-viewer"
+      data-escape-owner={ownsEscape ? "" : undefined}
       style={{ width: panelWidth, paddingBottom: keyboardInset || undefined }}
       className={cn(
         "flex flex-col overflow-hidden bg-card transition-[translate,border-color,border-width] duration-150 ease-out",

@@ -2,6 +2,8 @@
 name = "omnidev"
 version = "0.1.0"
 edition = "2021"
+# std File::lock and the locked uuid need 1.89; cargo names this instead of failing mid-compile.
+rust-version = "1.89"
 description = "Per-repo dev pod supervisor TUI for the Omnigent repo"
 publish = false
 
