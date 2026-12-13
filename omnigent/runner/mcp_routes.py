@@ -169,11 +169,13 @@ def _claude_cli_pid(
             parts.pop()
         return parts
 
-    def children_of(pid: int, budget: list[int]) -> list[int]:
+    def children_of(pid: int, budget: list[int]) -> list[int] | None:
         # A wrapper may be multithreaded and fork the CLI from a non-leader
         # thread, so every task of the process contributes its children. Each
         # thread's children file read spends the aggregate read budget; past
-        # it the walk stops adding nodes.
+        # it the children beyond the budget are unknown, so the walk is
+        # incomplete and None is returned — a partial list could certify one
+        # visible candidate while another sits behind an unread thread.
         result: list[int] = []
         try:
             tasks = os.listdir(f"/proc/{pid}/task")
@@ -181,7 +183,7 @@ def _claude_cli_pid(
             return result
         for tid in tasks:
             if budget[0] <= 0:
-                return result
+                return None
             budget[0] -= 1
             try:
                 with open(f"/proc/{pid}/task/{tid}/children", "rb") as handle:
@@ -216,7 +218,12 @@ def _claude_cli_pid(
         )
         if is_claude_cli:
             candidates.append(pid)
-        pending.extend(children_of(pid, reads_budget))
+        children = children_of(pid, reads_budget)
+        if children is None:
+            # The budget ran out mid-walk: descendants past it are unknown,
+            # so uniqueness cannot be established and the walk declines.
+            return None
+        pending.extend(children)
     return candidates[0] if len(candidates) == 1 else None
 
 

@@ -108,8 +108,18 @@ def _resolve_source(
     effective_launch_env = claude_launch_env
     if SESSION_MCP_HARNESSES.get(harness or "", "") == "codex" and (effective_launch_env is None):
         # The native app-server's environment is the filtered copy of this runner's
-        # own environment, so its stdio MCP children run with exactly this; the
-        # filter is reused directly rather than reconstructed.
+        # own environment, so its stdio MCP children run with exactly this — but
+        # only when the session's app-server is the plain Codex binary. A
+        # configured command or wrapper (an ``env`` wrapper that swaps a
+        # credential variable, for example) runs the session with an
+        # environment this resolution cannot reproduce, and a search with the
+        # wrong credentials could return a complete empty answer for the wrong
+        # account, so the discovery declines instead of contacting the source.
+        from omnigent.config import load_effective_config
+        from omnigent.harness_startup_config import resolve_codex_app_server_command
+
+        if resolve_codex_app_server_command(load_effective_config(workspace=cwd)):
+            return [], {"session": "configured codex app-server command"}
         from omnigent.inner.codex_executor import _clean_codex_env
 
         effective_launch_env = _clean_codex_env()

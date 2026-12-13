@@ -18,7 +18,7 @@ import pytest
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
 from omnigent.server.routes import sessions
 from omnigent.server.routes._host_worktree import (
@@ -670,10 +670,15 @@ def test_a_later_since_label_wins_over_an_older_valid_seen_time() -> None:
 
 
 async def test_a_deployment_adapter_returning_an_oversized_part_declines(
-    store, monkeypatch, db_uri: str
+    store, monkeypatch, db_uri: str, caplog
 ) -> None:
     # The built-in adapters bound their own parts; a deployment adapter that
-    # returns an oversized one is bounded centrally before the on-loop combining.
+    # returns an oversized one is bounded centrally before the on-loop
+    # combining. The part is oversized by its combined bytes alone — fewer
+    # keys than the record bound — so removing the byte guard changes this
+    # outcome, not the record guard.
+    from omnigent.server.scheduled.trigger_check import TRIGGER_CHECK_MAX_RESULT_BYTES
+
     conversation_store, conversation_id = _real_conversation(db_uri)
     _connect(monkeypatch, _Runner(session_id=conversation_id))
     task_id = _task(store, session_id=conversation_id).id
@@ -688,11 +693,17 @@ async def test_a_deployment_adapter_returning_an_oversized_part_declines(
             return None if name is None else PlannedCall(name, {"since": "x"})
 
         def items(self, output, since, call):
-            return CheckResult([f"https://example.test/{n}" for n in range(400)], True)
+            # Two keys whose combined length is over the part byte bound.
+            key = "x" * (TRIGGER_CHECK_MAX_RESULT_BYTES // 2 + 1)
+            return CheckResult(
+                [f"https://example.test/{key}", f"https://example.test/o{key}"], True
+            )
 
     register_trigger_check_adapter("fake", _Unbounded())
+    caplog.set_level(logging.INFO)
 
     assert await check(store.get(task_id), NOW) is False
+    assert _inconclusive_reasons(caplog) == ["result_unknown"]
 
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
@@ -1984,11 +1995,19 @@ async def test_a_check_with_more_unseen_items_than_one_poll_handles_records_noth
 
 
 class _Permissions:
-    """The permission store's two reads that a continued fire makes: the owner and access."""
+    """The permission store's reads a continued fire makes: the owner, access, grants."""
 
-    def __init__(self, *, owner_exists: bool = True, may_own_session: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        owner_exists: bool = True,
+        may_own_session: bool = True,
+        grants: list[SimpleNamespace] | None = None,
+    ) -> None:
         self.owner = SimpleNamespace(account_generation=None) if owner_exists else None
         self.may_own_session = may_own_session
+        self._grants = grants if grants is not None else []
+        self.grant_lookups: list[str] = []
         self.user_lookups: list[str] = []
         self.access_checks: list[tuple[str, str, str]] = []
 
@@ -1999,6 +2018,11 @@ class _Permissions:
     def check_access(self, user_id, conversation_id, level):
         self.access_checks.append((user_id, conversation_id, level))
         return self.may_own_session
+
+    def list_for_session(self, conversation_id, *, limit=100, after_user_id=None):
+        """The grants the labels-trust gate reads: an owner-only session by default."""
+        self.grant_lookups.append(conversation_id)
+        return self._grants, None
 
 
 class _RevokedIdentity:
@@ -4740,3 +4764,50 @@ async def test_acceptance_bookkeeping_failure_never_fails_the_delivered_prompt(
         if record.getMessage().startswith("Trigger check acceptance bookkeeping failed")
     ]
     assert task.id in warning.getMessage()
+
+
+@pytest.mark.parametrize(
+    ("grant_level", "trusted"),
+    [(LEVEL_EDIT, False), (LEVEL_READ, True)],
+    ids=["editor-forges", "reader-cannot"],
+)
+async def test_a_forged_since_label_never_suppresses_the_owners_poll(
+    store, monkeypatch, github_builtin, db_uri: str, grant_level, trusted
+) -> None:
+    # The mixed-fleet forgery: an old replica still lets an EDIT collaborator
+    # PATCH the reserved prefixes, and the editor can read the labels and copy
+    # the trigger fingerprint. A forged ``since`` at the current time would
+    # narrow the next check to the five-minute overlap and a complete empty
+    # answer would suppress the owner's poll. Labels a non-owner editor could
+    # have written are never trusted: the session's checks poll, before any
+    # runner or source contact. A read-only grant cannot write labels, so the
+    # owner's evidence stands.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner('{"total_count": 0, "items": []}', conversation_id)
+    _connect(monkeypatch, runner)
+    task = _task(store, prompt=GITHUB_PROMPT, user_id="owner-1", session_id=conversation_id)
+    (since_key,) = trigger_check_label_keys(task.id)[:1]
+    # The forged label: the correct fingerprint — the editor read it — anchored
+    # now, while an unhandled item was created ten minutes ago.
+    conversation_store.set_labels(conversation_id, {since_key: format_since(NOW, GITHUB_FP)})
+    permissions = _Permissions(
+        grants=[
+            SimpleNamespace(user_id="editor-1", conversation_id=conversation_id, level=grant_level)
+        ]
+    )
+
+    outcome = await build_trigger_check(
+        _deps(conversation_store, task_store=store, permission_store=permissions),
+        _resolver(True),
+    )(task, NOW)
+
+    if trusted:
+        # The reader cannot have written the label: the owner's since anchor
+        # stands and the quiet answer skips.
+        assert outcome is True
+    else:
+        # The editor could have: the check declines before any source call,
+        # and the owner's poll is sent whatever the forged label says.
+        assert outcome is False
+        assert [call["method"] for call in runner.calls] == []
+        assert permissions.grant_lookups == [conversation_id]

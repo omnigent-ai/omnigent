@@ -1336,6 +1336,38 @@ async def _record_unresolved(
         return
 
 
+async def _session_labels_writable_by_another_user(
+    permission_store: Any, conversation_id: str, owner_user_id: str | None
+) -> bool:
+    """Whether a principal other than the owner can edit the session's labels.
+
+    Coverage labels are written through the session labels API, which any
+    principal with edit access reaches — and a mixed fleet still holds
+    replicas that allow it on the reserved prefixes, so an EDIT collaborator
+    can forge a label new replicas trust. Rather than authenticating each
+    label, a session whose labels could have been replaced that way never has
+    them trusted at all: one bounded, indexed permission read, and any
+    non-owner grant at edit level or higher declines the check. A deployment
+    without a permission store has no session labels API either, so its
+    labels cannot be written by a collaborator and the check proceeds.
+    """
+    if permission_store is None:
+        return False
+    list_grants = getattr(permission_store, "list_for_session", None)
+    if list_grants is None:
+        return True
+    try:
+        grants, cursor = await asyncio.to_thread(list_grants, conversation_id, limit=100)
+    except Exception:  # noqa: BLE001 — unreadable principals are not none
+        return True
+    if cursor is not None:
+        # More grants than one page: the principal set is not established.
+        return True
+    from omnigent.server.auth import LEVEL_EDIT
+
+    return any(grant.user_id != owner_user_id and grant.level >= LEVEL_EDIT for grant in grants)
+
+
 async def _run_trigger_check(
     deps: FireDeps,
     task: ScheduledTask,
@@ -1434,6 +1466,14 @@ async def _run_trigger_check_once(
     # The same admission a continued fire applies before it sends a prompt.
     if await continued_fire_admission_problem(deps, task, conversation) is not None:
         return _inconclusive(task, "not_authorized")
+    # A session whose labels a non-owner editor could have written — through a
+    # replica that still allows it on the reserved prefixes — never has its
+    # coverage labels trusted: its checks poll. Checked after the cheaper
+    # gates, and only with the feature on.
+    if await _session_labels_writable_by_another_user(
+        deps.permission_store, conversation.id, task.user_id
+    ):
+        return _inconclusive(task, "shared_editable_session")
     if task.execution_target == "managed_sandbox" and conversation.host_id != (
         continued_task_sandbox_host_id(task)
     ):

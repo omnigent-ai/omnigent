@@ -1998,3 +1998,66 @@ async def test_a_launch_that_changes_plugin_enablement_declines(
     )
     assert listed["result"]["schemas"] == []
     assert harness_stub.server.pid() is None
+
+
+@pytestmark_procfs
+async def test_an_exhausted_walk_never_certifies_one_visible_candidate(
+    tmp_path, monkeypatch
+) -> None:
+    # The budget boundary: a spawner with two threads, each forking one
+    # Claude-named child, with the aggregate read budget reduced to one. The
+    # first thread's children file reveals one candidate; the second thread's
+    # is beyond the budget, so the walk is incomplete and must decline — never
+    # certify the single visible candidate while another sits behind an
+    # unread thread.
+    import os
+    import subprocess
+    import sys
+    import time
+
+    from omnigent.runner import mcp_routes
+
+    bin_dir = tmp_path / "claude-bin"
+    bin_dir.mkdir()
+    claude_bin = bin_dir / "claude"
+    claude_bin.symlink_to(sys.executable)
+    spawner = tmp_path / "threaded-spawner.py"
+    # The leader forks one Claude-named child; one thread forks another and
+    # stays alive, so the two candidates sit behind two different children
+    # files — the leader's and the thread's — and a one-read budget can
+    # always see only one of them.
+    spawner.write_text(
+        "import subprocess, sys, threading, time\n"
+        "CLAUDE = sys.argv[1]\n"
+        "subprocess.Popen([CLAUDE, '-c', 'import time; time.sleep(60)'])\n"
+        "def spawn():\n"
+        "    subprocess.Popen([CLAUDE, '-c', 'import time; time.sleep(60)'])\n"
+        "    time.sleep(60)\n"
+        "threading.Thread(target=spawn).start()\n"
+        "time.sleep(60)\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, str(spawner), str(claude_bin)], start_new_session=True
+    )
+    _CLAUDE_TERMINALS.append(process)
+
+    def children_seen() -> int:
+        count = 0
+        for tid in os.listdir(f"/proc/{process.pid}/task"):
+            try:
+                with open(f"/proc/{process.pid}/task/{tid}/children", "rb") as handle:
+                    count += len(handle.read().split())
+            except OSError:
+                continue
+        return count
+
+    deadline = time.time() + 5
+    while time.time() < deadline and children_seen() < 2:
+        time.sleep(0.05)
+
+    monkeypatch.setattr(mcp_routes, "_PROCFS_WALK_MAX_READS", 1)
+    try:
+        assert mcp_routes._claude_cli_pid(process.pid) is None, "the incomplete walk declined"
+    finally:
+        monkeypatch.undo()
+        subprocess.run(["kill", "-TERM", str(process.pid)], check=False)

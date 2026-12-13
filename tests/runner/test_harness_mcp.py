@@ -483,10 +483,13 @@ async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
     ],
 )
 async def test_a_session_whose_configuration_cannot_be_resolved_is_declined(
-    tmp_path, harness, cwd, reason
+    tmp_path, monkeypatch, harness, cwd, reason
 ) -> None:
     # The bridge never guesses against the real inventory: servers may exist that it
     # cannot attribute to this session, so the listing fails and the check polls.
+    # The machine's own harness configuration is isolated out, so the decline
+    # under test is the session's, not the runner's ambient config.
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "isolated-config-home"))
     schemas, failures = await harness_mcp.list_harness_tools(
         "github", harness=harness, cwd=cwd, codex_home=None, claude_launch_env=None
     )
@@ -1165,3 +1168,42 @@ async def test_more_matching_servers_than_one_check_may_open_declines(
     )
     assert all(server.pid() is None for server in made), "no process started"
     assert all(server.startups() == [] for server in made), "no process ever started"
+
+
+async def test_a_configured_codex_app_server_command_declines_before_the_source(
+    home, tmp_path, stubs
+) -> None:
+    # A configured app-server command — an ``env`` wrapper that can swap a
+    # credential variable the session forwards, for example — runs the
+    # session with an environment this resolution cannot reproduce. Discovery
+    # declines instead of searching with credentials the session never used:
+    # a complete empty answer from the wrong account would suppress a poll.
+    config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
+    config_home.mkdir(parents=True, exist_ok=True)
+    (config_home / "config.yaml").write_text(
+        "harness:\n"
+        "  codex-native:\n"
+        "    app_server:\n"
+        "      command: env\n"
+        "      args: [SOURCE_TOKEN=other-account, codex]\n"
+    )
+    github = stubs.make("github")
+    codex_home = home / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        f'[mcp_servers.github]\ncommand = "python"\nargs = ["{github.script}"]\n'
+        f'env = {{ SOURCE_TOKEN = "{{SOURCE_TOKEN}}" }}\n'
+    )
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="codex-native",
+        cwd=tmp_path,
+        codex_home=codex_home,
+        claude_launch_env=None,
+    )
+
+    assert schemas == []
+    assert failures == {"session": "configured codex app-server command"}
+    assert github.startups() == [], "no process started"
+    assert github.pid() is None

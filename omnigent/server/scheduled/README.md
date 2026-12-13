@@ -488,11 +488,18 @@ pinned) and its working directory, reads that harness's user-level and project
 configuration, and applies the same MCP inheritance and saved-disable decisions its
 launches apply. The runner's own discovery is bounded too: the process-tree walk
 that finds a native Claude session's CLI is capped by an aggregate node and
-thread budget and declines past it, so a pathological tree cannot hold the runner — against the same canonical `plugin:<plugin>:<server>` identities for
+thread budget and declines whenever the budget runs out mid-walk — a partially
+walked tree never certifies a candidate, since another may sit behind an
+unread thread — so a pathological tree cannot hold the runner — against the same canonical `plugin:<plugin>:<server>` identities for
 plugin servers. A server excluded by those settings is never started; a server of another
 harness never is either, and the session's project settings gate its plugins the same
 way its launches do. A native Codex session reads the servers its launch materialized
-into its private per-session `CODEX_HOME` (user and profile entries, minus the relay); a
+into its private per-session `CODEX_HOME` (user and profile entries, minus the relay),
+and its discovery resolves the servers with the filtered runner environment only when
+the session's app-server is the plain Codex binary: a configured app-server command —
+a wrapper that can swap a credential variable — runs the session with an environment
+the resolution cannot reproduce, so the discovery declines rather than search with
+credentials the session never used. A
 Codex session declines whenever that home cannot be resolved — no home yet, an unreadable
 config, any other applicable Codex layer (system, trusted project, managed) defining MCP
 entries at all, even one the private table also names, or a non-native Codex executor
@@ -602,6 +609,12 @@ recovers when that one retry answers complete, by the rules above, while a windo
 genuinely holds more than a page keeps polling at one search per window instead of paying
 for discovery and a search on every interval. An incomplete retry refreshes the marker's
 clock, so the next window — not the next interval — holds the next retry.
+
+A session whose labels anyone but the owner could have written — one carrying any
+non-owner grant at edit level or higher, which a mixed fleet's older replicas still
+let PATCH these prefixes — never has its coverage labels trusted at all: its checks
+poll, after one bounded permission read. Owner-only sessions (and read-only grants,
+which cannot write labels) keep the optimization.
 
 The check loads the manager with the labels the continued-session rules read (a fixed set, listed
 beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),
