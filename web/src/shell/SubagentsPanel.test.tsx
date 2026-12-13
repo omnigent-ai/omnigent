@@ -15,6 +15,7 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ChildSessionInfo, useChildSessions } from "@/hooks/useChildSessions";
 import { useSession } from "@/hooks/useSession";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
 import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
 import type { AgentCosts } from "@/hooks/useAgentCosts";
@@ -174,6 +175,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  setOmnigentHostConfig({});
 });
 
 function CurrentPath() {
@@ -795,6 +797,18 @@ describe("SubagentsPanel", () => {
 
     expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root");
     expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root", expect.any(Number));
+  });
+
+  it("polls every child list at a host-supplied interval", () => {
+    // A host value is the only way the tree polls, at the root and at each row.
+    setOmnigentHostConfig({ pollIntervals: { childSessions: 30 } });
+    mockChildTree({ conv_root: [childInfo({ id: "c1", tool: "researcher" })] });
+
+    renderPanel({ rootSessionId: "conv_root" });
+
+    expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root", 30_000);
+    expect(useChildSessionsMock).toHaveBeenCalledWith("c1", 30_000);
+    expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root");
   });
 
   it("highlights the main row when conversationId === rootSessionId (on the parent)", () => {

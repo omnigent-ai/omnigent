@@ -9,6 +9,7 @@ import type {
   PullRequestInfo,
 } from "@/hooks/usePullRequests";
 import * as pullRequestHooks from "@/hooks/usePullRequests";
+import { setOmnigentHostConfig } from "@/lib/host";
 import {
   PULL_REQUEST_CONCURRENCY,
   PULL_REQUEST_REFRESH_MS,
@@ -108,6 +109,7 @@ describe("PullRequestQueue", () => {
 
 describe("useLivePullRequests", () => {
   beforeEach(() => {
+    setOmnigentHostConfig({});
     vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockReset();
   });
 
@@ -203,6 +205,38 @@ describe("useLivePullRequests", () => {
     expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(PULL_REQUEST_REFRESH_MS);
+    });
+    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(3));
+    vi.useRealTimers();
+  });
+
+  it("uses the host-provided Canvas pull-request refresh and retry intervals", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const refreshMs = 35_000;
+    const retryMs = 1_000;
+    setOmnigentHostConfig({
+      pollIntervals: {
+        canvasPullRequests: refreshMs / 1000,
+        canvasPullRequestRetry: retryMs / 1000,
+      },
+    });
+    vi.mocked(pullRequestHooks.fetchPullRequestInfo)
+      .mockRejectedValueOnce(new Error("runner offline"))
+      .mockResolvedValue(info(null));
+    renderHook(() => useLivePullRequests([session("s", "main")]), { wrapper });
+    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(retryMs + 50);
+    });
+    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(retryMs + 50);
+    });
+    expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(refreshMs);
     });
     await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(3));
     vi.useRealTimers();

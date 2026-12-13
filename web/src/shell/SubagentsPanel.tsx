@@ -46,6 +46,7 @@ import { shortModelName } from "@/components/CostRoutingControl";
 import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
+import { getOmnigentPollIntervals } from "@/lib/host";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import type { SessionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -81,7 +82,7 @@ interface SubagentsPanelProps {
 type ViewMode = "list" | "graph";
 
 export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanelProps) {
-  const { children, isLoading, error } = useChildSessions(rootSessionId);
+  const { children, isLoading, error } = useChildSessions(rootSessionId, ...treePollArgs());
   // Loaded only with the session overview feature on.
   const costs = useAgentCosts(rootSessionId).data ?? undefined;
   const [viewMode, setViewMode] = useState<ViewMode>("list");
@@ -449,6 +450,14 @@ function MainRow({
   );
 }
 
+// Optional staleness-floor poll for every child list in the tree, behind the
+// watch-set push. An embedding host can set it via OmnigentHostConfig; absent
+// that (standalone, or the value unset) no interval is passed and pushes alone apply.
+function treePollArgs(): [] | [number] {
+  const seconds = getOmnigentPollIntervals()?.childSessions;
+  return seconds && seconds > 0 ? [seconds * 1000] : [];
+}
+
 const ROOT_GUIDE_CENTER_PX = 26;
 
 // The root harness avatar's center sits at 26px (10px row inset + 16px).
@@ -500,7 +509,10 @@ function SubagentRow({
   // This child's own sub-agents, rendered as the next tree level.
   // Disabled (null id) at the depth cap so the fan-out of fetches is
   // bounded; ``useChildSessions`` skips the query entirely for null.
-  const { children: grandchildren } = useChildSessions(depth < MAX_TREE_DEPTH ? child.id : null);
+  const { children: grandchildren } = useChildSessions(
+    depth < MAX_TREE_DEPTH ? child.id : null,
+    ...treePollArgs(),
+  );
   const hasGrandchildren = grandchildren.length > 0;
   const ToggleIcon = collapsed ? ChevronRightIcon : ChevronDownIcon;
   return (
