@@ -4336,6 +4336,7 @@ async def test_a_retired_checks_delayed_write_cannot_overwrite_its_successor(
 
     write_started = threading.Event()
     release = threading.Event()
+    write_finished = threading.Event()
     order: list[str] = []
     real_write = conversation_store.set_labels_if
 
@@ -4349,7 +4350,9 @@ async def test_a_retired_checks_delayed_write_cannot_overwrite_its_successor(
         write_started.set()
         release.wait(5)
         order.append("retired-check")
-        return real_write(conversation_id_, expected, updates, deletes)
+        written = real_write(conversation_id_, expected, updates, deletes)
+        write_finished.set()
+        return written
 
     conversation_store.set_labels(
         conversation_id, {accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1)}
@@ -4398,8 +4401,7 @@ async def test_a_retired_checks_delayed_write_cannot_overwrite_its_successor(
     # holds the successor's record, so the write is a no-op — the successor's
     # state survives, and A's since anchor never lands.
     release.set()
-    await poll_until_async(lambda: order == ["retired-check"], timeout_s=5)
-    await asyncio.sleep(0.1)
+    await asyncio.wait_for(asyncio.to_thread(write_finished.wait), timeout=5)
     after = conversation_store.get_conversation(
         conversation_id, label_keys=(since_key, seen_key)
     ).labels
