@@ -51,6 +51,9 @@ _ROLE_CREATE_FIELDS = frozenset(
         "cost_control_mode_override",
         "subagent_routing_override",
         "mcp_registry_services",
+        "host_type",
+        "sandbox_provider",
+        "workspaces",
     }
 )
 
