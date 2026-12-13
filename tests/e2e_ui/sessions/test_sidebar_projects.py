@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -143,7 +144,7 @@ def test_move_session_into_new_project(
     with page.expect_response(
         lambda response: (
             response.request.method == "PATCH"
-            and response.url.endswith(f"/v1/sessions/{other_id}")
+            and urlsplit(response.url).path.endswith(f"/v1/sessions/{other_id}")
         )
     ) as filed:
         page.mouse.up()

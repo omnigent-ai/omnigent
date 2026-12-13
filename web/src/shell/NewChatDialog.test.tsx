@@ -8737,7 +8737,7 @@ describe("NewChatLandingScreen", () => {
     expect(createBody.labels?.omni_project).toBe("docs");
     expect(authenticatedFetchMock.mock.calls[1][0]).toBe("/v1/projects");
     const [patchUrl, patchInit] = authenticatedFetchMock.mock.calls[2];
-    expect(patchUrl).toBe("/v1/sessions/conv_new");
+    expect(patchUrl).toBe("/v1/sessions/conv_new?include_usage=false");
     expect((patchInit as RequestInit).method).toBe("PATCH");
     const patchBody = JSON.parse((patchInit as RequestInit).body as string) as {
       project_id: string;
@@ -8775,7 +8775,7 @@ describe("NewChatLandingScreen", () => {
 
     await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledTimes(3));
     const [patchUrl, patchInit] = authenticatedFetchMock.mock.calls[2];
-    expect(patchUrl).toBe("/v1/sessions/conv_new");
+    expect(patchUrl).toBe("/v1/sessions/conv_new?include_usage=false");
     const patchBody = JSON.parse((patchInit as RequestInit).body as string) as {
       project_id: string;
     };
