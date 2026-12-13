@@ -607,7 +607,12 @@ them needs. Until that many accepted polls are counted the keys stay unhandled, 
 still answers "new" — no answer, empty or not, may skip its poll — and the window is clamped to
 the bound the finding search covered. A poll that handles
 fewer items than it was sent (for example, after a refused call) is retried at the hourly safety
-net. An incomplete page is retried at most once per safety-net window, searching from the
+net. A check that declines this way is observable as an inconclusive debug event carrying
+the reason `incomplete_marker`, one per check. Coverage is re-established three ways: a
+complete answer from the marker's bound — empty resolves the marker, recordable turns it
+into counted debt — on the once-per-safety-net-window retry, or a trigger edit, whose new
+configuration ignores the old marker and establishes its own evidence. An incomplete
+page is retried at most once per safety-net window, searching from the
 marker's bound: a transient incompleteness — a source's index lag, a pagination blip —
 recovers when that one retry answers complete, by the rules above, while a window that
 genuinely holds more than a page keeps polling at one search per window instead of paying

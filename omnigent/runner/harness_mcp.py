@@ -91,6 +91,50 @@ class _ResolvedServer:
         return f"{compute_server_hash(self.config, self.cwd)}:{self.transport}"
 
 
+def _codex_launch_env_overrides(codex_home: Path | None) -> tuple[dict[str, str], str | None]:
+    """The native app-server launcher's own environment overrides for one session.
+
+    The launch runs the app-server with the filtered runner environment plus the
+    private ``CODEX_HOME``, and a Databricks-profile launch pins
+    ``DATABRICKS_HOST`` to the workspace origin its materialized provider names.
+    Both are reproduced from the session's own private home, so a server that
+    reads either variable sees the session's value, never the runner's ambient
+    one. A materialized provider whose origin cannot be read back is not
+    reproducible, and the discovery declines rather than let a server answer
+    for the wrong account.
+    """
+    if codex_home is None:
+        return {}, None
+    overrides = {"CODEX_HOME": str(codex_home)}
+    try:
+        import tomllib
+
+        config = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        # The server listing declines separately on an unreadable config; the
+        # overrides here only add what a readable one can prove.
+        return overrides, None
+    providers = config.get("model_providers") if isinstance(config, dict) else None
+    if not isinstance(providers, dict):
+        return overrides, None
+    from urllib.parse import urlsplit
+
+    from omnigent.databricks_ai_gateway import is_databricks_ai_gateway_url
+
+    for provider in providers.values():
+        if not isinstance(provider, dict):
+            continue
+        base_url = provider.get("base_url")
+        if not isinstance(base_url, str) or not is_databricks_ai_gateway_url(base_url):
+            continue
+        origin = urlsplit(base_url)
+        if not origin.scheme or not origin.netloc:
+            return {}, "the codex provider's workspace origin cannot be reproduced"
+        overrides["DATABRICKS_HOST"] = f"{origin.scheme}://{origin.netloc}"
+        return overrides, None
+    return overrides, None
+
+
 def _resolve_source(
     source: str,
     harness: str | None,
@@ -122,7 +166,10 @@ def _resolve_source(
             return [], {"session": "configured codex app-server command"}
         from omnigent.inner.codex_executor import _clean_codex_env
 
-        effective_launch_env = _clean_codex_env()
+        overrides, problem = _codex_launch_env_overrides(codex_home)
+        if problem is not None:
+            return [], {"session": problem}
+        effective_launch_env = {**_clean_codex_env(), **overrides}
     try:
         configured = session_configured_mcp_servers(
             harness,

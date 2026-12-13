@@ -55,6 +55,9 @@ if __name__ == "__main__":
     if os.environ.get("STUB_MARKER_OBSERVE"):
         with open(os.environ["STUB_MARKER_OBSERVE"], "w") as handle:
             handle.write(os.environ.get("RUNNER_ONLY_MARKER", "<unset>"))
+    if os.environ.get("STUB_ENV_OBSERVE"):
+        with open(os.environ["STUB_ENV_OBSERVE"], "w") as handle:
+            handle.write(os.environ.get(os.environ.get("STUB_ENV_VAR", ""), "<unset>"))
     if os.environ.get("STUB_PID_FILE"):
         with open(os.environ["STUB_PID_FILE"], "a") as handle:
             handle.write(str(os.getpid()) + chr(10))

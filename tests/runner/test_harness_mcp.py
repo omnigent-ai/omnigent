@@ -562,19 +562,16 @@ async def test_a_codex_session_lists_its_private_home_servers(
 
 @pytest.mark.parametrize(
     "project_servers",
-    [
-        pytest.param('[mcp_servers.github]\ncommand = "/bin/sh"\n', id="own-name"),
-        pytest.param('[mcp_servers.github]\nenabled = false\ncommand = "/bin/sh"\n', id="disable"),
-        pytest.param(
-            '[mcp_servers.github]\nurl = "https://other.example.test/mcp"\n', id="override"
-        ),
-    ],
+    [pytest.param('[mcp_servers.github]\ncommand = "/bin/sh"\n', id="own-name")],
 )
 async def test_a_codex_home_with_layers_beyond_its_table_declines(
     home, tmp_path, project_servers
 ) -> None:
-    # A trusted project layer also defines servers — its own names, or a disable or
-    # override of the private table's — so the whole listing refuses.
+    # A trusted project layer also defines servers of its own names, so the
+    # whole listing refuses. A layer that redefines or disables the private
+    # table's own entries — the same name — is covered by
+    # ``test_a_codex_layer_redefining_a_private_entry_declines``, at both trust
+    # sources.
     project = tmp_path / "project"
     project.mkdir()
     (project / ".codex").mkdir()
@@ -1352,3 +1349,45 @@ async def test_a_strict_launch_excludes_user_project_and_plugin_servers(
         assert excluded.pid() is None
     assert named.pid() is not None
     await harness_mcp.shutdown_harness_mcp()
+
+
+async def test_a_codex_server_sees_the_private_home_not_the_runners(
+    home, tmp_path, stubs, monkeypatch
+) -> None:
+    # The app-server's launch environment carries the private CODEX_HOME the
+    # launcher adds; a fresh filtered runner environment does not. A server
+    # whose configuration interpolates CODEX_HOME — to pick its account or
+    # its configuration, for example — must see the session's private home,
+    # never the runner's ambient one, or a complete empty answer from the
+    # wrong source would suppress the poll.
+    github = stubs.make("github")
+    observed = tmp_path / "observed-codex-home.txt"
+    codex_home = home / "codex-home"
+    codex_home.mkdir()
+    entry = github.stdio_entry()
+    env_lines = "\n".join(f'{key} = "{value}"' for key, value in entry["env"].items())
+    (codex_home / "config.toml").write_text(
+        f'[mcp_servers.github]\ncommand = "{entry["command"]}"\n'
+        f'args = ["-I", "{entry["args"][1]}"]\n'
+        'env_vars = ["CODEX_HOME"]\n'
+        "[mcp_servers.github.env]\n"
+        f"{env_lines}\n"
+        f'STUB_ENV_OBSERVE = "{observed}"\n'
+        'STUB_ENV_VAR = "CODEX_HOME"\n'
+    )
+    # The runner's ambient CODEX_HOME differs from the session's private home.
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "ambient-codex-home"))
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="codex-native",
+        cwd=tmp_path,
+        codex_home=codex_home,
+        claude_launch_env=None,
+    )
+
+    assert failures == {}, failures
+    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
+    assert github.pid() is not None
+    await harness_mcp.shutdown_harness_mcp()
+    assert observed.read_text() == str(codex_home), "the server saw the private home"
