@@ -52,6 +52,8 @@ def validated_checkpoint(
         if strict:
             raise RecoveryUnreadable("its CHECKED_THROUGH is not a real timestamp") from error
         return stored
+    if strict and parsed > now:
+        raise RecoveryUnreadable("its CHECKED_THROUGH is in the future")
     floor = datetime.strptime(stored, CHECKPOINT_FORMAT).replace(tzinfo=UTC) if stored else None
     if parsed > now or (floor and parsed < floor):
         return stored
@@ -133,7 +135,7 @@ def _send_outcome(output: str | None) -> str:
         return "unknown"
     if not isinstance(result, dict):
         return "unknown"
-    if result.get("delivery") == "refused":
+    if result.get("delivery") == "refused" or result.get("rejected") is True:
         return "failed"
     if "error" not in result and isinstance(result.get("queued"), bool):
         return "sent"
@@ -213,13 +215,16 @@ def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) ->
         for item in window
         if isinstance(item.data, FunctionCallOutputData)
     }
-    lists: dict[str, list[str]] = {"sent": [], "unknown": [], "failed": []}
-    for line in text.splitlines():
-        ts = _first_title_ts(line, channel_id) if "DELIVERY_PENDING" in line else None
-        if ts is not None:
-            lists["unknown"].append(ts)
+    # Oldest first, so a title's later outcome replaces an earlier one.
+    latest: dict[str, str] = {}
     for item in reversed(window):
         data = item.data
+        if text and _reply_text(data) == text:
+            for line in text.splitlines():
+                ts = _first_title_ts(line, channel_id) if "DELIVERY_PENDING" in line else None
+                if ts is not None:
+                    latest[ts] = "unknown"
+            continue
         if not isinstance(data, FunctionCallData) or not (
             data.name == "sys_session_message" or data.name.endswith("__sys_session_message")
         ):
@@ -236,7 +241,10 @@ def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) ->
             else None
         )
         if ts is not None:
-            lists[_send_outcome(outputs.get(data.call_id))].append(ts)
+            latest[ts] = _send_outcome(outputs.get(data.call_id))
+    lists: dict[str, list[str]] = {"sent": [], "unknown": [], "failed": []}
+    for ts, outcome in latest.items():
+        lists[outcome].append(ts)
     cutoff = (now - REFUSAL_RETRY_WINDOW).timestamp()
     lists["failed"] = [ts for ts in lists["failed"] if float(ts) >= cutoff]
     return {name: list(dict.fromkeys(values)) for name, values in lists.items()}

@@ -103,6 +103,7 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
         "through": _ts(900),
         "sent": _ts(800),
         "failed": _ts(700),
+        "rejected": _ts(750),
         "pending": _ts(650),
         "unknown": _ts(300),
         "other_channel": _ts(6000),
@@ -120,6 +121,7 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
         f"Slack threads: {json.dumps(threads)}"
     )
     refused = json.dumps({"error": "Session message refused", "delivery": "refused"})
+    rejected = {"queued": True, "item_id": "item_1", "rejected": True, "reason": "failed"}
     # A reply cut off after a newer CHECKED_THROUGH is not a completed record.
     interrupted = _message("assistant", f"CHECKED_THROUGH: {_iso(30)}\nSlack thr")
     interrupted.data.interrupted = True
@@ -129,8 +131,10 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
         session_id,
         [
             _message("user", "Poll Slack."),
+            *_send("call_refused_then_sent", facts["sent"], refused),
             *_send("call_sent", facts["sent"], json.dumps({"queued": True})),
             *_send("call_failed", facts["failed"], refused),
+            *_send("call_rejected", facts["rejected"], json.dumps(rejected)),
             _message("assistant", reply),
             _message("user", "Poll Slack."),
             progress,
@@ -261,8 +265,11 @@ def _assert_full_record(prompt: str, residual: str, facts: dict[str, str]) -> No
     unknown = next(line for line in lines if line.startswith("Outcome unknown"))
     assert f"Slack {CHANNEL} {facts['pending']}" in unknown
     assert f"Slack {CHANNEL} {facts['unknown']}" in unknown
+    # A queued-but-rejected send is a refusal; a title refused and then sent is forwarded only.
     failed = next(line for line in lines if line.startswith("Refused"))
-    assert failed.endswith(f"Slack {CHANNEL} {facts['failed']}")
+    assert f"Slack {CHANNEL} {facts['failed']}" in failed
+    assert f"Slack {CHANNEL} {facts['rejected']}" in failed
+    assert facts["sent"] not in failed
     # Strict: the wrong channel, a bad timestamp, free text, sender facts and quotes are dropped.
     for dropped in ("C0X", "free text", "U0SENDER", "U0BOT", QUOTED_TS):
         assert dropped not in prompt
@@ -456,6 +463,7 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         ("missing_checkpoint", 409, "Unlink, then link the channel again"),
         ("garbled_checkpoint", 409, "Unlink, then link the channel again"),
         ("bad_date", 409, "Unlink, then link the channel again"),
+        ("future_date", 409, "Unlink, then link the channel again"),
         ("young_check", 409, "still running"),
         ("unnamed_poll", 409, "still running"),
         ("not_stopped", 409, "hasn't stopped"),
@@ -481,9 +489,12 @@ async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
         "bad_entry": "Slack threads: [1]",
         "bad_timestamp": 'Slack threads: [{"thread_ts":"invalid","through":"1700000000.000001"}]',
         "bad_date": "Slack threads: []",
+        "future_date": "Slack threads: []",
     }
     if damage in damaged_threads:
-        checkpoint = "2026-02-31T00:00:00Z" if damage == "bad_date" else _iso(60)
+        checkpoint = {"bad_date": "2026-02-31T00:00:00Z", "future_date": _iso(-3600)}.get(
+            damage, _iso(60)
+        )
         conversations.append(
             watcher.session_id,
             [_message("assistant", f"CHECKED_THROUGH: {checkpoint}\n{damaged_threads[damage]}")],
