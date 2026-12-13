@@ -323,6 +323,8 @@ class FactoryRuntime:
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
+        # Whether a running persistent scheduler purges deleted tasks' history.
+        self.slack_manager_history_purged: Callable[[], bool] = lambda: False
         self.slack_manager_permissions: Any = None
         self.slack_manager_executor = DedicatedExecutor(
             max_workers=4, thread_name_prefix="factory-slack-manager"

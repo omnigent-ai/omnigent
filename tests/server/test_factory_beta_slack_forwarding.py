@@ -627,9 +627,7 @@ async def test_only_the_current_private_watcher_polls(
     write_default_public_sessions_override(DefaultPublicSessions.ALL)
     repaired = await env.client.post(env.route + "/repair")
     assert repaired.status_code == 200, repaired.text
-    # Retired: the row is gone, or deleted with its history left to the scheduler's purge.
-    retired = env.tasks.get(previous.id)
-    assert retired is None or retired.state == "deleted"
+    assert env.tasks.get(previous.id) is None
     # A scheduler can retain an old row after its binding has moved to a replacement.
     assert env.factory.slack_manager_preflight(env.tasks, previous, (env.project, env.binding))
     current = env.tasks.get(repaired.json()["manager_task_id"])

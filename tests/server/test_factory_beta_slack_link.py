@@ -1044,13 +1044,19 @@ async def test_failed_unlink_holds_its_claim_until_retry(make: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unlink_purges_one_history_page_and_leaves_the_rest_to_the_scheduler(
-    make: Any, db_uri: str
+@pytest.mark.parametrize("scheduler_running", [True, False])
+async def test_unlink_leaves_a_long_run_history_to_a_running_scheduler(
+    make: Any, db_uri: str, scheduler_running: bool
 ) -> None:
-    """A watcher's long run history is cleared by the scheduler's purge, not inside Unlink."""
+    """With the persistent scheduler running, its purge clears a watcher's history, not Unlink."""
+    from unittest.mock import Mock
+
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
     from tests._helpers.statements import is_write_statement, recorded_statements
 
     app, client, project, binding, task = await _manager(make)
+    if scheduler_running:
+        app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
     tasks = app.state.scheduled_task_store
     runs = 500
     for index in range(runs):
@@ -1059,15 +1065,20 @@ async def test_unlink_purges_one_history_page_and_leaves_the_rest_to_the_schedul
     with recorded_statements(db_uri) as statements:
         unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
     assert unlinked.status_code == 200, unlinked.text
+    assert _claim(app) is None
     run_deletes = [
         sql
         for sql in statements
         if is_write_statement(sql)
         and sql.lstrip().upper().startswith("DELETE FROM SCHEDULED_TASK_RUNS")
     ]
+    if not scheduler_running:
+        # Nothing would purge it later, so Unlink drains the history itself, as before.
+        assert len(run_deletes) == runs // page
+        assert tasks.get(task.id) is None
+        return
     # One purge page, one batched delete; on main the request purged every page.
     assert len(run_deletes) == 1
-    assert _claim(app) is None
     assert tasks.get(task.id).state == "deleted"
     assert len(tasks.list_runs(task.id, limit=runs)[0]) == runs - page
 

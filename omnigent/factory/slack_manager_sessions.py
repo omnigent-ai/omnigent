@@ -19,6 +19,15 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
     """Wire lazy session-side capabilities; registration opens no store and runs no query."""
     # Scheduling runs on the session plane.
     runtime.slack_manager_tasks = lambda: getattr(state, "scheduled_task_store", None)
+
+    def history_purged() -> bool:
+        from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+
+        return isinstance(
+            getattr(state, "scheduled_task_scheduler", None), PersistentTaskScheduler
+        )
+
+    runtime.slack_manager_history_purged = history_purged
     runtime.slack_manager_permissions = state.permission_store
 
     def manager_session_problem(
