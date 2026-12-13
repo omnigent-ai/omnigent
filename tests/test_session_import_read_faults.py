@@ -1,7 +1,8 @@
 """Local-session read faults are contained and explained.
 
 Gaps fixed: non-UTF-8 bytes no longer hide sessions; invalid UTF-8 mid-file
-costs that record only, not the session; list/dict role/type skip that record.
+costs that record only, not the session; list/dict role/type skip that record;
+read budgets cap Qwen, Pi, Kiro and Kimi.
 """
 
 from __future__ import annotations

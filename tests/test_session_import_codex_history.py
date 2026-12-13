@@ -200,6 +200,44 @@ class CodexHistoryTest(unittest.TestCase):
         )
         self._thread_row(THREAD, base)
 
+    def test_fork_over_the_read_budget_keeps_its_inherited_history(self) -> None:
+        self._inherited_base()
+        fork = self._rollout(
+            FORK,
+            [
+                _meta(FORK, 5, {"thread_id": THREAD, "end_ordinal_exclusive": 5}),
+                _message("user", "forked q", 6),
+                _message("assistant", "forked a", 7),
+            ],
+        )
+        self._thread_row(FORK, fork)
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", fork.stat().st_size // 2):
+            session = load_codex_session(FORK, codex_home=self.home)
+        self.assertEqual(
+            _texts(session.items),
+            [
+                "user:q1",
+                "assistant:a1",
+                "user:q2",
+                "assistant:a2",
+                "user:forked q",
+                "assistant:forked a",
+            ],
+        )
+
+    def test_metadata_only_fork_over_the_read_budget_is_not_empty(self) -> None:
+        self._inherited_base()
+        fork = self._rollout(
+            FORK,
+            ["", "{not json", _meta(FORK, 5, {"thread_id": THREAD, "end_ordinal_exclusive": 5})],
+        )
+        self._thread_row(FORK, fork)
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", fork.stat().st_size // 2):
+            session = load_codex_session(FORK, codex_home=self.home)
+        self.assertEqual(
+            _texts(session.items), ["user:q1", "assistant:a1", "user:q2", "assistant:a2"]
+        )
+
     def test_metadata_only_fork_after_blank_and_corrupt_lines_is_not_empty(self) -> None:
         self._inherited_base()
         fork = self._rollout(
@@ -211,6 +249,22 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertEqual(
             _texts(session.items), ["user:q1", "assistant:a1", "user:q2", "assistant:a2"]
         )
+
+    def test_fork_with_its_own_compaction_baseline_reads_from_it_under_the_budget(self) -> None:
+        # The baseline replaces the inherited history, so the budgeted read skips the base.
+        self._inherited_base()
+        fork = self._rollout(
+            FORK,
+            [
+                _meta(FORK, 5, {"thread_id": THREAD, "end_ordinal_exclusive": 5}),
+                _compacted(6, _user_entry("summary")),
+                _message("user", "after", 7),
+            ],
+        )
+        self._thread_row(FORK, fork)
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", fork.stat().st_size - 1):
+            session = load_codex_session(FORK, codex_home=self.home)
+        self.assertEqual(_texts(session.items), ["<compaction>", "user:after"])
 
     def test_nested_cutoff_is_capped_by_the_outer_one_and_cycles_stop(self) -> None:
         self._reverted_thread()
