@@ -159,6 +159,12 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
             ["--workload=batch", "--sandbox=read-only", "--permission-mode", "plan"],
             ("--workload=batch", "--permission-mode", "plan"),
         ),
+        (
+            None,
+            None,
+            ["--print", "--append-subagent-system-prompt-file", "--sandbox=read-only"],
+            ("--print", "--append-subagent-system-prompt-file", "--sandbox=read-only"),
+        ),
     ],
     ids=[
         "effort-only",
@@ -182,6 +188,7 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         "selector-token-as-prompt-value",
         "selector-as-workload-value",
         "joined-workload-followed-by-selector",
+        "selector-as-subagent-prompt-file",
     ],
 )
 def test_build_claude_native_base_args(
