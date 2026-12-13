@@ -236,15 +236,23 @@ async def _refresh_project_sessions(app: Any, project_id: str, identity_id: str 
                 conversations.get_conversations, page.candidates, label_keys=_REFRESH_LABEL_KEYS
             )
             candidates = [found[sid] for sid in page.candidates if sid in found]
-            harnesses = await asyncio.to_thread(_native_harnesses, candidates)
-            for conversation in candidates:
-                harness = harnesses.get(conversation.id)
-                if harness is None:
-                    continue
+            # Resolved a cap's worth at a time, so candidates past the cap cost no agent read.
+            for start in range(0, len(candidates), MAX_SESSIONS_PER_EDIT):
+                chunk = candidates[start : start + MAX_SESSIONS_PER_EDIT]
                 if handled >= MAX_SESSIONS_PER_EDIT:
-                    skipped += 1
-                elif await _refresh_session(app, conversation, harness, initializer=initializer):
-                    handled += 1
+                    skipped += len(chunk)
+                    continue
+                harnesses = await asyncio.to_thread(_native_harnesses, chunk)
+                for conversation in chunk:
+                    harness = harnesses.get(conversation.id)
+                    if harness is None:
+                        continue
+                    if handled >= MAX_SESSIONS_PER_EDIT:
+                        skipped += 1
+                    elif await _refresh_session(
+                        app, conversation, harness, initializer=initializer
+                    ):
+                        handled += 1
         if page.next_after is None:
             break
         after = page.next_after

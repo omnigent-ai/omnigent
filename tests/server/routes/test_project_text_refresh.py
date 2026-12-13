@@ -55,6 +55,7 @@ MakeApp = Callable[[str], Awaitable[tuple[httpx.AsyncClient, Any]]]
 # refresh-only request costs. Flat in the number of runners; a project with no candidates
 # costs the edit alone (21 statements).
 FIXED_STATEMENTS = 31
+_UNLABELLED_PAST_CAP = 60
 PUSH_STATEMENTS = 9
 
 
@@ -143,6 +144,7 @@ def _live_session(
     *,
     identity_id: str | None = None,
     harness: str | None = "claude-native",
+    session_id: str | None = None,
 ) -> str:
     """A bound native session of *harness* filed in *project_id*, for *identity_id* if given.
 
@@ -167,6 +169,7 @@ def _live_session(
         runner_id=RUNNER_ID,
         project_id=project_id,
         labels=labels,
+        conversation_id=session_id,
     )
     return session.id
 
@@ -429,10 +432,16 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
     requests: list[httpx.Request] = []
     _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
     project_id = await _project(client, db_uri)
-    sessions = [_live_session(db_uri, project_id) for _ in range(MAX_SESSIONS_PER_EDIT + 5)]
+    sessions = [
+        _live_session(db_uri, project_id, session_id=f"{index:032x}")
+        for index in range(MAX_SESSIONS_PER_EDIT + 5)
+    ]
     for session_id in sessions:
         await _initialize(app, db_uri, session_id)
         requests.clear()
+    # Sessions whose agent decides the harness, ordered after the cap: they cost no agent read.
+    for index in range(_UNLABELLED_PAST_CAP):
+        _live_session(db_uri, project_id, harness=None, session_id=f"f{index:031x}")
     if provider == "fails":
         # A provider that can't read the text still costs its work, so the cap holds.
         reads: list[str] = []
@@ -454,8 +463,9 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
     pushed = _pushed(requests)
     assert len(pushed) == MAX_SESSIONS_PER_EDIT
     assert len({session_id for session_id, _ in pushed}) == MAX_SESSIONS_PER_EDIT
-    assert any("5 matching session(s)" in record.getMessage() for record in caplog.records)
     assert len(statements) == FIXED_STATEMENTS + PUSH_STATEMENTS * MAX_SESSIONS_PER_EDIT
+    past_cap = f"{5 + _UNLABELLED_PAST_CAP} matching session(s)"
+    assert any(past_cap in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
