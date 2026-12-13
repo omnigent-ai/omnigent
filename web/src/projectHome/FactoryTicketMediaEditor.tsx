@@ -21,7 +21,9 @@ import {
   ticketMediaMarkdown,
   ticketMediaReferences,
   removeTicketMedia,
+  isTicketTextType,
 } from "./factoryTicketMediaFormat";
+import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { refreshProjectFileLists } from "./ProjectFiles";
 
@@ -77,7 +79,11 @@ export function useFactoryTicketMedia(
       );
     },
     onSuccess: (file, selection) => {
-      selection.completed = ticketMediaMarkdown(file.filename, file.url);
+      selection.completed = ticketMediaMarkdown(
+        file.filename,
+        file.url,
+        isTicketTextType(file.content_type),
+      );
       if (
         !selection.controller.signal.aborted &&
         selection.sender.owner === factoryDraftSender().owner
@@ -237,7 +243,7 @@ export function FactoryTicketMediaEditor({
         <input
           ref={input}
           type="file"
-          aria-label="Attach images or videos"
+          aria-label="Attach images, videos or text files"
           hidden
           multiple
           accept={FACTORY_MEDIA_ACCEPT}
@@ -253,7 +259,7 @@ export function FactoryTicketMediaEditor({
           variant="ghost"
           size="sm"
           disabled={disabled}
-          title="Pick, paste or drop images or videos · up to 50 MB each"
+          title="Pick, paste or drop images, videos or text files · up to 50 MB each"
           onClick={() => input.current?.click()}
         >
           <PaperclipIcon aria-hidden /> Attach media
@@ -310,11 +316,17 @@ export function FactoryTicketMediaEditor({
                   className="flex min-w-0 items-start gap-2"
                 >
                   <div className="min-w-0 flex-1">
-                    <FactoryTicketMedia
-                      projectId={projectId}
-                      fileId={reference.fileId}
-                      alt={reference.alt}
-                    />
+                    {reference.kind === "file" ? (
+                      <FactoryTicketFileLink projectId={projectId} fileId={reference.fileId}>
+                        {reference.alt}
+                      </FactoryTicketFileLink>
+                    ) : (
+                      <FactoryTicketMedia
+                        projectId={projectId}
+                        fileId={reference.fileId}
+                        alt={reference.alt}
+                      />
+                    )}
                   </div>
                   <Button
                     type="button"
@@ -339,7 +351,7 @@ export function FactoryTicketMediaEditor({
       {dragging && target && (
         <FileDropOverlay
           container={target}
-          label={disabled ? "Upload unavailable" : "Drop images or videos"}
+          label={disabled ? "Upload unavailable" : "Drop images, videos or text files"}
         />
       )}
     </div>

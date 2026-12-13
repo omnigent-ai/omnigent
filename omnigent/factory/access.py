@@ -298,6 +298,16 @@ async def require_project(
                     code=ErrorCode.FORBIDDEN,
                 )
         if source is not None:
+            # An agent filed in another project needs that project's board-reader link.
+            origin = getattr(request.state, "verified_agent_origin", None)
+            home_project_id = origin.source.project_id if origin and origin.source else None
+            if home_project_id is not None and home_project_id != caller.project.id:
+                from omnigent.factory import board_reads
+
+                home = factory.project(home_project_id, refresh_gate=False)
+                if home is None:
+                    raise not_found()
+                board_reads.require_reader(home, caller.project)
             resolved = agent_caller(
                 factory,
                 caller.project,

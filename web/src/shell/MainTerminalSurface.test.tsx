@@ -34,8 +34,12 @@ vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   useCreateTerminal: () => ({ launch: shells.createTerminal, isPending: false }),
   useDeleteTerminal: () => ({ mutate: vi.fn(), isPending: false }),
 }));
-const floating = vi.hoisted(() => ({ shown: false }));
-vi.mock("./useFloatingPanes", () => ({ useFloatingPanesShown: () => floating.shown }));
+// `shown` is the Floating panes corners; `layout` is the floating design, with either corners.
+const floating = vi.hoisted(() => ({ shown: false, layout: false }));
+vi.mock("./useFloatingPanes", () => ({
+  useFloatingPanesShown: () => floating.shown,
+  useFloatingLayoutShown: () => floating.layout,
+}));
 // Each view reports the props it was given; the Terminal view also reports showing a shell.
 vi.mock("./MainTerminalView", () => ({
   MainTerminalView: (props: { onShownTerminalKeys?: (keys: readonly string[]) => void }) => {
@@ -75,6 +79,7 @@ afterEach(() => {
   gate.panesView = false;
   shells.createTerminal.mockReset();
   floating.shown = false;
+  floating.layout = false;
   loaded.fails = false;
   vi.restoreAllMocks();
 });
@@ -107,6 +112,7 @@ describe("MainTerminalSurface", () => {
       readOnly: false,
       chatShown: true,
       cards: false,
+      floatingLayout: false,
     });
   });
 
@@ -116,6 +122,14 @@ describe("MainTerminalSurface", () => {
     render(<Surface />);
     await screen.findByTestId("panes-view");
     expect(propsOf("panes-view")).toMatchObject({ cards: true });
+  });
+
+  it("keeps the floating design's behavior with sharp corners, drawing no cards", async () => {
+    gate.panesView = true;
+    floating.layout = true;
+    render(<Surface />);
+    await screen.findByTestId("panes-view");
+    expect(propsOf("panes-view")).toMatchObject({ cards: false, floatingLayout: true });
   });
 
   it("falls back to the Terminal view when the panes view fails, leaving the page as it is", async () => {

@@ -21,9 +21,11 @@ import textwrap
 import threading
 import time
 import unicodedata
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
 from http.client import BadStatusLine, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
@@ -968,6 +970,63 @@ def test_background_agent_mark_rescans_a_rewritten_transcript(
     assert reader.read() is False
     _append_entries(transcript_path, padding)
     assert reader.read() is False
+
+
+_HOOK_COMMAND = "check-work-is-committed.sh"
+
+
+def _record(entry_type: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "type": entry_type,
+        "uuid": str(uuid.uuid4()),
+        # Claude stamps records when it writes them, at millisecond resolution.
+        "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "isSidechain": False,
+        **fields,
+    }
+
+
+def _stop_hook_summary(*hook_errors: str) -> dict[str, Any]:
+    return _record(
+        "system",
+        subtype="stop_hook_summary",
+        hookCount=2,
+        hookErrors=list(hook_errors),
+        preventedContinuation=False,
+        hasOutput=bool(hook_errors),
+        stopReason="",
+        level="suggestion",
+    )
+
+
+def _blocked_stop(
+    reason: str = "Commit your work before finishing.", **fields: Any
+) -> list[dict[str, Any]]:
+    """What Claude Code writes when a Stop hook exits 2 with ``reason`` on stderr."""
+    return [
+        _record(
+            "user",
+            isMeta=True,
+            message={
+                "role": "user",
+                "content": f"Stop hook feedback:\n[{_HOOK_COMMAND}]: {reason}\n",
+            },
+            **fields,
+        ),
+        _stop_hook_summary(f"[{_HOOK_COMMAND}]: {reason}\n"),
+    ]
+
+
+def test_a_stop_hook_feedback_prompt_is_not_mirrored_to_the_chat(tmp_path: Path) -> None:
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("".join(json.dumps(record) + "\n" for record in _blocked_stop()))
+
+    result = claude_native_bridge.read_transcript_items_from_offset(
+        transcript, 0, start_line=0, agent_name="claude"
+    )
+
+    assert result.items == []
+    assert result.stop_hook_feedback_at is not None
 
 
 @pytest.mark.parametrize("updated_file", ["hook_identity", "model_vocabulary"])

@@ -916,6 +916,7 @@ function FactoryProjectHome({
               <FactoryNewTicketPanel
                 projectId={projectId}
                 canEdit={canEditBoard(level)}
+                level={level}
                 boardHref={boardHref}
                 onClose={closePanel}
                 expanded={expanded}

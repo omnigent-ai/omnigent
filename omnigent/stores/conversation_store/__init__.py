@@ -28,6 +28,32 @@ _logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class DailyCostDelta:
+    """One cost increment for a user's daily rollup (see :meth:`ConversationStore.add_daily_cost`).
+
+    :param user_id: The user the cost is attributed to, e.g. ``"alice@example.com"``.
+    :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g. ``"2026-06-05"``.
+    :param delta_usd: USD amount to add; must be positive.
+    """
+
+    user_id: str
+    day_utc: str
+    delta_usd: float
+
+
+class ConcurrentLabelInsert(Exception):
+    """A concurrent writer created the label after the input transaction read its absence."""
+
+
+@dataclass(frozen=True)
+class LabelChange:
+    """Transform a label in the same transaction as an input save or claim."""
+
+    key: str
+    apply: Callable[[str | None], str | None]
+
+
+@dataclass(frozen=True)
 class DeliveryClaim:
     """Complete a pinned receipt atomically with its destination input."""
 
@@ -681,9 +707,13 @@ class ConversationStore(ABC):
         status: str | None,
         expired_since: int | None = None,
         created_at: int | None = None,
+        label_change: LabelChange | None = None,
     ) -> bool:
         """
         Compare-and-set delivery state; None discards a canceled, unsent input.
+
+        A winning transition applies ``label_change`` under the conversation lock; an
+        exception from the transform rolls back the transition.
 
         With ``expired_since``, a discard also counts the input in the automatic
         expiry ledger in the same write, so a failed count leaves the input in place.
@@ -754,6 +784,36 @@ class ConversationStore(ABC):
     ) -> list[str]:
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
+
+    def list_host_startup_work_page(
+        self,
+        host_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 500,  # noqa: ARG002
+    ) -> tuple[list[str], str | None]:
+        """
+        Page a host's sessions, keeping those whose startup may still need its replica.
+
+        A page examines up to *limit* of the sessions assigned to the host, in id order
+        after *after*, and returns those among them, in the same order, that may have
+        startup work: a saved input waiting to be delivered or for its receipt, a startup
+        label other than ``failed``, a move's claim as the runner, or dropped automatic
+        updates not yet reported. Startup recovery leaves every other session as it is.
+
+        This default can't tell those sessions apart, so it returns every session, one
+        :meth:`list_host_conversation_ids` page at a time, and ignores *limit*.
+
+        :param host_id: The host whose sessions to page.
+        :param after: The cursor a previous page returned, or ``None`` to start.
+        :param limit: Most sessions one page examines.
+        :returns: The page's sessions with possible startup work, and the cursor for the
+            next page: the last session this page examined, or ``None`` after the host's
+            last session. A page can return no sessions and still a cursor.
+        """
+        ids = self.list_host_conversation_ids(host_id, after=after)
+        # 32 is that listing's default page size.
+        return ids, ids[-1] if len(ids) == 32 else None
 
     def __init__(
         self, storage_location: str, conversation_storage_location: str | None = None
@@ -1195,6 +1255,7 @@ class ConversationStore(ABC):
         items: list[NewConversationItem],
         *,
         delivery_claim: DeliveryClaim | None = None,
+        label_change: LabelChange | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1205,6 +1266,9 @@ class ConversationStore(ABC):
         item is returned in its place — flagged ``deduplicated`` — instead
         of inserting a duplicate. The existence check rides the append's
         own transaction, so idempotency costs no extra query.
+
+        For a single stable pending input, ``label_change`` is applied in the same
+        transaction as the initial insert. A duplicate leaves the label untouched.
 
         Implementations should fold the inserted items into the
         ``LATEST_ACTIVITY_ERROR_LABEL_KEY`` label with
@@ -1839,6 +1903,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         usage: dict[str, Any],
+        *,
+        daily_cost: DailyCostDelta | None = None,
     ) -> None:
         """
         Persist the cumulative LLM token usage for a conversation.
@@ -1854,6 +1920,9 @@ class ConversationStore(ABC):
             ``{"input_tokens": 1500, "output_tokens": 350,
             "total_tokens": 1850}``. May carry a nested ``"by_model"``
             sub-dict (per-model token/cost buckets), hence ``Any``.
+        :param daily_cost: When set, also adds this increment to the
+            user's daily rollup, as :meth:`add_daily_cost` would, in the
+            same transaction: both land or neither does, with one commit.
         """
         ...
 
@@ -2528,6 +2597,41 @@ class ConversationStore(ABC):
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    def list_spawn_tree_for_policy_page(
+        self,
+        root_conversation_id: str,  # noqa: ARG002 — default hook; backends override it
+        *,
+        full_row_ids: frozenset[str],  # noqa: ARG002
+        limit: int,  # noqa: ARG002
+        after: str | None = None,  # noqa: ARG002
+    ) -> PagedList[Conversation | SpawnTreeUsage] | None:
+        """
+        Read one page of a spawn tree for building a policy engine.
+
+        The engine takes labels, session state and the model override from the
+        evaluated conversation and its tree root, and only each other member's
+        place in the tree and usage. So members whose id is in *full_row_ids*
+        come back as full :class:`Conversation` rows, and every other member as a
+        :class:`SpawnTreeUsage`. Pages must hold exactly the members
+        :meth:`list_conversations` returns for ``root_conversation_id`` with
+        ``kind=None`` and ``include_archived=True``, as the same caller sees them:
+        the engine reads in the caller's request context, so a store whose reads
+        depend on the caller applies that caller here too.
+
+        :param root_conversation_id: Root of the spawn tree.
+        :param full_row_ids: Members to return as full rows, e.g. the evaluated
+            conversation and the tree root.
+        :param limit: Maximum members to return.
+        :param after: Id of the previous page's last member, or ``None``.
+        :returns: A page of members in a stable order, its ``last_id`` the cursor
+            for the next page; or ``None`` when the store has no such read, and the
+            engine lists full rows with :meth:`list_conversations`. The default
+            returns ``None``.
+        :raises StaleCursorError: If the store's cursor can go stale and *after* is
+            no longer in the tree; the engine then restarts the walk.
+        """
+        return None
 
     def list_spawn_tree_usage_page(
         self,

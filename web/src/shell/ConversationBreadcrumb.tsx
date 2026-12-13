@@ -130,7 +130,14 @@ export function ConversationBreadcrumb({
                     )}
                     aria-label={`Project: ${projectName}`}
                   >
-                    <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                    {showProjectName ? (
+                      <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                    ) : (
+                      // The same box as the clickable folder tag, so the title keeps its place.
+                      <span className="flex size-6 shrink-0 items-center justify-center">
+                        <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                      </span>
+                    )}
                     {showProjectName && <span className="max-w-48 truncate">{projectName}</span>}
                   </span>
                 </TooltipTrigger>

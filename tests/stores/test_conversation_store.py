@@ -38,11 +38,14 @@ from omnigent.session_import import (
     IMPORT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
 from omnigent.stores.conversation_store import (
+    PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     ConversationUpdateResult,
+    LabelChange,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -132,6 +135,25 @@ def test_replace_label_if_changes_only_the_expected_value(
     assert conversation_store.replace_label_if(source.id, "k", expected="mine", value=value)
     assert conversation_store.get_conversation(source.id).labels.get("k") == value
     assert not conversation_store.replace_label_if(source.id, "absent", expected="x", value="y")
+
+
+# Saving an input also creates its previously absent label, on every store dialect.
+def test_a_saved_input_writes_its_absent_label_in_the_same_transaction(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    source = conversation_store.create_conversation()
+    pending = NewConversationItem(
+        type="message",
+        response_id=PENDING_INPUT_RESPONSE_ID,
+        stable_id="a" * 32,
+        status="in_progress",
+        data=MessageData(role="user", content=[{"type": "input_text", "text": "Hi"}]),
+    )
+    conversation_store.append(
+        source.id, [pending], label_change=LabelChange("k", lambda previous: previous or "set")
+    )
+    assert conversation_store.get_conversation(source.id).labels["k"] == "set"
+    assert len(conversation_store.list_pending_inputs(source.id)) == 1
 
 
 def test_replace_label_if_can_require_the_label_to_be_absent(
@@ -692,6 +714,15 @@ def test_get_conversations_bulk(
                 connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
             )
         assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
+    # The expiry count stays out of ordinary bulk reads and appears only when a caller names it.
+    record_expired_automatic(conversation_store, a.id, trigger=uuid.uuid4().hex, since=1)
+    ordinary = conversation_store.get_conversations([a.id, b.id])
+    explicit = conversation_store.get_conversations(
+        [a.id, b.id], label_keys=(EXPIRED_AUTOMATIC_LABEL,)
+    )
+    assert EXPIRED_AUTOMATIC_LABEL not in ordinary[a.id].labels
+    assert EXPIRED_AUTOMATIC_LABEL in explicit[a.id].labels
+    assert EXPIRED_AUTOMATIC_LABEL not in explicit[b.id].labels
 
 
 def test_get_conversations_empty_input_skips_query(

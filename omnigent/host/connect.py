@@ -4699,8 +4699,11 @@ class HostProcess:
                 )
             else:
                 reader = self._workspace_reader(expanded)
-                with pr_resource.server_tracking(
-                    params.get("server_tracked"), params.get("default_pr_url")
+                with (
+                    pr_resource.server_tracking(
+                        params.get("server_tracked"), params.get("default_pr_url")
+                    ),
+                    pr_resource.github_read_budget_scope(params.get("github_read_budget")),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -5345,8 +5348,11 @@ class HostProcess:
         from omnigent.runner import pr_resource
 
         try:
-            with pr_resource.server_tracking(
-                params.get("server_tracked"), params.get("default_pr_url")
+            with (
+                pr_resource.server_tracking(
+                    params.get("server_tracked"), params.get("default_pr_url")
+                ),
+                pr_resource.github_read_budget_scope(params.get("github_read_budget")),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:

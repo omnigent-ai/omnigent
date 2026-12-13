@@ -2802,6 +2802,9 @@ async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unha
     assert json.loads(cancelled.body)["error"]["code"] == "upstream_cancelled"
     assert fault.status_code == 500
     assert json.loads(fault.body)["error"]["code"] == "internal_error"
+    # The server closes the socket after either answer, so both say so.
+    assert cancelled.headers["connection"] == "close"
+    assert fault.headers["connection"] == "close"
 
     records = [r for r in caplog.records if r.name == "omnigent.server.app"]
     assert len(records) == 2, f"expected one record per exception, got {records}"

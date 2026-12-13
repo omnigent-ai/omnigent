@@ -1055,13 +1055,23 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
             headers=env.headers,
             json={
                 "type": "session_message",
-                "data": {"message": "Sam in the Slack thread: Please use CSV."},
+                "data": {
+                    "message": (
+                        "Sender Slack user ID: U0PARTNER1\n"
+                        "Sender account type: other organization (Slack Connect)\n"
+                        "Channel ID: C0FORWARD\n"
+                        "Message text: Sam in the Slack thread: Please use CSV."
+                    )
+                },
             },
         )
         assert forwarded.is_success, forwarded.text
         saved = env.conversations.list_pending_inputs(env.router)
         assert saved and saved[0].data.startup_options.factory_level_cap == 2
-        assert "SLACK_REQUEST" in saved[0].data.model_dump_json()
+        saved_text = saved[0].data.model_dump_json()
+        assert "SLACK_REQUEST" in saved_text
+        facts = "Sender account type: other organization (Slack Connect)"
+        assert facts in saved_text and saved_text.index(facts) < saved_text.index("Please use CSV")
         headers = {**_bind_runner(env.db_uri, env.router), ORCHESTRATION_SOURCE_HEADER: env.router}
         failed, comment = await _call(
             env.client,
