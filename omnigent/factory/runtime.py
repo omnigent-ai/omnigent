@@ -761,7 +761,7 @@ class FactoryRuntime:
             )
             reading = params["name"] == "project_board_read"
             if reading:
-                require_reader(own, project)
+                await asyncio.to_thread(require_reader, own, project)
             if not reading:
                 from omnigent.factory.intake import authorize_person
 

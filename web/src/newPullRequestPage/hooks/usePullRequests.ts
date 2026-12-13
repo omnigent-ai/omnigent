@@ -444,6 +444,15 @@ export interface PullRequestAssociation {
   last_seen_at?: number | null;
 }
 
+/** A rate limit GitHub put on the host's login, as the host's failed read reported it. */
+export interface PullRequestRateLimit {
+  /** The GitHub host, when the host knew it. */
+  host?: string;
+  /** Epoch seconds when reads resume, only when the answer said; else they resume shortly. */
+  until?: number;
+  kind: "primary" | "secondary" | "local";
+}
+
 export interface PullRequestInfo {
   object: "session.github.info";
   prs?: PullRequestAssociation[];
@@ -476,6 +485,11 @@ export interface PullRequestInfo {
   pr_read?: string;
   /** A closed code for why the read gave no PR, with `pr_read` `"no_answer"` or `"failed"`. */
   pr_read_reason?: string;
+  /**
+   * GitHub rate limited the host's read of this PR or repository, so the read gave no answer.
+   * Sent only while the server's `github_read_budget` flag is on.
+   */
+  rate_limited?: PullRequestRateLimit;
   /** Set on the page only, once an account switch made this read's account unknown. */
   account_changed?: true;
   /** Set by this client on an overview restored from this device, until GitHub answers again. */

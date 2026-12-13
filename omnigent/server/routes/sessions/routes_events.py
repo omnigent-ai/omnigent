@@ -3215,6 +3215,10 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
                 on_input_receipt=_input_receipt if receipt_enabled else None,
+                saved_echo_waits=(
+                    (flags := getattr(request.app.state, "feature_flags", None)) is not None
+                    and flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+                ),
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
@@ -4427,6 +4431,9 @@ def register_events_routes(
                         "The runner for this session is not available — "
                         "it may have failed to start. See the host logs."
                     )
+                if isinstance(request, StartupInputContext):
+                    # Raise without persisting: the saved input fails once via its delivery path.
+                    raise OmnigentError(failure_message, code=ErrorCode.RUNNER_UNAVAILABLE)
                 offline_error = ErrorData(
                     source="execution",
                     code="runner_failed_to_start",

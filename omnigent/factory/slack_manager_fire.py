@@ -22,6 +22,14 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 
+def manager_poll_held(app_state: Any, task: ScheduledTask) -> bool:
+    """Whether a saved manager's poll can't run because Factory is off. Runs no query."""
+    if factory_target(task.prompt) is None:
+        return False
+    factory = getattr(app_state, "factory", None)
+    return factory is None or not factory.may_be_enabled() or not factory.enabled_for(task.user_id)
+
+
 async def skip_disabled_manager_fire(
     app_state: Any, task: ScheduledTask, finish: Callable[..., Awaitable[None]]
 ) -> bool:
@@ -64,9 +72,9 @@ async def manager_fire_problem(
     target = factory_target(task.prompt)
     if target is None:
         return None
-    factory = getattr(app_state, "factory", None)
-    if factory is None or not factory.may_be_enabled() or not factory.enabled_for(task.user_id):
+    if manager_poll_held(app_state, task):
         return "Factory is disabled; this run was skipped.", "factory_disabled"
+    factory = app_state.factory
     project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
     if (
         project is None

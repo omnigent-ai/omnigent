@@ -977,6 +977,7 @@ class _CountingKeyService:
     def reset(self) -> None:
         self.encrypts = 0
         self.decrypts = 0
+        self.batch_sizes: list[int] = []
 
     def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
         self.encrypts += 1
@@ -989,6 +990,12 @@ class _CountingKeyService:
         if self.fail_decrypt:
             raise RuntimeError("key service offline")
         return _xor(ciphertext, bytes.fromhex(metadata["nonce"]))
+
+    def decrypt_many(
+        self, workspace_id: int, items: list[tuple[dict[str, str], bytes]]
+    ) -> list[bytes]:
+        self.batch_sizes.append(len(items))
+        return [self.decrypt(metadata, ciphertext) for metadata, ciphertext in items]
 
 
 def _xor(data: bytes, key: bytes) -> bytes:
@@ -1385,6 +1392,44 @@ async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_k
     stored = _stored_config(db_uri, project_id)
     assert stored["model"] == "example-model"
     assert stored["factory"] == json.loads(before)["factory"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("projects", "query", "outage", "batch_sizes"),
+    # A cold page is one key call; the unpaged list opens in page-sized chunks; an outage
+    # stops after its first failed call.
+    [(3, "?limit=50", False, [3]), (201, "", False, [200, 1]), (201, "", True, [200])],
+)
+async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls(
+    server: Any,
+    db_uri: str,
+    key_service: _CountingKeyService,
+    projects: int,
+    query: str,
+    outage: bool,
+    batch_sizes: list[int],
+) -> None:
+    client, _provider, _app = await server("factory")
+    mandates = {await _project(client, db_uri): f"Mandate {number}." for number in range(projects)}
+    for project_id, mandate in mandates.items():
+        await _set_mandate(client, project_id, mandate)
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = outage
+    listed = await client.get(f"/v1/projects{query}", headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    assert key_service.batch_sizes == batch_sizes
+    factory = {item["id"]: item["config"]["factory"] for item in listed.json()["data"]}
+    expected = {
+        project_id: {"enabled": True} if outage else {"enabled": True, "mandate": mandate}
+        for project_id, mandate in mandates.items()
+    }
+    assert {project_id: factory[project_id] for project_id in mandates} == expected
+    if not outage:
+        # The opened page is cached, so listing it again makes no key call.
+        assert (await client.get(f"/v1/projects{query}", headers=AS_ALICE)).json() == listed.json()
+        assert key_service.batch_sizes == batch_sizes
 
 
 @pytest.mark.asyncio

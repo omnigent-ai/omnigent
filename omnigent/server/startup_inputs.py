@@ -191,9 +191,16 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
     return data.get("content", [])
 
 
-async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
-    """Restore native receipt matching after an AP restart, without submitting again."""
-    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
+async def restore_pending_inputs(
+    store: ConversationStore, session_id: str
+) -> list[ConversationItem]:
+    """
+    Restore native receipt matching after an AP restart, without submitting again.
+
+    :returns: The session's saved inputs as listed, for callers in the same event.
+    """
+    saved_inputs = await asyncio.to_thread(store.list_pending_inputs, session_id)
+    for item in saved_inputs:
         if (
             item.status == "incomplete"
             and pending_inputs.pending_id_for_stable_id(session_id, item.id) is None
@@ -224,6 +231,7 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
             conv = await asyncio.to_thread(store.get_conversation, session_id)
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
                 pending_inputs.mark_interrupted(session_id, [pending_id])
+    return saved_inputs
 
 
 @dataclass

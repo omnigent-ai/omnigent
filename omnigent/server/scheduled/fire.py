@@ -94,6 +94,7 @@ from omnigent.factory.slack_manager_fire import (
     initializing_first_start_retry,
     manager_factory,
     manager_fire_problem,
+    manager_poll_held,
     record_first_start_failure,
     skip_disabled_manager_fire,
 )
@@ -135,6 +136,7 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.dispatch_scheduler import (
+    TRIGGER_POLL_SECONDS,
     FireIdentity,
     FireIdentityRevoked,
     RecoveryResult,
@@ -781,6 +783,9 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
     """
 
     async def busy_until(task: ScheduledTask, now: int) -> int | None:
+        if manager_poll_held(deps.app_state, task):
+            # Factory is off: move the poll on without recording a skipped run.
+            return now + TRIGGER_POLL_SECONDS
         session = await _continued_session_activity(deps, task)
         if session is None:
             return None
