@@ -66,6 +66,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const floatingPanes = usePaneCorners().available;
   const pullRequestsV2 = usePullRequestsV2();
+  const githubReadBudget = isFeatureEnabled(info, "github_read_budget");
   return useMemo(
     () => ({
       notificationSettings,
@@ -85,6 +86,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       proactiveAgent,
       floatingPanes,
       pullRequestsV2,
+      githubReadBudget,
     }),
     [
       notificationSettings,
@@ -105,6 +107,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       proactiveAgent,
       floatingPanes,
       pullRequestsV2,
+      githubReadBudget,
     ],
   );
 }
