@@ -86,7 +86,7 @@ const PUBLIC_USER = "__public__";
 /** Numeric permission level → role name, for fixed (non-editable) rows. */
 const LEVEL_LABELS: Record<number, string> = {
   [LEVEL_READ]: "Viewer",
-  [LEVEL_COMMENT]: "Comment",
+  [LEVEL_COMMENT]: "Commenter",
   [LEVEL_EDIT]: "Editor",
   [LEVEL_MANAGE]: "Manager",
   [LEVEL_OWNER]: "Owner",
@@ -108,7 +108,7 @@ const VIEWER_ROLE: RoleOption = {
 
 const COMMENTER_ROLE: RoleOption = {
   value: LEVEL_COMMENT,
-  label: "Comment",
+  label: "Commenter",
   description: "Everything a Viewer can do, plus leave comments. Always sees files.",
 };
 
@@ -575,7 +575,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     description = "This link opens the selected file in full screen.";
   } else if (sharingReadOnly) {
     description = commentSharingEnabled
-      ? "This server allows read-only sharing, so people can only be added as Viewers or with Comment access."
+      ? "This server allows read-only sharing, so people can only be added as Viewers or Commenters."
       : "This server allows read-only sharing, so people can only be added as Viewers.";
   }
 
@@ -968,15 +968,14 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                         <InfoIcon className="size-3.5" />
                       </TooltipTrigger>
                       <TooltipContent className="max-w-64">
-                        Comment users always see files and can comment. Editors can also change
-                        files.
+                        Commenters always see files and can comment. Editors can also change files.
                       </TooltipContent>
                     </Tooltip>
                   </div>
                   <p id={filesDescriptionId} className="text-sm text-muted-foreground">
                     {!mayEnableWorkspaceFiles && !workspaceShared
                       ? "Turn this on in this session's Share dialog"
-                      : "The file tree, diffs and search. Applies to every Viewer, including general access. Comment and Editor users always see files."}
+                      : "The file tree, diffs and search. Applies to every Viewer, including general access. Commenters and Editors always see files."}
                   </p>
                 </div>
                 <Switch

@@ -223,7 +223,7 @@ export interface ServerInfo {
   public_sharing_max_level?: "read" | "edit";
   /**
    * Whether comment-level grants (``LEVEL_COMMENT``) may be created. Drives
-   * the Share modal's "Comment" option; the server rejects the grant when
+   * the Share modal's "Commenter" option; the server rejects the grant when
    * off. Fails closed to ``false`` — a missing field means an older server.
    */
   comment_sharing_enabled: boolean;
