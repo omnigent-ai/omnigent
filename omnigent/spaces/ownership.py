@@ -24,6 +24,11 @@ Before enabling ``space_owner_cache``:
 4. A flag change must reach every process within the warm-up and the drain, 5 minutes each by
    default.
 5. Clients that send the routing key ship first; that is the API break.
+6. Bounded staleness: a cached entry is served for at most the cache's max age (60 seconds by
+   default) after it was filled, then refilled from the store. Together with the time-bounded
+   write fence and the grace period, this bounds how stale the owner can be after a write it
+   missed (from another process, or a former owner's write that paused past the grace) to at
+   most the max age.
 """
 
 from __future__ import annotations

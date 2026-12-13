@@ -9,6 +9,9 @@ Every invalidation bumps the space's epoch. A read captures the epoch before it 
 store and fills the cache only if the epoch has not moved since, so a slow read cannot restore
 state that a write has superseded.
 
+An entry older than the max age is a miss, so a write this process never saw is picked up within
+that time. Expiry is checked on read only: there are no timers and no background refresh.
+
 Read-only access checks stay with the caller: the cache holds only what the caller's checked
 reads returned.
 """
@@ -20,17 +23,26 @@ import contextlib
 import copy
 import json
 import threading
+import time
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Final
 
 from omnigent.stores.space_store import BatchResult, NotFound, SpaceFiles
 from omnigent.stores.space_store.group_commit import GroupCommit
 
-__all__ = ["DEFAULT_MAX_BYTES", "DEFAULT_PER_SPACE_BYTES", "CachedSpaceFiles", "SpaceCache"]
+__all__ = [
+    "DEFAULT_MAX_AGE_SECONDS",
+    "DEFAULT_MAX_BYTES",
+    "DEFAULT_PER_SPACE_BYTES",
+    "CachedSpaceFiles",
+    "SpaceCache",
+]
 
 DEFAULT_MAX_BYTES: Final = 2 * 1024**3
 DEFAULT_PER_SPACE_BYTES: Final = 256 * 1024**2
+# An entry older than this is a miss, so a write the owner did not see is seen within this time.
+DEFAULT_MAX_AGE_SECONDS: Final = 60.0
 
 _FILE: Final = "f"
 _LISTING: Final = "l"
@@ -97,6 +109,11 @@ def _held_spaces(held: threading.local) -> dict[str, int]:
     return spaces
 
 
+def _monotonic() -> float:
+    # Looked up at call time, so a patched ``time.monotonic`` takes effect in every cache.
+    return time.monotonic()
+
+
 def _private(value: Any) -> Any:
     """A copy the cache owns, so callers cannot change what it holds."""
     return copy.deepcopy(value)
@@ -109,6 +126,11 @@ class SpaceCache:
     :param per_space_bytes: Bytes one space may hold; a space over it evicts its own oldest
         entries first, so one large space cannot push out every other.
     :param commit: Group commit for writes; a new one by default.
+    :param max_age_seconds: How long an entry may be served after it was filled. An older entry is
+        a miss, and the next read refills it through the store's checked read.
+    :param clock: Monotonic seconds, for tests; ``time.monotonic`` by default.
+    :param on_refill_changed: Called with the key when a refill after an expired entry stores a
+        different value. The push layer may hook here later; this cache does not call it otherwise.
     """
 
     def __init__(
@@ -117,13 +139,22 @@ class SpaceCache:
         max_bytes: int = DEFAULT_MAX_BYTES,
         per_space_bytes: int = DEFAULT_PER_SPACE_BYTES,
         commit: GroupCommit | None = None,
+        max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+        clock: Callable[[], float] | None = None,
+        on_refill_changed: Callable[[EntryKey], None] | None = None,
     ) -> None:
+        if max_age_seconds <= 0:
+            raise ValueError("max_age_seconds must be positive")
         self._max_bytes = max_bytes
         self._per_space_bytes = per_space_bytes
+        self._max_age = max_age_seconds
+        self._now: Callable[[], float] = clock if clock is not None else _monotonic
+        self._on_refill_changed = on_refill_changed
         self.commit = commit if commit is not None else GroupCommit()
         self._lock = threading.RLock()
         # Insertion order is LRU order, globally and per space.
-        self._entries: OrderedDict[EntryKey, tuple[int, object, int, int]] = OrderedDict()
+        # (size, value, epoch, logical fill order, fill time on the cache clock).
+        self._entries: OrderedDict[EntryKey, tuple[int, object, int, int, float]] = OrderedDict()
         self._space_entries: dict[str, OrderedDict[EntryKey, int]] = {}
         # One counter feeds every epoch, so a retired space never reuses an epoch a fill holds.
         self._epochs: dict[str, int] = {}
@@ -235,20 +266,35 @@ class SpaceCache:
             if item[2] != self._epoch_value or self._covered(key, item[3]):
                 self._evict(key)
                 return _MISS
+            if self._now() - item[4] >= self._max_age:
+                # Expired: a miss. The entry stays until a refill replaces it, so the refill can
+                # tell whether the store now holds a different value.
+                return _MISS
             self._entries.move_to_end(key)
             self._space_entries[key[0]].move_to_end(key)
             return item[1]
 
     def put(self, key: EntryKey, value: object, epoch: int) -> None:
         """Cache *value*, unless the space was invalidated since *epoch* was read."""
+        if self._store_locked(key, value, epoch) and self._on_refill_changed is not None:
+            self._on_refill_changed(key)
+
+    def _store_locked(self, key: EntryKey, value: object, epoch: int) -> bool:
+        """Store *value*; whether it replaced an expired entry with a different value."""
         space = key[0]
         size = _size_of(value)
         with self._lock:
             if self._epochs.get(space, 0) != epoch:
-                return
+                return False
             if size > self._per_space_bytes or size > self._max_bytes:
-                return
-            if key in self._entries:
+                return False
+            replaced = self._entries.get(key)
+            changed = (
+                replaced is not None
+                and self._now() - replaced[4] >= self._max_age
+                and replaced[1] != value
+            )
+            if replaced is not None:
                 self._evict(key)
             # Evict first, then look the space's index up again: evicting its last entry
             # unregisters the index, and an insert must land in the one that is registered.
@@ -260,13 +306,14 @@ class SpaceCache:
             while self._bytes + size > self._max_bytes and self._entries:
                 self._evict(next(iter(self._entries)))
             space_order = self._space_entries.setdefault(space, OrderedDict())
-            self._entries[key] = (size, value, self._epoch_value, self._clock)
+            self._entries[key] = (size, value, self._epoch_value, self._clock, self._now())
             space_order[key] = size
             self._bytes += size
             self._space_bytes[space] = self._space_bytes.get(space, 0) + size
+            return changed
 
     def _evict(self, key: EntryKey) -> None:
-        size, _value, _epoch, _filled_at = self._entries.pop(key)
+        size, _value, _epoch, _filled_at, _stamp = self._entries.pop(key)
         self._bytes -= size
         space = key[0]
         order = self._space_entries.get(space)
