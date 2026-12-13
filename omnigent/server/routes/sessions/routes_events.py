@@ -684,6 +684,53 @@ def _start_lead_for_forward(
     task.add_done_callback(forget)
 
 
+async def _stop_runner_left_without_sessions(
+    runner_id: str | None,
+    host_id: str | None,
+    deleted_id: str,
+    *,
+    conversation_store: ConversationStore,
+    host_registry: Any,
+) -> None:
+    """
+    Stop a host runner once the delete removed the last session bound to it.
+
+    The runner-side delete only reaches a connected runner, and a runner that
+    drains on its primary session misses a session it hosts for others (a side
+    chat or sub-agent), or one deleted while the runner was still connecting.
+    The stop is best-effort; the runner's idle timeout remains the backstop.
+
+    Only the replica holding the host's tunnel acts. Any other replica returns
+    before reading the store, so a delete there adds no query and no warning.
+
+    :param runner_id: Runner the deleted session was bound to, or ``None``.
+    :param host_id: Host that launched the runner, or ``None`` when unknown.
+    :param deleted_id: The session just deleted, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store used to look for sessions still bound.
+    :param host_registry: Live host tunnels on this replica, or ``None``.
+    """
+    if runner_id is None or host_id is None or host_registry is None:
+        return
+    if host_registry.get(host_id) is None:
+        return
+    try:
+        remaining = await asyncio.to_thread(
+            conversation_store.list_runner_session_statuses, runner_id, limit=1
+        )
+    except Exception:
+        _logger.warning("Cannot check sessions left on runner %s", runner_id, exc_info=True)
+        return
+    if remaining:
+        return
+    from omnigent.server.routes import sessions as _facade
+
+    # Concurrent deletes of a runner's last sessions can each reach this point;
+    # the host reports the second stop as an unknown runner.
+    await _facade._stop_session_host_runner(
+        deleted_id, host_id, runner_id, host_registry, expect_already_stopped=True
+    )
+
+
 async def _raise_if_runner_on_another_replica(
     conv: Conversation,
     app_state: Any,
@@ -5367,9 +5414,23 @@ def register_events_routes(
             )
         _interrupt_fenced_sessions.discard(session_id)
         _intentional_stop_sessions.pop(session_id, None)
+        host_registry = getattr(request.app.state, "host_registry", None)
+        # Resolve the host before the delete removes the parent links it follows.
+        runner_host_id = (
+            await asyncio.to_thread(routing_host_id, conv, conversation_store)
+            if conv.runner_id is not None and host_registry is not None
+            else None
+        )
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
             raise _session_not_found()
+        await _stop_runner_left_without_sessions(
+            conv.runner_id,
+            runner_host_id,
+            session_id,
+            conversation_store=conversation_store,
+            host_registry=host_registry,
+        )
         # A relay still inside an offline runner's reconnect grace must not
         # fail the deleted turns when that grace expires.
         _cancel_runner_relays([session_id, *descendant_ids])
