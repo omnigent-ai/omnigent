@@ -28,7 +28,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Final, NamedTuple
 
-from omnigent.stores.space_store import BatchResult, NotFound, SpaceFiles
+from omnigent.stores.space_store import (
+    BatchResult,
+    InvalidInput,
+    NotFound,
+    SpaceFiles,
+    validate_relative_path,
+)
 from omnigent.stores.space_store.group_commit import GroupCommit
 
 __all__ = [
@@ -62,9 +68,11 @@ def _record_key(space_id: str) -> EntryKey:
     return (space_id, "", "", "m", "")
 
 
-def _normalized(path: str) -> str:
-    """Paths without empty components, so aliases share one entry."""
-    return "/".join(part for part in path.split("/") if part)
+def _checked(path: str) -> str:
+    """The path, once it passes the :class:`SpaceFiles` path contract. Nothing is rewritten, so
+    a path the store would refuse is refused here too, before any lookup."""
+    validate_relative_path(path)
+    return path
 
 
 def _split(path: str) -> tuple[str, str]:
@@ -433,12 +441,17 @@ class CachedSpaceFiles(SpaceFiles):
 
     def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
         """Within this space, each path is read like a single read: hits come from memory, and the
-        misses go to the store as one batch whose results are cached. Batches that span spaces
-        never reach this wrapper."""
-        normalized = [_normalized(path) for path in paths]
-        results: list[BatchResult | None] = [None] * len(normalized)
+        misses go to the store as one batch whose results are cached. A path that breaks the path
+        contract gets its own error and is never looked up. Batches that span spaces never reach
+        this wrapper."""
+        results: list[BatchResult | None] = [None] * len(paths)
         misses: list[int] = []
-        for index, path in enumerate(normalized):
+        for index, path in enumerate(paths):
+            try:
+                _checked(path)
+            except InvalidInput as error:
+                results[index] = BatchResult(error=error)
+                continue
             directory, name = _split(path)
             hit = (
                 None if self._inside_lock() else self._cache.get(self._key(directory, _FILE, name))
@@ -452,10 +465,10 @@ class CachedSpaceFiles(SpaceFiles):
         if misses:
             with self._cache.filling(self._space_id):
                 fill = self._cache.begin_fill(self._space_id)
-                fetched = self._inner.read_json_batch([normalized[i] for i in misses])
+                fetched = self._inner.read_json_batch([paths[i] for i in misses])
                 for index, outcome in zip(misses, fetched, strict=True):
                     results[index] = outcome
-                    directory, name = _split(normalized[index])
+                    directory, name = _split(paths[index])
                     key = self._key(directory, _FILE, name)
                     if outcome.error is None:
                         self._cache.put(key, _private(outcome.value), fill)
@@ -465,12 +478,17 @@ class CachedSpaceFiles(SpaceFiles):
 
     def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
         """Within this space, each listing is read like a single listing: cached listings come
-        from memory, and the rest go to the store as one batch whose results are cached. Batches
-        that span spaces never reach this wrapper."""
-        normalized = [_normalized(path) for path in paths]
-        results: list[BatchResult | None] = [None] * len(normalized)
+        from memory, and the rest go to the store as one batch whose results are cached. A path
+        that breaks the path contract gets its own error. Batches that span spaces never reach
+        this wrapper."""
+        results: list[BatchResult | None] = [None] * len(paths)
         misses: list[int] = []
-        for index, path in enumerate(normalized):
+        for index, path in enumerate(paths):
+            try:
+                _checked(path)
+            except InvalidInput as error:
+                results[index] = BatchResult(error=error)
+                continue
             hit = None if self._inside_lock() else self._cache.get(self._key(path, _LISTING, ""))
             if hit is not _MISS and hit is not None:
                 results[index] = BatchResult(value=list(hit))  # type: ignore[call-overload]
@@ -479,12 +497,12 @@ class CachedSpaceFiles(SpaceFiles):
         if misses:
             with self._cache.filling(self._space_id):
                 fill = self._cache.begin_fill(self._space_id)
-                fetched = self._inner.list_paths_batch([normalized[i] for i in misses])
+                fetched = self._inner.list_paths_batch([paths[i] for i in misses])
                 for index, outcome in zip(misses, fetched, strict=True):
                     results[index] = outcome
                     if outcome.error is None:
                         self._cache.put(
-                            self._key(normalized[index], _LISTING, ""),
+                            self._key(paths[index], _LISTING, ""),
                             tuple(outcome.value),
                             fill,
                         )
@@ -496,7 +514,7 @@ class CachedSpaceFiles(SpaceFiles):
             yield held
 
     def delete_tree(self, path: str) -> None:
-        path = _normalized(path)
+        path = _checked(path)
         try:
             self._inner.delete_tree(path)
         finally:
@@ -504,7 +522,7 @@ class CachedSpaceFiles(SpaceFiles):
             self._cache.drop_subtree(self._space_id, self._scope, path)
 
     def read_json(self, path: str) -> dict:
-        path = _normalized(path)
+        path = _checked(path)
         if self._inside_lock():
             return self._inner.read_json(path)
         directory, name = _split(path)
@@ -525,7 +543,7 @@ class CachedSpaceFiles(SpaceFiles):
             return value
 
     def create_json(self, path: str, value: dict) -> None:
-        path = _normalized(path)
+        path = _checked(path)
         directory, name = _split(path)
         try:
             self._cache.commit.run(lambda: self._inner.create_json(path, value))
@@ -537,7 +555,7 @@ class CachedSpaceFiles(SpaceFiles):
             self._cache.invalidate(self._space_id, self._scope, directory, None)
 
     def list_paths(self, path: str) -> list[str]:
-        path = _normalized(path)
+        path = _checked(path)
         if self._inside_lock():
             return self._inner.list_paths(path)
         key = self._key(path, _LISTING, "")
@@ -553,17 +571,18 @@ class CachedSpaceFiles(SpaceFiles):
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
         # Only a listing already cached is sliced; a page never fills the cache, so a large
         # directory keeps the store's own paging.
+        path = _checked(path)
         names = None
         if not self._inside_lock():
-            hit = self._cache.get(self._key(_normalized(path), _LISTING, ""))
+            hit = self._cache.get(self._key(path, _LISTING, ""))
             names = None if hit is _MISS else hit
         if names is None:
-            return self._inner.list_page(_normalized(path), after=after, limit=limit)
+            return self._inner.list_page(path, after=after, limit=limit)
         start = 0 if after is None else bisect.bisect_right(names, after)  # type: ignore[arg-type]
         return list(names[start : start + limit]), start + limit < len(names)  # type: ignore[index]
 
     def mkdirs(self, path: str) -> None:
-        path = _normalized(path)
+        path = _checked(path)
         try:
             self._inner.mkdirs(path)
         finally:

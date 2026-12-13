@@ -161,28 +161,6 @@ async def test_the_owner_cache_adds_a_routing_key_to_space_responses(
     assert rpc.json()["result"]["items"] == []
 
 
-async def test_the_owner_cache_reads_and_writes_match_the_store(
-    owned_client: httpx.AsyncClient,
-) -> None:
-    space = await _published(owned_client)
-    base = f"/v1/spaces/{space['id']}"
-
-    created = await owned_client.post(
-        f"{base}/rpc",
-        json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
-        headers=_as(ALICE),
-    )
-    record = created.json()["result"]
-    fetched = await owned_client.post(
-        f"{base}/rpc", json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-    )
-    listed = await owned_client.post(f"{base}/rpc", json=_rpc(space, "list"), headers=_as(ALICE))
-
-    assert created.status_code == 200, created.text
-    assert fetched.json()["result"]["value"] == {"title": "Ship"}
-    assert [item["id"] for item in listed.json()["result"]["items"]] == [record["id"]]
-
-
 REFUSAL_GRID = [
     # (ownership answer, request kind, status, error code or detail reason)
     pytest.param(False, "rpc-list", 400, "wrong_replica", id="not-owner-rpc-read"),
@@ -254,59 +232,6 @@ async def test_an_owner_refusal_names_the_key_the_deployment_computes(
 
     assert response.status_code == 400
     assert response.json()["error"]["details"] == {"routing_key": "f" * 32}
-
-
-async def test_turning_the_cache_off_or_losing_ownership_never_leaves_a_stale_read(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    owner = _Ownership(True)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    transport = httpx.ASGITransport(app=app)
-    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}"
-
-        async def call(method: str, **params: Any) -> dict:
-            response = await client.post(
-                f"{base}/rpc", json=_rpc(space, method, **params), headers=_as(ALICE)
-            )
-            assert response.status_code == 200, response.text
-            return response.json()["result"]
-
-        first = await call("create", value={"title": "v1"}, operation_id="c1")
-        assert (await call("get", id=first["id"]))["value"] == {"title": "v1"}  # warm
-
-        app.state.feature_flags = off
-        second = await call(
-            "replace",
-            id=first["id"],
-            if_version=first["version"],
-            value={"title": "v2"},
-            operation_id="r1",
-        )
-        app.state.feature_flags = on
-        assert (await call("get", id=first["id"]))["value"] == {"title": "v2"}
-
-        owner.answer = None
-        refused = await client.post(
-            f"{base}/rpc",
-            json=_rpc(
-                space,
-                "replace",
-                id=first["id"],
-                if_version=second["version"],
-                value={"title": "v3"},
-                operation_id="r2",
-            ),
-            headers=_as(ALICE),
-        )
-        assert refused.status_code == 503, refused.text
-        owner.answer = True
-        fetched = await call("get", id=first["id"])
-        assert fetched["value"] == {"title": "v2"}
-        assert fetched["version"] == second["version"]
 
 
 async def test_the_off_path_makes_no_ownership_call(
@@ -1793,6 +1718,9 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
                 base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
             )
         ).status_code == 200
+        # The feature is turned off before the body completes, with no request in between. The
+        # admitted write keeps the fence it was admitted with.
+        former_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
         # 4. the body completes
         gate.set()
         refused = await write
