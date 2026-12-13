@@ -346,7 +346,7 @@ def _upgrade_429(retry_after: str | None = None) -> InvalidStatus:
 
 
 async def _reconnect_sleeps(
-    monkeypatch: pytest.MonkeyPatch, outcomes: list[object]
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[object], **serve_kwargs: Any
 ) -> list[float]:
     """Run the reconnect loop over *outcomes* and return each reconnect wait."""
     sleeps: list[float] = []
@@ -365,6 +365,7 @@ async def _reconnect_sleeps(
             server_url="http://127.0.0.1:8000",
             runner_id="runner_scripted",
             runner_version="0.1.0",
+            **serve_kwargs,
         )
     return sleeps
 
@@ -443,6 +444,47 @@ async def test_serve_tunnel_backs_off_past_a_repeated_short_rate_limit_hint(
     sleeps = await _reconnect_sleeps(monkeypatch, [_upgrade_429("1")] * 5)
     # The larger of the 1 s hint and half the doubling step (1, 2, 4, 8, 16 s).
     assert sleeps == [1.0, 1.0, 2.0, 4.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_keeps_hinted_redials_near_the_hint_during_a_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While a turn is in flight a hinted backoff stops doubling at 10 s.
+
+    The server holds a turn for its lost runner only through its grace, so the
+    runner comes back soon after a long limit lifts. Out of a turn, or without a
+    hint, the backoff still doubles toward a minute.
+    """
+    hinted = [_upgrade_429("1")] * 7
+    in_turn = await _reconnect_sleeps(monkeypatch, hinted, turn_in_flight=lambda: True)
+    out_of_turn = await _reconnect_sleeps(monkeypatch, hinted, turn_in_flight=lambda: False)
+    unhinted = await _reconnect_sleeps(
+        monkeypatch, [_upgrade_429()] * 7, turn_in_flight=lambda: True
+    )
+    # Half the doubling step (1, 2, 4, 8, then 10 s in a turn or 16, 32, 60 s out of one),
+    # never under the 1 s hint.
+    assert in_turn == [1.0, 1.0, 2.0, 4.0, 5.0, 5.0, 5.0]
+    assert out_of_turn == [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    assert unhinted == [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_keeps_hinted_redials_near_the_hint_while_events_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Events still waiting to reach the server count as a turn in flight."""
+
+    class _Dispatcher:
+        has_pending = True
+
+    sleeps = await _reconnect_sleeps(
+        monkeypatch,
+        [_upgrade_429("1")] * 7,
+        event_dispatcher=_Dispatcher(),
+        turn_in_flight=lambda: False,
+    )
+    assert sleeps[-1] == 5.0
 
 
 @pytest.mark.asyncio
@@ -3208,6 +3250,83 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
     # refusals wait the auth backoff, doubling from 5 s to its 5 min cap and staying
     # there, instead of the 10 s reconnect cap.
     assert sleeps == [0.5, 1.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, *[300.0] * 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "quoted"),
+    [
+        (b"", "no response body"),
+        (
+            b"<html>\n  <title>403 Forbidden</title>\n" + b"x" * 400,
+            ("<html> <title>403 Forbidden</title> " + "x" * 400)[:300] + "…",
+        ),
+    ],
+    ids=["empty", "multiline_html"],
+)
+async def test_connected_runner_refusal_warning_quotes_response_body(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    body: bytes,
+    quoted: str,
+) -> None:
+    """A refused upgrade after connecting logs the refusal's body as one bounded line.
+
+    An edge or proxy that answers the upgrade usually names itself in the body.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param caplog: Pytest log capture fixture.
+    :param body: Response body sent with the 403.
+    :param quoted: Text the warning should end with.
+    :returns: None.
+    """
+    import logging
+
+    attempts = 0
+
+    async def _serve_once(app: Any, *, on_connected: Any = None, **_kwargs: Any) -> None:
+        """Connect once, refuse the next upgrade with HTTP 403, then stop.
+
+        :param app: Runner ASGI app.
+        :param on_connected: Successful-upgrade callback from the loop.
+        :raises InvalidStatus: On the second attempt.
+        :raises asyncio.CancelledError: On the third attempt.
+        """
+        del app
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            on_connected()
+            return
+        if attempts == 2:
+            raise InvalidStatus(Response(403, "Forbidden", Headers(), body))
+        raise asyncio.CancelledError
+
+    async def _sleep(_delay: float) -> None:
+        """Skip the reconnect backoff.
+
+        :param _delay: Reconnect delay (unused).
+        :returns: None.
+        """
+
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    caplog.set_level(logging.WARNING, logger=serve_module.__name__)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_refusal_body",
+            runner_version="0.1.0",
+        )
+
+    [warning] = [
+        record.getMessage()
+        for record in caplog.records
+        if "after a successful upgrade" in record.getMessage()
+    ]
+    assert warning.endswith(f"every 5 minutes: {quoted}")
 
 
 @pytest.mark.asyncio

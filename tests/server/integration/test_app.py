@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import httpx
@@ -19,6 +20,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.helpers import record_calling_threads
 
 pytestmark = pytest.mark.asyncio
 
@@ -371,16 +373,20 @@ async def test_me_is_admin_honors_admin_list_before_db_promotion(
         auth_provider=create_auth_provider(),
     )
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(
-            "/v1/me",
-            headers={"X-Forwarded-Email": "alice@example.com"},
-        )
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, perm_store, "is_admin")
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get(
+                "/v1/me",
+                headers={"X-Forwarded-Email": "alice@example.com"},
+            )
 
     # DB flag is still False, but the admin-list fallback flips is_admin True —
     # matching what /auth/users would authorize for the same caller.
     assert resp.status_code == 200
     assert resp.json() == {"user_id": "alice@example.com", "is_admin": True}
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
 
 
 def _header_app(

@@ -54,6 +54,7 @@ from omnigent.tools.builtins import (
     SysSessionUpdateTool,
     SysTimerCancelTool,
     SysTimerSetTool,
+    SysTriggerSubscriptionUpdateTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
     UpdateCommentTool,
@@ -241,6 +242,7 @@ class ToolManager:
             SysScheduledTaskUpdateTool(),
             SysScheduledTaskDeleteTool(),
             SysReminderSetTool(),
+            SysTriggerSubscriptionUpdateTool(),
         ):
             self._tools[tool.name()] = tool
 

@@ -48,6 +48,7 @@ class Feature(StrEnum):
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
+    SESSION_TRIGGERS = "session_triggers"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
@@ -321,6 +322,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.SESSION_TRIGGERS,
+        description=(
+            "Automations that run on Omnigent session and project events; needs "
+            "automations_v2. Turn it on only once every server on the database runs a "
+            "release with it, and off, with the event automations paused, before a rollback"
+        ),
+        owner="server",
+        review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.GRID_SESSIONS_DISPLAY_UI,
         description="Local session grids with up to four live conversations",
         owner="web",
@@ -570,7 +582,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
         review_by_release="0.27.0",
-        follows=Feature.WORKSPACE_SIDEBAR_V2,
     ),
     FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,

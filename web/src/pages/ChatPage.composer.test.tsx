@@ -81,6 +81,8 @@ import {
   setSessionDraft,
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -1027,6 +1029,57 @@ describe("Composer session drafts", () => {
     // ...and switching back re-arms the saved attachment as a chip.
     act(() => useChatStore.setState({ conversationId: "conv_draft" }));
     await waitFor(() => expect(screen.getByText("notes.txt")).toBeTruthy());
+  });
+});
+
+/** The open session's auto-wake listener, as ChatPage mounts it for an asleep, wakeable sandbox. */
+function PrewarmWakeListener({ sessionId }: { sessionId: string }) {
+  useSandboxAutoWake(sessionId, true, () => void wakeSandboxSession(sessionId));
+  return null;
+}
+
+describe("Composer sandbox prewarm", () => {
+  beforeEach(() => {
+    clearSessionDrafts();
+    localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    useChatStore.setState({ conversationId: "conv_prewarm" });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+    localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    vi.restoreAllMocks();
+  });
+
+  it("wakes the sandbox only once a new prompt is typed past five characters", async () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    setSessionDraft("conv_prewarm", { text: "A saved draft from yesterday", files: [] });
+    localStorage.setItem(
+      "omnigent:prompt-history:conv_prewarm",
+      JSON.stringify(["An older prompt in this session"]),
+    );
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    // Viewing a restored draft or a recalled prompt leaves the sandbox asleep.
+    await waitFor(() => expect(textarea()).toHaveValue("A saved draft from yesterday"));
+    fireEvent.change(textarea(), { target: { value: "" } });
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    expect(textarea()).toHaveValue("An older prompt in this session");
+    fireEvent.change(textarea(), { target: { value: "Hello" } });
+    expect(retry).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea(), { target: { value: "Hello!" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+    // Once that request settles, further typing in the same draft doesn't ask again.
+    await act(async () => {});
+    fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("Hello! Pick up the");
   });
 });
 
@@ -3281,7 +3334,7 @@ describe("Composer slash-command submit routing", () => {
     // confirmation is the server-appended `[System: model changed…]`
     // transcript note, not inline composer text — so nothing to assert here
     // beyond the routing.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(<Composer {...composerProps({ onSend })} />);
@@ -3311,7 +3364,7 @@ describe("Composer slash-command submit routing", () => {
     { kind: "codex", reset: true, configured: true },
     { kind: "claude", reset: true, configured: true },
   ] as const)("gates model reset consistently for $kind ($reset, $configured)", async (row) => {
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     const onSend = vi.fn();
     useChatStore.setState({ setModel, sessionHarness: "harness" in row ? row.harness : null });
     renderWithTooltips(
@@ -3378,7 +3431,7 @@ describe("Composer slash-command submit routing", () => {
     // must NOT fire setModel — it falls through to a plaintext message.
     // Terminal-first SDK sessions (embedded Omnigent REPL terminal) keep the
     // in-process routing.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(
@@ -3631,7 +3684,7 @@ describe("Composer slash-command submit routing", () => {
   });
 
   it("opens the primary model picker for bare /model on opencode-native", async () => {
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({
       setModel,
       llmModel: "opencode-go/glm-5.2",
@@ -3664,7 +3717,7 @@ describe("Composer slash-command submit routing", () => {
     // Even with an empty picker list, "/model <name>" must persist the override
     // via setModel — the opencode executor reads model_override on the next
     // web-injected turn. It must NOT leak to the agent as plaintext "/model …".
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(
@@ -3694,7 +3747,7 @@ describe("Composer slash-command submit routing", () => {
     // the session just blocks. The command must take the picker's path
     // instead: setModel persists the override and the runner injects
     // "/model <name>" into the pane with auto-confirm.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, sessionHarness: "claude-native" });
     const onSend = vi.fn();
     render(
@@ -3725,7 +3778,7 @@ describe("Composer slash-command submit routing", () => {
     // Codex-native propagates the persisted override via Codex app-server
     // `thread/settings/update`, so it follows the same picker-backed route
     // as claude-native instead of sending plaintext into the terminal.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, sessionHarness: "codex-native" });
     const onSend = vi.fn();
     render(
@@ -10630,9 +10683,11 @@ describe("Composer config gear", () => {
         let settleModel: () => void = () => {};
         const setModel = vi.fn(
           () =>
-            new Promise<void>((resolve, reject) => {
+            new Promise<boolean>((resolve, reject) => {
               settleModel =
-                outcome === "refused" ? () => reject(new Error("Model refused")) : resolve;
+                outcome === "refused"
+                  ? () => reject(new Error("Model refused"))
+                  : () => resolve(true);
             }),
         );
         const setEffort = vi.fn().mockResolvedValue(undefined);
@@ -11037,7 +11092,7 @@ describe("Composer config gear", () => {
       { id: "primary", displayName: "Primary", isDefault: true },
       { id: "alternate", displayName: "Alternate" },
     ];
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, codexModelOptions: options });
     renderWithTooltips(
       <Composer
@@ -11082,7 +11137,7 @@ describe("Composer config gear", () => {
         { id: "primary", displayName: "Primary", isDefault: false },
         { id: "alternate", displayName: "Alternate", isDefault: false },
       ];
-      const setModel = vi.fn().mockResolvedValue(undefined);
+      const setModel = vi.fn().mockResolvedValue(true);
       useChatStore.setState({
         setModel,
         codexModelOptions: options,
@@ -11470,7 +11525,7 @@ describe("Composer config gear", () => {
       },
     ] as never;
     useChatStore.setState({
-      setModel: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(true),
       setEffort: vi.fn().mockResolvedValue(undefined),
       sessionReasoningEffort: "ultra",
       llmModel: "gpt-5.6-sol",
@@ -11520,7 +11575,7 @@ describe("Composer config gear", () => {
     // routing off by re-picking that same model must still PATCH setModel —
     // otherwise the pin is silently dropped and the session falls back to
     // default. Regression for the resolvedModelId short-circuit false-negative.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     const setCostControlMode = vi.fn().mockResolvedValue(undefined);
     const options = [
       { id: "opus", model: "opus", displayName: "Opus" },
@@ -11830,6 +11885,31 @@ describe("Composer with the CodeMirror release flag on", () => {
     const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
     expect(sentText).toBe("> Signups climbed\n\nMake it bars");
     expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
+  });
+
+  it("counts only the typed text, not a quote card, toward the sandbox prewarm", async () => {
+    setComposerState({ conversationId: "conv_prewarm" });
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    onTestFinished(() => {
+      retry.mockRestore();
+      cleanup();
+      clearSessionDrafts();
+    });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    act(() => ref.current?.appendReplyQuote("Signups climbed every week this quarter"));
+    let editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, "Why?"));
+    expect(retry).not.toHaveBeenCalled();
+
+    editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, " Make it bars"));
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
   });
 
   it("renders the main composer on CodeMirror and sends a typed message", async () => {
