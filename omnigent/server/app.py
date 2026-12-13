@@ -940,9 +940,9 @@ def _session_id_from_request(request: Request) -> str | None:
     return match.group(1) if match else None
 
 
-# A 422 audit row names the rejected fields by schema path and pydantic's built-in error
-# type, never the rejected values; list indices become "*" and any part that isn't an
-# identifier "?".
+# a 422 audit row names the rejected
+# fields by schema path and pydantic's built-in error type, never the rejected
+# values; list indices become "*" and any part that isn't an identifier "?".
 _VALIDATION_AUDIT_MAX_ERRORS = 8
 _VALIDATION_AUDIT_MAX_DEPTH = 12
 _VALIDATION_AUDIT_PART_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
@@ -4111,9 +4111,9 @@ def create_app(
             error_impact=exc.impact.value,
             error_phase=exc.phase.value,
         )
-        # An import rejected before its stream starts (host offline, unreachable, ...)
-        # is a 4xx whose only specific signal is the import code in the body; record it
-        # too.
+        # an import rejected before its
+        # stream starts (host offline, unreachable, ...) is a 4xx whose only
+        # specific signal is the import code in the body; record it too.
         import_code = exc.details.get("import_code") if isinstance(exc.details, dict) else None
         if isinstance(import_code, str):
             add_audit_attrs(import_code=import_code)
@@ -4165,14 +4165,13 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error = (
-            _wrong_replica_error_body(request, exc)
-            if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
-        )
         # ``details`` only adds fields: ``code``/``message`` keep the shape
         # every existing client parses.
-        error = {**exc.details, **error}
+        error = (
+            {**exc.details, **_wrong_replica_error_body(request, exc)}
+            if isinstance(exc, WrongReplicaError)
+            else {**exc.details, "code": exc.code, "message": exc.message}
+        )
         return JSONResponse(status_code=exc.http_status, content={"error": error})
 
     @app.exception_handler(RequestValidationError)

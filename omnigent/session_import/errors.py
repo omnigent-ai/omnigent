@@ -30,14 +30,18 @@ class ImportErrorCode:
     # Not a failure: the session holds no history (e.g. the harness was opened
     # and closed without a prompt), so it is reported as skipped.
     SESSION_EMPTY = "session_empty"
+    SESSION_SAVE_TIMEOUT = "session_save_timeout"
     # The host couldn't list or read its local sessions (it says why).
     HOST_READ_FAILED = "host_read_failed"
+    ENCRYPTION_UNAVAILABLE = "encryption_unavailable"
+    TIME_LIMIT_REACHED = "time_limit_reached"
     # Client-side only: the response stream broke before its terminal event.
     STREAM_INTERRUPTED = "stream_interrupted"
     INVALID_REQUEST = "invalid_request"
     INTERNAL = "internal"
-    # The machine hasn't been connected to this Omnigent server; user must run a connect
-    # command first.
+    # The session store denied the caller permission to save the session (e.g. its folder).
+    SESSION_SAVE_DENIED = "session_save_denied"
+    # The machine isn't connected to this server; the user must run a connect command first.
     HOST_NOT_CONNECTED = "host_not_connected"
 
 
@@ -53,12 +57,16 @@ _RETRYABLE: Mapping[str, bool] = {
     ImportErrorCode.HOST_UNRESPONSIVE: True,
     ImportErrorCode.SESSION_UNREADABLE: False,
     ImportErrorCode.SESSION_EMPTY: False,
+    ImportErrorCode.SESSION_SAVE_TIMEOUT: True,
     # The same transcripts fail the same way until something on the machine changes.
     ImportErrorCode.HOST_READ_FAILED: False,
     # Key-service denials are usually transient.
+    ImportErrorCode.ENCRYPTION_UNAVAILABLE: True,
+    ImportErrorCode.TIME_LIMIT_REACHED: True,
     ImportErrorCode.STREAM_INTERRUPTED: True,
     ImportErrorCode.INVALID_REQUEST: False,
     ImportErrorCode.INTERNAL: True,
+    ImportErrorCode.SESSION_SAVE_DENIED: False,
     ImportErrorCode.HOST_NOT_CONNECTED: False,
 }
 
@@ -122,8 +130,9 @@ def mentions_missing_sqlite(text: object) -> bool:
 class SessionReadFailure:
     """Why a host could not read one session (stable wire strings).
 
-    Hosts send one of these as ``read_failure`` next to a ``session_unreadable``
-    failure. The exception text stays on the host because it holds local paths.
+    Hosts send one of these as
+    ``read_failure`` next to a ``session_unreadable`` failure. The exception
+    text stays on the host because it holds local paths.
     """
 
     FILE_MISSING = "file_missing"
