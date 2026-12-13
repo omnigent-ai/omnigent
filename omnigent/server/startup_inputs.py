@@ -30,6 +30,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
@@ -48,6 +49,7 @@ from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_aut
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     STARTUP_LABEL,
     ConversationNotFoundError,
     ConversationStore,
@@ -92,6 +94,20 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
+
+
+# The labels that name a Slack manager's session and its watcher.
+_MANAGER_LABELS = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, MANAGER_TARGET_LABEL)
+
+
+def _unlinked_manager_input(app: Any, conv: Any) -> bool:
+    """Whether *conv* is a Slack manager's session whose watcher Unlink already deleted."""
+    task_id = conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+    tasks = getattr(app.state, "scheduled_task_store", None)
+    if not conv.labels.get(MANAGER_TARGET_LABEL) or not task_id or tasks is None:
+        return False
+    task = tasks.get(task_id)
+    return task is None or task.state == "deleted"
 
 
 class PendingInputRetryResult(NamedTuple):
@@ -1501,7 +1517,9 @@ class ManagedStartupInputs:
         dispatch_id = uuid4().hex
         try:
             conv = await asyncio.to_thread(
-                self.conversations.get_conversation, session_id, label_keys=label_keys
+                self.conversations.get_conversation,
+                session_id,
+                label_keys=None if label_keys is None else (*label_keys, *_MANAGER_LABELS),
             )
             current = await asyncio.to_thread(self.conversations.get_item, session_id, item.id)
             if (
@@ -1544,6 +1562,17 @@ class ManagedStartupInputs:
                 input_id=item.id,
                 dispatch_id=dispatch_id,
             )
+            if await asyncio.to_thread(_unlinked_manager_input, app, conv):
+                # Unlink removed this Slack manager while its sandbox started: never send it.
+                await asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="in_progress",
+                    status="failed",
+                    created_at=item.created_at,
+                )
+                return
             response = await self.dispatch(context, session_id, event)
             if response.get("denied"):
                 raise ValueError(str(response.get("reason", "Input denied by policy")))

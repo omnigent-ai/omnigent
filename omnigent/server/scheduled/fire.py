@@ -2560,6 +2560,11 @@ def _session_labels(
         from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 
         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
+    if (target := factory_target(task.prompt)) is not None:
+        from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+
+        # Marks a Slack manager's session from its first fire, before any forward does.
+        labels[MANAGER_TARGET_LABEL] = ":".join(target)
     if not task.notifications:
         labels.update(muted_labels(task.user_id))
     return labels
