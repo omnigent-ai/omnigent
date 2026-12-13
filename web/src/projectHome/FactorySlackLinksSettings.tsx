@@ -165,7 +165,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
       query.state.data?.pages.some((page) =>
         page.data.some((link) => link.manager_state === "starting"),
       )
-        ? 5000
+        ? 15000
         : false,
   });
   const refresh = () =>

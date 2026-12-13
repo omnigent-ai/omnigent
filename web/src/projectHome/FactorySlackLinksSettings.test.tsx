@@ -93,7 +93,7 @@ describe("FactorySlackLinksSettings", () => {
       data: initial.data.map((link) => ({ ...link, manager_state: state })),
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(5050);
+      await vi.advanceTimersByTimeAsync(15050);
     });
     expect(screen.getByText(state === "active" ? "Active" : "Needs repair")).toBeInTheDocument();
     expect(Boolean(screen.queryByRole("button", { name: "Repair #starting" }))).toBe(
@@ -101,7 +101,7 @@ describe("FactorySlackLinksSettings", () => {
     );
     const calls = list.mock.calls.length;
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10000);
+      await vi.advanceTimersByTimeAsync(30000);
     });
     expect(list).toHaveBeenCalledTimes(calls);
   });
