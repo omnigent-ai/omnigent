@@ -596,7 +596,7 @@ describe("InboxPage approval items", () => {
         }),
       ],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-    renderPage();
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
 
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveAttribute("data-read-only", "false"),
@@ -813,7 +813,7 @@ describe("InboxPage approval items", () => {
         rawElicitation("eli_child", "Child approval?", { target_session_id: "child" }),
       ],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-    renderPage();
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
 
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveAttribute("data-read-only", "false"),
@@ -851,7 +851,7 @@ describe("InboxPage approval items", () => {
     vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
       labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
-    renderPage();
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
 
     const card = await screen.findByTestId("approval-card");
     await waitFor(() => expect(card).toHaveAttribute("data-read-only", "true"));
@@ -859,6 +859,45 @@ describe("InboxPage approval items", () => {
     expect(sessionsApi.approve).not.toHaveBeenCalled();
     expect(card).toHaveAttribute("data-status", "pending");
   });
+
+  it.each([
+    ["off", false, 0, "false"],
+    ["on", true, 1, "true"],
+  ])(
+    "reads a mirrored sub-agent's session only with the check %s",
+    async (_state, checks, reads, readOnly) => {
+      // WHY: the check costs one session read per sub-agent, so off it must read none.
+      const actual = await vi.importActual<typeof sessionsApi>("@/lib/sessionsApi");
+      vi.mocked(sessionsApi.getSessionSlim).mockImplementation(actual.getSessionSlim);
+      const fetchMock = vi.fn(
+        async (_input: RequestInfo | URL, _init?: RequestInit) =>
+          new Response("{}", { status: 404 }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+      const row = conversation({ id: "parent", pending_elicitations_count: 2 });
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          rawElicitation("eli_child_1", "First?", { target_session_id: "child" }),
+          rawElicitation("eli_child_2", "Second?", { target_session_id: "child" }),
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      renderPage(undefined, false, { inbox_subagent_read_only: checks });
+
+      // Both prompts are listed; only the newest card is expanded.
+      await waitFor(() => expect(screen.getAllByTestId("inbox-item")).toHaveLength(2));
+      const childReads = () =>
+        fetchMock.mock.calls.filter(([input]) => /\/v1\/sessions\/child\?/.test(String(input)));
+      await waitFor(() => expect(childReads()).toHaveLength(reads));
+      expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(reads);
+      for (const card of screen.getAllByTestId("approval-card")) {
+        expect(card).toHaveAttribute("data-read-only", readOnly);
+      }
+    },
+  );
 });
 
 describe("InboxPage comments and errors", () => {

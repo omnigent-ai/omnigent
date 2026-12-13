@@ -323,14 +323,18 @@ export function InboxPage() {
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
   // persistent failures surface in the error banner below.
   const { items, snapshotQueries } = usePendingApprovalItems(allRows);
+  // Off, the Inbox reads no sub-agent sessions: a mirrored prompt follows its listed session.
+  const subagentReadOnlyChecks = isFeatureEnabled(serverInfo, "inbox_subagent_read_only");
   const targetSessionQueries = useQueries({
-    queries: items.map((item) => ({
-      queryKey: ["session", item.resolveSessionId],
-      queryFn: () => getSessionSlim(item.resolveSessionId, { refreshState: true }),
-      enabled: item.resolveSessionId !== item.row.id,
-      staleTime: Infinity,
-      retry: false,
-    })),
+    queries: subagentReadOnlyChecks
+      ? items.map((item) => ({
+          queryKey: ["session", item.resolveSessionId],
+          queryFn: () => getSessionSlim(item.resolveSessionId, { refreshState: true }),
+          enabled: item.resolveSessionId !== item.row.id,
+          staleTime: Infinity,
+          retry: false,
+        }))
+      : [],
   });
   const approvalReadOnly = items.map((item, index) => {
     if (item.resolveSessionId === item.row.id) {
@@ -339,6 +343,7 @@ export function InboxPage() {
         !isEditorLevel(item.row.permission_level)
       );
     }
+    if (!subagentReadOnlyChecks) return !isEditorLevel(item.row.permission_level);
     const target = targetSessionQueries[index]?.data;
     return (
       target == null ||
