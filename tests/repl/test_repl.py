@@ -2915,6 +2915,49 @@ async def test_sessions_adapter_retries_transient_elicitation_resolution() -> No
 
 
 @pytest.mark.asyncio
+async def test_sessions_adapter_treats_expired_elicitation_as_settled() -> None:
+    """An answer the server rejects as expired ends the event task quietly.
+
+    The server publishes the "expired unanswered" clear the REPL already
+    renders; raising would leave an unretrieved task exception whose
+    traceback paints over the TUI.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from omnigent_client import StreamHooks
+    from omnigent_client._errors import ConflictError
+
+    client = MagicMock()
+    client.sessions.resolve_elicitation = AsyncMock(
+        side_effect=ConflictError("This prompt expired.", 409, "elicitation_expired"),
+    )
+    adapter = _SessionsChatReplAdapter(
+        client=client,
+        agent_name="test-agent",
+        hooks=StreamHooks(on_elicitation_request=AsyncMock(return_value=True)),
+        session_id="conv_abc",
+    )
+    rendered: list[object] = []
+    adapter._on_event = rendered.append
+    event = SimpleNamespace(
+        elicitation_id="elicit_abc",
+        message="approve?",
+        requested_schema={},
+        mode="form",
+        phase="tool_call",
+        policy_name="test-policy",
+        content_preview="",
+        url=None,
+    )
+
+    await adapter._handle_elicitation("conv_abc", event)
+
+    assert client.sessions.resolve_elicitation.await_count == 1
+    assert rendered == []
+
+
+@pytest.mark.asyncio
 async def test_sessions_adapter_contains_repeated_elicitation_transport_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

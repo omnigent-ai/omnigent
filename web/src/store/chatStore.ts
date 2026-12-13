@@ -4591,6 +4591,26 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
     } catch (error) {
+      if (error instanceof ApiError && error.code === "elicitation_expired") {
+        // The agent stopped waiting before the answer arrived; Retry can't deliver it either.
+        acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+        clearAskUserQuestionDraft(elicitationId);
+        write((s) => ({
+          blocks: s.blocks.map((b) =>
+            b.type === "elicitation" &&
+            b.elicitationId === elicitationId &&
+            b.response === responseValue
+              ? {
+                  ...b,
+                  status: "responded",
+                  response: { action: "auto_resolved", reason: "unanswered" },
+                  sendFailure: null,
+                }
+              : b,
+          ),
+        }));
+        return;
+      }
       cancelLocalElicitationResolution(elicitationId, holdToken);
       // Back to pending with the verdict kept, so the card can say it wasn't sent and offer Retry.
       //

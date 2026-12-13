@@ -248,6 +248,23 @@ describe("ApprovePage submission", () => {
     expect(await screen.findByText("Resolve failed: 409")).toBeInTheDocument();
   });
 
+  it("shows an answer the server rejected as expired with the server's reason", async () => {
+    // WHY: the answer was never delivered, so the page must say so rather than look resolved.
+    vi.mocked(identity.authenticatedFetch)
+      .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { error: { code: "elicitation_expired", message: "Answer it in the terminal." } },
+          { ok: false, status: 409 },
+        ),
+      );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
+    expect(await screen.findByText("Prompt expired")).toBeInTheDocument();
+    expect(screen.getByText("Answer it in the terminal.")).toBeInTheDocument();
+    expect(screen.queryByText("Resolve failed: 409")).not.toBeInTheDocument();
+  });
+
   it("shows a network error when the resolve POST throws", async () => {
     // WHY: a thrown resolve POST routes to the `error` branch (network error).
     vi.mocked(identity.authenticatedFetch)

@@ -15,6 +15,8 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
+from cachetools import LRUCache
+
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.schemas import ElicitationResult
 
@@ -123,11 +125,37 @@ _harness_pre_resolved_elicitations: WorkspaceScopedCache[str, _PreResolvedHarnes
 )
 
 
+@dataclass(frozen=True)
+class _UnansweredHarnessElicitation:
+    """
+    Record of a harness wait that ended without an answer.
+
+    Once the re-park grace passes with no hook re-asking the id, nothing
+    can deliver a verdict for it, so a late answer is rejected as expired.
+
+    :param session_id: Omnigent session id that issued the prompt, e.g.
+        ``"conv_abc123"``.
+    :param ended_at: ``time.monotonic()`` reading when the wait ended,
+        e.g. ``12345.6``.
+    """
+
+    session_id: str
+    ended_at: float
+
+
+# Maps ``elicitation_id`` to its unanswered wait. Set when a wait ends with no
+# answer and dropped when a hook parks the id again. Bounded: an abandoned
+# prompt's entry is only evicted by newer ones.
+_harness_unanswered_elicitations: WorkspaceScopedCache[str, _UnansweredHarnessElicitation] = (
+    WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+)
+
+
 def reset_for_tests() -> None:
     """
     Clear every elicitation registry. For test isolation only.
 
-    The four registries are module-global and keyed by
+    The registries are module-global and keyed by
     ``elicitation_id``, so entries left behind by one test (a severed
     long-poll, an unresolved prompt, a pre-resolved tombstone) are
     visible to every later test in the same worker process. Mirrors
@@ -138,13 +166,16 @@ def reset_for_tests() -> None:
     _harness_elicitation_owners.clear()
     _harness_parked_elicitations.clear()
     _harness_pre_resolved_elicitations.clear()
+    _harness_unanswered_elicitations.clear()
 
 
 __all__ = [
     "_ParkedHarnessElicitation",
     "_PreResolvedHarnessElicitation",
+    "_UnansweredHarnessElicitation",
     "_harness_elicitation_owners",
     "_harness_elicitation_registry",
     "_harness_parked_elicitations",
     "_harness_pre_resolved_elicitations",
+    "_harness_unanswered_elicitations",
 ]

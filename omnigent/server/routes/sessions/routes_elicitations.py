@@ -120,7 +120,9 @@ def register_elicitations_routes(
             optional form ``content``.
         :returns: ``{"queued": False}`` — resolution is synchronous
             and persists no conversation item.
-        :raises OmnigentError: 404 if no session exists.
+        :raises OmnigentError: 404 if no session exists; 409
+            ``elicitation_expired`` if an accept arrives after the prompt
+            stopped waiting unanswered and was not asked again.
         """
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
