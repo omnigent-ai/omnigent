@@ -77,8 +77,30 @@ def stubs(tmp_path: Path):
 
 
 def _launch_env(home: Path) -> dict[str, str]:
-    """The session's launch environment, as a plain Claude terminal would have it."""
-    return {"HOME": str(home)}
+    """The session's launch environment, as a plain Claude terminal would have it.
+
+    Carries every SDK default variable: the stdio transport fills any default
+    an exact environment omits, so a reproducible session environment is
+    complete with respect to them.
+    """
+    from omnigent.tools.mcp import _refuse_sdk_default_gap
+
+    env = {"HOME": str(home), "PATH": os.environ.get("PATH", "")}
+    for key in ("LOGNAME", "SHELL", "TERM", "USER"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    _refuse_sdk_default_gap(env)
+    return env
+
+
+def _complete_launch_env(**overrides: str) -> dict[str, str]:
+    """A launch environment completed with the SDK defaults it must carry."""
+    from omnigent.tools.mcp import _refuse_sdk_default_gap
+
+    env = _launch_env(Path.home())
+    env.update(overrides)
+    _refuse_sdk_default_gap(env)
+    return env
 
 
 def _write_claude_servers(home: Path, servers: dict[str, Any]) -> None:
@@ -153,7 +175,9 @@ async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs
         harness="claude-native",
         cwd=project,
         codex_home=None,
-        claude_launch_env={"HOME": str(home), "CLAUDE_CONFIG_DIR": str(session_dir)},
+        claude_launch_env=_complete_launch_env(
+            HOME=str(home), CLAUDE_CONFIG_DIR=str(session_dir)
+        ),
     )
 
     assert failures == {}
@@ -165,7 +189,9 @@ async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs
         harness="claude-native",
         cwd=project,
         codex_home=None,
-        claude_launch_env={"HOME": str(home), "CLAUDE_CONFIG_DIR": str(session_dir)},
+        claude_launch_env=_complete_launch_env(
+            HOME=str(home), CLAUDE_CONFIG_DIR=str(session_dir)
+        ),
     )
     assert output == "session-answer"
     # The session's server answered; the ambient one never started (no startup
@@ -199,7 +225,7 @@ async def test_a_session_token_differs_from_the_runner_environment(
         harness="claude-native",
         cwd=project,
         codex_home=None,
-        claude_launch_env={"HOME": str(home), "SOURCE_TOKEN": "session-token"},
+        claude_launch_env=_complete_launch_env(HOME=str(home), SOURCE_TOKEN="session-token"),
     )
 
     # The subprocess observed the session's token, not the runner's — and a
@@ -208,6 +234,15 @@ async def test_a_session_token_differs_from_the_runner_environment(
     assert failures == {}
     assert observed.read_text() == "session-token"
     assert marker.read_text() == "<unset>"
+
+    # An exact environment that omits an SDK default cannot be reproduced — the
+    # SDK would fill the runner's value into the gap — so the server is refused
+    # before any child starts, with the gap named.
+    from omnigent.tools.mcp import _refuse_sdk_default_gap
+
+    gap_env = {"HOME": str(home), "SOURCE_TOKEN": "session-token"}
+    with pytest.raises(ValueError, match="PATH"):
+        _refuse_sdk_default_gap(gap_env)
 
     # With the variable absent from the session's environment, the entry cannot be
     # configured at all: the listing reports it and never starts a process.
@@ -228,6 +263,7 @@ async def test_a_session_token_differs_from_the_runner_environment(
     assert failures == {"github": "has an unsupported configuration"}
     assert github2.pid() is None
     await harness_mcp.shutdown_harness_mcp()
+
 
 
 async def test_a_claude_session_without_a_launch_env_declines(home, tmp_path, stubs) -> None:
@@ -276,28 +312,39 @@ async def test_a_claude_project_disable_excludes_its_server(home, tmp_path, stub
     assert github.pid() is None
 
 
-async def test_an_unapproved_project_file_server_is_not_started(home, tmp_path, stubs) -> None:
+@pytest.mark.parametrize(
+    "approval_metadata",
+    ["entry", "no-map", "no-config"],
+)
+async def test_an_unapproved_project_file_server_is_not_started(
+    home, tmp_path, stubs, approval_metadata
+) -> None:
     # A project `.mcp.json` server the launch never approved — not in
     # enabledMcpjsonServers and no enableAllProjectMcpServers — is one Claude
     # would ask about at startup; the check cannot reproduce that answer, so it
-    # never starts the server. With the launch's enable-all setting the same
-    # server is approved and listed.
+    # never starts the server. Missing approval metadata (no user config, no
+    # projects map, no matching project entry) is an empty approval set, not
+    # approval. With the launch's enable-all setting the same server is
+    # approved and listed.
     github = stubs.make("github")
     project = tmp_path / "project"
     project.mkdir()
     (project / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"github": github.stdio_entry()}})
     )
-    (home / ".claude.json").write_text(
-        json.dumps(
-            {
-                "projects": {
-                    str(project.resolve()): {},
-                    os.path.realpath(project): {},
+    if approval_metadata == "entry":
+        (home / ".claude.json").write_text(
+            json.dumps(
+                {
+                    "projects": {
+                        str(project.resolve()): {},
+                        os.path.realpath(project): {},
+                    }
                 }
-            }
+            )
         )
-    )
+    elif approval_metadata == "map":
+        (home / ".claude.json").write_text(json.dumps({"other": {}}))
 
     schemas, failures = await harness_mcp.list_harness_tools(
         "github",
@@ -309,6 +356,9 @@ async def test_an_unapproved_project_file_server_is_not_started(home, tmp_path, 
     assert schemas == []
     assert failures == {}
     assert github.pid() is None
+
+    if approval_metadata != "entry":
+        return
 
     approved = ClaudeLaunchSelection(settings_layers=({"enableAllProjectMcpServers": True},))
     schemas, failures = await harness_mcp.list_harness_tools(

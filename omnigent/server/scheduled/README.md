@@ -452,7 +452,8 @@ minutes by default), on the saved schedule otherwise. Per eligible poll the cost
 admission reads the fire itself takes (a projected conversation read of the routing,
 admission and trigger labels, the agent read admission performs, and the
 owner-registration and host-placement reads the candidate pass and routing already
-make), one `tools/list` to
+make; the same projected read carries the accepted label the no-anchor window
+uses, so anchoring adds no read), one `tools/list` to
 the runner for the session's own tools and,
 only when that listing serves no usable search tool, a second `tools/list` for the MCP
 servers the session's harness itself is configured with; then at most five `tools/call`s
@@ -551,8 +552,9 @@ edited:
   recorded bound holds no trustworthy window: the check polls instead of searching.
 - `omnigent.trigger_check.accepted.<digest>`: `<fingerprint> <run id> <start> <count>`, the run
   whose prompt the runner last accepted for this configuration and how many accepted polls of it
-  have been counted. It is written only while the task's checks run and a seen label is pending,
-  so an ordinary poll adds no write.
+  have been counted. It is written only while the task's checks run and either a seen state's
+  debt is outstanding or no trustworthy window anchor exists yet, so an ordinary poll after the
+  anchor stands adds no write, and the first accepted poll after enabling establishes one.
   One scheduler runs a trigger's checks one at a time, and the acceptance write happens only
   for a run this server claimed, so in ordinary operation no two checks of one trigger
   interleave; every label carries the trigger's fingerprint, so a rebound or replaced manager
@@ -563,10 +565,13 @@ overlap, the same overlap the manager's own search uses, so an item indexed a fe
 still inside the next window. A seen time is valid only when a run whose prompt the runner
 accepted — one that delivered it into the session, or is still running it — is recorded after
 it, so a deferred, busy-skipped, refused or failed send never hides an item: the next check
-re-answers "new" and the poll is sent again. `last_run_at` is not a window anchor for a delivered poll, since a run
-stamps it when it ends. Without a valid time the window reaches back to the task's last actual
-poll, so a longer safety-net setting cannot let an empty answer certify a gap that went
-unsearched. A poll is sent once
+re-answers "new" and the poll is sent again. Without a valid time the window reaches back to
+the start of the most recent accepted poll — the accepted label, written only while the
+task's checks were enabled, and also written on the first accepted poll after enabling when
+no anchor stands — so a longer safety-net setting cannot let an empty answer certify a gap
+that went unsearched, and a refused prompt recorded `succeeded` while checks were off never
+anchors the window. `last_run_at` is not an anchor at all, since failed and refused runs
+also stamp it. A poll is sent once
 the safety-net window (one hour by default, configurable up to 24 hours) has passed since
 `last_run_at`, whatever the check says.
 An incomplete result writes neither label: the poll is sent and the window does not move, so older

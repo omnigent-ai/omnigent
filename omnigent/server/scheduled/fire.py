@@ -218,6 +218,7 @@ from omnigent.server.scheduled.trigger_check import (
     item_key_hash,
     parse_accepted,
     parse_seen,
+    parse_since,
     parse_trigger_config,
     part_within_bounds,
     plan_calls,
@@ -1046,29 +1047,22 @@ async def _runner_call(
     return None if called is None else called.get("output")
 
 
-async def _accepted_poll_at(deps: FireDeps, task: ScheduledTask) -> int | None:
-    """The start of the most recent run whose prompt the runner accepted.
+def _accepted_anchor(accepted_label: str | None) -> int | None:
+    """The start of the accepted poll the accepted label names, whatever its config.
 
-    Only such a run is trustworthy window progress: a failed or refused run also
-    stamps the task's run time, and anchoring there would drop items created
-    between the last accepted poll and that failure. A ``succeeded`` or still
-    ``running`` run delivered its prompt; a refusal is recorded ``failed`` while
-    checks are on. No such run means no trustworthy window.
+    The label is server-written only while the task's checks were enabled, so its
+    start is positive acceptance evidence — unlike a `succeeded` run, which a
+    refused prompt also records while checks are off. The fingerprint is not
+    matched here: the anchor bounds time, and an accepted poll under an earlier
+    configuration was still an accepted poll.
     """
-    list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
-    if list_runs is None:
+    if not accepted_label or len(accepted_label) > 256:
         return None
-    runs, _ = await asyncio.to_thread(
-        list_runs, scheduled_task_id=task.id, limit=_ACCEPTED_RUN_SCAN
-    )
-    for run in runs:
-        if run.status in ("succeeded", "running") and run.fired_at is not None:
-            return run.fired_at
-    return None
-
-
-#: How many of a task's recent runs one window-anchor read scans.
-_ACCEPTED_RUN_SCAN = 20
+    tokens = accepted_label.split(" ")
+    if len(tokens) != 4:
+        return None
+    _fingerprint, _run_id, stamp, _count = tokens
+    return int(stamp) if stamp.isdigit() else None
 
 
 async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
@@ -1082,20 +1076,29 @@ async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Con
     if config is None:
         return
     fingerprint = trigger_config_fingerprint(config)
-    _since_key, seen_key = trigger_check_label_keys(task.id)
+    since_key, seen_key = trigger_check_label_keys(task.id)
     accepted_key = trigger_check_accepted_key(task.id)
     # The fire path already loaded this conversation, after the check wrote its
     # prospective seen label; its labels are the state to attribute the run to,
     # with no second read of the same conversation.
     pending = parse_seen(conv.labels.get(seen_key), fingerprint)
-    if pending is None:
-        # No prospective seen label is pending: an ordinary poll, or state written
-        # under another configuration. Nothing to attribute the run to.
-        return
     prior = parse_accepted(conv.labels.get(accepted_key), fingerprint)
-    if prior is not None and prior[2] - pending[3] >= pending[2]:
+    if pending is not None and prior is not None and prior[2] - pending[3] >= pending[2]:
         # The debt is already covered: a later accepted poll needs no credit.
         return
+    if pending is None:
+        # No seen state is pending. The accepted poll still establishes the
+        # first trustworthy window anchor when none exists — the accepted label,
+        # a since anchor or a covered state — so the first check after enabling
+        # does not fall back to run-time stamps a refusal also advances.
+        anchor_exists = (
+            parse_since(conv.labels.get(since_key), fingerprint) is not None
+            or valid_seen(conv.labels.get(seen_key), conv.labels.get(accepted_key), fingerprint)
+            is not None
+            or prior is not None
+        )
+        if anchor_exists:
+            return
     get_run = getattr(deps.scheduled_task_store, "get_run", None)
     if get_run is None:
         return
@@ -1282,7 +1285,7 @@ async def _run_trigger_check_once(
     # are counted: a refused or failed dispatch leaves them unhandled, and so does
     # a burst larger than one poll until the manager has been polled enough times.
     accepted_label = labels.get(trigger_check_accepted_key(task.id))
-    accepted_poll_at = await _accepted_poll_at(deps, task)
+    accepted_poll_at = _accepted_anchor(accepted_label)
     since = query_since(
         labels.get(since_key),
         labels.get(seen_key),
@@ -1400,13 +1403,7 @@ async def _run_trigger_check_once(
         )
         return True
     if not result.complete:
-        # A partial result may hide older, unreturned items, so it must not move
-        # the window: without recorded state the search's own start becomes the
-        # unresolved marker, so a later, later-starting window cannot drop what
-        # this search saw. The debt covers the requested page plus one poll:
-        # the page is what the search returned, and the extra poll covers a
-        # remainder of up to ten more items — anything larger re-marks on the
-        # next search, which still starts at the marker's bound.
+        # Keep this search bound until a complete answer resolves it.
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         await _record_unresolved(
@@ -1420,11 +1417,9 @@ async def _run_trigger_check_once(
     if len({item_key_hash(key) for key in result.keys}) > seen_label_room(
         fingerprint, polls_needed, accepted_base, searched_from=int(since.timestamp())
     ):
-        # The label cannot hold every key, so a partial record would hide some of
-        # them later. The unresolved marker keeps the search's own start and
-        # carries the same per-poll debt the recorded answer would, so the
-        # unrecorded items cannot fall out of a later window and the marker
-        # resolves once the manager has been polled often enough for them.
+        # The label cannot hold every key, so a partial record would hide some
+        # of them later. Keep this search bound until a complete answer
+        # resolves it.
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         await _record_unresolved(

@@ -12422,17 +12422,27 @@ def _reject_server_reserved_label_seed(
         TRIGGER_CHECK_SINCE_LABEL_PREFIX,
     )
 
-    if any(
-        key.startswith(
+    trigger_check_keys = [
+        key
+        for key in labels
+        if key.startswith(
             (
                 TRIGGER_CHECK_SINCE_LABEL_PREFIX,
                 TRIGGER_CHECK_SEEN_LABEL_PREFIX,
                 TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX,
             )
         )
-        for key in labels
-    ):
-        raise OmnigentError("Trigger check labels are server-owned", code=ErrorCode.INVALID_INPUT)
+    ]
+    if trigger_check_keys:
+        if not at_creation:
+            raise OmnigentError(
+                "Trigger check labels are server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # Native /clear and fork copy snapshot labels into the replacement's
+        # CREATE; copied check state belongs to the old session, so it is
+        # stripped rather than refused.
+        for key in trigger_check_keys:
+            del labels[key]
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 
     if any(key.startswith(MCP_SELECTION_PREFIX) for key in labels):

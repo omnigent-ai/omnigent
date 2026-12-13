@@ -1791,9 +1791,15 @@ async def test_a_runner_only_secret_never_reaches_a_codex_transport(
     h = Harness(harness_name="codex-native", workspace=tmp_path)
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
-    assert listed["result"]["failures"] == {}
-    assert token_observed.read_text() == "${RUNNER_ONLY_SECRET}"
-    assert marker_observed.read_text() == "<unset>"
+    try:
+        assert listed["result"]["failures"] == {}
+        assert token_observed.read_text() == "${RUNNER_ONLY_SECRET}"
+        assert marker_observed.read_text() == "<unset>"
+    finally:
+        # The pool owns the stdio child; stop it even on an assertion failure.
+        from omnigent.runner import harness_mcp
+
+        await harness_mcp.shutdown_harness_mcp()
 
 
 @pytestmark_procfs

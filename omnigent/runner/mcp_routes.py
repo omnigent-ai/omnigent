@@ -289,12 +289,16 @@ def _plugin_dir_defines_servers(directory: str, launch_cwd: Path | None) -> bool
             # they could define servers: answering "yes" makes the launch decline.
             return True
         base = launch_cwd / base
+    from omnigent.harnesses.claude_native.caller_settings import _read_caller_settings
+
     for relpath in (".mcp.json", ".claude-plugin/plugin.json"):
         path = base / relpath
         if not path.exists():
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8")[:_LAUNCH_VALUE_MAX_BYTES])
+            # A regular, bounded read: a FIFO or an oversized file cannot hold
+            # the worker, and reads as a decline either way.
+            data = json.loads(_read_caller_settings(path)[:_LAUNCH_VALUE_MAX_BYTES])
         except (OSError, ValueError, RecursionError):
             return True
         servers = data.get("mcpServers") if isinstance(data, dict) else None

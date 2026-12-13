@@ -394,46 +394,50 @@ def _claude_project_disabled(
     from omnigent.host.mcp_inventory import _read_config
     from omnigent.mcp_disabled_servers import claude_project_directories
 
+    name = server.summary["name"]
+    # Provenance first: a server a project `.mcp.json` defines needs the
+    # project's approval, and missing approval metadata — no user config, no
+    # `projects` map, no matching entry — is an empty approval set, not approval.
+    from_project_file = any(
+        isinstance((project_data := _read_config(directory / ".mcp.json", "claude project")), dict)
+        and isinstance(project_data.get("mcpServers"), dict)
+        and name in project_data["mcpServers"]
+        for directory in claude_project_directories(cwd)
+    )
     try:
         data = _read_config(claude_global_config_path(cwd, launch_env), "claude")
     except Exception:  # noqa: BLE001 — an unreadable config cannot be reproduced
         return True
-    if data is None:
-        return False
-    projects = data.get("projects")
-    if not isinstance(projects, dict):
-        return False
+    projects = data.get("projects") if isinstance(data, dict) else None
     project = None
-    for directory in claude_project_directories(cwd):
-        for key in (str(directory), os.path.realpath(directory)):
-            entry = projects.get(key)
-            if isinstance(entry, dict):
-                project = entry
-    if project is None:
-        return False
-    name = server.summary["name"]
+    if isinstance(projects, dict):
+        for directory in claude_project_directories(cwd):
+            for key in (str(directory), os.path.realpath(directory)):
+                entry = projects.get(key)
+                if isinstance(entry, dict):
+                    project = entry
 
     def listed(field: str) -> list[str]:
+        if project is None:
+            return []
         value = project.get(field)
         return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
     disabled = listed("disabledMcpServers") + listed("disabledMcpjsonServers")
     if any(fnmatchcase(name, pattern) or name == pattern for pattern in disabled):
         return True
-    # A project-file server the launch never approved: check where it came from.
-    for directory in claude_project_directories(cwd):
-        project_data = _read_config(directory / ".mcp.json", "claude project")
-        servers = project_data.get("mcpServers") if isinstance(project_data, dict) else None
-        if isinstance(servers, dict) and name in servers:
-            enabled = listed("enabledMcpjsonServers")
-            if any(fnmatchcase(name, pattern) or name == pattern for pattern in enabled):
-                return False
-            if selection is not None and any(
-                isinstance(layer, Mapping) and layer.get("enableAllProjectMcpServers") is True
-                for layer in selection.settings_layers
-            ):
-                return False
-            return True
+    if from_project_file:
+        enabled = listed("enabledMcpjsonServers")
+        if any(fnmatchcase(name, pattern) or name == pattern for pattern in enabled):
+            return False
+        if selection is not None and any(
+            isinstance(layer, Mapping) and layer.get("enableAllProjectMcpServers") is True
+            for layer in selection.settings_layers
+        ):
+            return False
+        # An unapproved project server: the launch would ask about it at
+        # startup, an answer the check cannot reproduce.
+        return True
     return False
 
 

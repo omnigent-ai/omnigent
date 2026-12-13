@@ -492,6 +492,24 @@ class _TransportErrorRecordingStream(httpx.AsyncByteStream):
         await self._inner.aclose()
 
 
+def _refuse_sdk_default_gap(env: Mapping[str, str]) -> None:
+    """Refuse an exact stdio environment the SDK would silently complete.
+
+    The SDK's stdio transport fills its default variables (PATH, HOME, ...) into
+    any environment that omits them, so an ``exact_env`` caller whose session
+    environment lacks one would get the runner's value instead of the session's.
+    Such an environment cannot be reproduced exactly; the connection is refused.
+    """
+    from mcp.client.stdio import get_default_environment
+
+    missing = sorted(set(get_default_environment()) - set(env))
+    if missing:
+        raise ValueError(
+            "the environment omits SDK default variables the child would "
+            f"inherit elsewhere: {', '.join(missing)}"
+        )
+
+
 @dataclass
 class McpServerConnection:
     """
@@ -1379,6 +1397,8 @@ class McpServerConnection:
                 f"MCP server {self.config.name!r} transport='stdio' but command is "
                 "None — validator should have caught this"
             )
+        if self.exact_env:
+            _refuse_sdk_default_gap(self.config.env)
         params = StdioServerParameters(
             command=self.config.command,
             args=list(self.config.args),
@@ -1391,7 +1411,10 @@ class McpServerConnection:
             env=(
                 # An exact environment is never merged with the runner's: the
                 # caller resolved the owning session's environment, and a
-                # variable that session unset must stay unset in the child.
+                # variable that session unset must stay unset in the child. The
+                # SDK would fill any of its default variables the environment
+                # omits, so an exact environment with a gap cannot reproduce the
+                # session and was refused above.
                 dict(self.config.env)
                 if self.exact_env
                 else (

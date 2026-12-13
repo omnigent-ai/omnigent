@@ -466,7 +466,9 @@ def test_trigger_check_labels_are_rejected_for_editors(
 
     The three server-owned namespaces (since/seen/accepted) are the evidence a
     check suppresses a poll on; a labels-only PATCH needs only session EDIT
-    access, which must not reach them.
+    access, which must not reach them. A CREATE carrying copied check labels —
+    what native /clear and fork send from a snapshot — succeeds and stores
+    none of them.
     """
     from omnigent.server.scheduled.trigger_check import (
         TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX,
@@ -492,3 +494,35 @@ def test_trigger_check_labels_are_rejected_for_editors(
         conv = conversation_store.get_conversation(conv_id)
         assert conv is not None
         assert f"{prefix}forged" not in conv.labels
+
+    # The /clear replacement: a CREATE whose labels carry the copied check
+    # state of the old session succeeds and stores none of it.
+    copied = {
+        f"{TRIGGER_CHECK_SINCE_LABEL_PREFIX}digest": "forged-since",
+        f"{TRIGGER_CHECK_SEEN_LABEL_PREFIX}digest": "forged-seen",
+        f"{TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX}digest": "forged-accepted",
+        "mcp.other": "ordinary label survives",
+    }
+    resp = TestClient(app).post(
+        "/v1/sessions",
+        json={
+            "agent_id": "087b7cb7ac30abf4debfaa578d052ec6",
+            "labels": copied,
+        },
+        headers={"X-Forwarded-Email": ALICE},
+    )
+    assert resp.status_code == 201, resp.text
+    new_id = resp.json()["id"]
+    conv = conversation_store.get_conversation(new_id)
+    assert conv is not None
+    assert not any(
+        key.startswith(
+            (
+                TRIGGER_CHECK_SINCE_LABEL_PREFIX,
+                TRIGGER_CHECK_SEEN_LABEL_PREFIX,
+                TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX,
+            )
+        )
+        for key in conv.labels
+    )
+    assert conv.labels.get("mcp.other") == "ordinary label survives"
