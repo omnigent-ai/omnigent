@@ -1700,8 +1700,6 @@ class ConversationStore(ABC):
         """
         ...
 
-    @abstractmethod
-    @abstractmethod
     def resolve_label_if(
         self,
         conversation_id: str,
@@ -1711,10 +1709,12 @@ class ConversationStore(ABC):
     ) -> bool:
         """Upsert ``updates`` and delete ``key`` when it still holds ``expected``.
 
-        One transaction: a stale caller whose expected value no longer matches
-        cannot delete a successor's label. ``True`` when the delete matched.
+        The delete and the upserts apply only when the stored value still
+        matches ``expected``; otherwise nothing changes and the result is
+        ``False``. This base implementation raises ``NotImplementedError``;
+        stores may implement it atomically as one transaction.
         """
-        ...
+        raise NotImplementedError
 
     @abstractmethod
     def delete_label(

@@ -1454,10 +1454,14 @@ async def _run_trigger_check_once(
             # the since anchor takes over, and the marker's job is done. One
             # conditional transaction removes the marker only if it is still the
             # one this check read, so a successor's marker survives a write
-            # delayed past this check's cancellation.
+            # delayed past this check's cancellation — and without the atomic
+            # primitive nothing resolves: the marker stands and the poll goes
+            # out, so no store without it ever sees a partial resolution.
             marker = labels.get(seen_key)
             resolve = getattr(deps.conversation_store, "resolve_label_if", None)
-            if resolve is not None:
+            try:
+                if resolve is None:
+                    raise NotImplementedError
                 await writes.run(
                     resolve,
                     conversation.id,
@@ -1465,17 +1469,8 @@ async def _run_trigger_check_once(
                     marker if marker is not None else "",
                     {since_key: format_since(now, fingerprint)},
                 )
-                return True
-            await writes.run(
-                deps.conversation_store.delete_label,
-                conversation.id,
-                seen_key,
-            )
-            await writes.run(
-                deps.conversation_store.set_labels,
-                conversation.id,
-                {since_key: format_since(now, fingerprint)},
-            )
+            except NotImplementedError:
+                return _inconclusive(task, "no_atomic_label_resolution")
             return True
         await writes.run(
             deps.conversation_store.set_labels,

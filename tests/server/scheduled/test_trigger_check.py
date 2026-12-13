@@ -4239,6 +4239,46 @@ async def test_a_cancelled_check_cannot_delete_a_successors_marker(
         conversation_id, label_keys=(since_key, seen_key)
     ).labels
     assert saved[seen_key] == b_marker, "B's marker survived A's stale resolution"
-    # A's own proof may land — its nothing-new answer is real — but it cannot
-    # move the window past B's marker: the marker's bound still clamps it.
-    assert since_key in saved, "A's proof anchor still recorded"
+    # The mismatched transaction changed nothing at all: no since anchor from
+    # A either. A's answer never became state; the poll it answered for is
+    # simply not the one that landed.
+    assert since_key not in saved, "A's anchor did not land over B's marker"
+
+
+async def test_a_store_without_the_atomic_resolution_never_skips(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # A store that never implements the atomic primitive (embedding stores
+    # subclass the public base): nothing resolves, the marker stands unchanged,
+    # and the poll is sent with its reason — never a skip, never a partial
+    # delete-and-anchor.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+
+    def no_atomic(conversation_id_, key, expected, updates):
+        raise NotImplementedError
+
+    monkeypatch.setattr(conversation_store, "resolve_label_if", no_atomic)
+    _connect(monkeypatch, _github_runner('{"total_count": 0, "items": []}', conversation_id))
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    accepted_key = trigger_check_accepted_key(task_id)
+    fingerprint = GITHUB_FP
+    marker_value = format_seen(NOW - 60, (), fingerprint, polls_needed=0, searched_from=NOW - 600)
+    conversation_store.set_labels(
+        conversation_id,
+        {
+            seen_key: marker_value,
+            accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1),
+        },
+    )
+    store.update(task_id, last_run_at=NOW - 120)
+
+    outcome = await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+        store.get(task_id), NOW
+    )
+    assert outcome is False
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(since_key, seen_key)
+    ).labels
+    assert saved[seen_key] == marker_value, "the marker stands unchanged"
+    assert since_key not in saved, "no anchor was written"

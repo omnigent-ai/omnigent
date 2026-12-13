@@ -4854,14 +4854,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected: str,
         updates: dict[str, str],
     ) -> bool:
-        """Upsert updates and delete ``key`` when it still holds ``expected``.
+        """Upsert ``updates`` and delete ``key`` when it still holds ``expected``.
 
-        One transaction: the delete and the upserts land together or not at all,
-        and the delete happens only when the stored value still equals the
-        caller's expected value — a concurrent writer that replaced the value
-        keeps its own label, so a stale check cannot remove a successor's state.
-        ``True`` when the delete matched; ``False`` when the value differed (the
-        updates are still applied).
+        One transaction whose updates apply only when the delete matched: the
+        stored value still equals the caller's expected value. A concurrent
+        writer that replaced the value keeps its own label and its own state —
+        a stale check cannot remove or overwrite a successor's state. ``True``
+        when the delete matched; ``False`` when the value differed, and then
+        nothing changed.
         """
         stamp = now_epoch()
 
@@ -4878,7 +4878,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .returning(SqlConversationLabel.key)
                 ).first()
             )
-            if updates:
+            if matched and updates:
                 _upsert_labels(session, conversation_id, updates, stamp)
             return matched
 
