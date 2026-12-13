@@ -2674,9 +2674,7 @@ def create_app(
         ``None`` — which follows the ``comment_sharing`` release feature in
         ``OMNIGENT_FEATURES``. Reported by ``GET /v1/info`` as
         ``comment_sharing_enabled``.
-        Rollback order: turn this off and pause identity migrations, run the
-        migration downgrade (it demotes level-5 grants to read), and only once it
-        finishes, with no level-5 writer left, let an older build serve. An older
+        Rollback order: see the ``mn1a2b3c4d5e`` migration docstring. An older
         build treats level 5 as owner access.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
@@ -4039,7 +4037,8 @@ def create_app(
         )
         app.state.filesystem_attachment_policy = lambda: _static_policy
     if comment_sharing is None:
-        # Read per request: a rollout can turn the feature on or off without a restart.
+        # The feature provider is resolved at each use, unlike OMNIGENT_FEATURES,
+        # which is read at startup, so an embedded deployment can answer live.
         app.state.comment_sharing = lambda: app.state.feature_flags.enabled(
             Feature.COMMENT_SHARING
         )
