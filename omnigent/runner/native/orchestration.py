@@ -8708,6 +8708,7 @@ def _build_claude_native_base_args(
     :returns: The assembled base args, e.g.
         ``("--resume", "<sid>", "--effort", "high")``.
     """
+    from omnigent.harnesses.claude_native.caller_settings import _CLAUDE_REQUIRED_VALUE_FLAGS
     from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
     args: list[str] = []
@@ -8725,14 +8726,17 @@ def _build_claude_native_base_args(
         passthrough = terminal_launch_args[1:] if skip_leading_prompt else terminal_launch_args
         if resume_external_session_id:
             passthrough = _without_claude_session_id_arg(passthrough)
-        separator = passthrough.index("--") if "--" in passthrough else len(passthrough)
-        claude_options = without_codex_permission_args(passthrough[:separator])
-        if len(claude_options) < separator:
+        claude_options = without_codex_permission_args(
+            passthrough,
+            required_value_options=_CLAUDE_REQUIRED_VALUE_FLAGS | {"--settings"},
+            stop_at_separator=True,
+        )
+        if len(claude_options) < len(passthrough):
             _logger.warning(
                 "Dropped %d Codex permission launch args that claude does not accept",
-                separator - len(claude_options),
+                len(passthrough) - len(claude_options),
             )
-        args.extend((*claude_options, *passthrough[separator:]))
+        args.extend(claude_options)
     # model_override is a default: it applies only when the user did
     # not pass their own ``--model`` (in either the long ``--model X``
     # or the joined ``--model=X`` form).

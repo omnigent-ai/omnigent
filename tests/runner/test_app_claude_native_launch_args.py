@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+from omnigent.harnesses.claude_native.caller_settings import _CLAUDE_REQUIRED_VALUE_FLAGS
 from omnigent.harnesses.claude_native.main import (
     ClaudeNativeUcodeConfig,
     build_native_claude_terminal_env,
@@ -111,6 +112,42 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
             ["--sandbox", "read-only", "--", "--sandbox=read-only"],
             ("--", "--sandbox=read-only"),
         ),
+        (
+            None,
+            "default-model",
+            ["--system-prompt", "--sandbox=read-only", "--sandbox", "read-only"],
+            ("--system-prompt", "--sandbox=read-only", "--model", "default-model"),
+        ),
+        (
+            None,
+            None,
+            ["--settings", "--sandbox=read-only", "--ask-for-approval=never"],
+            ("--settings", "--sandbox=read-only"),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt=--sandbox=read-only", "--sandbox=read-only", "--verbose"],
+            ("--system-prompt=--sandbox=read-only", "--verbose"),
+        ),
+        (
+            None,
+            None,
+            ['--settings={"key":"--sandbox=read-only"}', "--config=approval_policy=never"],
+            ('--settings={"key":"--sandbox=read-only"}',),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt", "--", "--sandbox=read-only", "--", "--sandbox=read-only"],
+            ("--system-prompt", "--", "--", "--sandbox=read-only"),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt", "--sandbox", "--ask-for-approval", "never"],
+            ("--system-prompt", "--sandbox"),
+        ),
     ],
     ids=[
         "effort-only",
@@ -126,6 +163,12 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         "leading-prompt-stays-first",
         "codex-permission-args-dropped",
         "positional-text-after-terminator-kept",
+        "selector-looking-prompt-kept",
+        "selector-looking-settings-kept",
+        "joined-prompt-kept-selector-dropped",
+        "joined-settings-kept-config-dropped",
+        "terminator-as-prompt-value",
+        "selector-token-as-prompt-value",
     ],
 )
 def test_build_claude_native_base_args(
@@ -151,6 +194,15 @@ def test_build_claude_native_base_args(
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("flag", [*sorted(_CLAUDE_REQUIRED_VALUE_FLAGS), "--settings"])
+def test_claude_required_option_owns_selector_shaped_value(flag: str) -> None:
+    assert _build_claude_native_base_args(
+        reasoning_effort=None,
+        model_override=None,
+        terminal_launch_args=[flag, "--sandbox=read-only", "--sandbox", "read-only", "--verbose"],
+    ) == (flag, "--sandbox=read-only", "--verbose")
 
 
 @pytest.mark.parametrize(

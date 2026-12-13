@@ -1,6 +1,6 @@
 """Native permission modes accepted by automations and their launch arguments."""
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 # Keep these mappings aligned with the web permission constants in
 # claudePermissionMode.ts and nativeHarnessModes.ts.
@@ -98,11 +98,19 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
     return list(modes[mode]) or None
 
 
-def without_codex_permission_args(args: Sequence[str] | None) -> list[str]:
+def without_codex_permission_args(
+    args: Sequence[str] | None,
+    *,
+    required_value_options: Collection[str] = (),
+    stop_at_separator: bool = False,
+) -> list[str]:
     """
     Drop Codex's approval and sandbox selectors from launch args.
 
     :param args: Launch args, e.g. ``["--sandbox", "workspace-write", "--verbose"]``.
+    :param required_value_options: Other options that own their next argument, even if it
+        looks like an option.
+    :param stop_at_separator: Preserve an unowned ``--`` and all arguments after it.
     :returns: The other args in order, e.g. ``["--verbose"]``.
     """
     config_keys = {
@@ -117,6 +125,13 @@ def without_codex_permission_args(args: Sequence[str] | None) -> list[str]:
     index = 0
     while index < len(args):
         arg = args[index]
+        if stop_at_separator and arg == "--":
+            kept.extend(args[index:])
+            break
+        if arg in required_value_options:
+            kept.extend(args[index : index + 2])
+            index += 2
+            continue
         # A following option is never a value; e.g. a bare ``-c`` is Claude's ``--continue``.
         has_value = index + 1 < len(args) and not args[index + 1].startswith("-")
         if arg == "--dangerously-bypass-approvals-and-sandbox":
