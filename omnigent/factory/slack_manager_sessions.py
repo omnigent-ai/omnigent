@@ -21,6 +21,11 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
     runtime.slack_manager_tasks = lambda: getattr(state, "scheduled_task_store", None)
 
     def history_purged() -> bool:
+        """Whether a persistent scheduler was configured and started here.
+
+        It may not be purging at this moment, but a deleted task's history stays stored
+        until a later pass, here or on another replica, purges it; it's never lost.
+        """
         from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
 
         return isinstance(

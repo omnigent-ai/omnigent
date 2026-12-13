@@ -1092,6 +1092,32 @@ async def test_unlink_leaves_a_long_run_history_to_a_running_scheduler(
     assert tasks.list_runs(task.id, limit=runs)[0] == []
 
 
+@pytest.mark.asyncio
+async def test_unlink_deferring_history_keeps_its_grant_cleanup_outcome(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leaving history to the scheduler doesn't turn a grant cleanup failure into a 409."""
+    from unittest.mock import Mock
+
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+
+    app, client, project, binding, _task = await _manager(make)
+    app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("permission store unavailable")
+
+    # The permission store is down for every grant cleanup path.
+    permissions = app.state.factory.slack_manager_permissions
+    for method in ("delete_for_scheduled_task", "list_for_scheduled_task"):
+        monkeypatch.setattr(permissions, method, refuse)
+    unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert unlinked.status_code == 200, unlinked.text
+    assert _claim(app) is None
+    audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+    assert "manager_removed_grant_cleanup_failed" in [event["action"] for event in audit]
+
+
 def _features(app: FastAPI, features: str) -> None:
     from omnigent.server.feature_flags import resolve_feature_flags
 

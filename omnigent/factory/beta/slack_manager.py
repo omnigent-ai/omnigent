@@ -635,11 +635,16 @@ def stop_manager(
     actor: str | None,
     bounded: bool = False,
     wait_for_history: bool = True,
+    drain_history: bool = True,
     permissions: PermissionStore | None = None,
     snapshot: ScheduledTask | None = None,
     target: tuple[str, str] | None = None,
 ) -> RetirementAction:
-    """Stop the manager and return its audit outcome; bounded cleanup remains resumable."""
+    """Stop the manager and return its audit outcome; bounded cleanup remains resumable.
+
+    :param drain_history: Purge the whole run history now; false leaves all but one
+        page to the scheduler's deleted-task purge. Grant cleanup is unaffected.
+    """
     del project_id
     task_id = binding.get("manager_task_id")
     if not task_id:
@@ -667,7 +672,9 @@ def stop_manager(
             _require_retirement_snapshot(current, snapshot)
 
     try:
-        tasks.delete(task_id, guard=require_unchanged_owner, drain_history=not bounded)
+        tasks.delete(
+            task_id, guard=require_unchanged_owner, drain_history=drain_history and not bounded
+        )
     except _ManagerTargetChanged:
         return "manager_reference_cleared"
     grants_done = _cleanup_manager_grants(permissions, task_id, bounded=bounded)
@@ -683,11 +690,16 @@ def retire_manager(
     *,
     actor: str | None,
     defer_history: bool = False,
+    history_to_scheduler: bool = False,
     permissions: PermissionStore | None,
     snapshot: ScheduledTask | None = None,
     target: tuple[str, str] | None = None,
 ) -> RetirementAction:
-    """Return the retirement audit outcome; keep owner edits as conflicts."""
+    """Return the retirement audit outcome; keep owner edits as conflicts.
+
+    :param history_to_scheduler: Leave the run history past one page to the scheduler's
+        deleted-task purge, with grant cleanup and its outcome unchanged.
+    """
     try:
         return stop_manager(
             tasks,
@@ -696,6 +708,7 @@ def retire_manager(
             actor=actor,
             bounded=defer_history,
             wait_for_history=not defer_history,
+            drain_history=not history_to_scheduler,
             permissions=permissions,
             snapshot=snapshot,
             target=target,
@@ -771,13 +784,13 @@ def cleanup_pending_manager(
             target=target,
         )
     else:
-        # A running scheduler's deleted-task purge finishes the run history.
+        # A started scheduler's deleted-task purge finishes the run history.
         action = retire_manager(
             tasks,
             project_id,
             binding,
             actor=actor,
-            defer_history=factory.slack_manager_history_purged(),
+            history_to_scheduler=factory.slack_manager_history_purged(),
             permissions=factory.slack_manager_permissions,
             snapshot=snapshot,
             target=target,
