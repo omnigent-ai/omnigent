@@ -3473,10 +3473,12 @@ def _record_events(store, task, occurrences, at):
 
 
 async def test_events_wait_while_the_continued_session_is_busy_then_go_out_together(
-    store,
+    store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.server.scheduled import session_triggers
     from omnigent.server.scheduled.dispatch_scheduler import EVENT_HOLD_MAX_SECONDS
 
+    monkeypatch.setattr(session_triggers, "enabled", lambda: True)
     clock = FakeClock(1_800_000_000)
     task = _continuing_event_task(store)
     busy = True
@@ -3513,6 +3515,28 @@ async def test_events_wait_while_the_continued_session_is_busy_then_go_out_toget
     clock.advance(1)
     await scheduler.poll_once()
     await _drain(scheduler)
+    fire.assert_awaited_once()
+
+
+async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unread(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled import session_triggers
+
+    monkeypatch.setattr(session_triggers, "enabled", lambda: False)
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    session_busy = AsyncMock(return_value=True)
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), session_busy=session_busy, now=clock.now
+    )
+    _record_events(store, task, ["s1"], int(clock.now()))
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    # Claimed at once for the fire to skip, without reading the session.
+    session_busy.assert_not_awaited()
     fire.assert_awaited_once()
 
 

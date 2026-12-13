@@ -17,6 +17,7 @@ from cachetools import LRUCache
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
@@ -835,6 +836,9 @@ class PersistentTaskScheduler:
         queue ahead of what its user types next.
         """
         if self._session_busy is None or run.scheduled_at <= self._now() - EVENT_HOLD_MAX_SECONDS:
+            return False
+        if not session_triggers.enabled():
+            # Off, the claim skips it at once; reading the session would only add load.
             return False
         key = (run.workspace_id, run.scheduled_task_id)
         if key not in busy:
