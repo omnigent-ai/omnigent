@@ -436,12 +436,13 @@ async def test_a_turn_edge_received_before_the_settle_still_wins(
         assert sessions._session_status_cache.get(root.id) == "running"
 
 
-@pytest.mark.parametrize("recording", ["held_in_its_write", "after_the_new_turn"])
+@pytest.mark.parametrize("recording", ["cancelled_in_its_write", "after_the_new_turn"])
 async def test_a_settle_recorded_late_keeps_a_new_turns_cleared_labels(
     budget_app: FastAPI, monkeypatch: pytest.MonkeyPatch, recording: str
 ) -> None:
     # The settle has published its failure; a new turn's edge clears the failure labels
-    # and runs before the settle's label write, or while that write is still in flight.
+    # and runs before the settle's label write, or while that write is still in flight
+    # and its relay has been cancelled.
     root = _running_root(budget_app)
     store = budget_app.state.runner_router._conversation_store
     sessions._session_status_cache[root.id] = "running"
@@ -476,6 +477,7 @@ async def test_a_settle_recorded_late_keeps_a_new_turns_cleared_labels(
         monkeypatch.setattr(store, "set_labels", hold_failure_write)
         recorded = asyncio.create_task(record())
         assert await asyncio.to_thread(write_started.wait, 10)
+        recorded.cancel()
         started = asyncio.create_task(new_turn())
         # The new turn finishes, or waits behind the in-flight failure write.
         await poll_until_async(
@@ -486,7 +488,9 @@ async def test_a_settle_recorded_late_keeps_a_new_turns_cleared_labels(
             timeout_s=10,
         )
         release_write.set()
-        await asyncio.gather(recorded, started)
+        await started
+        with pytest.raises(asyncio.CancelledError):
+            await recorded
     assert sessions._session_status_cache.get(root.id) == "running"
     labels = store.get_conversation(root.id).labels
     assert sessions._last_task_error_from_labels(labels) is None

@@ -6210,7 +6210,8 @@ async def _persist_session_status_error_labels(
             if _session_error_label_intake.get(session_id, 0) > status_intake:
                 return
             _session_error_label_intake[session_id] = status_intake
-            await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
+            # Joined, so a cancelled caller still holds the lock until its write lands.
+            await to_thread_joined(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001
         _logger.exception(
             "Failed to persist session status error labels for %s",
