@@ -400,6 +400,18 @@ describe("MainSessionPage", () => {
 
   it("starts as New session would, with the agent and host it last used", async () => {
     const server = newServer();
+    // The remembered host isn't the first one, which New session would pick by default.
+    vi.mocked(useHosts).mockReturnValue({
+      data: [
+        { host_id: "host_1", name: "laptop", owner: "you", status: "online" } as Host,
+        { host_id: "host_2", name: "devbox", owner: "you", status: "online" } as Host,
+      ],
+    } as ReturnType<typeof useHosts>);
+    localStorage.setItem(
+      "omnigent:recent-workspaces",
+      JSON.stringify({ host_1: ["/srv/app"], host_2: ["/srv/devbox"] }),
+    );
+    localStorage.setItem("omnigent:last-host-choice", "host_2");
     localStorage.setItem("omnigent:last-agent-id", CODEX.id);
     renderPage();
 
@@ -409,7 +421,7 @@ describe("MainSessionPage", () => {
     await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
     const [agentId, , options] = vi.mocked(createSession).mock.calls[0]!;
     expect(agentId).toBe(CODEX.id);
-    expect(options).toMatchObject({ title: "Main", hostId: "host_1", workspace: "/srv/app" });
+    expect(options).toMatchObject({ title: "Main", hostId: "host_2", workspace: "/srv/devbox" });
     expect(options?.modelOverride).toBeUndefined();
     expect(server.mainSessionId).toBe("conv_new");
   });

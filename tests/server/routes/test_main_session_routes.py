@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,6 +21,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.user_settings_store import UserSettingsStore
 from tests._helpers.statements import recorded_statements
 
 ALICE = "alice@example.com"
@@ -170,6 +173,40 @@ async def test_each_user_has_one_main_session_until_they_archive_it(
         # A Main session whose owner grant is gone is no longer reported.
         server.permissions.grant(ALICE, second, LEVEL_READ)
         assert (await _state(client, ALICE))["session_id"] is None
+
+
+async def test_two_replacements_of_an_archived_main_session_leave_one(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _client(db_uri, tmp_path) as (client, server):
+        archived, tab_one, tab_two = (server.session(ALICE) for _ in range(3))
+        chosen = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": archived})
+        assert chosen.status_code == 200, chosen.text
+        server.conversations.update_conversation(archived, archived=True)
+
+        # Both requests read the archived Main before either replaces it.
+        both_read = threading.Barrier(2, timeout=30)
+        read = UserSettingsStore.read_main_session
+
+        def read_together(self: UserSettingsStore, *, user_id: str | None) -> str | None:
+            current = read(self, user_id=user_id)
+            both_read.wait()
+            return current
+
+        monkeypatch.setattr(UserSettingsStore, "read_main_session", read_together)
+        responses = await asyncio.gather(
+            *(
+                client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
+                for session_id in (tab_one, tab_two)
+            )
+        )
+        both_read.abort()
+        monkeypatch.undo()
+
+        statuses = sorted(response.status_code for response in responses)
+        assert statuses == [200, 409], [response.text for response in responses]
+        (won,) = (response for response in responses if response.status_code == 200)
+        assert (await _state(client, ALICE))["session_id"] == won.json()["session_id"]
 
 
 async def test_only_the_callers_own_open_top_level_session_can_be_chosen(
