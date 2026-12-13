@@ -40,6 +40,7 @@ from tests.server.test_manager_first_start import (
     _repair,
     _sandbox_id_under,
     _sandbox_lead,
+    _shown,
     _started_watcher,
 )
 
@@ -314,6 +315,7 @@ def _crash_once(monkeypatch: Any, owner: Any, name: str, error: Exception) -> No
         "no_watcher",
         "paused_by_old_replica",
         "bound_never_replied",
+        "replacement_gone",
     ],
 )
 async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_record(
@@ -384,6 +386,9 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
             )
         )
         await asyncio.wait_for(reached.wait(), 30)
+        # A saved session shows Starting until its sandbox binds, and Active once it has.
+        shown = (await _shown(client, project, binding["id"]))["manager_state"]
+        assert shown == ("starting" if crash == "mid_start" else "active")
         firing.cancel()
         await asyncio.gather(firing, return_exceptions=True)
     elif crash == "paused_by_old_replica":
@@ -392,6 +397,9 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
     elif crash == "bound_never_replied":
         first, _prompt = await _deliver(app, first.id, fake, monkeypatch)
         _finish_runs(app, first.id)
+    elif crash == "replacement_gone":
+        # The replacement is gone, so the next Repair can only reuse the first watcher's record.
+        tasks.delete(first.id)
     await _restart(app)
     if crash in ("mid_start", "after_attach"):
         # Only a start really in flight answers "already starting".
@@ -417,7 +425,7 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         assert "Slack threads:" not in prompt.split("<omnigent-slack-recovery>")[1]
     else:
         _assert_full_record(prompt, residual, facts)
-    if crash == "bound_never_replied":
+    if crash in ("bound_never_replied", "replacement_gone"):
         assert "may be forwarded again" in residual
     # Bound: the marker is cleared, so later polls carry no record.
     assert _binding_payload(app, project, binding["id"]).get("manager_initializing") is None

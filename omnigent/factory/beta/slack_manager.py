@@ -239,7 +239,7 @@ def manager_state(
         factory.slack_manager_permissions, task.id
     ):
         return "needs_repair"
-    if task.session_id is None:
+    if task.session_id is None or _unbound_first_start(factory, task, saved.payload):
         return _sessionless_state(task, saved.payload, binding)
     if _usable_manager_session(factory, task) is None:
         return "needs_repair"
@@ -273,6 +273,15 @@ def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
         reason = failure.get("reason")
         return reason if isinstance(reason, str) else None
     return None
+
+
+def _unbound_first_start(factory: FactoryRuntime, task: ScheduledTask, payload: Any) -> bool:
+    """A marked first start whose saved session has no host yet is still starting."""
+    conversations = factory.conversation_store
+    if payload.get(INITIALIZING_FIELD) != task.id or conversations is None or not task.session_id:
+        return False
+    session = conversations.get_conversation(task.session_id)
+    return session is not None and session.host_id is None
 
 
 def _sessionless_state(
@@ -1216,6 +1225,9 @@ def repair_sandbox_manager(
             )
             saved = payload.get(RECOVERY_FIELD)
             recovery = saved if isinstance(saved, dict) else None
+            if recovery is not None and task_id is not None and recovery.get("task_id") != task_id:
+                # Saved from an earlier watcher: this one may have forwarded since.
+                recovery = {**recovery, "older": True}
             if live:
                 assert task is not None
                 if payload.get(INITIALIZING_FIELD) == task.id:
@@ -1226,7 +1238,7 @@ def repair_sandbox_manager(
                 recovery = fallback_record(
                     payload["channel_id"], payload.get(CHECKPOINT_FIELD), payload.get("linked_at")
                 )
-            changes: dict[str, Any] = {RECOVERY_FIELD: recovery}
+            changes: dict[str, Any] = {RECOVERY_FIELD: {**recovery, "task_id": task_id}}
             if recovery.get("complete") and recovery.get("checked_through"):
                 changes[CHECKPOINT_FIELD] = recovery["checked_through"]
             if not factory.beta.update_claim_metadata(
