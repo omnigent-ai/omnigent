@@ -76,6 +76,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
@@ -7725,7 +7726,8 @@ def create_runner_app(
                     )
                     remember_pending_instructions(conv_id, given_instructions)
                     try:
-                        await asyncio.to_thread(
+                        # Joined, so a cancelled turn keeps its slot until the write lands.
+                        await to_thread_joined(
                             deliver_claude_instructions_update,
                             bridge_dir,
                             given_instructions,

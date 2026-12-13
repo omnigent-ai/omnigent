@@ -130,7 +130,7 @@ async def test_hidden_update_lifecycle(
                 assert context("instructions-update") == context("startup-context") == ""
             await refresh(new_text)
             if mode in {"cancel-delivery", "write-failure"}:
-                written = threading.Event()
+                written, cancel_sent, release_write = (threading.Event() for _ in range(3))
                 loop = asyncio.get_running_loop()
                 replace = os.replace
 
@@ -139,6 +139,8 @@ async def test_hidden_update_lifecycle(
                         if mode == "write-failure":
                             raise OSError("Context write failed.")
                         loop.call_soon_threadsafe(task.cancel)
+                        cancel_sent.set()
+                        release_write.wait(timeout=10)
                     replace(source, target)
                     if Path(target).name == bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE:
                         written.set()
@@ -146,6 +148,13 @@ async def test_hidden_update_lifecycle(
                 with monkeypatch.context() as fault:
                     fault.setattr(os, "replace", intercept_write)
                     task = asyncio.create_task(turn())
+                    if mode == "cancel-delivery":
+                        # The cancelled turn keeps its slot while its writer is still running.
+                        assert await asyncio.to_thread(cancel_sent.wait, 10)
+                        for _ in range(20):
+                            await asyncio.sleep(0)
+                        assert not task.done()
+                        release_write.set()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
                     assert task.cancelled() == (mode == "cancel-delivery")
