@@ -142,8 +142,13 @@ class AtomicImportTest(ImportPatchTestCase):
                 await request
             except asyncio.CancelledError:
                 pass
-            # The append is still running in its thread; nothing is deleted
-            # under it, and the rollback runs once it finishes.
+            # A whole-loop shutdown also cancels the write and its cleanup. The append is
+            # still running in its thread; nothing is deleted under it, and the rollback
+            # runs once it finishes.
+            for task in asyncio.all_tasks():
+                if task is not asyncio.current_task():
+                    task.cancel()
+            await asyncio.sleep(0.05)
             assert _CID in store.conversations
             release.set()
             await _wait_until(lambda: _CID not in store.conversations)

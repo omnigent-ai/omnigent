@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import json
 import logging
 import secrets
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast, get_args
 
@@ -996,6 +997,41 @@ def _already_imported_error(message: str, session_id: str) -> LocalImportError:
 _PENDING_ROLLBACKS: set[asyncio.Task[None]] = set()
 
 
+async def _to_thread_settled(func: Callable[..., Any], *args: Any) -> Any:
+    """Run ``func`` in a worker thread; a cancelled caller waits for the thread before raising.
+
+    ``asyncio.to_thread`` reports cancellation as soon as its caller is cancelled, while
+    the thread keeps writing, so a cleanup that followed would race that write. Here the
+    caller waits until the thread has finished, unless the thread never started.
+    """
+    loop = asyncio.get_running_loop()
+    lock = threading.Lock()
+    phase = ["pending"]
+    finished = threading.Event()
+    context = contextvars.copy_context()
+
+    def run() -> Any:
+        with lock:
+            if phase[0] != "pending":
+                return None
+            phase[0] = "running"
+        try:
+            return context.run(func, *args)
+        finally:
+            finished.set()
+
+    try:
+        return await loop.run_in_executor(None, run)
+    except asyncio.CancelledError:
+        with lock:
+            started = phase[0] == "running"
+            phase[0] = "cancelled"
+        while started and not finished.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await loop.run_in_executor(None, finished.wait)
+        raise
+
+
 async def _rollback_import(conversation_store: ConversationStore, conversation_id: str) -> None:
     """Delete a half-written import; logged, never raised over the original error."""
     try:
@@ -1278,18 +1314,18 @@ def create_imports_router(
                     conversation_id, preserve_host_binding=resolved_host_id
                 )
             try:
-                conversation = await asyncio.to_thread(_create)
+                conversation = await _to_thread_settled(_create)
             except ConversationAlreadyExistsError as exc:
                 # The deterministic id is taken by a finished import, or by a row
                 # a crash left half-written; both are reported, never replaced.
-                existing = await asyncio.to_thread(
+                existing = await _to_thread_settled(
                     conversation_store.get_conversation, conversation_id
                 )
                 raise await _already_imported(existing) from exc
             # A store may assign its own id, so every
             # later write targets the created row, not the requested id.
             created.append(conversation.id)
-            await asyncio.to_thread(
+            await _to_thread_settled(
                 conversation_store.append, conversation.id, _anchor_compactions(items)
             )
             labels = {
@@ -1298,16 +1334,16 @@ def create_imports_router(
                 IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY: external_session_id,
                 **browser_agent_tools_creation_labels(request_headers or {}),
             }
-            await asyncio.to_thread(conversation_store.set_labels, conversation.id, labels)
+            await _to_thread_settled(conversation_store.set_labels, conversation.id, labels)
             if archived:
-                await asyncio.to_thread(
+                await _to_thread_settled(
                     conversation_store.update_conversation_with_changes,
                     conversation.id,
                     archived=True,
                 )
             if permission_store is not None and user_id is not None:
-                await asyncio.to_thread(permission_store.ensure_user, user_id)
-                await asyncio.to_thread(
+                await _to_thread_settled(permission_store.ensure_user, user_id)
+                await _to_thread_settled(
                     permission_store.grant,
                     user_id,
                     conversation.id,
@@ -1318,7 +1354,7 @@ def create_imports_router(
             # the import is committed and a cancelled request no longer undoes it.
             if abandoned.is_set():
                 raise _ImportAbandonedError(external_session_id)
-            await asyncio.to_thread(
+            await _to_thread_settled(
                 conversation_store.set_external_session_id,
                 conversation.id,
                 external_session_id,
