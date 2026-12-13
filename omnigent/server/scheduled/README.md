@@ -534,11 +534,37 @@ event arrives, so the cost grows with the workspace's tasks of every kind.
 Each matching event records one `scheduled` run keyed
 `event:<provider>:<occurrence>` in `trigger_key`. The run stores nothing else
 about the event: the key names it, and runs are unique per key, so a repeated
-event records nothing. The host owner claims the run on a later poll like a Run
-now request (within `poll_seconds`, 15 s by default). When it fires,
-`render_event_prompt` rebuilds the event from the key, a retry's from the key it
-retries, and appends it to the task's prompt as a JSON line, with details the
-owner can read then. A run whose task was paused, or lost its trigger, before
+event records nothing. A replica records the events it matched in batches: from
+the first one it holds them for `BATCH_SECONDS` (3 s), then writes each task's
+events in one transaction (`record_event_runs`): the task lock and its checks
+once, the per-minute cap across the batch, and one multi-row insert that skips a
+key already recorded (`ON CONFLICT DO NOTHING`; a no-op `ON DUPLICATE KEY UPDATE`
+on MySQL), in chunks under the bind-parameter limit. Batch runs get time-ordered
+ids, so events matched within the same second keep their order. A write that
+records a run also deletes up to 100 of the task's finished event runs beyond its
+newest 500 (`EVENT_RUN_HISTORY_KEEP`): a bounded read of their ids, then a delete
+by id. A deleted run frees its key, so an event replayed after that many newer
+ones could be recorded again.
+
+The host owner claims the runs on a later poll like a Run now request (within
+`poll_seconds`, 15 s by default). A batch that recorded runs wakes this replica's
+scheduler to poll at once (`PersistentTaskScheduler.wake`). Claiming one of a
+task's event runs takes the task's other pending first tries of events for the
+same host with it, up to `EVENT_GROUP_LIMIT` (50) oldest first, under one lease
+(`claim_pending_event_runs`). Those runs are `starting` with the claimed run's
+`lease_expires_at`; the lease passes their ids as `followers` to every renewal
+and transition, which gives them the same lease, session and outcome. A prompt
+that starts a session keeps only the claimed run `running`, since a session has
+at most one, and finishes the others `succeeded`. After a retryable failure the
+claimed run gets its retry as usual and the others are pending again; a first try
+waits while a retry of another of the task's events waits for the same host, and
+that retry takes it along. If a lease expires, recovery checks each run on its
+own, as every one carries the session and dispatch state.
+
+When the runs fire, `render_events_prompt` rebuilds each event from its key, a
+retry's from the key it retries, and appends them to the task's prompt in one
+`<omnigent-trigger-events>` block, one JSON line each, oldest first, with details
+the owner can read then. A run whose task was paused, or lost its trigger, before
 the claim is recorded as `skipped` (`trigger_inactive`); one claimed while the
 `session_triggers` feature is off is skipped as `session_triggers_off`.
 
@@ -581,7 +607,9 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   checked again against where the event's session or ticket is now. A session
   moved out, or a task rebound to another project's session, since the event was
   recorded ends the run `skipped` (`event_out_of_scope`) before any detail is read.
-- At fire time `render_event_prompt` adds what the owner can read then: a
+  Among runs claimed together, such an event is left out of the prompt and its run
+  skipped; the rest go out.
+- At fire time `render_events_prompt` adds what the owner can read then: a
   session's title, live status, agent, project, parent, and the last error or
   the pending question; a ticket's title, stage, assignee, `needs-human` label,
   and who wrote the event and what it changed or asked. A session or project the
@@ -592,8 +620,10 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   (only resolving a native session's harness is read there). Turning the
   feature off stops the worker before its next page of tasks and before each
   task's write. A run
-  survives a replica restart once it is recorded; an event still queued when
-  the replica stops is lost. A turn the runner drives ends at its
+  survives a replica restart once it is recorded. A normal shutdown records the
+  events the worker holds or has queued, waiting at most
+  `SHUTDOWN_FLUSH_SECONDS` (5 s); an event still queued after that, or when the
+  replica dies, is lost. A turn the runner drives ends at its
   `response.completed`. A native turn ends when its forwarder reports it
   (Claude's `Stop` hook, Codex's turn end), by the rule a sub-agent's return
   uses, including a confirmed completion after a previous turn's late failure.
@@ -611,15 +641,21 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   session any event automation created or continues are ignored too, so two
   orchestrators cannot keep waking each other; `input.requested`, `turn.failed`
   and `ticket.ask` from such a session still fire.
-- A task records a run only while it has fewer than 10 event runs from the last
-  minute. The check reads at most the task's 20 newest runs of that minute through
-  the scheduled-at index, and 20 runs of any kind in a minute count as over the cap.
-  An event past the cap is dropped, and one `skipped` run (`rate_limited`) per
-  minute records the drop.
-- A task that continues one session sends each event's run into that session
-  as it is claimed, also while the session is busy: a native CLI holds the
-  message until its turn ends, and other harnesses take it into the running
-  turn. Nothing batches events on the server.
+- A task records a run only while it has fewer than 60 event runs from the last
+  minute (`MAX_EVENT_RUNS_PER_MINUTE`), a guard against a runaway loop. The check
+  reads at most the task's 120 newest runs of that minute through the scheduled-at
+  index, and 120 runs of any kind in a minute count as over the cap. A batch
+  records events up to the cap; the rest are dropped, and one `skipped` run
+  (`rate_limited`) per minute records the drop.
+- A task that continues one session holds its event runs while that session is
+  busy (a turn running, or an approval or a question waiting, as
+  `build_session_busy` reads it), at most `EVENT_HOLD_MAX_SECONDS` (5 minutes)
+  from when each was recorded. Typed into a busy native CLI, the prompt would
+  queue ahead of what the user types next. The scheduler reads the session once
+  per task per poll. When a session goes idle or fails, a replica whose cached
+  task list has a task continuing it wakes its scheduler
+  (`notify_session_idle`), which reads no database. After the hold, the prompt
+  goes in even while the session is busy, as before.
 
 ## Run states and interruptions
 

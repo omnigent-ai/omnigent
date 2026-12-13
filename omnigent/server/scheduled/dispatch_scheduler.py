@@ -10,7 +10,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal
 
 from cachetools import LRUCache
 
@@ -183,15 +183,21 @@ class StartupLease:
         self._lock = asyncio.Lock()
         self._writes: set[asyncio.Task[None]] = set()
 
-    def _followers(self) -> dict[str, list[str]]:
-        """The ``followers`` argument for a store write, left out when there are none."""
+    def _followers(self) -> dict[str, Any]:
+        """The ``followers`` argument for a store write, left out when there are none.
+
+        Only an event group passes it, so a store written before it serves other runs.
+        """
         return {"followers": [run.id for run in self.followers]} if self.followers else {}
 
     async def check(self) -> None:
         """Confirm and renew the lease before advancing startup; raise if it was lost."""
         await self._write(
             lambda: self._store.renew_starting_run(
-                self.run.id, now=self._now, lease_seconds=self._lease_seconds, **self._followers()
+                self.run.id,
+                now=self._now,
+                lease_seconds=self._lease_seconds,
+                **self._followers(),
             ),
             renewing=True,
         )

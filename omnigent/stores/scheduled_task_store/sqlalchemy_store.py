@@ -3126,7 +3126,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             accepted, dropped = fresh[:room], fresh[room:]
             if dropped:
                 _record_rate_limit_skip(session, task, now, max_runs_per_minute)
-                outcomes.update(dict.fromkeys(dropped, "rate_limited"))
+                for key in dropped:
+                    outcomes[key] = "rate_limited"
             if accepted:
                 pending = encode_scheduled_task_run_status("scheduled")
                 first_id = _ordered_run_ids(len(accepted))
@@ -3147,7 +3148,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     session.execute(
                         _insert_skipping_recorded(dialect, rows[start : start + per_insert])
                     )
-                outcomes.update(dict.fromkeys(accepted, "recorded"))
+                for key in accepted:
+                    outcomes[key] = "recorded"
                 _prune_event_runs(session, workspace_id, task.id)
             return outcomes
 

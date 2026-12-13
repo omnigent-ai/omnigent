@@ -474,18 +474,24 @@ def test_an_event_claim_takes_the_tasks_other_pending_events_for_its_host(
         )
         session.commit()
 
-    claimed = store.claim_pending_event_runs(pending["s2"], now=1_001, lease_seconds=120, limit=2)
+    claimed = store.claim_pending_event_runs(pending["s2"], now=1_001, lease_seconds=120, limit=50)
     assert claimed is not None
     _, leader, followers = claimed
-    # Within the limit, the oldest join it, under its lease.
+    # The task's other events for its host join it, oldest first, under its lease.
     assert leader.trigger_key == pending["s2"].trigger_key
-    assert [run.trigger_key for run in followers] == [pending["s1"].trigger_key]
+    assert [run.trigger_key for run in followers] == [pending[o].trigger_key for o in ("s1", "s3")]
     assert all(
         (run.status, run.lease_expires_at) == ("starting", leader.lease_expires_at)
         for run in followers
     )
     # Another task's events and another host's stay pending.
-    assert set(_pending_by_occurrence(store)) == {"s3", "s4", "o1"}
+    assert set(_pending_by_occurrence(store)) == {"s4", "o1"}
+    # At most *limit* go together.
+    _record_batch(store, other, ["o2", "o3"], now=1_010)
+    pending = _pending_by_occurrence(store)
+    claimed = store.claim_pending_event_runs(pending["o3"], now=1_001, lease_seconds=120, limit=2)
+    assert claimed is not None
+    assert [run.trigger_key for run in claimed[2]] == [pending["o1"].trigger_key]
 
 
 def test_runs_claimed_together_share_the_lease_and_the_outcome(
