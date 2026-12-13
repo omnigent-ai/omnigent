@@ -204,6 +204,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_COMBINED_KEYS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_TOOLS,
+    TRIGGER_CHECK_PAGE_SIZE,
     TRIGGER_CHECK_RESPONSE_MAX_BYTES,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     CheckResult,
@@ -230,6 +231,7 @@ from omnigent.server.scheduled.trigger_check import (
     trigger_check_wanted,
     trigger_config_fingerprint,
     trigger_prompt_certifiable,
+    valid_seen,
 )
 from omnigent.server.scheduled.workflow_automations import task_workflow_id
 from omnigent.server.schemas import SessionEventInput
@@ -1134,14 +1136,20 @@ async def _record_unresolved(
     since: Any,
     now: int,
     fingerprint: str,
+    polls_needed: int,
 ) -> None:
     """Mark a search whose new result could not be recorded as unresolved.
 
-    The marker carries the bound the search started at and needs no accepted
-    polls, so no acceptance count ever covers it: the window keeps starting at
-    that bound — never at the task's run time, which a refused or failed fire
-    also advances — and no answer may skip while it stands. An existing state is
-    left alone; only a stateless search needs the marker, and a recordable answer
+    The marker holds no key hashes — the answer could not be recorded — but it
+    carries the bound the search started at and the accepted polls covering what
+    the search saw needs, by the same per-poll rule as ordinary debt. While the
+    debt is outstanding the window keeps starting at that bound — never at the
+    task's run time, which a refused or failed fire also advances — and no
+    answer may skip. Once that many accepted polls are counted the state is
+    covered like ordinary debt and the window may move past the marker's check;
+    items seen again through the overlap cost at most one extra poll, because
+    the marker holds no hashes to mark them handled. An existing state is left
+    alone; only a stateless search needs the marker, and a recordable answer
     replaces it.
     """
     _since_key, seen_key = trigger_check_label_keys(task.id)
@@ -1157,7 +1165,7 @@ async def _record_unresolved(
                     now,
                     (),
                     fingerprint,
-                    polls_needed=0,
+                    polls_needed=max(1, polls_needed),
                     accepted_base=accepted[2] if accepted is not None else 0,
                     searched_from=int(since.timestamp()),
                 )
@@ -1328,13 +1336,18 @@ async def _run_trigger_check_once(
         return _inconclusive(task, "result_unknown")
     handled = seen_keys(labels.get(seen_key), accepted_label, fingerprint)
     prior = parse_seen(labels.get(seen_key), fingerprint)
-    if prior is not None and (prior[2] == 0 or prior[1] - handled):
-        # Keep pending debt unchanged until enough matching polls are accepted,
-        # and keep an unresolved marker — a search whose result could not be
-        # recorded — until a recordable answer replaces it; no answer may skip
-        # its poll.
-        recordable = _result_recordable(result, handled, fingerprint, since)
-        if prior[2] != 0 or not recordable:
+    if prior is not None and prior[1] - handled:
+        # Keep pending debt unchanged until enough matching polls are accepted;
+        # no answer may skip its poll.
+        return False
+    if (
+        prior is not None
+        and not prior[1]
+        and valid_seen(labels.get(seen_key), accepted_label, fingerprint) is None
+    ):
+        # An unresolved marker whose polls are still outstanding: no answer may
+        # skip, and only a recordable answer may replace it.
+        if not _result_recordable(result, handled, fingerprint, since):
             return False
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
@@ -1349,8 +1362,24 @@ async def _run_trigger_check_once(
         # A partial result may hide older, unreturned items, so it must not move
         # the window: without recorded state the search's own start becomes the
         # unresolved marker, so a later, later-starting window cannot drop what
-        # this search saw.
-        await _record_unresolved(deps, conversation, task, labels, since, now, fingerprint)
+        # this search saw. The debt covers the requested page plus one poll:
+        # the page is what the search returned, and the extra poll covers a
+        # remainder of up to ten more items — anything larger re-marks on the
+        # next search, which still starts at the marker's bound.
+        page = max(
+            (call.page_size or TRIGGER_CHECK_PAGE_SIZE for call in calls),
+            default=TRIGGER_CHECK_PAGE_SIZE,
+        )
+        await _record_unresolved(
+            deps,
+            conversation,
+            task,
+            labels,
+            since,
+            now,
+            fingerprint,
+            polls_needed=-(-page // TRIGGER_CHECK_MAX_HANDLED_PER_POLL) + 1,
+        )
         return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
     accepted = parse_accepted(accepted_label, fingerprint)
@@ -1360,9 +1389,13 @@ async def _run_trigger_check_once(
         fingerprint, polls_needed, accepted_base, searched_from=int(since.timestamp())
     ):
         # The label cannot hold every key, so a partial record would hide some of
-        # them later. The unresolved marker keeps the search's own start, so the
-        # unrecorded items cannot fall out of a later window.
-        await _record_unresolved(deps, conversation, task, labels, since, now, fingerprint)
+        # them later. The unresolved marker keeps the search's own start and
+        # carries the same per-poll debt the recorded answer would, so the
+        # unrecorded items cannot fall out of a later window and the marker
+        # resolves once the manager has been polled often enough for them.
+        await _record_unresolved(
+            deps, conversation, task, labels, since, now, fingerprint, polls_needed=polls_needed
+        )
         return False
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")

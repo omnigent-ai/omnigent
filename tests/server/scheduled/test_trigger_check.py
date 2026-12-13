@@ -52,6 +52,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_RECORDED_KEYS,
     TRIGGER_CHECK_MAX_SKIP_SECONDS,
     TRIGGER_CHECK_OVERLAP,
+    TRIGGER_CHECK_PAGE_SIZE,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     TRIGGER_POLL_DEFAULT_SECONDS,
     CheckResult,
@@ -1140,11 +1141,18 @@ class _WindowRunner(_Runner):
         super().__init__(schemas=probe.schemas, session_id=session_id)
         self.items = items
         self.now = now
+        self._forced_reply: str | None = None
+
+    def force_reply(self, payload: str) -> None:
+        """Answer every later search call with a scripted reply, window aside."""
+        self._forced_reply = payload
 
     async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
         if json.get("method") != "tools/call":
             return await super().post(path, json=json, timeout=timeout)
         self.calls.append(json)
+        if self._forced_reply is not None:
+            return _Response({"result": {"output": self._forced_reply}}, self.status)
         query = json["params"]["arguments"]["query"]
         bound = datetime.fromtimestamp(0, tz=UTC)
         marker = "created:>="
@@ -2368,7 +2376,7 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
         # search covered — no key is claimed, and no acceptance covers it.
         assert set(later) - set(state) == {SEEN_LABEL}
         parsed = parse_seen(later[SEEN_LABEL], GITHUB_FP)
-        assert parsed is not None and parsed[1] == frozenset() and parsed[2] == 0
+        assert parsed is not None and parsed[1] == frozenset() and parsed[2] == 3
 
 
 @pytest.mark.parametrize("feature", [True, False], ids=["feature-on", "feature-off"])
@@ -2852,7 +2860,9 @@ async def test_an_incomplete_scope_leaves_the_unresolved_marker(store, monkeypat
     seen_key = trigger_check_label_keys(task.id)[1]
     marker = conversations.labels.get(seen_key)
     parsed = parse_seen(marker, fingerprint)
-    assert parsed is not None and parsed[1] == frozenset() and parsed[2] == 0
+    assert parsed is not None and parsed[1] == frozenset()
+    # The debt covers the default page plus one poll: three for a 20-item page.
+    assert parsed[2] == -(-TRIGGER_CHECK_PAGE_SIZE // TRIGGER_CHECK_MAX_HANDLED_PER_POLL) + 1
     assert (
         parsed[4]
         == datetime.fromtimestamp(store.get(task.id).last_run_at, tz=UTC) - TRIGGER_CHECK_OVERLAP
@@ -3736,7 +3746,7 @@ async def test_an_unrecordable_result_keeps_its_search_window(
     marker = marker_of(conversation_id, task_id)
     assert marker is not None
     assert marker[1] == frozenset(), "no key is claimed handled"
-    assert marker[2] == 0, "no acceptance count ever covers the marker"
+    assert marker[2] == 2, "two accepted polls cover eighteen items"
     assert (
         marker[4]
         == datetime.fromtimestamp(store.get(task_id).last_run_at, tz=UTC) - TRIGGER_CHECK_OVERLAP
@@ -3758,7 +3768,45 @@ async def test_an_unrecordable_result_keeps_its_search_window(
         tzinfo=UTC
     )
     assert bound <= datetime.fromtimestamp(NOW - 480, tz=UTC)
-    assert marker_of(conversation_id, task_id)[2] == 0, "the marker still stands"
+
+    # Recovery: enough accepted polls cover the page debt, the scope goes quiet,
+    # and skipping resumes — the window moves past the marker's bound, so the
+    # feature is not defeated for good.
+    for _ in range(3):
+        await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
+    runner._forced_reply = None  # the source answers by the window again
+    runner.now = NOW + 600
+    assert (
+        await build_trigger_check(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW + 600
+        )
+        is True
+    ), "a covered marker skips once its polls are counted"
+    last_query = runner.calls[-1]["params"]["arguments"]["query"]
+    last_bound = datetime.strptime(
+        last_query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ"
+    ).replace(tzinfo=UTC)
+    assert last_bound > datetime.fromtimestamp(NOW - 480, tz=UTC), "the window moved on"
+    standing = marker_of(conversation_id, task_id)
+    assert standing is not None and standing[2] == 2, "the marker still stands"
+
+    # Recovery: a second accepted poll covers the two-poll debt, the scope goes
+    # quiet, and skipping resumes — the window moves to the marker's check time,
+    # no longer reaching the old bound — so one burst does not defeat the
+    # feature for good.
+    await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
+    runner.now = NOW + 240
+    assert (
+        await build_trigger_check(_deps(conversation_store, task_store=store))(
+            store.get(task_id), NOW + 240
+        )
+        is True
+    ), "a covered marker skips once its polls are counted"
+    last_query = runner.calls[-1]["params"]["arguments"]["query"]
+    last_bound = datetime.strptime(
+        last_query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ"
+    ).replace(tzinfo=UTC)
+    assert last_bound > datetime.fromtimestamp(NOW - 480, tz=UTC), "the window moved on"
 
     # Sequence two: an incomplete first result, then a refused poll. The marker
     # keeps the window, and the refused prompt — no acceptance, but the run time
@@ -3766,7 +3814,7 @@ async def test_an_unrecordable_result_keeps_its_search_window(
     conversation_store, conversation_id = _real_conversation(db_uri)
     partial = json.dumps({"total_count": 30, "items": [{"html_url": burst[0][0]}]})
     runner = _WindowRunner(list(burst), conversation_id, now=NOW)
-    runner.reply = {"result": {"output": partial}}
+    runner.force_reply(partial)
     _connect(monkeypatch, runner)
     task_id = _task(
         store, prompt=GITHUB_PROMPT, session_id=conversation_id, seed="incomplete-first"
@@ -3779,14 +3827,14 @@ async def test_an_unrecordable_result_keeps_its_search_window(
         is False
     )
     marker = marker_of(conversation_id, task_id)
-    assert marker is not None and marker[1] == frozenset() and marker[2] == 0
+    assert marker is not None and marker[1] == frozenset() and marker[2] == 3
 
     # The refused prompt records a failed run and advances the run time.
     await _deliver_accepted_prompt(
         store, conversation_store, conversation_id, task_id, refused=True
     )
     runner.now = NOW + 120
-    runner.reply = {"result": {"output": '{"total_count": 0, "items": []}'}}
+    runner.force_reply('{"total_count": 0, "items": []}')
     # Even a complete empty answer over the clamped window does not skip.
     assert (
         await build_trigger_check(_deps(conversation_store, task_store=store))(
