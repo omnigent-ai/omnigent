@@ -43,6 +43,7 @@ _ALL_NAMES = {
     "sys_scheduled_task_update",
     "sys_scheduled_task_delete",
     "sys_reminder_set",
+    "sys_trigger_subscription_update",
 }
 _TASK_ID = "0123456789abcdef0123456789abcdef"
 _REVIEW_FIELDS = {"prompt": "Review every issue.", "permission_mode": None}
@@ -1112,13 +1113,139 @@ def test_create_tool_schema_makes_workspace_and_host_optional() -> None:
     assert "base_branch" not in properties
     assert "workspace" not in schema["required"]
     assert "host_id" not in schema["required"]
-    # workflow_id can stand in for prompt; the review check requires one of them.
+    # workflow_id can stand in for prompt, and trigger_config can stand in for rrule.
+    assert "trigger_config" in properties
     assert set(schema["required"]) == {
         "name",
-        "rrule",
         "agent_id",
         "permission_mode",
     }
+
+
+@pytest.mark.asyncio
+async def test_create_forwards_trigger_config_and_refuses_when_server_lacks_capability() -> None:
+    trigger = {"provider": "omnigent", "events": ["turn.completed", "input.requested"]}
+    args = json.dumps(
+        {
+            **_REVIEW_FIELDS,
+            "name": "orchestrator-watcher",
+            "agent_id": "ag_1",
+            "session_mode": "continue",
+            "session_id": "0123456789abcdef0123456789abcdef",
+            "trigger_config": trigger,
+        }
+    )
+    unsupported = _RecordingClient(
+        info=_Resp(
+            body={"scheduled_task_session_modes": True, "scheduled_task_session_triggers": False}
+        )
+    )
+    err = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_create", args, server_client=unsupported
+        )
+    )
+    assert "trigger_config" in err["error"]
+
+    supported = _RecordingClient(
+        _Resp(body={"id": "t_ev", "trigger_config": trigger}),
+        info=_Resp(
+            body={"scheduled_task_session_modes": True, "scheduled_task_session_triggers": True}
+        ),
+    )
+    out = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_create", args, server_client=supported
+        )
+    )
+    assert out["id"] == "t_ev"
+    verb, url, body = supported.calls[-1]
+    assert (verb, url) == ("POST", "/v1/scheduled-tasks")
+    assert body["trigger_config"] == trigger
+    assert "rrule" not in body
+
+
+@pytest.mark.asyncio
+async def test_trigger_subscription_update_bypasses_approval_and_names_its_task() -> None:
+    from omnigent.policies.builtins.safety import (
+        ask_on_scheduled_task_change,
+        check_scheduled_task_change,
+    )
+    from omnigent.tools.builtins.scheduled_tasks import SysTriggerSubscriptionUpdateTool
+
+    schema = SysTriggerSubscriptionUpdateTool().get_schema()["function"]["parameters"]
+    jsonschema.validate({"scheduled_task_id": "t", "mute_session_ids": ["s_noisy"]}, schema)
+    # The task is named: finding it would list every automation of the owner.
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"mute_session_ids": ["s_noisy"]}, schema)
+
+    # Scoped self-subscription updates do not prompt for user approval.
+    policy_event = {
+        "type": "tool_call",
+        "target": "sys_trigger_subscription_update",
+        "data": {"arguments": {"mute_session_ids": ["s_noisy"]}},
+    }
+    assert ask_on_scheduled_task_change(policy_event)["result"] == "ALLOW"
+    assert check_scheduled_task_change(policy_event)["result"] == "ALLOW"
+
+    orch_id = "0123456789abcdef0123456789abcdef"
+    task_id = "fedcba9876543210fedcba9876543210"
+    # Unsupported server refuses before calling PATCH.
+    unsupported = _RecordingClient(
+        info=_Resp(body={"scheduled_task_session_triggers": False}),
+    )
+    err = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_trigger_subscription_update",
+            json.dumps({"scheduled_task_id": task_id, "mute_session_ids": ["s_noisy"]}),
+            server_client=unsupported,
+            conversation_id=orch_id,
+        )
+    )
+    assert "scheduled_task_session_triggers" in err["error"]
+
+    # Explicit task ID sends PATCH .../trigger-subscription with origin header.
+    explicit = _RecordingClient(
+        _Resp(
+            body={
+                "id": task_id,
+                "trigger_config": {
+                    "provider": "omnigent",
+                    "events": ["turn.completed"],
+                    "muted_session_ids": ["s_noisy"],
+                },
+            }
+        ),
+        info=_Resp(body={"scheduled_task_session_triggers": True}),
+    )
+    out = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_trigger_subscription_update",
+            json.dumps({"scheduled_task_id": task_id, "mute_session_ids": ["s_noisy"]}),
+            server_client=explicit,
+            conversation_id=orch_id,
+        )
+    )
+    assert out["id"] == task_id
+    assert explicit.calls[-1] == (
+        "PATCH",
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        {"mute_session_ids": ["s_noisy"]},
+    )
+    assert explicit.headers[-1] == {"X-Omnigent-Orchestration-Source": orch_id}
+
+    # Without a task ID the tool refuses before any request.
+    unnamed = _RecordingClient(info=_Resp(body={"scheduled_task_session_triggers": True}))
+    refused = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_trigger_subscription_update",
+            json.dumps({"unmute_session_ids": ["s_noisy"]}),
+            server_client=unnamed,
+            conversation_id=orch_id,
+        )
+    )
+    assert "scheduled_task_id" in refused["error"]
+    assert not [call for call in unnamed.calls if call[0] != "GET" or "/v1/info" not in call[1]]
 
 
 def test_current_create_schema_accepts_legacy_omission_and_local_opt_in() -> None:
@@ -1502,3 +1629,44 @@ async def test_a_failed_lookup_before_creating_makes_no_such_warning() -> None:
     )
     assert out["error"].startswith("sys_reminder_set failed:")
     assert "may still have been created" not in out["error"]
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [{"provider": "omnigent", "events": ["turn.failed"]}, None],
+    ids=["replace-trigger", "back-to-schedule"],
+)
+async def test_update_forwards_trigger_config_and_its_removal(
+    trigger: dict[str, object] | None,
+) -> None:
+    from omnigent.tools.builtins.scheduled_tasks import SysScheduledTaskUpdateTool
+
+    task_id = "0123456789abcdef0123456789abcdef"
+    arguments = {**_REVIEW_FIELDS, "scheduled_task_id": task_id, "trigger_config": trigger}
+    if trigger is None:
+        arguments["rrule"] = "FREQ=DAILY"
+    jsonschema.validate(
+        arguments, SysScheduledTaskUpdateTool().get_schema()["function"]["parameters"]
+    )
+    client = _RecordingClient(
+        _Resp(body={"id": task_id, "trigger_config": trigger}),
+        info=_Resp(body={"scheduled_task_session_triggers": True}),
+    )
+    out = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_update", json.dumps(arguments), server_client=client
+        )
+    )
+    assert out["trigger_config"] == trigger
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("PATCH", f"/v1/scheduled-tasks/{task_id}")
+    assert "trigger_config" in body and body["trigger_config"] == trigger
+    # A server without event triggers refuses it before anything is sent.
+    older = _RecordingClient(info=_Resp(body={"scheduled_task_session_triggers": False}))
+    err = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_update", json.dumps(arguments), server_client=older
+        )
+    )
+    assert "trigger_config" in err["error"]
+    assert not [call for call in older.calls if call[0] == "PATCH"]

@@ -678,6 +678,12 @@ class ManagedLaunch:
     # The scheduled-task run that began this launch, if one did. The tracker keeps one
     # entry per session, so that run tells its own launch from a later one by this.
     scheduled_run_id: str | None = None
+    # The host this launch started, as (host_id, workspace), once it runs with its
+    # armed token: from then on it can connect to any replica, so a shutdown that
+    # cancels the launch binds the session to it instead of failing the launch.
+    # Cleared when the launch starts tearing that host down.
+    handoff_host: tuple[str, str] | None = None
+    started_sandbox_id: str | None = None
 
 
 @dataclass(eq=False)
@@ -4403,6 +4409,7 @@ async def launch_managed_host(
             on_stage=on_stage,
             slice_key_enabled=slice_key_enabled,
             owner_credentials=config.owner_credentials,
+            launch_state=launch_state,
         )
 
 
@@ -4600,6 +4607,7 @@ async def _relaunch_managed_host(
                 repos=repos,
                 agent_name=agent_name,
                 on_stage=on_stage,
+                launch_state=launch_state,
                 keep_host_on_failure=True,
                 expected_host=host,
                 recovery_token=recovery_token,
@@ -4796,6 +4804,7 @@ async def _register_and_start_host(
     expected_host: Host | None = None,
     slice_key_enabled: bool = False,
     owner_credentials: Mapping[str, Callable[[str], Mapping[str, object] | None]] | None = None,
+    launch_state: ManagedLaunch | None = None,
 ) -> ManagedHostLaunch:
     """
     Arm the credential, start the in-sandbox host, and await its
@@ -4837,6 +4846,9 @@ async def _register_and_start_host(
         (:attr:`ManagedSandboxDeployment.owner_credentials`), so a first
         launch's failure teardown still acts as the owner. ``None`` binds
         none.
+    :param launch_state: The session's tracked launch, which records the host
+        once it has started (see :attr:`ManagedLaunch.handoff_host`). ``None``
+        records nothing.
     :returns: The registered host, workspace, and canonical sandbox identity.
     :raises HTTPException: 502 when cloning, host startup, or
         registration fails.
@@ -4848,6 +4860,8 @@ async def _register_and_start_host(
     # persisted, so a failed write still terminates the real sandbox rather than
     # the reserved id the provider never heard of.
     cleanup_sandbox_id = sandbox_id
+    if launch_state is not None:
+        launch_state.started_sandbox_id = sandbox_id
     try:
         if keep_host_on_failure:
             record = await asyncio.to_thread(
@@ -4899,6 +4913,8 @@ async def _register_and_start_host(
         started_id = getattr(launcher, "started_sandbox_id", None)
         if started_id is not None and started_id != sandbox_id:
             cleanup_sandbox_id = started_id
+            if launch_state is not None:
+                launch_state.started_sandbox_id = started_id
             updated = await asyncio.to_thread(
                 host_store.update_sandbox_id,
                 host_id,
@@ -4911,9 +4927,16 @@ async def _register_and_start_host(
                     f"managed host {host_id!r} changed while its sandbox was starting"
                 )
             record = updated
+        # The host now runs with an armed token any replica can verify, so a shutdown
+        # may hand this launch to it. Only a fresh host: a relaunch keeps its binding.
+        if launch_state is not None and expected_host is None:
+            launch_state.handoff_host = (host_id, workspace)
         await _wait_for_host_online(host_store, host_id)
         startup_timer.log_online(host_id)
     except Exception as exc:
+        # The teardown below can be cancelled midway; the host must not be handed off.
+        if launch_state is not None:
+            launch_state.handoff_host = None
         # The provider allocated the sandbox before registration or startup
         # could fail, so both failures must attempt cleanup.
         if record is None:

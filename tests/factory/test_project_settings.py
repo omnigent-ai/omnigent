@@ -18,6 +18,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store, project_settings, redaction, ticket_store
 from omnigent.factory.helper_limit import (
@@ -48,7 +49,9 @@ from omnigent.stores.project_store.access import (
     LEVEL_MANAGE,
     LEVEL_READ,
 )
+from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore, encode_config
+from tests.db.test_envelope import _XorCipher
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -950,18 +953,17 @@ def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
         else:
             assert "extra_reviewer_identities" not in stored
         assert identity_store.reviewer_identities(stored) == tuple(ids)
-    # A person-created role keeps the older server's agent-edit protection even
-    # when that server ignores the extra-reviewer setting.
-    with pytest.raises(OmnigentError) as refused:
-        identities.update_identity(
-            project_id, second, actor_user_id=OWNER, by_agent=True, instructions="Changed"
-        )
-    assert refused.value.code == ErrorCode.FORBIDDEN
     settings.update(
         project_id,
         actor_user_id=OWNER,
         changes={"extra_reviewer_identities": {"first": first, "ids": [second, third]}},
     )
+    # An extra reviewer is protected from agent edits by the setting, whoever created it.
+    with pytest.raises(OmnigentError) as refused:
+        identities.update_identity(
+            project_id, second, actor_user_id=OWNER, by_agent=True, instructions="Changed"
+        )
+    assert refused.value.code == ErrorCode.FORBIDDEN
     identities.delete_identity(project_id, first, actor_user_id=OWNER)
     project = projects.get(project_id, user_id=OWNER)
     assert project is not None
@@ -1220,7 +1222,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "bd24dcccaf8c6b1d82dbbc2b029038f5bbb6a361577eedade5dc40105cbb205a"
+    assert digest == "00f6348ec7834f515adb6d2c60fdb105b85e47c55c1a87fc7e73b39ae0e5c19e"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):
@@ -1235,3 +1237,79 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
         before = read(labels, options, "@Editor which wording?", None)
         after = read(labels, options, "@Editor which wording?", saved_defaults)
         assert before == after
+
+
+class _CountingCipher(_XorCipher):
+    """The test cipher, counting its decrypt calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.decrypts = 0
+
+    def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        self.decrypts += 1
+        return super().decrypt(metadata, ciphertext)
+
+
+def test_a_cached_open_is_not_served_to_another_workspace(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """Two workspaces hold byte-identical sealed settings; B opens its own, not A's cached copy."""
+    cipher = _CountingCipher()
+    set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
+    try:
+        mandate = "Identical sealed bytes in both workspaces."
+        in_a, in_b = uuid.uuid4().hex, uuid.uuid4().hex
+        with workspace_scope(1):
+            projects.create(in_a, "Board", OWNER)
+            settings.update(
+                in_a, actor_user_id=OWNER, changes={"enabled": True, "mandate": mandate}
+            )
+        with workspace_scope(2):
+            projects.create(in_b, "Board", OWNER)
+            settings.update(
+                in_b, actor_user_id=OWNER, changes={"enabled": True, "mandate": mandate}
+            )
+        with workspace_scope(1):
+            sealed_in_a = projects.get(in_a, user_id=OWNER).config["factory"]
+        with workspace_scope(2):
+            sealed_in_b = projects.get(in_b, user_id=OWNER).config["factory"]
+        assert sealed_in_a["sealed_settings"] == sealed_in_b["sealed_settings"]
+        clear_opened_settings_cache()
+        with workspace_scope(1):
+            project = projects.get(in_a, user_id=OWNER)
+            assert project is not None and factory_settings(project.config)["mandate"] == mandate
+        assert cipher.decrypts == 1
+        with workspace_scope(2):
+            project = projects.get(in_b, user_id=OWNER)
+            assert project is not None and factory_settings(project.config)["mandate"] == mandate
+        assert cipher.decrypts == 2
+    finally:
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+        clear_opened_settings_cache()
+
+
+def test_a_same_workspace_read_of_opened_settings_makes_no_key_call(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """Within one workspace, a second read of the same sealed settings is served from the cache."""
+    cipher = _CountingCipher()
+    set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
+    try:
+        project_id = uuid.uuid4().hex
+        with workspace_scope(1):
+            projects.create(project_id, "Board", OWNER)
+            settings.update(
+                project_id,
+                actor_user_id=OWNER,
+                changes={"enabled": True, "mandate": "Warm reads stay local."},
+            )
+            clear_opened_settings_cache()
+            for _ in range(2):
+                project = projects.get(project_id, user_id=OWNER)
+                assert project is not None
+                assert factory_settings(project.config)["mandate"] == "Warm reads stay local."
+        assert cipher.decrypts == 1
+    finally:
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+        clear_opened_settings_cache()

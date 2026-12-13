@@ -24,6 +24,7 @@ from omnigent.runner.journal_tools import (
     invalidate_server_features,
     record_server_features,
     server_features_all_on,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.tool_dispatch import (
@@ -120,6 +121,52 @@ async def test_workflow_tool_advertisement_follows_the_server_not_the_host(
     assert names & JOURNAL_TOOL_NAMES == (JOURNAL_TOOL_NAMES if enabled else set())
     assert "sys_scheduled_task_create" in names
     assert "sys_session_list" in names
+
+
+async def test_the_session_triggers_answer_follows_a_live_flag_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner import journal_tools
+
+    clock = [1_000.0]
+    monkeypatch.setattr(journal_tools.time, "monotonic", lambda: clock[0])
+    answers = iter([False, True, False])
+    reads: list[bool] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        reads.append(True)
+        return httpx.Response(200, json={"features": {"session_triggers": next(answers)}})
+
+    async with _client(respond) as client:
+        assert await server_session_triggers_enabled(client) is False
+        # Within a minute the answer is reused, on or off.
+        clock[0] += 30
+        journal_tools.record_server_features(client, {"chrome_browser": True})
+        assert await server_session_triggers_enabled(client) is False
+        # Unrelated stamps on messages don't postpone the next read.
+        clock[0] += 31
+        journal_tools.record_server_features(client, {"chrome_browser": True})
+        assert await server_session_triggers_enabled(client) is True
+        for _ in range(3):
+            clock[0] += 30
+            journal_tools.record_server_features(client, {"chrome_browser": True})
+        assert await server_session_triggers_enabled(client) is False
+    assert len(reads) == 3
+
+
+@pytest.mark.parametrize(
+    ("info", "enabled"),
+    [
+        ({}, False),
+        ({"features": {"session_triggers": False}}, False),
+        ({"features": {"session_triggers": True}}, True),
+    ],
+)
+async def test_the_orchestrator_skill_follows_the_servers_session_triggers(
+    info: dict, enabled: bool
+) -> None:
+    async with _client(lambda request: httpx.Response(200, json=info)) as client:
+        assert await server_session_triggers_enabled(client) is enabled
 
 
 async def test_answers_keep_until_reconnect_or_a_stamp_and_failed_reads_are_spaced() -> None:
