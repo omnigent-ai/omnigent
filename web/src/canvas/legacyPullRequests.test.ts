@@ -262,6 +262,49 @@ describe("useLivePullRequests", () => {
     vi.useRealTimers();
   });
 
+  it("asks the runner again at a host refresh interval shorter than the shared cache", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const refreshMs = 10_000;
+    setOmnigentHostConfig({
+      pollIntervals: { canvasPullRequests: refreshMs / 1000, canvasPullRequestRetry: 60 },
+    });
+    const actual = await vi.importActual<typeof pullRequestHooks>("@/hooks/usePullRequests");
+    vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockImplementation(
+      actual.fetchPullRequestInfo,
+    );
+    // Each runner answer takes a moment; the PR merges after the first one.
+    let lookups = 0;
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (!url.endsWith("/v1/sessions/s/resources/github"))
+        return new Response(null, { status: 404 });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 500);
+      });
+      const state = lookups++ === 0 ? "OPEN" : "MERGED";
+      return new Response(JSON.stringify(info({ ...openPr(FORGE_URL), state })));
+    });
+    try {
+      const sessions = [session("s", "main")];
+      const { result } = renderHook(() => useLivePullRequests(sessions), { wrapper });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      await waitFor(() => expect(result.current.s?.state).toBe("OPEN"));
+
+      // The refresh falls due at 10 s and its answer arrives half a second later.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(refreshMs - 600);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      await waitFor(() => expect(result.current.s?.state).toBe("MERGED"));
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it("ignores pull requests without an https URL", async () => {
     vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockResolvedValue(
       info({

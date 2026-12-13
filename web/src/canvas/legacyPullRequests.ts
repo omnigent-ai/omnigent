@@ -143,7 +143,9 @@ export function useLivePullRequests(
             info = await queryClient.fetchQuery({
               queryKey: ["github-info", session.id],
               queryFn: () => fetchPullRequestInfo(session.id),
-              staleTime: GITHUB_INFO_STALE_MS,
+              // Under half a refresh, so a due refresh asks the runner instead of
+              // reusing the previous refresh's answer when the interval is short.
+              staleTime: Math.min(GITHUB_INFO_STALE_MS, refreshMs / 2),
             });
           } catch (error) {
             checkedAtRef.current[session.id] = Date.now() - refreshMs + retryMs;
