@@ -255,7 +255,7 @@ def manager_state(
 
 
 STARTING_REASON = (
-    "Starting the Slack manager… If a start fails, it retries in about 2 minutes, up to 3 times."
+    "Starting the Slack manager… If a start fails, it retries in a few minutes, up to 3 times."
 )
 START_FAILURE_FIELD = "manager_start_failure"
 

@@ -6,6 +6,7 @@ Every row uses real stores; only the sandbox provider and the managed launch are
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from typing import Any
@@ -221,9 +222,20 @@ async def test_factory_off_a_sandbox_manager_makes_no_beta_reads_and_starts_noth
     reached, release = asyncio.Event(), asyncio.Event()
     launches = _Launches(app, fake, park=("before_bind", reached, release))
     monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    sent = "1700000000.000100"
     if step == "bind_after_off":
+        # A Repair's replacement: its first start carries the saved record.
+        record = {"v": 1, "complete": True, "channel_id": "C0FACTORY", "sent": [sent]}
+        app.state.factory.beta.update_claim_metadata(
+            project,
+            slack_link.BINDING_KIND,
+            binding["id"],
+            {"slack_recovery": record},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
         await _poll_sandbox(app, watcher, fake=fake, startup=FakeStartupInputs())
         await asyncio.wait_for(reached.wait(), 30)
+    flags = app.state.feature_flags
     _features(app, "-factory")
     with recorded_statements(engines=[app.state.factory.beta._engine]) as statements:
         if step == "poll":
@@ -237,6 +249,49 @@ async def test_factory_off_a_sandbox_manager_makes_no_beta_reads_and_starts_noth
     assert [sql for sql in statements if "beta_factory" in sql] == []
     assert len(launches.provisioned) == (1 if step == "bind_after_off" else 0)
     assert app.state.scheduled_task_store.get(watcher.id).state == "active"
+    if step == "bind_after_off":
+        await _withhold_then_replace(app, watcher, fake, monkeypatch, flags, sent)
+
+
+async def _withhold_then_replace(
+    app: Any, watcher: Any, fake: Any, monkeypatch: Any, flags: Any, sent: str
+) -> None:
+    """Factory off fails the bound start's first prompt; back on, the next poll starts again."""
+    from starlette.datastructures import Headers
+
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import sessions
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+
+    tasks = app.state.scheduled_task_store
+    bound = tasks.get(watcher.id)
+    inputs = ManagedStartupInputs(app.state.factory.conversation_store, HostRegistry())
+
+    async def never_sent(*_args: Any) -> dict[str, Any]:
+        raise AssertionError("a prompt was sent while Factory was off")
+
+    inputs.dispatch = never_sent
+    prompt = {"role": "user", "content": [{"type": "input_text", "text": "Poll"}]}
+    saved = await inputs.enqueue(
+        bound.session_id,
+        SessionEventInput(type="message", data={"type": "message", **prompt}),
+        user_id=bound.user_id,
+        headers=Headers({}),
+    )
+    try:
+        await inputs._deliver(app, bound.session_id, saved)
+    finally:
+        await inputs.shutdown()
+    app.state.feature_flags = flags
+    startup = FakeStartupInputs()
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    await _fire_on_sandbox(app, tasks.get(watcher.id), fake=fake, startup=startup)
+    replaced = tasks.get(watcher.id).session_id
+    assert replaced not in (None, bound.session_id)
+    [first] = [item["event"] for item in startup.enqueued if item["session_id"] == replaced]
+    text = json.dumps(first.data)
+    assert "<omnigent-slack-recovery>" in text and sent in text
 
 
 # Guards the three-attempt cap however the third attempt ends, with the real startup-input

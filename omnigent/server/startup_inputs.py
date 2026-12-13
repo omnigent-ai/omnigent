@@ -109,7 +109,8 @@ def _unlinked_manager_input(app: Any, conv: Any) -> bool:
     if not conv.labels.get(MANAGER_TARGET_LABEL) or not task_id or tasks is None:
         return False
     task = tasks.get(task_id)
-    # A Factory switched off while the sandbox started holds the prompt, as a poll would be.
+    # Factory switched off while the sandbox started: the prompt is failed, and the next poll
+    # with Factory on replaces the session so its first start carries any saved record.
     return task is None or task.state == "deleted" or manager_factory(app.state, task) is None
 
 

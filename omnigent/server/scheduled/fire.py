@@ -1463,11 +1463,12 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
             "The Slack manager's sandbox is still starting",
             error_code="first_start_in_progress",
         )
-    # A marked first start that failed before its host bound starts again with a fresh session.
+    # A marked first start that failed before its host bound, or whose first prompt was failed
+    # before it ran (Factory off at delivery), starts again with a fresh session.
     retry = (
         conv is not None
-        and conv.host_id is None
         and await initializing_first_start_retry(deps.app_state, task, preflight=True)
+        and (conv.host_id is None or await asyncio.to_thread(_first_prompt_failed, deps, conv.id))
     )
     if retry and await _give_up_first_start(deps, task, marked=True):
         # Attempts that ended in recovery or after binding count too; none launches past the cap.
@@ -1502,6 +1503,12 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     if stored is None or stored.state == "deleted":
         return task
     return replace(task, session_id=stored.session_id)
+
+
+def _first_prompt_failed(deps: FireDeps, conversation_id: str) -> bool:
+    """Whether the session's first saved prompt was failed, so nothing in it ever ran."""
+    inputs = deps.conversation_store.list_pending_inputs(conversation_id)
+    return bool(inputs) and inputs[0].status == "failed"
 
 
 def _active_attach_run(deps: FireDeps, conversation_id: str) -> Any | None:
