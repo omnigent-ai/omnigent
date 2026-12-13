@@ -24,6 +24,23 @@ cleanup can converge ``_theme_picker._render_theme_picker`` onto
 
 from __future__ import annotations
 
+import select
+
+
+def _fd_readable(fd: int, timeout: float) -> bool:
+    """Whether ``fd`` has data to read within ``timeout`` seconds.
+
+    ``select.select`` raises ``ValueError: filedescriptor out of range`` for any
+    descriptor at or above ``FD_SETSIZE`` (1024 on Linux and macOS), which crashes
+    the picker whenever the terminal lands on a high descriptor. ``poll`` has no
+    such limit, so use it where it exists.
+    """
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        return bool(poller.poll(timeout * 1000))
+    return bool(select.select([fd], [], [], timeout)[0])
+
 import io
 import os
 import sys
@@ -534,9 +551,7 @@ def select(
                 break
             if ch == b"\x1b":
                 # Escape alone, or the start of an arrow sequence.
-                import select as _select
-
-                if _select.select([fd], [], [], 0.05)[0]:
+                if _fd_readable(fd, 0.05):
                     nxt = os.read(fd, 1)
                     # b"[" is normal cursor mode, b"O" application cursor
                     # mode (DECCKM) — terminals send either for ↑/↓.
