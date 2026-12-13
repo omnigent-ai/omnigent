@@ -158,17 +158,24 @@ _REFRESH_LABEL_KEYS = (
 )
 
 
-async def _refresh_session(app: Any, conversation: Any, *, initializer: Any) -> bool:
+def _native_harnesses(conversations: list[Any]) -> dict[str, str]:
+    """The native harness of each candidate that takes project text, read off the loop."""
+    from omnigent.server.routes._sessions.helpers import _native_coding_agent_for_session
+
+    harnesses = {}
+    for conversation in conversations:
+        agent = _native_coding_agent_for_session(conversation)
+        if agent is not None and agent.harness in MANDATE_HARNESSES:
+            harnesses[conversation.id] = agent.harness
+    return harnesses
+
+
+async def _refresh_session(app: Any, conversation: Any, harness: str, *, initializer: Any) -> bool:
     """Refresh one candidate; returns whether it used a slot of the per-edit cap.
 
     A slot is used once a push is attempted or a reset is sent, whatever the outcome, so
     failures count toward the cap too.
     """
-    from omnigent.server.routes._sessions.helpers import _native_coding_agent_for_session
-
-    agent = _native_coding_agent_for_session(conversation)
-    if agent is None or agent.harness not in MANDATE_HARNESSES:
-        return False
     registry = app.state.tunnel_registry
     connection = registry.get(conversation.runner_id)
     if connection is None:
@@ -177,7 +184,7 @@ async def _refresh_session(app: Any, conversation: Any, *, initializer: Any) -> 
     capabilities = connection.hello.capabilities or []
     charged = False
     try:
-        if CAP_PROJECT_INSTRUCTION_REFRESH in capabilities and agent.harness in PUSH_HARNESSES:
+        if CAP_PROJECT_INSTRUCTION_REFRESH in capabilities and harness in PUSH_HARNESSES:
             # Only a session this process initialized on this tunnel is sent the route; its
             # next init carries the current text otherwise.
             routed = await asyncio.to_thread(
@@ -191,9 +198,7 @@ async def _refresh_session(app: Any, conversation: Any, *, initializer: Any) -> 
             response = await _push_text(
                 conversation, routed.client, generation=generation, timeout=_PUSH_TIMEOUT_S
             )
-            if response is None:
-                return False
-            if response.status_code >= 300:
+            if response is not None and response.status_code >= 300:
                 _logger.warning(
                     "Runner refused project text for session %s with HTTP %d",
                     conversation.id,
@@ -230,13 +235,15 @@ async def _refresh_project_sessions(app: Any, project_id: str, identity_id: str 
             found = await asyncio.to_thread(
                 conversations.get_conversations, page.candidates, label_keys=_REFRESH_LABEL_KEYS
             )
-            for session_id in page.candidates:
-                conversation = found.get(session_id)
-                if conversation is None:
+            candidates = [found[sid] for sid in page.candidates if sid in found]
+            harnesses = await asyncio.to_thread(_native_harnesses, candidates)
+            for conversation in candidates:
+                harness = harnesses.get(conversation.id)
+                if harness is None:
                     continue
                 if handled >= MAX_SESSIONS_PER_EDIT:
                     skipped += 1
-                elif await _refresh_session(app, conversation, initializer=initializer):
+                elif await _refresh_session(app, conversation, harness, initializer=initializer):
                     handled += 1
         if page.next_after is None:
             break

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -36,7 +37,11 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import build_agent_bundle, register_test_runner
+from tests.server.helpers import (
+    build_agent_bundle,
+    record_calling_threads,
+    register_test_runner,
+)
 from tests.server.routes.test_factory_routes import AS_ALICE, _project
 from tests.server.test_factory_access import _app
 from tests.server.test_project_access_provider import ALICE
@@ -137,16 +142,23 @@ def _live_session(
     project_id: str,
     *,
     identity_id: str | None = None,
-    harness: str = "claude-native",
+    harness: str | None = "claude-native",
 ) -> str:
-    """A bound native session of *harness* filed in *project_id*, for *identity_id* if given."""
+    """A bound native session of *harness* filed in *project_id*, for *identity_id* if given.
+
+    With no *harness*, the session has no wrapper label, so its agent decides its harness.
+    """
     agents = SqlAlchemyAgentStore(db_uri)
     if agents.get(AGENT_ID) is None:
         bundle = build_agent_bundle("project-text")
         location = bundle_location(AGENT_ID, bundle)
         get_artifact_store().put(location, bundle)
         agents.create(agent_id=AGENT_ID, name="project-text-agent", bundle_location=location)
-    labels = {"omnigent.wrapper": native_coding_agent_for_harness(harness).wrapper_label}
+    labels = (
+        {"omnigent.wrapper": native_coding_agent_for_harness(harness).wrapper_label}
+        if harness is not None
+        else {}
+    )
     if identity_id is not None:
         labels[PROJECT_IDENTITY_LABEL_KEY] = identity_id
     session = SqlAlchemyConversationStore(db_uri).create_conversation(
@@ -405,8 +417,13 @@ async def test_a_failed_reset_is_retried_by_the_next_edit_and_the_next_launch_ha
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["reads", "fails"])
 async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
-    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str, caplog: pytest.LogCaptureFixture
+    factory_app: tuple[httpx.AsyncClient, Any],
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
 ) -> None:
     client, app = factory_app
     requests: list[httpx.Request] = []
@@ -416,6 +433,19 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
     for session_id in sessions:
         await _initialize(app, db_uri, session_id)
         requests.clear()
+    if provider == "fails":
+        # A provider that can't read the text still costs its work, so the cap holds.
+        reads: list[str] = []
+
+        def fail(_provider: Any, conversation: Any) -> None:
+            reads.append(conversation.id)
+            raise RuntimeError("provider unavailable")
+
+        monkeypatch.setattr(FactoryInstructionsProvider, "current_instructions", fail)
+        await _edit_mandate(client, project_id, "Ship weekly.")
+        assert _pushed(requests) == []
+        assert len(reads) == MAX_SESSIONS_PER_EDIT
+        return
 
     with caplog.at_level(logging.INFO, logger="omnigent.server.project_text_refresh"):
         with recorded_statements(db_uri) as statements:
@@ -481,3 +511,44 @@ async def test_an_uninitialized_session_on_a_capable_runner_is_neither_pushed_no
     with _status(session_id, "idle"):
         await _edit_mandate(client, project_id, "Ship weekly.")
     assert requests == [], session_id
+
+
+@pytest.mark.asyncio
+async def test_a_session_without_a_wrapper_label_has_its_agent_read_off_the_event_loop(
+    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import _globals
+
+    client, app = factory_app
+    _attach_runner(app, [], capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
+    project_id = await _project(client, db_uri)
+    _live_session(db_uri, project_id, harness=None)
+    reads = record_calling_threads(monkeypatch, _globals._agent_store, "get")
+
+    await _edit_mandate(client, project_id, "Ship weekly.")
+    assert reads and threading.get_ident() not in reads
+
+
+@pytest.mark.asyncio
+async def test_a_turn_admitted_during_a_reset_initializes_only_after_it(
+    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
+) -> None:
+    """The reset releases the session's process, so a new turn's process must start after it."""
+    client, app = factory_app
+    requests: list[httpx.Request] = []
+    reset_gate = asyncio.Event()
+    _attach_runner(app, requests, capabilities=[], runner=_stepped_runner(requests, [reset_gate]))
+    project_id = await _project(client, db_uri)
+    session_id = _live_session(db_uri, project_id)
+
+    with _status(session_id, "idle"):
+        await _edit_mandate_nowait(client, project_id, "Ship weekly.")
+        await poll_until_async(lambda: len(requests) == 1, timeout_s=10.0, interval_s=0.01)
+        turn = asyncio.create_task(_initialize(app, db_uri, session_id))
+        await asyncio.wait({turn}, timeout=0.5)
+        assert _resets(requests) == [session_id]
+        assert _init_bodies(requests) == []
+        reset_gate.set()
+        await turn
+        await _settle()
+    assert len(_init_bodies(requests)) == 1

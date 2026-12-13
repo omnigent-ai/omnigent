@@ -130,6 +130,8 @@ class RunnerSessionInitializer:
             asyncio.Task[httpx.Response],
         ] = {}
         self._recovery_ids: dict[tuple[str, int, str, str, str | None, bool], str] = {}
+        # A session's runner-state reset in flight; its next initialization waits for it.
+        self._resets: dict[str, asyncio.Task[httpx.Response]] = {}
 
     def log_decision(
         self,
@@ -285,6 +287,9 @@ class RunnerSessionInitializer:
         agent_id = conversation.agent_id
         if runner_id is None or agent_id is None:
             raise ValueError("runner session initialization requires runner_id and agent_id")
+        if (reset := self._resets.get(conversation.id)) is not None:
+            # A turn admitted during a reset starts after it, so the reset can't end its process.
+            await asyncio.gather(asyncio.shield(reset), return_exceptions=True)
         if generation is None:
             generation = self.generation_for(runner_id, runner_client)
         self.require_generation(runner_id, runner_client, generation)
@@ -438,6 +443,42 @@ class RunnerSessionInitializer:
         if response.status_code >= 400 and self._tasks.get(key) is task:
             self._tasks.pop(key, None)
         return response
+
+    async def reset(
+        self,
+        conversation: Conversation,
+        runner_client: httpx.AsyncClient,
+        send: Coroutine[Any, Any, httpx.Response],
+    ) -> httpx.Response:
+        """Forget this session's readiness on its current tunnel, then await *send*, its reset.
+
+        Its keys are built directly, with no scan of other sessions. Initialization of the
+        session waits until the reset ends, so a new turn's process starts after it.
+        """
+        runner_id, agent_id = conversation.runner_id, conversation.agent_id
+        if runner_id is not None and agent_id is not None:
+            generation = self.generation_for(runner_id, runner_client)
+            for recovery in (False, True):
+                key = (
+                    runner_id,
+                    generation,
+                    conversation.id,
+                    agent_id,
+                    conversation.sub_agent_name,
+                    recovery,
+                )
+                task = self._tasks.pop(key, None)
+                if task is not None and not task.done():
+                    task.cancel()
+                self._recovery_ids.pop(key, None)
+        task = asyncio.create_task(send, name=f"runner-session-reset-{uuid4().hex}")
+        self._resets[conversation.id] = task
+        task.add_done_callback(functools.partial(self._drop_reset, conversation.id))
+        return await _await_attempt(task)
+
+    def _drop_reset(self, session_id: str, done: asyncio.Task[httpx.Response]) -> None:
+        if self._resets.get(session_id) is done:
+            self._resets.pop(session_id, None)
 
     def invalidate_session(
         self, session_id: str, *, runner_id: str | None = None

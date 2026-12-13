@@ -96,13 +96,16 @@ async def relaunch_once(
             return False
         if not _idle(session_id, conversation):
             return False
-        initializer.invalidate_session(session_id, runner_id=conversation.runner_id)
+        extensions = {"runner_tunnel_generation": generation} if generation is not None else {}
         try:
-            extensions = {"runner_tunnel_generation": generation} if generation is not None else {}
-            response = await routed.client.post(
-                f"/v1/sessions/{quote(session_id, safe='')}/reset-state",
-                timeout=_RESET_TIMEOUT_S,
-                extensions=extensions,
+            response = await initializer.reset(
+                conversation,
+                routed.client,
+                routed.client.post(
+                    f"/v1/sessions/{quote(session_id, safe='')}/reset-state",
+                    timeout=_RESET_TIMEOUT_S,
+                    extensions=extensions,
+                ),
             )
             response.raise_for_status()
         except Exception:
