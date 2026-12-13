@@ -1264,7 +1264,7 @@ class ConversationStore(ABC):
         own transaction, so idempotency costs no extra query.
 
         For a single stable pending input, ``label_change`` is applied in the same
-        transaction while the input is queued, including a retry of a queued input.
+        transaction as the initial insert. A duplicate leaves the label untouched.
 
         Implementations should fold the inserted items into the
         ``LATEST_ACTIVITY_ERROR_LABEL_KEY`` label with

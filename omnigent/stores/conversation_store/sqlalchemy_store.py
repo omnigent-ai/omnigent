@@ -3945,8 +3945,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         label: SqlConversationLabel | None,
         value: str | None,
     ) -> None:
-        if value is not None:
-            value = _prepare_label_updates({key: value})[key]
+        if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
+            raise ValueError("Label value exceeds label storage limit")
         if value is None:
             if label is not None:
                 session.delete(label)
@@ -4454,13 +4454,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         for row, data in zip(existing_rows, decoded, strict=True)
                     }
                 )
-                if label_change is not None:
-                    existing = deduped_by_id.get(items[0].stable_id or "")
-                    if existing is None or (
-                        existing.response_id == PENDING_INPUT_RESPONSE_ID
-                        and existing.status == "in_progress"
-                    ):
-                        self._apply_label_change(session, conversation_id, label_change)
+                if label_change is not None and items[0].stable_id not in existing_by_id:
+                    self._apply_label_change(session, conversation_id, label_change)
                 if all(item.stable_id in existing_by_id for item in items):
                     # Pure duplicate re-post: nothing inserts, so leave
                     # ``updated_at`` and the position counter untouched — a

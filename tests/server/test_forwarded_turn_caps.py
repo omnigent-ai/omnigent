@@ -25,7 +25,12 @@ from omnigent.server.factory_turn_cap import (
     terminal_input,
 )
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+from omnigent.server.startup_inputs import (
+    STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
+    ManagedStartupInputs,
+    StartupInputContext,
+)
 from omnigent.session_level_cap import (
     FORWARDED_INPUT_CAP_LABEL,
     FORWARDED_INPUTS_CLOSED_LABEL,
@@ -490,6 +495,27 @@ async def test_full_cap_rolls_back_claim_and_leaves_input_retryable(capped_input
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("original_cap", [None, LEVEL_EDIT])
+async def test_conflicting_retry_preserves_original_cap(capped_input, original_cap):
+    store, sid = capped_input
+    inputs = ManagedStartupInputs(store, None)
+    event = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "stable_id": "a" * 32,
+            "content": [{"type": "input_text", "text": "Original"}],
+        },
+    )
+    options = {"user_id": None, "headers": Headers(), "first": False}
+    await inputs.enqueue(sid, event, factory_level_cap=original_cap, **options)
+    before = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))
+    with pytest.raises(OmnigentError, match="different message"):
+        await inputs.enqueue(sid, event, factory_level_cap=LEVEL_READ, **options)
+    assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("end_after_state_read", [False, True])
 async def test_an_input_that_ends_before_its_enqueue_returns_is_not_capped_again(
     capped_input, monkeypatch, end_after_state_read
@@ -519,12 +545,23 @@ async def test_an_input_that_ends_before_its_enqueue_returns_is_not_capped_again
 
     def interleaved_append(session_id, items, **kwargs):
         [item] = items
+        get_conversation = store.get_conversation
+
+        def before_settlement(session_id, **options):
+            if not ended and options.get("label_keys") == (
+                STARTUP_LABEL,
+                STARTUP_SETTLED_BY_LABEL,
+            ):
+                claim_and_finish(item.stable_id)
+            return get_conversation(session_id, **options)
+
         if end_after_state_read:
             # An older writer reclaiming space drops the tentative entry before the save.
             finish_input(store, sid, "+" + item.stable_id)
         saved = append(session_id, items, **kwargs)
         if end_after_state_read:
             monkeypatch.setattr(store, "get_item", end_after_lookup)
+            monkeypatch.setattr(store, "get_conversation", before_settlement)
         else:
             claim_and_finish(item.stable_id)
         return saved
@@ -534,11 +571,10 @@ async def test_an_input_that_ends_before_its_enqueue_returns_is_not_capped_again
         type="message",
         data={"role": "user", "content": [{"type": "input_text", "text": "Investigate."}]},
     )
-    saved = await inputs.enqueue(
+    await inputs.enqueue(
         sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
     )
-    if not ended:
-        await asyncio.to_thread(claim_and_finish, saved.id)
+    assert ended
     assert FORWARDED_INPUT_CAP_LABEL not in store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))
 
 
