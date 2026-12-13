@@ -33,6 +33,7 @@ from datetime import UTC
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+import click
 import httpx
 from fastapi import (
     HTTPException,
@@ -7995,6 +7996,19 @@ async def _provision_managed_sandbox(
         )
         tracker.fail(session_id, str(exc.detail))
         _publish_sandbox_status(session_id, "failed", str(exc.detail))
+        return None
+    except click.ClickException as exc:
+        # A launcher's own refusal outside the guarded provision step names its reason too.
+        reason = " ".join("".join(c if c.isprintable() else " " for c in exc.message).split())
+        detail = f"managed sandbox launch failed: {reason}"[:500]
+        _logger.warning(
+            "Managed sandbox launch failed for session %s: %s",
+            session_id,
+            detail,
+            extra={"session_id": session_id},
+        )
+        tracker.fail(session_id, detail)
+        _publish_sandbox_status(session_id, "failed", detail)
         return None
     except Exception:  # noqa: BLE001
         # Broad on purpose: this is a fire-and-forget task — an
