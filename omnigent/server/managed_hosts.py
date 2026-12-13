@@ -5532,6 +5532,28 @@ async def _sandbox_has_other_users(
     return row is None or row.archived is not True
 
 
+async def release_stopped_session_sandbox(
+    session_id: str,
+    host_id: str,
+    host_store: HostStore,
+    conversation_store: ConversationStore,
+    config: ManagedSandboxDeployment | None,
+) -> None:
+    """
+    Tear down an archived session's managed sandbox when nothing else uses it.
+
+    For a stop that discards the session's sandbox, such as stopping a Factory role:
+    a laptop host is never touched, and a host another session, side chat or
+    sub-agent still uses is kept (see :func:`_sandbox_has_other_users`).
+    """
+    host = await asyncio.to_thread(host_store.get_host, host_id)
+    if host is None or host.sandbox_provider is None:
+        return
+    if await _sandbox_has_other_users(host_id, session_id, conversation_store):
+        return
+    await terminate_managed_host(host, host_store, config)
+
+
 async def stop_archived_session_sandbox(
     conv: Conversation,
     host_store: HostStore,

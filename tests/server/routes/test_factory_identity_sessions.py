@@ -4657,8 +4657,8 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
 
 
-# Guards that a sandbox project's role launches its own sandbox, and frees the old one when
-# restarted; missed because role starts build fields and bindings apart from project creates.
+# Guards that a sandbox project's role launches its own sandbox, and frees it when stopped;
+# missed because role starts and stops handle sandboxes apart from project creates.
 @pytest.mark.parametrize("placement", ["sandbox", "connected-host"])
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     client_for: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str, placement: str
@@ -4703,27 +4703,36 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
             tuple(repository.values())
         ]
         assert launch["provider"] == "daytona"
-        # Stopping and starting the role again releases its old sandbox at the provider.
+        # Stopping the role releases its sandbox at the provider, unless another session uses it.
         fake = FakeSandboxLauncher()
         fake.provider = "daytona"  # type: ignore[misc]  # shadow the ClassVar per-instance
         install_fake_daytona_launcher(monkeypatch, fake)
-        host_id = uuid.uuid4().hex
-        HostStore(db_uri).register_managed_host(
-            host_id=host_id,
-            name="role-sandbox",
-            user_id=ALICE,
-            token="sandbox-token",
-            provider="daytona",
-            sandbox_id="sb-old-role",
-            token_expires_at=2**31 - 1,
-        )
-        old = started.json()["session_id"]
-        SqlAlchemyConversationStore(db_uri).set_host_id(old, host_id, workspace="/work/app")
+        hosts = {}
+        for sandbox_id in ("sb-shared", "sb-lone"):
+            hosts[sandbox_id] = uuid.uuid4().hex
+            HostStore(db_uri).register_managed_host(
+                host_id=hosts[sandbox_id],
+                name=sandbox_id,
+                user_id=ALICE,
+                token=f"token-{sandbox_id}",
+                provider="daytona",
+                sandbox_id=sandbox_id,
+                token_expires_at=2**31 - 1,
+            )
+        conversations = SqlAlchemyConversationStore(db_uri)
         stop = f"/v1/projects/{pid}/identities/orchestrator/session/stop"
+        # A host another session still binds survives the stop; a lone one is released.
+        other = await _filed_session(client, pid, agent_id=PROJECT_AGENT_ID)
+        for session_id in (started.json()["session_id"], other):
+            conversations.set_host_id(session_id, hosts["sb-shared"], workspace="/work/app")
         assert (await client.post(stop, headers=HEADERS)).json()["stopped"] is True
+        assert fake.terminated == []
         restarted = await _start(client, pid, "orchestrator")
-        assert restarted.status_code == 200 and restarted.json()["session_id"] != old
-        assert fake.terminated == ["sb-old-role"]
+        assert restarted.status_code == 200, restarted.text
+        lone = restarted.json()["session_id"]
+        conversations.set_host_id(lone, hosts["sb-lone"], workspace="/work/app")
+        assert (await client.post(stop, headers=HEADERS)).json()["stopped"] is True
+        assert fake.terminated == ["sb-lone"]
     else:
         assert launches == []
 
