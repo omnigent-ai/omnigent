@@ -261,17 +261,6 @@ class ScheduledTaskDispatchStore(Protocol):
         """
         ...
 
-    def mark_prompt_accepted(self, run_id: str, *, now: Callable[[], float]) -> bool:
-        """Record that the runner accepted the claimed run's prompt.
-
-        The affirmative delivery evidence a later trigger check reads: only a run
-        carrying it validates the check's prospective keys. Written while the task's
-        trigger checks are enabled, so a flag-off fire stays identical to a release
-        without the feature. Only a live ``starting`` claim that records dispatch
-        state is marked; anything else leaves the run unchanged and returns False.
-        """
-        ...
-
     def hand_back_timer_firing(
         self, run: ScheduledTaskRun, *, now: Callable[[], float], host_id: str
     ) -> ScheduledTaskRun | None:

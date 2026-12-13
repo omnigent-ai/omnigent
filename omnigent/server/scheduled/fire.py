@@ -205,15 +205,18 @@ from omnigent.server.scheduled.trigger_check import (
     combine_results,
     decide_check,
     declared_search_tools,
+    format_accepted,
     format_seen,
     format_since,
     item_key_hash,
+    parse_accepted,
     parse_seen,
     parse_trigger_config,
     part_within_bounds,
     plan_calls,
     query_since,
     seen_keys,
+    trigger_check_accepted_key,
     trigger_check_adapter,
     trigger_check_label_keys,
     trigger_check_wanted,
@@ -1039,22 +1042,28 @@ _DELIVERED_RUN_SCAN = 20
 
 
 async def _delivered_prompt_at(
-    deps: FireDeps, task: ScheduledTask, checked_at: int | None
+    deps: FireDeps, task: ScheduledTask, checked_at: int | None, accepted_label: str | None
 ) -> int | None:
     """The start of the run that delivered the poll a check precedes, or ``None``.
 
-    Delivery is affirmative only: the run carries the accepted-prompt mark, recorded
-    when the runner took the prompt while the task's checks were enabled. A
-    ``succeeded`` run without it — a legacy run, a flag-off fire, an older server, or
-    one whose prompt the runner refused — proves nothing, so its keys stay new and
-    the poll goes out. When ``checked_at`` — the check's own time — is given, the run
-    must also have started at or after it, so an older run that merely finishes later
-    never validates keys its prompt predates. Without a check time the latest
-    delivered run still anchors the window (a burst past one poll's keys writes no
-    seen label to check against). The return is the run's start, not its finish:
-    the window re-anchors where the poll began, so items the poll already carried
-    stay behind it. ``None`` leaves every seen key unhandled, so the poll is sent.
+    Delivery is affirmative only: the task's accepted label — written by the fire
+    whose runner took the prompt, while the task's checks were enabled and a
+    prospective seen label was pending — names the run (its id and its start). A
+    ``succeeded`` run the label does not name — a legacy run, a flag-off fire, an
+    older server, or one whose prompt the runner refused — proves nothing, so its
+    keys stay new and the poll goes out. When ``checked_at`` — the check's own
+    time — is given, the run must also have started at or after it, so an older run
+    that merely finishes later never validates keys its prompt predates. Without a
+    check time the named run still anchors the window (a burst past one poll's
+    keys writes no seen label to check against). The return is the run's start,
+    not its finish: the window re-anchors where the poll began, so items the poll
+    already carried stay behind it. ``None`` leaves every seen key unhandled, so
+    the poll is sent.
     """
+    named = parse_accepted(accepted_label)
+    if named is None:
+        return None
+    run_id, started_at = named
     list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
     if list_runs is None:
         return None
@@ -1063,9 +1072,9 @@ async def _delivered_prompt_at(
     )
     for run in runs:
         if (
-            run.status in _DELIVERED_RUN_STATUSES
-            and run.fired_at is not None
-            and run.prompt_dispatch == "accepted"
+            run.id == run_id
+            and run.fired_at == started_at
+            and run.status in _DELIVERED_RUN_STATUSES
             and (checked_at is None or run.fired_at >= checked_at)
         ):
             return run.fired_at
@@ -1091,25 +1100,57 @@ def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
     return resolver.resolve(task, int(time.time())).check_enabled
 
 
-async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask) -> None:
-    """Mark the claimed run's prompt accepted: the check's delivery evidence.
+async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
+    """Name the run that took a prospective poll's prompt, in the check's own state.
 
-    Only a run claimed by this executor and carrying dispatch state is marked, and
-    only while the task's checks run, so a flag-off fire records exactly what a
-    release without the feature recorded. A failure to mark is swallowed: the run
-    then reads as no evidence, which only sends an extra poll.
+    The accepted label is the affirmative delivery evidence the next check reads:
+    it names the run (its id and its start). It is written only while the task's
+    checks run and a prospective seen label for this task is pending, so an
+    ordinary poll adds no write, and a flag-off fire records exactly what a
+    release without the feature recorded. A failure to write is swallowed: the
+    run then reads as no evidence, which only sends an extra poll.
     """
     if not _checks_enabled_for(deps, task):
         return
     context = current_scheduled_run()
     if context is None or context.run_id is None:
         return
-    marker = getattr(deps.scheduled_task_store, "mark_prompt_accepted", None)
-    if marker is None:
+    config = parse_trigger_config(task.prompt)
+    if config is None:
+        return
+    fingerprint = trigger_config_fingerprint(config)
+    _since_key, seen_key = trigger_check_label_keys(task.id)
+    try:
+        conversation = await asyncio.to_thread(
+            deps.conversation_store.get_conversation,
+            conv.id,
+            label_keys=(seen_key,),
+        )
+    except Exception:  # noqa: BLE001 — evidence only; a read failure skips the write
+        return
+    if conversation is None or parse_seen(conversation.labels.get(seen_key), fingerprint) is None:
+        # No prospective seen label is pending: an ordinary poll, or state written
+        # under another configuration. Nothing to attribute the run to.
+        return
+    list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
+    if list_runs is None:
         return
     try:
-        await asyncio.to_thread(marker, context.run_id, now=time.time)
-    except Exception:  # noqa: BLE001 — marking only feeds check evidence
+        runs, _ = await asyncio.to_thread(
+            list_runs, scheduled_task_id=task.id, limit=_DELIVERED_RUN_SCAN
+        )
+        run = next(run for run in runs if run.id == context.run_id)
+    except (Exception, StopIteration):  # noqa: BLE001 — evidence only; a miss skips the write
+        return
+    if run.fired_at is None:
+        return
+    try:
+        await asyncio.to_thread(
+            deps.conversation_store.set_labels,
+            conv.id,
+            {trigger_check_accepted_key(task.id): format_accepted(run.id, run.fired_at)},
+        )
+    except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
         return
 
 
@@ -1179,7 +1220,10 @@ async def _run_trigger_check(
     # does an older run that merely finishes later than the check.
     checked = parse_seen(labels.get(seen_key), fingerprint)
     delivered_at = await _delivered_prompt_at(
-        deps, task, int(checked[0].timestamp()) if checked is not None else None
+        deps,
+        task,
+        int(checked[0].timestamp()) if checked is not None else None,
+        labels.get(trigger_check_accepted_key(task.id)),
     )
     since = query_since(
         labels.get(since_key),
@@ -2308,7 +2352,8 @@ CONTINUED_SESSION_LABEL_KEYS: tuple[str, ...] = (
 def _trigger_check_label_keys_for(task_id: str) -> tuple[str, ...]:
     """The exact label keys one check reads: its routing, admission, and own state labels."""
     since_key, seen_key = trigger_check_label_keys(task_id)
-    return (*ROUTING_LABEL_KEYS, since_key, seen_key, *CONTINUED_SESSION_LABEL_KEYS)
+    accepted_key = trigger_check_accepted_key(task_id)
+    return (*ROUTING_LABEL_KEYS, since_key, seen_key, accepted_key, *CONTINUED_SESSION_LABEL_KEYS)
 
 
 def check_continued_session(
@@ -3970,7 +4015,7 @@ async def _send_prompt(
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)
-            await _record_prompt_accepted(deps, task)
+            await _record_prompt_accepted(deps, task, conv)
             return True
         log_delivery(
             "scheduled_run_prompt_not_accepted",

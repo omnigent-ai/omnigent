@@ -1640,7 +1640,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         finished_at: int | None = None,
         error: str | None = None,
         error_code: str | None = None,
-        prompt_dispatch: str | None = None,
     ) -> ScheduledTaskRun:
         """Insert a new scheduled-task-run row."""
 
@@ -1655,11 +1654,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 finished_at=finished_at,
                 error=error,
                 error_code=error_code,
-                prompt_dispatch=(
-                    None
-                    if prompt_dispatch is None
-                    else encode_scheduled_task_run_prompt_dispatch(prompt_dispatch)
-                ),
             )
             session.add(row)
             session.flush()
@@ -2734,28 +2728,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if after is not None:
                 stmt = stmt.where(self._cursor_after(columns, after))
             return [_run_to_entity(row) for row in session.scalars(stmt)]
-
-    def mark_prompt_accepted(self, run_id: str, *, now: Callable[[], float]) -> bool:
-        """Record the runner's acceptance on a live claimed run only."""
-        workspace_id = current_workspace_id()
-
-        def write(session: Session) -> bool:
-            row = session.get(SqlScheduledTaskRun, (workspace_id, run_id), with_for_update=True)
-            timestamp = int(now())
-            if (
-                row is None
-                or row.status != encode_scheduled_task_run_status("starting")
-                or row.lease_expires_at is None
-                or row.lease_expires_at <= timestamp
-                or row.prompt_dispatch is None
-                or row.prompt_dispatch == encode_scheduled_task_run_prompt_dispatch("accepted")
-            ):
-                return False
-            row.prompt_dispatch = encode_scheduled_task_run_prompt_dispatch("accepted")
-            session.flush()
-            return True
-
-        return run_write_transaction(self._session_immediate, "mark_prompt_accepted", write)
 
     def transition_starting_run(
         self,

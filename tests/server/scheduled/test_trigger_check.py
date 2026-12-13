@@ -60,14 +60,17 @@ from omnigent.server.scheduled.trigger_check import (
     TriggerPollResolver,
     TriggerPollSettings,
     find_tool_name,
+    format_accepted,
     format_seen,
     format_since,
     item_key_hash,
+    parse_accepted,
     parse_seen,
     parse_trigger_config,
     query_since,
     register_trigger_check_adapter,
     seen_keys,
+    trigger_check_accepted_key,
     trigger_check_label_keys,
     trigger_config_fingerprint,
 )
@@ -129,6 +132,7 @@ def github_builtin(no_adapters) -> None:
 # The check state of the default trigger task that ``_task`` creates.
 DEFAULT_TASK_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "trigger-check").hex
 SINCE_LABEL, SEEN_LABEL = trigger_check_label_keys(DEFAULT_TASK_ID)
+ACCEPTED_LABEL = trigger_check_accepted_key(DEFAULT_TASK_ID)
 
 
 def _task(
@@ -882,12 +886,24 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
     )
 
     # The poll went out after that check, so A counts as reported: nothing new.
-    _record_poll(store, task_id, NOW + 60)
+    _record_poll(
+        store,
+        task_id,
+        NOW + 60,
+        conversation=conversation_store,
+        conversation_id=conversation_id,
+    )
     assert await check(store.get(task_id), NOW + 120) is True
 
     # B appears beside A: the poll is sent, and the seen label now holds A and B.
     runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
-    _record_poll(store, task_id, NOW + 180)
+    _record_poll(
+        store,
+        task_id,
+        NOW + 180,
+        conversation=conversation_store,
+        conversation_id=conversation_id,
+    )
     assert await check(store.get(task_id), NOW + 240) is False
     assert parse_seen(labels()[SEEN_LABEL], GITHUB_FP) == (
         datetime.fromtimestamp(NOW + 240, tz=UTC),
@@ -895,7 +911,13 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
     )
 
     # Both were reported by a poll sent after their check: skipped.
-    _record_poll(store, task_id, NOW + 300)
+    _record_poll(
+        store,
+        task_id,
+        NOW + 300,
+        conversation=conversation_store,
+        conversation_id=conversation_id,
+    )
     assert await check(store.get(task_id), NOW + 360) is True
 
 
@@ -949,7 +971,13 @@ async def test_an_item_created_during_a_long_run_is_reported_by_the_next_check(
     # The check at T finds A and sends. B is created at T+300, while the run is still going.
     assert await check(store.get(task_id), NOW) is False
     # The run ends at T+600, and that end time is stamped as last_run_at.
-    _record_poll(store, task_id, NOW + 600)
+    _record_poll(
+        store,
+        task_id,
+        NOW + 600,
+        conversation=conversation_store,
+        conversation_id=conversation_id,
+    )
     runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
 
     # The window starts at the accepted poll's start less the overlap: the run
@@ -1005,18 +1033,15 @@ async def test_the_label_read_and_write_round_trip_through_the_real_conversation
     assert saved.labels == {SINCE_LABEL: format_since(NOW, GITHUB_FP)}
 
 
-def _record_poll(store, task_id: str, at: int) -> None:
-    """Record a poll the runner accepted: a succeeded run carrying the accepted mark."""
-    store.create_run(
-        uuid.uuid4().hex,
-        task_id,
-        "succeeded",
-        scheduled_at=at,
-        fired_at=at,
-        finished_at=at,
-        prompt_dispatch="accepted",
-    )
+def _record_poll(store, task_id: str, at: int, *, conversation=None, conversation_id=None) -> None:
+    """Record a poll the runner accepted: a succeeded run named by the accepted label."""
+    run_id = uuid.uuid4().hex
+    store.create_run(run_id, task_id, "succeeded", scheduled_at=at, fired_at=at, finished_at=at)
     store.update(task_id, last_run_at=at)
+    if conversation is not None:
+        conversation.set_labels(
+            conversation_id or DEFAULT_TASK_ID, {ACCEPTED_LABEL: format_accepted(run_id, at)}
+        )
 
 
 def _real_conversation(db_uri: str) -> tuple[object, str]:
@@ -1150,7 +1175,7 @@ async def test_a_review_request_is_new_again_after_its_update_time_changes(
 
     # The request is new: the poll is sent and records the item's update time.
     assert await _check_stored(store, conversations, task_id, NOW) is False
-    _record_poll(store, task_id, NOW + 60)
+    _record_poll(store, task_id, NOW + 60, conversation=conversations)
 
     # The same request, unchanged since its poll: nothing new.
     assert await _check_stored(store, conversations, task_id, NOW + 120) is True
@@ -1166,7 +1191,7 @@ async def test_a_review_request_is_new_again_after_its_update_time_changes(
             )
         }
     }
-    _record_poll(store, task_id, NOW + 180)
+    _record_poll(store, task_id, NOW + 180, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
 
 
@@ -1943,7 +1968,8 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
     # A complete answer sets the state: an empty one stores the since time, and one reporting
     # ITEM_A is sent and records ITEM_A as seen, so the boundary is set either way.
     assert await _check_stored(store, conversations, task_id, NOW) is not already_seen
-    state = dict(conversations.labels)
+    # The check's own state labels only; the accepted label names the poll's run.
+    state = {k: v for k, v in conversations.labels.items() if k != ACCEPTED_LABEL}
 
     # Incomplete pages are sent and move no state, whether their items are new or already reported.
     if already_seen:
@@ -1951,12 +1977,12 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
     else:
         page = [{"html_url": f"https://example.test/owner/repo/issues/{n}"} for n in range(5)]
     runner.reply = {"result": {"output": json.dumps({"total_count": 25, "items": page})}}
-    _record_poll(store, task_id, NOW + 60)
+    _record_poll(store, task_id, NOW + 60, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 120) is False
-    _record_poll(store, task_id, NOW + 180)
+    _record_poll(store, task_id, NOW + 180, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
 
-    assert conversations.labels == state
+    assert {k: v for k, v in conversations.labels.items() if k != ACCEPTED_LABEL} == state
     queries = [call["params"]["arguments"]["query"] for call in runner.calls[1::2]]
     # The first query had no stored boundary. No label moves on an incomplete
     # page, but each accepted poll re-anchors the window at its own start, so
@@ -2253,9 +2279,12 @@ async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
     )
 
     async def deliver(delivered_task, lease):
-        # The external delivery is the only fake: the runner's acceptance, the run
-        # and the stamp are recorded for real.
-        store.mark_prompt_accepted(lease.run.id, now=lambda: clock["now"])
+        # The external delivery is the only fake: the runner's acceptance (named
+        # in the accepted label), the run and the stamp are recorded for real.
+        conversation_store.set_labels(
+            conversation_id,
+            {ACCEPTED_LABEL: format_accepted(lease.run.id, lease.run.fired_at)},
+        )
         await lease.finish("succeeded", conversation_id=conversation_id)
         store.update(delivered_task.id, last_run_at=clock["now"])
 
@@ -2631,14 +2660,14 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
     assert searched == [f"in:<#{SLACK_CHANNEL}>", f"in:<#{SLACK_OTHER_CHANNEL}>"]
 
     # Recorded after that check, the same messages are reported: nothing new.
-    _record_poll(store, task_id, NOW + 60)
+    _record_poll(store, task_id, NOW + 60, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 120) is True
 
     # A message appears in the other channel: sent, and both channels' keys are now recorded.
     runner.pages[SLACK_OTHER_CHANNEL] = _slack_search_page(
         SLACK_OTHER_CHANNEL, "1800000200.000100"
     )
-    _record_poll(store, task_id, NOW + 180)
+    _record_poll(store, task_id, NOW + 180, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
     _, hashes = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
     assert hashes == {
@@ -2647,7 +2676,7 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
     }
 
     # Both were reported by a poll sent after their check: skipped.
-    _record_poll(store, task_id, NOW + 300)
+    _record_poll(store, task_id, NOW + 300, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 360) is True
 
 
@@ -2738,7 +2767,13 @@ async def test_a_burst_past_one_polls_keys_reanchors_at_the_accepted_poll(
     assert SEEN_LABEL not in saved
 
     # The poll went out and was accepted: a succeeded run started after the check.
-    _record_poll(store, task_id, at=NOW + 60)
+    _record_poll(
+        store,
+        task_id,
+        at=NOW + 60,
+        conversation=conversation_store,
+        conversation_id=conversation_id,
+    )
 
     # Nothing new arrives; the next check re-anchors at that poll's start and
     # answers "nothing new", skipping its poll.
@@ -2868,7 +2903,10 @@ async def test_a_flag_off_refused_prompt_never_validates_seen_keys_after_reenabl
     runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
     [refused_run] = runs
     assert refused_run.status == "succeeded"
-    assert refused_run.prompt_dispatch != "accepted"
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(ACCEPTED_LABEL,)
+    ).labels
+    assert ACCEPTED_LABEL not in saved
 
     # Checks re-enable: the same complete result still answers "new".
     enabled["value"] = True
@@ -2928,7 +2966,13 @@ async def test_an_accepted_prompt_marks_the_run_and_validates_seen_keys(
     await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
 
     runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
-    delivered = next(r for r in runs if r.prompt_dispatch == "accepted")
+    accepted_label = conversation_store.get_conversation(
+        conversation_id, label_keys=(ACCEPTED_LABEL,)
+    ).labels.get(ACCEPTED_LABEL)
+    named = parse_accepted(accepted_label)
+    assert named is not None
+    delivered = next(r for r in runs if r.id == named[0] and r.fired_at == named[1])
+    assert delivered.status == "succeeded"
     assert delivered.fired_at is not None
 
     # The next check with nothing new answers "nothing new": the accepted run
@@ -2939,3 +2983,52 @@ async def test_an_accepted_prompt_marks_the_run_and_validates_seen_keys(
     store.update(task_id, last_run_at=delivered.fired_at)
     fresh = store.get(task_id)
     assert await check(fresh, fresh.next_run_at - 60) is True
+
+
+async def test_an_accepted_poll_without_a_pending_seen_label_writes_nothing(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # An ordinary poll — no check stored prospective keys — adds no write: the
+    # accepted label is only evidence for a pending seen label, so a fire whose
+    # runner accepts records nothing beyond the run itself.
+    from omnigent.server.routes import sessions as route_sessions
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    # No check runs: no seen label exists.
+
+    accepted = route_sessions._SessionEventDispatchResult(
+        item_id="item-1", pending_id=None, accepted=True
+    )
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
+    )
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    task = store.get(task_id)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    fire_deps = _deps(conversation_store, task_store=store)
+    fire_deps.trigger_poll_resolver = _resolver(enabled=True)
+    await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(ACCEPTED_LABEL,)
+    ).labels
+    assert ACCEPTED_LABEL not in saved

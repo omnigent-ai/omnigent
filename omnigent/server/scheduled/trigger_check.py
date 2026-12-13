@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 # the trigger's task ID, so triggers that share one manager keep separate state.
 TRIGGER_CHECK_SINCE_LABEL_PREFIX = "omnigent.trigger_check.since."
 TRIGGER_CHECK_SEEN_LABEL_PREFIX = "omnigent.trigger_check.seen."
+TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX = "omnigent.trigger_check.accepted."
 # Hex characters of the task ID's SHA-256 that name its two labels.
 TRIGGER_CHECK_TASK_DIGEST_CHARS = 16
 # Label values are stored with this cap.
@@ -365,6 +366,29 @@ def trigger_check_label_keys(task_id: str) -> tuple[str, str]:
         f"{TRIGGER_CHECK_SINCE_LABEL_PREFIX}{digest}",
         f"{TRIGGER_CHECK_SEEN_LABEL_PREFIX}{digest}",
     )
+
+
+def trigger_check_accepted_key(task_id: str) -> str:
+    """The label key holding the run that accepted the task's latest delivered prompt."""
+    digest = hashlib.sha256(task_id.encode()).hexdigest()[:TRIGGER_CHECK_TASK_DIGEST_CHARS]
+    return f"{TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX}{digest}"
+
+
+def format_accepted(run_id: str, fired_at: int) -> str:
+    """The accepted label: the run that took a prospective poll's prompt, and its start."""
+    return f"{run_id} {fired_at}"
+
+
+def parse_accepted(
+    value: str | None,
+) -> tuple[str, int] | None:
+    """The (run id, start time) an accepted label names, or ``None`` when unusable."""
+    if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
+        return None
+    run_id, _, stamp = value.partition(" ")
+    if not run_id or not stamp.isdigit():
+        return None
+    return run_id, int(stamp)
 
 
 def format_since(now: int, fingerprint: str) -> str:
