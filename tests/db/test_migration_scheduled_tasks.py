@@ -61,6 +61,8 @@ _SHARES_PREVIOUS = "a7d4c2e9f610"
 _SHARES_REVISION = "a8be64286ffc"
 _SMART_ROUTING_PREVIOUS = "d3bda6dbade3"
 _SMART_ROUTING_REVISION = "5ab01aaca219"
+_TASK_OPTIONS_PREVIOUS = "oe1a2b3c4d5f"
+_TASK_OPTIONS_REVISION = "a9c3d7f1b5e2"
 _TIMER_KIND_REVISION = "bf30d7cbda61"
 _RUN_SETTINGS_PREVIOUS = "3fd40a1aedd8"
 _RUN_SETTINGS_REVISION = "130b0e8d0e13"
@@ -124,6 +126,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["mcp_services"]["nullable"] is True
     assert columns["kind"]["nullable"] is False
     assert columns["smart_routing"]["nullable"] is True
+    assert columns["task_options"]["nullable"] is True
     assert columns["notifications"]["nullable"] is False
     for name in ("max_retries", "overlap_mode"):
         assert columns[name]["nullable"] is False
@@ -161,6 +164,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "workflow_id",
         "kind",
         "smart_routing",
+        "task_options",
         "notifications",
         "max_retries",
         "overlap_mode",
@@ -1610,6 +1614,168 @@ def test_smart_routing_migration_leaves_existing_tasks_unset_and_round_trips(
         command.upgrade(config, _SMART_ROUTING_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.smart_routing)).scalars().all() == [None] * 3
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_task_options_bounds_stored_bytes(db_engine: Engine) -> None:
+    """The column accepts at most 16,383 stored bytes on every dialect.
+
+    The declared width counts characters, and SQLite enforces no width, so the
+    byte bound comes from the CHECK both schema paths carry. Both boundary
+    values are raw column values that fit the declared width — 4,096
+    characters — so the CHECK, not the VARCHAR width, decides: 4,095 four-byte
+    code points plus one three-byte one is exactly 16,383 stored bytes, and one
+    more four-byte code point is 16,384.
+    """
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    accepted = "\U0001f600" * 4_095 + "\u20ac"
+    rejected = "\U0001f600" * 4_096
+    assert len(accepted) == len(rejected) == 4_096
+    assert len(accepted.encode()) == 16_383
+    assert len(rejected.encode()) == 16_384
+    values = {
+        "name": "n",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    with db_engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"f" * 16, task_options=accepted, **values))
+        stored = conn.execute(sa.select(tasks.c.task_options)).scalar_one()
+    assert stored == accepted
+    with pytest.raises((IntegrityError, sa.exc.OperationalError)), db_engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"e" * 16, task_options=rejected, **values))
+    with db_engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.task_options)).scalars().all() == [accepted]
+
+
+def test_task_options_upgrade_replays_after_a_rewound_version_table(tmp_path: Path) -> None:
+    """A rewound ``alembic_version`` replaying the head window retries, not fails.
+
+    Older index tests rewind the shared database's version and replay every
+    migration after it; each one in that window must tolerate finding its
+    schema already present, this column migration included.
+    """
+    uri = f"sqlite:///{tmp_path / 'replay.db'}"
+    engine = get_or_create_engine(uri)
+    config = _build_alembic_config(uri)
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE alembic_version SET version_num = 'e65ac7910b42'"))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, "head")
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "task_options" in columns
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_TASK_OPTIONS_REVISION], indirect=True)
+def test_task_options_upgrade_repairs_a_missing_check_after_a_partial_apply(
+    dispatch_migration_engine: Engine,
+) -> None:
+    """A replay after the column landed without its CHECK repairs the CHECK.
+
+    MySQL and CockroachDB commit DDL per statement, so an interrupted apply can
+    leave the column present and the CHECK missing; the retry must add the
+    CHECK, not skip it, and the byte bound must then hold again. SQLite's
+    CHECK rides the column's own ALTER, so this state cannot arise there.
+    """
+    check = "ck_scheduled_tasks_task_options_bytes"
+    engine = dispatch_migration_engine
+    if engine.dialect.name in ("sqlite", "cloudflare_d1"):
+        pytest.skip("SQLite adds the CHECK with the column in one statement")
+    # A legacy task the repair must leave untouched, optionless.
+    legacy = {
+        "id": b"g" * 16,
+        "name": "legacy",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"h" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    with engine.begin() as conn:
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=conn)
+        conn.execute(tasks.insert().values(**legacy))
+        conn.execute(sa.text(f"ALTER TABLE scheduled_tasks DROP CONSTRAINT {check}"))
+    assert not any(
+        c["name"] == check for c in sa.inspect(engine).get_check_constraints("scheduled_tasks")
+    )
+
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(f"UPDATE alembic_version SET version_num = '{_TASK_OPTIONS_PREVIOUS}'")
+        )
+        config.attributes["connection"] = conn
+        command.upgrade(config, _TASK_OPTIONS_REVISION)
+
+    assert any(
+        c["name"] == check for c in sa.inspect(engine).get_check_constraints("scheduled_tasks")
+    )
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    values = {
+        "name": "n",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    oversized = "\U0001f600" * 4_096
+    with pytest.raises((IntegrityError, sa.exc.OperationalError)), engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"b" * 16, task_options=oversized, **values))
+    # The rejected row never landed; the legacy task's NULL options survived.
+    assert engine.connect().execute(
+        sa.select(tasks.c.task_options).order_by(tasks.c.id)
+    ).scalars().all() == [None]
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_TASK_OPTIONS_PREVIOUS], indirect=True)
+def test_task_options_migration_leaves_existing_tasks_without_options_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _TASK_OPTIONS_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    # Exactly the column width: a value the enforcing databases accept.
+    padding = 4096 - len('{"idle_archive": ""}')
+    widest = '{"idle_archive": "' + "x" * padding + '"}'
+    assert len(widest) == 4096
+    with engine.begin() as conn:
+        # A task saved before the migration carries no options.
+        assert conn.execute(sa.select(tasks.c.task_options)).scalar_one() is None
+        conn.execute(tasks.insert().values(id=b"b" * 16, task_options=widest, **values))
+        stored = conn.execute(
+            sa.select(tasks.c.task_options).where(tasks.c.id == b"b" * 16)
+        ).scalar_one()
+    assert stored == widest
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _TASK_OPTIONS_PREVIOUS)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "task_options" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 2
+        config.attributes["connection"] = conn
+        command.upgrade(config, _TASK_OPTIONS_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.task_options)).scalars().all() == [None, None]
 
 
 @pytest.mark.parametrize("dispatch_migration_engine", [_RUN_SETTINGS_PREVIOUS], indirect=True)
