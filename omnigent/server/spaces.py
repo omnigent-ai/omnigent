@@ -53,7 +53,6 @@ from omnigent.spaces.access import (
     workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
-from omnigent.spaces.changes import ChangeLog
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
@@ -70,7 +69,6 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
     SpaceStore,
-    StoreError,
     is_space_id,
 )
 from omnigent.stores.space_store.cache import SpaceCache
@@ -324,17 +322,18 @@ class _SpaceRoute(APIRoute):
                     )
                 request.state.space_owner_cache = cache_for_request
                 request.state.space_owner_unknown = decision.unknown
-                # An uncached request may commit without invalidating the cache until it ends.
-                release = (
-                    decision.track(space_id)
-                    if decision.track is not None and space_id is not None
-                    else None
-                )
+                # An uncached write may commit without invalidating the cache until it ends. The
+                # The RPC handler starts tracking for its write methods: the method is in its body.
+                track = decision.track if space_id is not None else None
+                request.state.space_track = track
+                if track is not None and space_id is not None and _may_commit(request):
+                    request.state.space_release = track(space_id)
                 try:
                     response = await original(request)
                 finally:
                     # One shielded task: it waits for the worker, drops what the request may have
                     # left, and releases its count. Repeated cancellation cannot skip any of these.
+                    release = getattr(request.state, "space_release", None)
                     work = getattr(request.state, "space_work", None)
                     watched = decision.watched
                     settle = (work is not None and not work.done()) or (
@@ -366,6 +365,19 @@ class _SpaceRoute(APIRoute):
             return response
 
         return guarded
+
+
+# RPC writes are classified in the handler; these posts never write space storage.
+_WRITE_RPC_METHODS: frozenset[str] = frozenset(
+    {"data.v1.create", "data.v1.replace", "data.v1.delete"}
+)
+
+
+def _may_commit(request: Request) -> bool:
+    """Whether a routed request may write space storage, so it must hold the cache's barrier."""
+    if request.method in {"GET", "HEAD"}:
+        return False
+    return not request.url.path.endswith(("/rpc", "/frame-errors"))
 
 
 async def _finish_request(
@@ -483,6 +495,7 @@ def create_spaces_router(
     write_deadline_seconds: float | None = None,
     drain_seconds: float = SPACE_OWNER_DRAIN_SECONDS,
     owner_cache_max_age_seconds: float | None = None,
+    owner_cache_single_process: bool = False,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -499,6 +512,9 @@ def create_spaces_router(
         the cache is filled or served.
     :param owner_cache_max_age_seconds: The longest a cached entry is served after it was filled;
         an older entry is refilled from the store. Defaults to the module's value.
+    :param owner_cache_single_process: Attests that this is the only process with access to the
+        space storage, so the default provider's owner cache may serve reads. Ignored when
+        *space_ownership* is given: that provider attests for itself.
     """
     if owner_grace_seconds is None:
         owner_grace_seconds = SPACE_OWNER_GRACE_SECONDS
@@ -509,7 +525,7 @@ def create_spaces_router(
         raise ValueError(
             "owner_grace_seconds must exceed write_deadline_seconds by the write deadline margin"
         )
-    ownership = space_ownership or SingleProcessOwnership()
+    ownership = space_ownership or SingleProcessOwnership(attested=owner_cache_single_process)
     warmup_seconds = (
         SPACE_OWNER_FLAG_WARMUP_SECONDS if flag_warmup_seconds is None else flag_warmup_seconds
     )
@@ -525,6 +541,8 @@ def create_spaces_router(
     flag_on_since: list[float | None] = [None]
     # When the drain that follows turning the cache off ends (None when not draining).
     drain_until: list[float | None] = [None]
+    # The last attestation seen from the provider (see ``SpaceOwnership.writers_fenced``).
+    attested_seen: list[bool] = [False]
     # One generation per acquisition: a catch-up clears only the one it started for.
     acquired_at: dict[str, tuple[int, float]] = {}
     # The generation of each acquisition still held. Catch-up does not clear it, so a write is
@@ -576,10 +594,19 @@ def create_spaces_router(
             uncached_requests.pop(space_id, None)
 
     def _effective_epoch(enabled: bool) -> int | None:
-        """The cache epoch this request should serve under: 0 while the feature is off, and
-        ``None`` when a multi-process provider gives no epoch, so nothing may be cached."""
+        """The cache epoch this request should serve under: 0 while the feature is off. With the
+        feature on, ``None`` (nothing cached) unless the provider attests to the write fence, and
+        also when a multi-process provider gives no epoch."""
         if not enabled:
             return 0
+        attested = ownership.writers_fenced()
+        if attested != attested_seen[0]:
+            attested_seen[0] = attested
+            if attested:
+                # Attestation that was missing or withdrawn restarts the warm-up, as the flag does.
+                flag_on_since[0] = clock()
+        if not attested:
+            return None
         provided = ownership.cache_epoch()
         if provided is not None:
             return provided
@@ -596,8 +623,9 @@ def create_spaces_router(
     def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
         """How a space request meets the owner cache.
 
-        A change of cache epoch (see :meth:`SpaceOwnership.cache_epoch`) drops the cache: to 0 it
-        drops at once; to a positive epoch it also starts the warm-up. A space cached while
+        A change of cache epoch (see :meth:`SpaceOwnership.cache_epoch`) drops the cache: to a
+        positive epoch it also starts the warm-up; to 0 it starts a drain, and the cache is dropped
+        when the drain ends. A space cached while
         ownership is unknown is dropped; a space acquired recently is served uncached for its grace
         period, then caught up once. With the cache off, this reads one number and one dictionary
         entry, so the off path adds no load.
@@ -689,16 +717,12 @@ def create_spaces_router(
         return decision
 
     def _catch_up(space_id: str, generation: int) -> bool:
-        """Reset a newly owned space's cache and read its change log once to catch late writes.
+        """Reset a newly owned space's cache, so its first read after the grace reads the store.
 
         :returns: Whether this acquisition is still the current one. Only then is the cache used.
         """
         try:
             owner_cache.drop_space(space_id)
-            with contextlib.suppress(StoreError):
-                ChangeLog(space_store.space_files(space_id), "data").read(
-                    ChangeLog.current_bucket()
-                )
         finally:
             if catching_up.get(space_id) == generation:
                 del catching_up[space_id]
@@ -1314,6 +1338,8 @@ def create_spaces_router(
         }:
             raise _ownership_unknown()
         params = body.get("params", {})
+        if method in _WRITE_RPC_METHODS and request.state.space_track is not None:
+            request.state.space_release = request.state.space_track(app_id)
         try:
             result = await run(
                 request,

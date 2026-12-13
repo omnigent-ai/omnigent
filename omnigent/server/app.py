@@ -2442,6 +2442,7 @@ def create_app(
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
     space_ownership: SpaceOwnership | None = None,
+    owner_cache_single_process: bool = False,
     project_access_provider: ProjectAccessProvider | None = None,
     factory_sharing_allowed: Callable[[str | None], bool] | None = None,
     turn_delivery: "TurnDelivery | None" = None,
@@ -2495,6 +2496,9 @@ def create_app(
         routes and the ``sys_space_*`` tools also need the ``spaces`` release feature.
     :param space_ownership: Which spaces this process owns, for the owner cache and
         ``wrong_replica`` refusals; ``None`` owns every space (one process).
+    :param owner_cache_single_process: With ``space_ownership`` left ``None``, attests that this
+        is the only process with access to the space storage. The owner cache serves reads only
+        under such an attestation, or under a provider's own.
     :param space_access: Who may do what with a space; ``None`` gives the owner
         everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
@@ -5552,6 +5556,7 @@ def create_app(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
                 space_ownership=space_ownership,
+                owner_cache_single_process=owner_cache_single_process,
             ),
             prefix="/v1",
             tags=["spaces"],

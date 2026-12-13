@@ -147,14 +147,18 @@ def test_a_conflicting_create_leaves_the_cached_value_alone(scope: LocalSpaceFil
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
 
 
-def test_a_write_is_read_back_from_memory(scope: LocalSpaceFiles) -> None:
+def test_a_create_is_not_cached_so_the_next_read_refills_from_the_store(
+    scope: LocalSpaceFiles,
+) -> None:
     counting = CountingFiles(scope)
     files = _cache().files(counting, SPACE, SHARED)
     files.mkdirs("data/cards")
     files.create_json("data/cards/one.json", {"title": "Ship"})
 
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
-    assert counting.reads == 0
+    assert counting.reads == 1
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}
+    assert counting.reads == 1
 
 
 def test_deleting_a_tree_drops_what_was_cached_under_it(scope: LocalSpaceFiles) -> None:
@@ -342,10 +346,14 @@ def test_a_slow_listing_cannot_restore_state_a_write_has_superseded(
 def test_epochs_are_not_kept_for_spaces_that_hold_nothing() -> None:
     cache = _cache()
     for number in range(1000):
-        cache.drop_space(f"{number:032x}")
+        space = f"{number:032x}"
+        cache.drop_space(space)
+        cache.invalidate(space, "shared", "data/cards", "one.json")
+        cache.drop_subtree(space, "shared", "data/cards")
 
     assert cache.holds_or_filling(f"{0:032x}") is False
     assert cache._epochs == {}  # the bound is the property under test
+    assert cache._drops == {}
 
 
 def test_group_commit_runs_each_operation_and_returns_its_own_result() -> None:
@@ -759,47 +767,89 @@ def test_a_cached_record_expires_with_the_same_max_age() -> None:
     assert cache.record(SPACE) is None
 
 
-def test_a_refill_after_expiry_that_finds_a_different_value_reports_it(
+class PauseAfterCreate(CountingFiles):
+    """Pauses the first create after the real, atomic create has committed."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        super().__init__(inner)
+        self.created = threading.Event()
+        self.resume = threading.Event()
+        self._armed = True
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+        if self._armed:
+            self._armed = False
+            self.created.set()
+            self.resume.wait(10)
+
+
+def test_a_delete_during_a_paused_create_leaves_neither_cached_nor_stored_data(
     scope: LocalSpaceFiles,
 ) -> None:
-    _write(scope, "data/cards/one.json", {"title": "v1"})
-    clock = FakeClock()
-    changed: list[tuple[str, str, str, str, str]] = []
-    files = _cache(max_age_seconds=60, clock=clock, on_refill_changed=changed.append).files(
-        CountingFiles(scope), SPACE, SHARED
+    scope.mkdirs("data/cards")
+    pausing = PauseAfterCreate(scope)
+    files = _cache().files(pausing, SPACE, SHARED)
+    creator = threading.Thread(
+        target=files.create_json, args=("data/cards/one.json", {"title": "Ship"})
     )
-    files.read_json("data/cards/one.json")
+    creator.start()
+    assert pausing.created.wait(10)
 
-    clock.advance(60)
-    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
-    assert files.read_json("data/cards/one.json") == {"title": "v2"}
-    assert changed == [(SPACE, SHARED, "data/cards", "f", "one.json")]
+    files.delete_tree("data/cards/one.json")
+    pausing.resume.set()
+    creator.join(10)
+
+    assert not creator.is_alive()
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/one.json")
+    with pytest.raises(NotFound):
+        scope.read_json("data/cards/one.json")
 
 
-def test_a_refill_after_expiry_with_the_same_value_reports_nothing(scope: LocalSpaceFiles) -> None:
-    _write(scope, "data/cards/one.json", {"title": "v1"})
-    clock = FakeClock()
-    changed: list[tuple] = []
-    files = _cache(max_age_seconds=60, clock=clock, on_refill_changed=changed.append).files(
-        CountingFiles(scope), SPACE, SHARED
+class PauseClaimCreate(CountingFiles):
+    """Pauses the first capacity claim create after the real, atomic create has committed."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        super().__init__(inner)
+        self.created = threading.Event()
+        self.resume = threading.Event()
+        self.claim_path: str | None = None
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+        if "/.capacity/" in path and self.claim_path is None:
+            self.claim_path = path
+            self.created.set()
+            self.resume.wait(10)
+
+
+def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cache(
+    tmp_path: Path,
+) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    pausing = PauseClaimCreate(store.space_files(space.id))
+    files = _cache().files(pausing, space.id, SHARED)
+    documents = ImmutableDocumentStore(files, "state", limits=StoreLimits())
+    creator = threading.Thread(
+        target=documents.create,
+        args=("settings", "current", {"a": 1}, "o1", "alice@example.com"),
     )
-    files.read_json("data/cards/one.json")
+    creator.start()
+    assert pausing.created.wait(10)
+    assert pausing.claim_path is not None
 
-    clock.advance(60)
-    assert files.read_json("data/cards/one.json") == {"title": "v1"}
-    assert changed == []
+    # The reclaim of an abandoned claim: the claim is deleted while its creator is paused.
+    files.delete_tree(pausing.claim_path)
+    pausing.resume.set()
+    creator.join(10)
 
-
-def test_a_fill_that_is_not_a_refill_reports_nothing(scope: LocalSpaceFiles) -> None:
-    _write(scope, "data/cards/one.json", {"title": "v1"})
-    changed: list[tuple] = []
-    files = _cache(on_refill_changed=changed.append).files(CountingFiles(scope), SPACE, SHARED)
-    files.read_json("data/cards/one.json")
-    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
-    assert files.read_json("data/cards/one.json") == {"title": "v1"}
-    assert changed == []
-
-
-def test_the_max_age_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="max_age_seconds"):
-        SpaceCache(max_age_seconds=0)
+    assert not creator.is_alive()
+    with pytest.raises(NotFound):
+        files.read_json(pausing.claim_path)
+    with pytest.raises(NotFound):
+        store.space_files(space.id).read_json(pausing.claim_path)

@@ -47,11 +47,8 @@ DEFAULT_MAX_AGE_SECONDS: Final = 60.0
 _FILE: Final = "f"
 _LISTING: Final = "l"
 _MISS: Final = object()
-# A file the store reported missing. The owner's own create replaces it, and nothing else writes
-# the space while this process owns it, so it stays valid until then.
+# A file the store reported missing. Valid until this owner creates the file or the entry expires.
 _ABSENT: Final = object()
-# Attributes of the wrapped store that callers may probe with getattr. They are not cached: the
-# cache serves only the read methods it wraps, each path on its own.
 # Retained Python objects are several times their JSON size; estimates stay conservative.
 _RETAINED_FACTOR: Final = 3
 _OVERHEAD_BYTES: Final = 128
@@ -82,12 +79,19 @@ def _ancestors(path: str) -> list[str]:
 
 
 def _size_of(value: object) -> int:
+    """Estimated retained weight of a cached value (not a measurement of memory)."""
     if isinstance(value, dict):
         encoded = len(json.dumps(value, separators=(",", ":"), sort_keys=True))
         return encoded * _RETAINED_FACTOR + _OVERHEAD_BYTES
     if isinstance(value, tuple):
         return sum(len(name) * _RETAINED_FACTOR + 80 for name in value) + _OVERHEAD_BYTES
     return _OVERHEAD_BYTES
+
+
+def _weight(key: EntryKey, value: object) -> int:
+    """Estimated retained weight of an entry: its key strings and its value."""
+    key_bytes = sum(len(part) for part in key) * _RETAINED_FACTOR
+    return key_bytes + _OVERHEAD_BYTES + _size_of(value)
 
 
 # A space keeps at most this many scoped drops; beyond it the whole space is dropped instead.
@@ -129,8 +133,6 @@ class SpaceCache:
     :param max_age_seconds: How long an entry may be served after it was filled. An older entry is
         a miss, and the next read refills it through the store's checked read.
     :param clock: Monotonic seconds, for tests; ``time.monotonic`` by default.
-    :param on_refill_changed: Called with the key when a refill after an expired entry stores a
-        different value. The push layer may hook here later; this cache does not call it otherwise.
     """
 
     def __init__(
@@ -141,7 +143,6 @@ class SpaceCache:
         commit: GroupCommit | None = None,
         max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
         clock: Callable[[], float] | None = None,
-        on_refill_changed: Callable[[EntryKey], None] | None = None,
     ) -> None:
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
@@ -149,7 +150,6 @@ class SpaceCache:
         self._per_space_bytes = per_space_bytes
         self._max_age = max_age_seconds
         self._now: Callable[[], float] = clock if clock is not None else _monotonic
-        self._on_refill_changed = on_refill_changed
         self.commit = commit if commit is not None else GroupCommit()
         self._lock = threading.RLock()
         # Insertion order is LRU order, globally and per space.
@@ -220,8 +220,12 @@ class SpaceCache:
                 self._retire_if_idle(space_id)
 
     def _bump(self, space_id: str) -> None:
-        self._epoch_counter += 1
-        self._epochs[space_id] = self._epoch_counter
+        if space_id in self._space_entries or space_id in self._filling:
+            self._epoch_counter += 1
+            self._epochs[space_id] = self._epoch_counter
+        else:
+            # Nothing cached or filling: no fill can be refused by this epoch, so keep none.
+            self._epochs.pop(space_id, None)
 
     def _retire_if_idle(self, space_id: str) -> None:
         """Forget a space's epoch and drops once nothing can hold them: no fill in flight, nothing
@@ -267,8 +271,7 @@ class SpaceCache:
                 self._evict(key)
                 return _MISS
             if self._now() - item[4] >= self._max_age:
-                # Expired: a miss. The entry stays until a refill replaces it, so the refill can
-                # tell whether the store now holds a different value.
+                self._evict(key)
                 return _MISS
             self._entries.move_to_end(key)
             self._space_entries[key[0]].move_to_end(key)
@@ -276,25 +279,14 @@ class SpaceCache:
 
     def put(self, key: EntryKey, value: object, epoch: int) -> None:
         """Cache *value*, unless the space was invalidated since *epoch* was read."""
-        if self._store_locked(key, value, epoch) and self._on_refill_changed is not None:
-            self._on_refill_changed(key)
-
-    def _store_locked(self, key: EntryKey, value: object, epoch: int) -> bool:
-        """Store *value*; whether it replaced an expired entry with a different value."""
         space = key[0]
-        size = _size_of(value)
+        size = _weight(key, value)
         with self._lock:
             if self._epochs.get(space, 0) != epoch:
-                return False
+                return
             if size > self._per_space_bytes or size > self._max_bytes:
-                return False
-            replaced = self._entries.get(key)
-            changed = (
-                replaced is not None
-                and self._now() - replaced[4] >= self._max_age
-                and replaced[1] != value
-            )
-            if replaced is not None:
+                return
+            if key in self._entries:
                 self._evict(key)
             # Evict first, then look the space's index up again: evicting its last entry
             # unregisters the index, and an insert must land in the one that is registered.
@@ -310,7 +302,6 @@ class SpaceCache:
             space_order[key] = size
             self._bytes += size
             self._space_bytes[space] = self._space_bytes.get(space, 0) + size
-            return changed
 
     def _evict(self, key: EntryKey) -> None:
         size, _value, _epoch, _filled_at, _stamp = self._entries.pop(key)
@@ -354,6 +345,8 @@ class SpaceCache:
         """
         with self._lock:
             self._bump(space_id)
+            if space_id not in self._space_entries and space_id not in self._filling:
+                return
             drops = self._drops.setdefault(space_id, {})
             if len(drops) >= _MAX_SCOPED_DROPS and (scope, path) not in drops:
                 # Bounded bookkeeping: past the limit the whole space goes, which is the same drop.
@@ -427,8 +420,9 @@ class CachedSpaceFiles(SpaceFiles):
         return self._inner.supports_delete
 
     def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        """Each path is cached on its own: hits come from memory, and the misses go to the store as
-        one batch. Only operations that span several spaces bypass the cache."""
+        """Within this space, each path is read like a single read: hits come from memory, and the
+        misses go to the store as one batch whose results are cached. Batches that span spaces
+        never reach this wrapper."""
         normalized = [_normalized(path) for path in paths]
         results: list[BatchResult | None] = [None] * len(normalized)
         misses: list[int] = []
@@ -458,8 +452,9 @@ class CachedSpaceFiles(SpaceFiles):
         return [result for result in results if result is not None]
 
     def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        """Each directory is cached on its own: cached listings come from memory, and the rest
-        go to the store as one batch. Only operations spanning several spaces bypass the cache."""
+        """Within this space, each listing is read like a single listing: cached listings come
+        from memory, and the rest go to the store as one batch whose results are cached. Batches
+        that span spaces never reach this wrapper."""
         normalized = [_normalized(path) for path in paths]
         results: list[BatchResult | None] = [None] * len(normalized)
         misses: list[int] = []
@@ -518,13 +513,11 @@ class CachedSpaceFiles(SpaceFiles):
         path = _normalized(path)
         directory, name = _split(path)
         self._cache.commit.run(lambda: self._inner.create_json(path, value))
-        # The write is committed. Whatever this path cached for the file before (an absent
-        # answer, say) and for the listing is dropped first, whether or not the fill below lands.
+        # After the commit, drop what this path cached for the file (an absent answer, say) and for
+        # its listing. Nothing is filled: a fill would need an epoch read before the commit, and a
+        # delete in between would then be cached as present. The next read refills from the store.
         self._cache.invalidate(self._space_id, self._scope, directory, name)
         self._cache.invalidate(self._space_id, self._scope, directory, None)
-        with self._cache.filling(self._space_id):
-            epoch = self._cache.epoch(self._space_id)
-            self._cache.put(self._key(directory, _FILE, name), _private(value), epoch)
 
     def list_paths(self, path: str) -> list[str]:
         path = _normalized(path)

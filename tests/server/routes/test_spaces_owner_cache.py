@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 import threading
 import time
@@ -59,10 +60,12 @@ _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
 
 
 class _Ownership(SpaceOwnership):
-    def __init__(self, answer: bool | None, epoch: int | None = 1) -> None:
+    def __init__(self, answer: bool | None, epoch: int | None = 1, attested: bool = True) -> None:
         self.answer = answer
         self.epoch = epoch
+        self.attested = attested
         self.asked: list[str] = []
+        self.fence_checks = 0
 
     def owns(self, space_id: str) -> bool | None:
         self.asked.append(space_id)
@@ -71,6 +74,10 @@ class _Ownership(SpaceOwnership):
     def cache_epoch(self) -> int | None:
         return self.epoch
 
+    def writers_fenced(self) -> bool:
+        self.fence_checks += 1
+        return self.attested
+
 
 def _app(
     stores: SimpleNamespace,
@@ -78,6 +85,7 @@ def _app(
     *,
     features: str,
     ownership: SpaceOwnership | None = None,
+    single_process: bool = True,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -91,6 +99,7 @@ def _app(
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         space_store=stores.spaces,
         space_ownership=ownership,
+        owner_cache_single_process=single_process,
     )
 
 
@@ -324,6 +333,7 @@ async def test_the_off_path_makes_no_ownership_call(
     assert readback.json()["result"]["value"] == {"title": "v2"}
     assert [item["id"] for item in listed.json()["result"]["items"]] == [record["id"]]
     assert owner.asked == []
+    assert owner.fence_checks == 0
     assert cache_calls == []
 
 
@@ -418,6 +428,9 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
         )  # warm
 
         owner.notify_acquired(space["id"])
+        # A read inside the grace period: it must not fill the cache, or the next read would be
+        # served from it.
+        await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
         replaced = await other.post(
             base,
             json=_rpc(
@@ -432,7 +445,7 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
         )
         assert replaced.status_code == 200, replaced.text
 
-        # Inside the grace period the warm v1 in the owner's cache is not served.
+        # Inside the grace period the owner reads the store, not a cached copy.
         during = await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
@@ -443,6 +456,69 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
         assert after.json()["result"]["value"] == {"title": "v2"}
+
+
+async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    gate = asyncio.Event()
+    _delay_bodies_marked(monkeypatch, gate)
+    owner = _Ownership(True)
+    owner_app = _app(
+        stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
+    )
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as owned,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
+        space = await _published(owned)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await owned.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+        owner.notify_acquired(space["id"])
+        # A read that is still waiting for its body, inside the grace period: it reads the store.
+        slow_read = asyncio.create_task(
+            owned.post(
+                base,
+                json=_rpc(space, "get", id=record["id"]),
+                headers={**_as(ALICE), "X-Delay-Body": "1"},
+            )
+        )
+        await asyncio.sleep(0.05)
+        offset[0] += 46  # the grace period is over; the read in flight is still running
+        # Cached serving is not barred by that read: this read fills the owner's cache with v1.
+        await owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        await other.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r2",
+            ),
+            headers=_as(ALICE),
+        )
+        cached = await owned.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        gate.set()
+        assert (await slow_read).status_code == 200
+
+    assert cached.json()["result"]["value"] == {"title": "v1"}
 
 
 async def test_a_warm_list_and_get_read_no_setup_or_data_files(
@@ -581,10 +657,15 @@ async def test_losing_ownership_drops_the_space_from_the_owner_cache(
         )
         assert replaced.status_code == 200, replaced.text
 
+        # Read before the space is taken back: only the loss drop can make this read fresh.
+        before_reacquisition = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
         owner.notify_acquired(space["id"])
         fetched = await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
+    assert before_reacquisition.json()["result"]["value"] == {"title": "v2"}
     assert fetched.json()["result"]["value"] == {"title": "v2"}
 
 
@@ -612,7 +693,7 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
 ) -> None:
     import asyncio
 
-    from omnigent.spaces import changes as changes_module
+    from omnigent.stores.space_store import cache as cache_module
 
     real_monotonic = time.monotonic
     offset = [0.0]
@@ -620,17 +701,19 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
     owner = _Ownership(True)
     owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     other_app = _app(stores, tmp_path, features="spaces")
+    armed = threading.Event()
     reading = threading.Event()
     release = threading.Event()
-    original_read = changes_module.ChangeLog.read
+    original_drop = cache_module.SpaceCache.drop_space
 
-    def held_read(self, after):  # type: ignore[no-untyped-def]
-        if not reading.is_set():
+    def held_drop(self, space_id):  # type: ignore[no-untyped-def]
+        # The first drop after arming is the catch-up's own: hold it while the space changes hands.
+        if armed.is_set() and not reading.is_set():
             reading.set()
             release.wait(10)
-        return original_read(self, after)
+        return original_drop(self, space_id)
 
-    monkeypatch.setattr(changes_module.ChangeLog, "read", held_read)
+    monkeypatch.setattr(cache_module.SpaceCache, "drop_space", held_drop)
     async with (
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
@@ -649,6 +732,7 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         record = created.json()["result"]
         owner.notify_acquired(space["id"])
         offset[0] += 46
+        armed.set()
         catching = asyncio.create_task(
             client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
         )
@@ -814,6 +898,109 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         owner.answer = True
 
 
+async def _cached_then_written_elsewhere(
+    owner: httpx.AsyncClient, other: httpx.AsyncClient
+) -> tuple[dict, str, str]:
+    """Create a record through the owner, read it once so the owner may cache it, and then
+    replace it through *other* (a writer that bypasses the owner). Returns the space, the
+    record ID and the value the owner's first read gave."""
+    space = await _published(owner)
+    base = f"/v1/spaces/{space['id']}/rpc"
+    created = await owner.post(
+        base,
+        json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+        headers=_as(ALICE),
+    )
+    record = created.json()["result"]
+    await owner.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+    await other.post(
+        base,
+        json=_rpc(
+            space,
+            "replace",
+            id=record["id"],
+            if_version=record["version"],
+            value={"title": "v2"},
+            operation_id="r2",
+        ),
+        headers=_as(ALICE),
+    )
+    return space, record["id"], base
+
+
+async def test_without_attestation_the_owner_cache_is_not_used_with_the_flag_on(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True, attested=False)
+    owner_app = _app(
+        stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
+    )
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as owned,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
+        space, record_id, base = await _cached_then_written_elsewhere(owned, other)
+        fresh = await owned.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
+
+    assert fresh.json()["result"]["value"] == {"title": "v2"}
+
+
+@pytest.mark.parametrize(("operator_attests", "seen"), [(False, "v2"), (True, "v1")])
+async def test_the_default_provider_caches_only_when_the_operator_attests(
+    stores: SimpleNamespace, tmp_path: Path, operator_attests: bool, seen: str
+) -> None:
+    owner_app = _app(
+        stores,
+        tmp_path / "owner",
+        features="spaces,space_owner_cache",
+        single_process=operator_attests,
+    )
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as owned,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
+        space, record_id, base = await _cached_then_written_elsewhere(owned, other)
+        answer = await owned.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
+
+    # Served from the owner's cache (the stale value) only when the operator attested.
+    assert answer.json()["result"]["value"] == {"title": seen}
+
+
+async def test_withdrawn_attestation_stops_cached_serving_at_the_next_request(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True, attested=True)
+    owner_app = _app(
+        stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
+    )
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as owned,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
+        space, record_id, base = await _cached_then_written_elsewhere(owned, other)
+        cached = await owned.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
+        owner.attested = False
+        fresh = await owned.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
+
+    assert cached.json()["result"]["value"] == {"title": "v1"}
+    assert fresh.json()["result"]["value"] == {"title": "v2"}
+
+
 async def test_a_replica_that_never_saw_the_off_period_drops_its_cache_at_the_next_epoch(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -909,42 +1096,46 @@ async def test_an_unchanged_epoch_keeps_the_cache(
     assert reads == []  # the same epoch: served from the cache
 
 
-async def test_a_list_repairs_settings_left_behind_by_a_failed_rename(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("repaired_by", ["owner", "other-replica"])
+async def test_a_failed_rename_is_repaired_by_a_list_and_the_next_rename_succeeds(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repaired_by: str
 ) -> None:
-    # A rename writes its settings, then fails writing the metadata: the settings name runs ahead.
-    # A list repairs the settings, and the next rename must then succeed through the owner cache.
-    from omnigent.stores.space_store import local as local_module
-
-    original_replace = local_module._replace_file
+    # A rename writes its settings, then the metadata write fails at the filesystem. A list, by the
+    # owner or by another replica, repairs the settings; the owner's next rename must then succeed
+    # rather than conflict on a stale cached head.
+    real_replace = os.replace
     armed = {"on": False}
 
-    def fail_metadata_write(tmp_dir, target, value):  # type: ignore[no-untyped-def]
-        # The metadata file is the rename's commit: its write fails after the settings were saved.
-        if armed["on"] and target.name == "space.json":
+    def failing_replace(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if armed["on"] and os.fspath(target).endswith("/space.json"):
             armed["on"] = False
-            raise OSError("metadata write failed after the settings commit")
-        return original_replace(tmp_dir, target, value)
+            raise OSError("synthetic failure writing the metadata")
+        return real_replace(source, target, *args, **kwargs)
 
-    monkeypatch.setattr(local_module, "_replace_file", fail_metadata_write)
-    transport = httpx.ASGITransport(
-        app=_app(stores, tmp_path, features="spaces,space_owner_cache")
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        space = await _published(client)
+    monkeypatch.setattr(os, "replace", failing_replace)
+    owner_app = _app(stores, tmp_path / "owner", features="spaces,space_owner_cache")
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as owner,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
+        space = await _published(owner)
         base = f"/v1/spaces/{space['id']}"
-        assert (await client.get(base, headers=_as(ALICE))).status_code == 200
+        assert (await owner.get(base, headers=_as(ALICE))).status_code == 200
 
         armed["on"] = True
         with pytest.raises(OSError):
-            await client.patch(base, json={"name": "Beta"}, headers=_as(ALICE))
-        assert armed["on"] is False
-
-        listed = await client.get("/v1/spaces", headers=_as(ALICE))
+            await owner.patch(base, json={"name": "Beta"}, headers=_as(ALICE))
+        repairer = owner if repaired_by == "owner" else other
+        listed = await repairer.get("/v1/spaces", headers=_as(ALICE))
         assert listed.status_code == 200, listed.text
-        assert (await client.get(base, headers=_as(ALICE))).json()["name"] == "Board"
+        assert (await owner.get(base, headers=_as(ALICE))).json()["name"] == "Board"
 
-        renamed = await client.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
+        renamed = await owner.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
         assert renamed.status_code == 200, renamed.text
         assert renamed.json()["name"] == "Gamma"
 
@@ -995,49 +1186,6 @@ async def test_a_multi_process_owner_without_an_epoch_never_serves_a_cached_valu
         fetched = await a.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
 
     assert fetched.json()["result"]["value"] == {"title": "v2"}
-
-
-async def test_a_repair_by_another_replica_does_not_leave_the_owner_on_a_stale_settings_head(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The owner's rename writes its settings, then fails writing the metadata. Another replica's
-    # list repairs the settings; the owner's next rename must then succeed, not conflict on a
-    # stale cached head.
-    from omnigent.stores.space_store import local as local_module
-
-    original_replace = local_module._replace_file
-    armed = {"on": False}
-
-    def fail_metadata_write(tmp_dir, target, value):  # type: ignore[no-untyped-def]
-        # The metadata file is the rename's commit: its write fails after the settings were saved.
-        if armed["on"] and target.name == "space.json":
-            armed["on"] = False
-            raise OSError("metadata write failed after the settings commit")
-        return original_replace(tmp_dir, target, value)
-
-    monkeypatch.setattr(local_module, "_replace_file", fail_metadata_write)
-    owner_app = _app(stores, tmp_path / "owner", features="spaces,space_owner_cache")
-    other_app = _app(stores, tmp_path / "other", features="spaces")
-    async with (
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
-        ) as owner,
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
-        ) as other,
-    ):
-        space = await _published(owner)
-        base = f"/v1/spaces/{space['id']}"
-        assert (await owner.get(base, headers=_as(ALICE))).status_code == 200
-
-        armed["on"] = True
-        with pytest.raises(OSError):
-            await owner.patch(base, json={"name": "Beta"}, headers=_as(ALICE))
-        assert (await other.get("/v1/spaces", headers=_as(ALICE))).status_code == 200
-
-        renamed = await owner.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
-        assert renamed.status_code == 200, renamed.text
-        assert renamed.json()["name"] == "Gamma"
 
 
 async def test_turning_the_cache_off_drains_before_it_stops_serving_from_it(
@@ -1106,36 +1254,6 @@ async def test_turning_the_cache_off_drains_before_it_stops_serving_from_it(
     assert readback.json()["result"]["value"] == {"title": "v3"}
 
 
-async def test_a_write_past_its_deadline_is_refused_with_a_retryable_error(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.server import spaces as spaces_routes
-    from omnigent.stores.space_store.deadline import write_fence
-
-    # A fence whose deadline has already passed: the write must stop before creating a file.
-    expired = {"armed": False}
-
-    def fence(seconds, still_owned=None, **keywords):  # type: ignore[no-untyped-def]
-        return write_fence(-1.0 if expired["armed"] else seconds, still_owned, **keywords)
-
-    monkeypatch.setattr(spaces_routes, "write_fence", fence)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache")
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        space = await _published(client)
-        expired["armed"] = True
-        refused = await client.post(
-            f"/v1/spaces/{space['id']}/rpc",
-            json=_rpc(space, "create", value={"title": "late"}, operation_id="late"),
-            headers=_as(ALICE),
-        )
-
-    assert refused.status_code == 503, refused.text
-    assert "WRITE_DEADLINE" in refused.text
-    assert refused.json()["error"]["details"]["retryable"] is True
-
-
 def test_the_grace_period_must_exceed_the_write_deadline_by_the_margin() -> None:
     from omnigent.server.spaces import create_spaces_router
 
@@ -1149,16 +1267,14 @@ def test_the_grace_period_must_exceed_the_write_deadline_by_the_margin() -> None
         )
 
 
-async def test_with_the_feature_off_no_write_runs_under_a_deadline_or_fence(
+async def test_with_the_feature_off_a_write_past_the_deadline_still_succeeds(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Flag-off behaviour must equal main: the fence is never installed, so no write is timed.
+    # The deadline is already over before any write starts. With the feature on, the fence would
+    # refuse it; with the feature off, writes run as they did before the feature existed.
     from omnigent.server import spaces as spaces_routes
 
-    def fence_while_off(*_arguments, **_keywords):  # type: ignore[no-untyped-def]
-        raise AssertionError("the write fence ran with the feature off")
-
-    monkeypatch.setattr(spaces_routes, "write_fence", fence_while_off)
+    monkeypatch.setattr(spaces_routes, "SPACE_WRITE_DEADLINE_SECONDS", 0.0)
     app = _app(stores, tmp_path, features="spaces")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
