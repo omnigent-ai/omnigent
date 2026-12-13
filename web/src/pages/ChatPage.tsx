@@ -297,6 +297,7 @@ import {
 import {
   type McpServerRow,
   BUILTIN_SLASH_COMMANDS,
+  CLAUDE_CODE_SLASH_COMMANDS,
   isSlashCommandText,
   matchSlashCommandInvocation,
   skillDisplayNames,
@@ -3480,6 +3481,22 @@ function ComposerImpl(
       loopCreationEnabled,
     ],
   );
+  // Claude Code's bundled commands list as skills and go out as typed; an offered built-in wins.
+  const claudeCodeCommands = useMemo(
+    () =>
+      sessionHarness === "claude-native"
+        ? Object.fromEntries(
+            Object.entries(CLAUDE_CODE_SLASH_COMMANDS).filter(
+              ([name]) => !Object.hasOwn(offeredBuiltinCommands, name),
+            ),
+          )
+        : {},
+    [sessionHarness, offeredBuiltinCommands],
+  );
+  const claudeCodeCommandNames = useMemo(
+    () => new Set(Object.keys(claudeCodeCommands)),
+    [claudeCodeCommands],
+  );
   const goalBuiltinNames = useMemo(() => new Set(showGoal ? ["/goal"] : []), [showGoal]);
   const commandSkills = useMemo(
     () =>
@@ -3495,9 +3512,10 @@ function ComposerImpl(
   const slashCommands = useMemo(
     () => ({
       ...offeredBuiltinCommands,
+      ...claudeCodeCommands,
       ...buildSkillCommandMap(commandSkills, skillPrefix),
     }),
-    [offeredBuiltinCommands, commandSkills, skillPrefix],
+    [offeredBuiltinCommands, claudeCodeCommands, commandSkills, skillPrefix],
   );
   const slashCommandNames = useMemo(() => Object.keys(slashCommands), [slashCommands]);
   // Submission lowercases the first word before matching a built-in, so `/Goal` runs too. Not
@@ -3512,28 +3530,29 @@ function ComposerImpl(
   // Skills always need an optional argument fill-in so the user can
   // type extra context after the name; built-in commands keep their
   // existing fill/execute split.
-  const slashCommandsWithArgs = useMemo(
-    () =>
-      buildSlashCommandWithArgsSet(
-        commandSkills,
-        showEffort,
-        showModel,
-        showBtw,
-        showSide,
-        skillPrefix,
-        showLoop && loopCreationEnabled,
-      ),
-    [
+  const slashCommandsWithArgs = useMemo(() => {
+    const withArgs = buildSlashCommandWithArgsSet(
       commandSkills,
       showEffort,
       showModel,
       showBtw,
       showSide,
       skillPrefix,
-      showLoop,
-      loopCreationEnabled,
-    ],
-  );
+      showLoop && loopCreationEnabled,
+    );
+    claudeCodeCommandNames.forEach((name) => withArgs.add(name));
+    return withArgs;
+  }, [
+    commandSkills,
+    showEffort,
+    showModel,
+    showBtw,
+    showSide,
+    skillPrefix,
+    showLoop,
+    loopCreationEnabled,
+    claudeCodeCommandNames,
+  ]);
 
   const nativeShell = permissionPending
     ? null
@@ -4266,6 +4285,7 @@ function ComposerImpl(
     commands: slashCompletionCommands,
     skills: skillCommands,
     builtinNames: goalBuiltinNames,
+    leadingSkillNames: claudeCodeCommandNames,
     labels: skillLabels,
     textareaRef,
     prefix: skillPrefix,
