@@ -12,7 +12,7 @@ import pytest
 from omnigent.stores.space_store import deadline as deadline_module
 from omnigent.stores.space_store import local as local_module
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
-from omnigent.stores.space_store.local import LocalSpaceFiles
+from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
 
 
 def _files(tmp_path: Path) -> LocalSpaceFiles:
@@ -136,3 +136,30 @@ def test_a_create_whose_deadline_passes_while_staged_leaves_no_file_and_no_temp_
 
     assert not (tmp_path / "space" / "a.json").exists()
     assert list((tmp_path / "tmp").iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["delete", "delete_tree", "delete_user_files"])
+def test_an_expired_fence_stops_a_storage_delete_before_anything_moves(
+    tmp_path: Path, operation: str
+) -> None:
+    # The deadline has already passed when the delete starts: nothing is moved to the trash.
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    files = store.space_files(space.id)
+    files.mkdirs("data/cards")
+    files.create_json("data/cards/one.json", {"title": "Ship"})
+    user = store.user_files("alice@example.com")
+    user.mkdirs("shelf")
+    user.create_json("shelf/pins.json", {"pins": []})
+
+    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
+        if operation == "delete":
+            store.delete(space.id)
+        elif operation == "delete_tree":
+            files.delete_tree("data/cards")
+        else:
+            store.delete_user_files("alice@example.com")
+
+    assert store.get(space.id) is not None
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}
+    assert user.read_json("shelf/pins.json") == {"pins": []}

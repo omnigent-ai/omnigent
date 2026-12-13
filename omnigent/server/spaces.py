@@ -998,6 +998,8 @@ def create_spaces_router(
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
         enabled = space_owner_cache_enabled(request.app.state)
         decision = _decide(enabled, space_id)
+        # Decided once here: a later flag change must not unfence an admitted write.
+        request.state.write_fenced = _write_fenced(request.app.state)
         if space_id is not None:
             # A write's deadline and ownership are those of its admission, not its worker's start.
             request.state.admitted_at = write_clock_now()
@@ -1195,9 +1197,9 @@ def create_spaces_router(
                 on_commit=owner_cache.drop_space,
                 on_gone=_space_gone,
             )
-            if not _write_fenced(request.app.state):
-                # With the feature fully off there is no deadline and no fence: the write runs as
-                # it did before the feature.
+            if not getattr(request.state, "write_fenced", False):
+                # Admitted with the feature fully off: no deadline and no fence, as before the
+                # feature existed.
                 return operation(service)
             app_id = request.path_params.get("app_id")
             admitted_at = getattr(request.state, "admitted_at", None)

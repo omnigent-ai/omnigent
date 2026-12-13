@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import threading
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.stores.space_store import Conflict, NotFound, SpaceFiles
+from omnigent.stores.space_store import Conflict, InvalidInput, NotFound, SpaceFiles
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.group_commit import GroupCommit
 from omnigent.stores.space_store.local import LocalSpaceFiles
@@ -335,39 +336,99 @@ def test_a_read_through_another_wrapper_inside_the_store_lock_sees_the_store(
         assert other.read_json("data/cards/one.json") == {"title": "Published"}
 
 
-class Interleaved(CountingFiles):
-    """Lets a test order a reader's listing against a writer's cache update."""
+class _Snapshot:
+    """What a patched ``os.scandir`` hands back: the entries the real call already read."""
 
-    def __init__(self, inner: SpaceFiles) -> None:
-        super().__init__(inner)
-        self.pause_reader = False
-        self.reader_paused = threading.Event()
-        self.reader_resume = threading.Event()
+    def __init__(self, entries: list) -> None:  # type: ignore[type-arg]
+        self.entries = entries
 
-    def list_paths(self, path: str) -> list[str]:
-        names = super().list_paths(path)
-        if self.pause_reader:
-            self.pause_reader = False
-            self.reader_paused.set()
-            self.reader_resume.wait(10)
-        return names
+    def __enter__(self) -> Iterator:  # type: ignore[type-arg]
+        return iter(self.entries)
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+class _Hold:
+    """Pauses one filesystem call, after the real call has returned, until *release* is set."""
+
+    def __init__(self) -> None:
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        self.path: str | None = None
+        self.armed = True
+
+    def pause(self, path: str) -> None:
+        self.armed = False
+        self.path = path
+        self.reached.set()
+        self.release.wait(10)
+
+
+def _hold_link(monkeypatch: pytest.MonkeyPatch, wanted: Callable[[str], bool]) -> _Hold:
+    """Hold the first os.link (a create's commit) whose target matches, after it committed."""
+    hold = _Hold()
+    real_link = os.link
+
+    def link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        result = real_link(source, target, *args, **kwargs)
+        if hold.armed and wanted(os.fspath(target)):
+            hold.pause(os.fspath(target))
+        return result
+
+    monkeypatch.setattr(os, "link", link)
+    return hold
+
+
+def _hold_scandir(monkeypatch: pytest.MonkeyPatch, wanted: Callable[[str], bool]) -> _Hold:
+    """Hold the first directory scan that matches, after the real scan has read the entries."""
+    hold = _Hold()
+    real_scandir = os.scandir
+
+    def scandir(path="."):  # type: ignore[no-untyped-def]
+        if hold.armed and wanted(str(path)):
+            with real_scandir(path) as entries:
+                snapshot = list(entries)
+            hold.pause(str(path))
+            return _Snapshot(snapshot)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    return hold
+
+
+def _hold_missing_open(monkeypatch: pytest.MonkeyPatch, wanted: Callable[[str], bool]) -> _Hold:
+    """Hold a read of a file that is missing, after the store has reported it missing."""
+    hold = _Hold()
+    real_open = io.open
+
+    def opened(file, mode="r", *args, **kwargs):  # type: ignore[no-untyped-def]
+        if hold.armed and "b" in mode and wanted(os.fspath(file)):
+            try:
+                return real_open(file, mode, *args, **kwargs)
+            except FileNotFoundError:
+                hold.pause(os.fspath(file))
+                raise
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", opened)
+    return hold
 
 
 def test_a_slow_listing_cannot_restore_state_a_write_has_superseded(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
-    interleaved = Interleaved(scope)
-    files = _cache().files(interleaved, SPACE, SHARED)
-    interleaved.pause_reader = True
+    hold = _hold_scandir(monkeypatch, lambda path: path.endswith("/data/cards"))
+    files = _cache().files(scope, SPACE, SHARED)
     answers: list[list[str]] = []
     reader = threading.Thread(target=lambda: answers.append(files.list_paths("data/cards")))
     reader.start()
-    assert interleaved.reader_paused.wait(10)
+    assert hold.reached.wait(10)
 
     # The reader holds ["one.json"]; the owner's write invalidates before the reader fills.
     files.create_json("data/cards/two.json", {"title": "Next"})
-    interleaved.reader_resume.set()
+    hold.release.set()
     reader.join(10)
 
     assert files.list_paths("data/cards") == ["one.json", "two.json"]
@@ -539,32 +600,12 @@ def test_deleting_one_file_drops_its_cached_contents(scope: LocalSpaceFiles) -> 
     assert files.read_json("data/claims/two.json") == {"claim": 2}
 
 
-class PausedAbsence(CountingFiles):
-    """Pauses one read of *name* after the store has reported it missing, before it returns."""
-
-    def __init__(self, inner: SpaceFiles, name: str) -> None:
-        super().__init__(inner)
-        self.name = name
-        self.paused = threading.Event()
-        self.resume = threading.Event()
-
-    def read_json(self, path: str) -> dict:
-        if path != self.name or self.paused.is_set():
-            return super().read_json(path)
-        try:
-            return super().read_json(path)
-        except NotFound:
-            self.paused.set()
-            self.resume.wait(10)
-            raise
-
-
 def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_rejected(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scope.mkdirs("data/cards")
-    paused = PausedAbsence(scope, "data/cards/late.json")
-    files = _cache().files(paused, SPACE, SHARED)
+    hold = _hold_missing_open(monkeypatch, lambda path: path.endswith("/data/cards/late.json"))
+    files = _cache().files(scope, SPACE, SHARED)
     outcome: list[BaseException | dict] = []
 
     def reader() -> None:
@@ -575,10 +616,10 @@ def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_reje
 
     thread = threading.Thread(target=reader)
     thread.start()
-    assert paused.paused.wait(10)
+    assert hold.reached.wait(10)
     # The create commits and invalidates while the reader still holds its pre-write epoch.
     files.create_json("data/cards/late.json", {"title": "Late"})
-    paused.resume.set()
+    hold.release.set()
     thread.join(10)
 
     # The reader's absence fill was refused by the epoch, so the created file is what is read.
@@ -696,95 +737,20 @@ def _replace_behind_the_owners_back(scope: LocalSpaceFiles, path: str, value: di
     scope.create_json(path, value)
 
 
-@pytest.mark.parametrize("scope_name", [SHARED, "viewer:key-of-bob"], ids=["shared", "viewer"])
-def test_a_file_written_behind_the_owners_back_is_served_from_cache_until_the_max_age(
-    scope: LocalSpaceFiles, scope_name: str
-) -> None:
-    _write(scope, "data/cards/one.json", {"title": "v1"})
-    clock = FakeClock()
-    counting = CountingFiles(scope)
-    files = _cache(max_age_seconds=60, clock=clock).files(counting, SPACE, scope_name)
-    assert files.read_json("data/cards/one.json") == {"title": "v1"}
-    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
-
-    clock.advance(59)
-    assert files.read_json("data/cards/one.json") == {"title": "v1"}
-    assert counting.reads == 1  # the warm read inside the max age made no store read
-
-    clock.advance(1)
-    assert files.read_json("data/cards/one.json") == {"title": "v2"}
-    assert counting.reads == 2
-
-
-def test_a_file_created_behind_the_owners_back_is_absent_only_until_the_max_age(
-    scope: LocalSpaceFiles,
-) -> None:
-    _write(scope, "data/cards/placeholder.json", {"title": "x"})
-    clock = FakeClock()
-    counting = CountingFiles(scope)
-    files = _cache(max_age_seconds=60, clock=clock).files(counting, SPACE, SHARED)
-    with pytest.raises(NotFound):
-        files.read_json("data/cards/two.json")  # the absent answer is cached
-    scope.create_json("data/cards/two.json", {"title": "new"})
-
-    clock.advance(59)
-    with pytest.raises(NotFound):
-        files.read_json("data/cards/two.json")
-    assert counting.reads == 1
-
-    clock.advance(1)
-    assert files.read_json("data/cards/two.json") == {"title": "new"}
-
-
-def test_a_listing_written_behind_the_owners_back_is_seen_after_the_max_age(
-    scope: LocalSpaceFiles,
-) -> None:
-    _write(scope, "data/cards/one.json", {"title": "v1"})
-    clock = FakeClock()
-    counting = CountingFiles(scope)
-    files = _cache(max_age_seconds=60, clock=clock).files(counting, SPACE, SHARED)
-    assert files.list_paths("data/cards") == ["one.json"]
-    scope.create_json("data/cards/two.json", {"title": "v2"})
-
-    clock.advance(59)
-    assert files.list_paths("data/cards") == ["one.json"]
-    assert counting.listings == 1
-
-    clock.advance(1)
-    assert files.list_paths("data/cards") == ["one.json", "two.json"]
-
-
-class PauseAfterCreate(CountingFiles):
-    """Pauses the first create after the real, atomic create has committed."""
-
-    def __init__(self, inner: SpaceFiles) -> None:
-        super().__init__(inner)
-        self.created = threading.Event()
-        self.resume = threading.Event()
-        self._armed = True
-
-    def create_json(self, path: str, value: dict) -> None:
-        self.inner.create_json(path, value)
-        if self._armed:
-            self._armed = False
-            self.created.set()
-            self.resume.wait(10)
-
-
 def test_a_delete_during_a_paused_create_leaves_neither_cached_nor_stored_data(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scope.mkdirs("data/cards")
-    pausing = PauseAfterCreate(scope)
-    files = _cache().files(pausing, SPACE, SHARED)
+    hold = _hold_link(monkeypatch, lambda path: path.endswith("/data/cards/one.json"))
+    files = _cache().files(scope, SPACE, SHARED)
     creator = threading.Thread(
         target=files.create_json, args=("data/cards/one.json", {"title": "Ship"})
     )
     creator.start()
-    assert pausing.created.wait(10)
+    assert hold.reached.wait(10)
 
     files.delete_tree("data/cards/one.json")
-    pausing.resume.set()
+    hold.release.set()
     creator.join(10)
 
     assert not creator.is_alive()
@@ -794,52 +760,37 @@ def test_a_delete_during_a_paused_create_leaves_neither_cached_nor_stored_data(
         scope.read_json("data/cards/one.json")
 
 
-class PauseClaimCreate(CountingFiles):
-    """Pauses the first capacity claim create after the real, atomic create has committed."""
-
-    def __init__(self, inner: SpaceFiles) -> None:
-        super().__init__(inner)
-        self.created = threading.Event()
-        self.resume = threading.Event()
-        self.claim_path: str | None = None
-
-    def create_json(self, path: str, value: dict) -> None:
-        self.inner.create_json(path, value)
-        if "/.capacity/" in path and self.claim_path is None:
-            self.claim_path = path
-            self.created.set()
-            self.resume.wait(10)
-
-
 def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cache(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
     from omnigent.stores.space_store.local import LocalSpaceStore
 
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     space = store.create("alice@example.com", "Board")
-    pausing = PauseClaimCreate(store.space_files(space.id))
-    files = _cache().files(pausing, space.id, SHARED)
+    hold = _hold_link(monkeypatch, lambda path: "/.capacity/" in path)
+    files = _cache().files(store.space_files(space.id), space.id, SHARED)
     documents = ImmutableDocumentStore(files, "state", limits=StoreLimits())
     creator = threading.Thread(
         target=documents.create,
         args=("settings", "current", {"a": 1}, "o1", "alice@example.com"),
     )
     creator.start()
-    assert pausing.created.wait(10)
-    assert pausing.claim_path is not None
+    assert hold.reached.wait(10)
+    assert hold.path is not None
+    # The store's own path for the claim: relative to the space, under the document root.
+    claim = "state/.capacity/" + hold.path.split("/.capacity/", 1)[1]
 
     # The reclaim of an abandoned claim: the claim is deleted while its creator is paused.
-    files.delete_tree(pausing.claim_path)
-    pausing.resume.set()
+    files.delete_tree(claim)
+    hold.release.set()
     creator.join(10)
 
     assert not creator.is_alive()
     with pytest.raises(NotFound):
-        files.read_json(pausing.claim_path)
+        files.read_json(claim)
     with pytest.raises(NotFound):
-        store.space_files(space.id).read_json(pausing.claim_path)
+        store.space_files(space.id).read_json(claim)
 
 
 def test_an_entry_is_weighed_with_its_key_as_well_as_its_value() -> None:
@@ -873,6 +824,50 @@ class PauseAfterRead(CountingFiles):
         return value
 
 
+def _outcome(read) -> object:  # type: ignore[no-untyped-def]
+    """What a read answers: its value, or ``"absent"`` when the file is missing."""
+    try:
+        return read()
+    except NotFound:
+        return "absent"
+
+
+@pytest.mark.parametrize("scope_name", [SHARED, "viewer:key-of-bob"], ids=["shared", "viewer"])
+@pytest.mark.parametrize("kind", ["value", "absence", "listing"])
+def test_an_entry_written_behind_the_owners_back_is_stale_until_the_max_age(
+    scope: LocalSpaceFiles, scope_name: str, kind: str
+) -> None:
+    clock = FakeClock()
+    files = _cache(max_age_seconds=60, clock=clock).files(scope, SPACE, scope_name)
+    path = "data/cards/one.json"
+    if kind == "value":
+        _write(scope, path, {"title": "v1"})
+        read = lambda: files.read_json(path)  # noqa: E731
+        stale = {"title": "v1"}
+        change = lambda: _replace_behind_the_owners_back(scope, path, {"title": "v2"})  # noqa: E731
+        fresh = {"title": "v2"}
+    elif kind == "absence":
+        scope.mkdirs("data/cards")
+        read = lambda: files.read_json(path)  # noqa: E731
+        stale = "absent"
+        change = lambda: scope.create_json(path, {"title": "new"})  # noqa: E731
+        fresh = {"title": "new"}
+    else:
+        _write(scope, path, {"title": "v1"})
+        read = lambda: files.list_paths("data/cards")  # noqa: E731
+        stale = ["one.json"]
+        change = lambda: scope.create_json("data/cards/two.json", {"title": "v2"})  # noqa: E731
+        fresh = ["one.json", "two.json"]
+
+    assert _outcome(read) == stale  # warm: the owner's cache now holds this answer
+    change()
+
+    clock.advance(59)
+    assert _outcome(read) == stale
+    clock.advance(1)
+    assert _outcome(read) == fresh
+
+
 def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afterwards(
     scope: LocalSpaceFiles,
 ) -> None:
@@ -895,3 +890,49 @@ def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afte
 
     assert returned == [{"title": "v1"}]  # the paused read itself returns what it read
     assert files.read_json("data/cards/one.json") == {"title": "v2"}
+
+
+INVALID_PATHS = [
+    "/data/cards/one.json",
+    "data//cards/one.json",
+    "data/cards/",
+    "data/./cards/one.json",
+    "data/../data/cards/one.json",
+    "",
+]
+
+
+@pytest.mark.parametrize("path", INVALID_PATHS)
+def test_an_invalid_path_is_refused_before_any_lookup_or_write(
+    scope: LocalSpaceFiles, path: str
+) -> None:
+    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    counting = CountingFiles(scope)
+    files = _cache().files(counting, SPACE, SHARED)
+    assert files.read_json("data/cards/one.json") == {
+        "title": "Ship"
+    }  # warm, so hits are possible
+    reads_before = counting.reads
+
+    with pytest.raises(InvalidInput):
+        files.read_json(path)
+    with pytest.raises(InvalidInput):
+        files.list_paths(path)
+    with pytest.raises(InvalidInput):
+        files.list_page(path, after=None, limit=10)
+    with pytest.raises(InvalidInput):
+        files.create_json(path, {"title": "Rogue"})
+    with pytest.raises(InvalidInput):
+        files.delete_tree(path)
+    with pytest.raises(InvalidInput):
+        files.mkdirs(path)
+    # Batches answer the valid path and give the invalid one its own error.
+    [valid, refused] = files.read_json_batch(["data/cards/one.json", path])
+    assert valid.value == {"title": "Ship"}
+    assert isinstance(refused.error, InvalidInput)
+    [_listed, refused_listing] = files.list_paths_batch(["data/cards", path])
+    assert isinstance(refused_listing.error, InvalidInput)
+
+    assert counting.reads == reads_before  # nothing was looked up
+    assert scope.read_json("data/cards/one.json") == {"title": "Ship"}
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}
