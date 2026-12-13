@@ -1035,10 +1035,30 @@ Quoted replies recover as serialized text.
 sessions** on the empty landing. The X beside the landing button dismisses the
 suggestion and keeps it hidden after reload in this browser; Settings → Import
 sessions remains available. Choose a machine, harness, and recent count
-or session ID. After starting, go Back to the session list; its heading shows
-progress and links back to Settings. Imported sessions appear in the normal list,
-except Codex threads archived in Codex, which land in Archived, so the list can
-show fewer sessions than the import count.
+or session ID. If no machine is online, the pickers are replaced by the command
+to run on the machine you want to import from, `omnigent host --server <url>`
+with this server's address; a deployment can replace it with its own connect
+command. The pickers return once a machine is online. After starting, go Back to
+the session list; its heading shows progress and links back to Settings.
+Imported sessions appear in the normal list, except Codex threads archived in
+Codex, which land in Archived, so the list can show fewer sessions than the
+import count.
+While the run is going, the panel shows a count such as "Importing 7 of 20…", and
+each session is added under "Newly imported sessions" as it is saved. The summary
+then reads, for example, "Imported 12 · 2 failed", "Nothing new to import", or
+"Imported 3 · stopped early" when the run stopped early; sessions saved before the
+stop are kept. Each session that could not be imported has its own row under
+"N couldn't be imported", with its reason, harness and session ID and, when the
+server gives them, a Details disclosure showing the code and error id. Sessions
+with no history are not failures: they sit under a collapsed "N sessions skipped:
+no history to import" notice, one line each, and are not retried.
+"Retry failed (N)" counts only failures a re-run can fix without any change on
+your side. If none qualify but the whole import stopped on a retryable error, such
+as a dropped connection or the time limit, the button reads "Import again".
+Otherwise there is no button: the reasons on the failed rows and any fix commands
+on the error banner say what to change first. Retry needs an online machine,
+re-runs the import, and skips sessions already imported. A whole-import error
+shows its message, any copyable fix commands, and Details when known.
 On phones, the progress link opens the Import panel directly; its header arrow
 returns to the Settings menu.
 For a local Pi session, the CLI also accepts
