@@ -289,6 +289,9 @@ function serve({
     if (path === `${PROJECT}/factory/beta/spend/attribution/tickets/${TICKET_ID}`)
       return json({ error: { code: "conflict", message: "Snapshot not calculated" } }, 409);
     if (path === `${PROJECT}/identities`) return json({ ...page(ROLES), router_identity_id: null });
+    // Turning Factory on starts the Lead; the fake answers with a new session.
+    if (path === `${PROJECT}/identities/orchestrator/session` && method === "POST")
+      return json({ identity_id: "orchestrator", session_id: "conv_lead", created: true });
     if (path === `${PROJECT}/tickets/summary`)
       return json({
         stages: state.stages.map((stage) => ({

@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -33,6 +34,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_notice
 from omnigent.factory.beta.store import (
     CLAIM_HOLDER_KEY,
     DAY_RANGE_MAX,
@@ -45,6 +47,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from omnigent.factory.sharing_policy import require_factory_sharing_allowed
 from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
@@ -150,6 +153,9 @@ def _link_json(
     pending = payload.get("manager_pending_retirement")
     if isinstance(pending, dict) and isinstance(pending.get("task_id"), str):
         result["retiring_manager_task_id"] = pending["task_id"]
+    notice = recovery_notice(payload.get(RECOVERY_FIELD))
+    if notice is not None:
+        result["manager_recovery"] = notice
     if now is not None and payload.get("manager_operation") is not None:
         result["manager_state"] = "needs_repair"
         result["manager_reason"] = (
@@ -556,6 +562,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         store = beta(request)
         existing = await asyncio.to_thread(_link_for, store, caller.project.id, channel_id)
+        if existing is None:
+            # Only a new link is refused; a retry for a channel already linked returns it.
+            await asyncio.to_thread(
+                require_factory_sharing_allowed, request.app.state, caller.project.user_id
+            )
         placement = None
         placement_error = None
         saved_task = None
@@ -632,6 +643,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             _require_owner,
             cleanup_pending_manager,
             retire_manager,
+            teardown_link_sandbox,
         )
 
         key = parse_id(binding_id)
@@ -677,6 +689,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     payload,
                     actor=caller.user_id,
                 )
+                if previous is not None:
+                    teardown_link_sandbox(
+                        request.app.state.factory, previous, payload, (caller.project.id, key)
+                    )
                 retired = "manager_removed"
                 if task_id:
                     # Keep the claim and polling hold until retirement succeeds, so failures retry.
@@ -701,6 +717,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         raise OmnigentError(
                             "Could not remove the Slack manager; retry Unlink",
                             code=ErrorCode.CONFLICT,
+                        )
+                if previous is not None:
+                    # Again once the watcher is gone: a first start that registered in between
+                    # saw it still present. Unlink does not retry a failed stop here.
+                    try:
+                        teardown_link_sandbox(
+                            request.app.state.factory, previous, payload, (caller.project.id, key)
+                        )
+                    except OmnigentError:
+                        _logger.warning(
+                            "Could not stop Slack link %s's sandbox", key, exc_info=True
                         )
                 # Slow retirement can outlive the hold; never release a newer association.
                 require_current_binding()
@@ -735,7 +762,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Repair a link's private manager without changing its channel."""
-        from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
+        from omnigent.factory.beta.slack_manager import (
+            ensure_manager,
+            manager_state,
+            repair_sandbox_manager,
+        )
 
         key = parse_id(binding_id)
         if key is None:
@@ -768,20 +799,49 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ).result()
             return chosen, ()
 
+        def interrupt(session_id: str) -> None:
+            handler = getattr(request.app.state, "session_interrupt", None)
+            if handler is None:
+                raise OmnigentError("Interrupt isn't available", code=ErrorCode.RUNNER_UNAVAILABLE)
+            # Bounded: Repair checks the session's status afterwards instead of waiting.
+            future = asyncio.run_coroutine_threadsafe(handler(request, session_id), loop)
+            try:
+                future.result(10)
+            except TimeoutError:
+                future.cancel()
+                raise
+
+        # A sandbox Lead's manager is deleted before its replacement starts.
+        sandbox = placement.execution_target == "managed_sandbox"
+        handler = getattr(request.app.state, "session_interrupt", None)
+        tasks = request.app.state.factory.slack_manager_tasks()
+        watcher_id = binding.get("manager_task_id") if binding else None
+        watcher = await asyncio.to_thread(tasks.get, watcher_id) if watcher_id and tasks else None
+        if sandbox and handler is not None and watcher is not None and watcher.session_id:
+            # Before any write: Repair runs where the watcher's runner is, to stop its check.
+            try:
+                await handler(request, watcher.session_id, route_only=True)
+            except WrongReplicaError:
+                raise
+            except OmnigentError:
+                pass  # no runner to route to; Repair goes on here
         found = await request.app.state.factory.slack_manager_executor.run(
-            ensure_manager,
+            partial(repair_sandbox_manager, interrupt=interrupt) if sandbox else ensure_manager,
             request.app.state.factory,
             caller.project,
             key,
             resolve_agent,
             placement=placement,
         )
+        residual = found.get("manager_residual")
         await sync_manager(request, found["manager_task_id"])
         current = await asyncio.to_thread(
             beta(request).get_doc, caller.project.id, BINDING_KIND, key
         )
         if current is not None:
             found = _link_json(key, current.payload)
+        if residual is not None:
+            found["manager_residual"] = residual
         found["manager_state"] = await asyncio.to_thread(
             manager_state, request.app.state.factory, caller.project, found
         )

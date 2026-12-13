@@ -3211,6 +3211,83 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "quoted"),
+    [
+        (b"", "no response body"),
+        (
+            b"<html>\n  <title>403 Forbidden</title>\n" + b"x" * 400,
+            ("<html> <title>403 Forbidden</title> " + "x" * 400)[:300] + "…",
+        ),
+    ],
+    ids=["empty", "multiline_html"],
+)
+async def test_connected_runner_refusal_warning_quotes_response_body(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    body: bytes,
+    quoted: str,
+) -> None:
+    """A refused upgrade after connecting logs the refusal's body as one bounded line.
+
+    An edge or proxy that answers the upgrade usually names itself in the body.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param caplog: Pytest log capture fixture.
+    :param body: Response body sent with the 403.
+    :param quoted: Text the warning should end with.
+    :returns: None.
+    """
+    import logging
+
+    attempts = 0
+
+    async def _serve_once(app: Any, *, on_connected: Any = None, **_kwargs: Any) -> None:
+        """Connect once, refuse the next upgrade with HTTP 403, then stop.
+
+        :param app: Runner ASGI app.
+        :param on_connected: Successful-upgrade callback from the loop.
+        :raises InvalidStatus: On the second attempt.
+        :raises asyncio.CancelledError: On the third attempt.
+        """
+        del app
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            on_connected()
+            return
+        if attempts == 2:
+            raise InvalidStatus(Response(403, "Forbidden", Headers(), body))
+        raise asyncio.CancelledError
+
+    async def _sleep(_delay: float) -> None:
+        """Skip the reconnect backoff.
+
+        :param _delay: Reconnect delay (unused).
+        :returns: None.
+        """
+
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    caplog.set_level(logging.WARNING, logger=serve_module.__name__)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_refusal_body",
+            runner_version="0.1.0",
+        )
+
+    [warning] = [
+        record.getMessage()
+        for record in caplog.records
+        if "after a successful upgrade" in record.getMessage()
+    ]
+    assert warning.endswith(f"every 5 minutes: {quoted}")
+
+
+@pytest.mark.asyncio
 async def test_connected_runner_backoff_grows_through_other_failures_until_it_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

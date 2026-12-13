@@ -172,6 +172,9 @@ _DEFAULT_TUNNEL_RENEWAL_S = 23 * 3600.0 + 50 * 60.0
 _TUNNEL_RENEWAL_RETRY_S = 60.0
 _TUNNEL_RENEWAL_REASON = "scheduled tunnel renewal"
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
+# Cap on the rejected-upgrade body quoted in logs: an edge or proxy
+# can answer with a multi-KB HTML page. Matches the host tunnel's cap.
+_REJECTION_BODY_MAX_CHARS = 300
 # Raised instead of the rejection above when the runner had no credential
 # to send, so the message names the local cause rather than the server.
 RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX = "runner tunnel has no credential available "
@@ -740,6 +743,7 @@ async def serve_tunnel(
             else:
                 http_status = _websocket_http_status(exc)
                 if http_status is not None and http_status in _REFRESHABLE_HTTP_STATUSES:
+                    rejection_body = _websocket_rejection_body(exc)
                     http_auth_rejection_streak += 1
                     if (
                         not ever_connected
@@ -785,10 +789,11 @@ async def serve_tunnel(
                         _logger.warning(
                             "HTTP %d after a successful upgrade (%d in a row); sign-in "
                             "required if it persists: %s, or check VPN/network "
-                            "connectivity. Retrying, backing off to about every 5 minutes",
+                            "connectivity. Retrying, backing off to about every 5 minutes: %s",
                             http_status,
                             http_auth_rejection_streak,
                             _reauth_hint(server_url),
+                            rejection_body or "no response body",
                             extra={"session_id": runner_primary_session_id()},
                         )
                     else:
@@ -1145,6 +1150,22 @@ def _websocket_http_status(exc: BaseException) -> int | None:
     response = getattr(exc, "response", None)
     status_code = getattr(response, "status_code", None)
     return status_code if isinstance(status_code, int) else None
+
+
+def _websocket_rejection_body(exc: BaseException) -> str:
+    """Return a rejected upgrade's response body as one bounded line.
+
+    :param exc: Exception raised while opening the WebSocket.
+    :returns: The decoded body with whitespace collapsed, cut to
+        :data:`_REJECTION_BODY_MAX_CHARS`, or ``""`` when there is none.
+    """
+    raw_body = getattr(getattr(exc, "response", None), "body", None)
+    if not isinstance(raw_body, bytes | bytearray):
+        return ""
+    body = " ".join(raw_body.decode("utf-8", "replace").split())
+    if len(body) > _REJECTION_BODY_MAX_CHARS:
+        body = body[:_REJECTION_BODY_MAX_CHARS] + "…"
+    return body
 
 
 def _websocket_auth_redirect_url(exc: BaseException) -> str | None:

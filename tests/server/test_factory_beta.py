@@ -34,6 +34,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.budgets import budget
 from tests.server.helpers import create_test_session
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
@@ -255,7 +256,7 @@ async def _turn_end(session_id: str, db_uri: str) -> None:
     await session_hooks.notify_stored_turn_end(
         session_id, "completed", conversations, before_position=conversation.next_position
     )
-    assert session_hooks.flush_session_hooks()
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
 
 
 @pytest.mark.asyncio
@@ -427,7 +428,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             )
             session_hooks.notify_turn_end(conversation, owner, "completed")
             runtime.stored_turn_end(conversation, owner, "completed", conversations)
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended", 0) == 0
 
@@ -439,7 +440,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=owner
             )
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
 
     # Closing only the background gate must stop usage even with Factory still on.
@@ -450,13 +451,13 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=owner
             )
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     with recorded_statements(engines=[sa.Engine]) as statements:
         session_hooks.notify_turn_end(conversation, None, "completed")
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert statements == []
 
 

@@ -996,6 +996,11 @@ _managed_launch_tasks: set[asyncio.Task[None]] = set()
 # session is bound, whichever replica its host tunnels to finishes the launch.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _unbound_managed_launch_tasks: set[asyncio.Task[Any]] = set()
+# The subset server shutdown cancelled. Only these may hand their session to a host
+# they started; another caller's cancel (a scheduled run's registration timeout)
+# settles the launch itself.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
+_shutdown_cancelled_managed_launch_tasks: set[asyncio.Task[Any]] = set()
 _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S = 5.0
 
 
@@ -1364,6 +1369,7 @@ __all__ = [
     "_session_status_cache",
     "_session_terminal_pending_cache",
     "_session_turn_end_notifications",
+    "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
     "deny_sentinel",
     "get_server_host_registry",

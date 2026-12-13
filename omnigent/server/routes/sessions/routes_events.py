@@ -7,6 +7,7 @@ import base64
 import binascii
 import contextlib
 import itertools
+import json
 import secrets
 import time
 import weakref
@@ -129,6 +130,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
+from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.routes._auth_helpers import (
@@ -270,6 +272,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _resolve_harness,
     _response_agent_name_from_store,
+    _RunnerForwardResult,
     _session_status_from_cache,
     _set_background_tasks,
     _set_background_work_running,
@@ -320,6 +323,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_reconnect,
     ensure_runner_connected,
 )
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -476,6 +480,50 @@ def _rejected_reply(item_id: str, reason: str) -> dict[str, Any]:
     ran: it is queued, with its item, and ``rejected`` with the reason, so a sender that
     needs the prompt to run (the composer's /loop first run) doesn't count it as sent."""
     return {"queued": True, "item_id": item_id, "rejected": True, "reason": reason}
+
+
+_PARENT_HAS_NO_RUNNER = "parent_has_no_runner"
+
+
+async def _parent_has_no_runner_to_notify(
+    child: Conversation,
+    runner_result: _RunnerForwardResult | None,
+    conversation_store: ConversationStore,
+) -> bool:
+    """
+    Whether a sub-agent's terminal status has no parent runner to wake.
+
+    The child's runner answers ``missing_parent_inbox`` when it holds no inbox
+    for the parent. If the parent currently has no runner binding, no runner
+    holds that inbox. The status is stored, and the child's runner keeps the
+    result to hand over if the parent's inbox is later created there. A parent
+    bound to a runner may still get its inbox (on another runner, or after
+    re-initialization), so that case stays an error.
+
+    :param child: The sub-agent conversation whose status was forwarded.
+    :param runner_result: The child's runner's answer, or ``None`` if unreached.
+    :param conversation_store: Store used to read the parent's binding.
+    :returns: ``True`` only for a ``missing_parent_inbox`` answer about a
+        parent with no runner binding.
+    """
+    if runner_result is None or runner_result.status_code != 503:
+        return False
+    try:
+        answer = json.loads(runner_result.body)
+    except ValueError:
+        return False
+    if (
+        not isinstance(answer, dict)
+        or answer.get("error") != "subagent_delivery_not_confirmed"
+        or answer.get("reason") != "missing_parent_inbox"
+        or child.parent_conversation_id is None
+    ):
+        return False
+    # Only the binding is needed, so skip the parent's labels.
+    parent = await asyncio.to_thread(
+        conversation_store.get_conversation, child.parent_conversation_id, label_keys=()
+    )
+    return parent is not None and parent.runner_id is None
 
 
 def _event_body_too_large() -> HTTPException:
@@ -1747,11 +1795,21 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        # Read once per request, off the loop, and shared by the checks below.
+        message_agent = (
+            await asyncio.to_thread(agent_store.get, conv.agent_id)
+            if body.type == "message" and conv.agent_id is not None
+            else None
+        )
         # Resolved at most once per request, off the loop, for every check below.
-        native_terminal = _NativeTerminalCheck()
+        native_terminal = _NativeTerminalCheck(agent=message_agent)
         native_harness = (
             await asyncio.to_thread(
-                _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                _native_pane_harness,
+                conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                agent=message_agent,
             )
             if body.type == "message"
             else None
@@ -2163,9 +2221,14 @@ def register_events_routes(
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
-            if startup is not None and await startup.retry(session_id):
-                await startup.deliver_pending(request.app, session_id)
-                return {**result, "queued": True}
+            if startup is not None:
+                retried = await startup.retry(session_id)
+                if retried.changed or (
+                    retried.waiting
+                    and request.app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+                ):
+                    await startup.deliver_pending(request.app, session_id)
+                    return {**result, "queued": True}
             return result
         # Refuse input the session's saved provider can't serve before saving it.
         if (
@@ -2286,6 +2349,7 @@ def register_events_routes(
                     actor=_actor,
                     file_store=file_store,
                     artifact_store=artifact_store,
+                    agent=message_agent,
                 )
             except Exception as _policy_exc:
                 # Policy evaluation crashed (e.g. factory misconfigured).
@@ -3151,6 +3215,10 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
                 on_input_receipt=_input_receipt if receipt_enabled else None,
+                saved_echo_waits=(
+                    (flags := getattr(request.app.state, "feature_flags", None)) is not None
+                    and flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+                ),
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
@@ -3397,22 +3465,30 @@ def register_events_routes(
             # A confirmed turn completion after a failure means a later turn
             # succeeded, so the earlier failure must not outlive it.
             turn_completed = status == "idle" and data.get("turn_completed") is True
+            harness: str | None = None
+            harness_resolved = False
+            reports_turn_end = False
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             recovery_terminal = turn_completed
-            if recoverer is not None and status == "idle":
+            if status == "idle" and (recoverer is not None or session_triggers.enabled()):
                 harness = await asyncio.to_thread(
                     _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
                 )
-                recovery_terminal = turn_completed or (
-                    is_native_harness(harness)
-                    and native_subagent_terminal_status(
-                        status,
-                        harness=harness,
-                        turn_outcome=data.get("turn_outcome"),
-                        turn_completed=data.get("turn_completed"),
-                    )
-                    is not None
+                harness_resolved = True
+                terminal_status = native_subagent_terminal_status(
+                    status,
+                    harness=harness,
+                    turn_outcome=data.get("turn_outcome"),
+                    turn_completed=data.get("turn_completed"),
                 )
+                # The same rule as a sub-agent's return: a Claude idle without its
+                # Stop hook is an activity observation, not the end of the turn.
+                if session_triggers.enabled():
+                    reports_turn_end = terminal_status == "completed"
+                if recoverer is not None:
+                    recovery_terminal = turn_completed or (
+                        is_native_harness(harness) and terminal_status is not None
+                    )
             if recoverer is not None and (
                 status in {"running", "failed", "waiting"} or recovery_terminal
             ):
@@ -3446,6 +3522,7 @@ def register_events_routes(
                 status,
                 status_error,
                 turn_completed=turn_completed,
+                reports_turn_end=reports_turn_end,
                 status_intake=status_intake,
                 status_at_intake=status_at_intake,
                 failure_origin="external_session_status",
@@ -3461,12 +3538,13 @@ def register_events_routes(
                 and status in {"idle", "failed"}
                 and conv.labels.get("omnigent.wrapper") != "claude-code-native-ui-subagent"
             ):
-                harness = await asyncio.to_thread(
-                    _native_pane_harness,
-                    conv,
-                    agent_store=agent_store,
-                    agent_cache=agent_cache,
-                )
+                if not harness_resolved:
+                    harness = await asyncio.to_thread(
+                        _native_pane_harness,
+                        conv,
+                        agent_store=agent_store,
+                        agent_cache=agent_cache,
+                    )
                 outcome = native_subagent_terminal_status(
                     status,
                     harness=harness,
@@ -3545,6 +3623,25 @@ def register_events_routes(
                     )
                     if recovered is not None:
                         runner_result = recovered
+                if await _parent_has_no_runner_to_notify(conv, runner_result, conversation_store):
+                    # The status is stored above; the child's runner keeps the result.
+                    _logger.info(
+                        "Sub-agent %s finished; its parent %s has no runner to notify",
+                        session_id,
+                        conv.parent_conversation_id,
+                        extra=debug_event(
+                            "subagent_status_parent_not_notified",
+                            session_id=session_id,
+                            parent_session_id=conv.parent_conversation_id,
+                            status=status,
+                            reason=_PARENT_HAS_NO_RUNNER,
+                        ),
+                    )
+                    return {
+                        "queued": False,
+                        "parent_notified": False,
+                        "reason": _PARENT_HAS_NO_RUNNER,
+                    }
                 _require_external_status_forward(
                     session_id,
                     status,
@@ -4334,6 +4431,9 @@ def register_events_routes(
                         "The runner for this session is not available — "
                         "it may have failed to start. See the host logs."
                     )
+                if isinstance(request, StartupInputContext):
+                    # Raise without persisting: the saved input fails once via its delivery path.
+                    raise OmnigentError(failure_message, code=ErrorCode.RUNNER_UNAVAILABLE)
                 offline_error = ErrorData(
                     source="execution",
                     code="runner_failed_to_start",
@@ -4545,7 +4645,12 @@ def register_events_routes(
             conversation_store,
             conversation=conv,
         )
-        _agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
+        if message_agent is not None and message_agent.id == conv.agent_id:
+            _agent = message_agent
+        else:
+            _agent = (
+                await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
+            )
         # Determine whether the agent has MCP servers so the runner's
         # proxy_stream handler knows to initialise ProxyMcpManager.
         # agent_cache.load() is O(1) on a warm in-memory cache; the
