@@ -1084,11 +1084,13 @@ async function fetchWithIdentity(
     isHostKeyless(derivedHostId) &&
     (await _isWrongReplica(res))
   ) {
-    // We sent this keyless BECAUSE the host was demoted, yet it still came back
-    // wrong_replica — so keying was not the problem (e.g. the host re-registered
-    // keyed after a CLI upgrade). Clear the demotion so the next request
-    // re-evaluates by trying keyed again.
+    // Keyless was the demoted host's route and still missed, so keying is the fix
+    // (e.g. it re-registered keyed). Clear the demotion and re-send THIS request
+    // once keyed; a keyed miss is returned as-is.
     clearHostKeyless(derivedHostId);
+    const keyedHeaders = new Headers(headers);
+    keyedHeaders.set(SLICE_KEY_HEADER, derivedHostId);
+    res = await retryAttempt({ ...init, headers: keyedHeaders, cache: "no-store" }, {});
   }
 
   if (

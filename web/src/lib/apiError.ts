@@ -7,6 +7,16 @@ import { parseRetryAfterMs } from "./throttleWindow";
 // Unlike runner_unavailable, wrong_replica can recover by re-addressing.
 export const WRONG_REPLICA_CODE = "wrong_replica";
 
+/** Import-route fields of the AP `error` object, beyond `code` and `message`. */
+export interface ApiErrorExtra {
+  /** Finer-grained `error.import_code` (e.g. ``host_offline``); null elsewhere. */
+  importCode?: string | null;
+  /** The server's `error.retryable` hint; null when it sent none. */
+  retryable?: boolean | null;
+  /** The `error` object's remaining fields (e.g. ``host_name``, ``error_id``). */
+  errorFields?: Record<string, unknown>;
+}
+
 /**
  * An HTTP error from an AP route, carrying the server's machine-readable
  * `code` so callers can branch on the failure kind (e.g. show a friendly
@@ -23,21 +33,62 @@ export class ApiError extends Error {
   readonly code: string | null;
   /** The response's `Retry-After`, in milliseconds, when it sent one. */
   readonly retryAfterMs: number | null;
+  readonly importCode: string | null;
+  readonly retryable: boolean | null;
+  readonly errorFields: Readonly<Record<string, unknown>>;
   constructor(
     message: string,
     status: number,
     code: string | null,
     retryAfterMs: number | null = null,
+    extra: ApiErrorExtra = {},
   ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.retryAfterMs = retryAfterMs;
+    this.importCode = extra.importCode ?? null;
+    this.retryable = extra.retryable ?? null;
+    this.errorFields = extra.errorFields ?? {};
   }
 }
 
 export { parseRetryAfterMs };
+
+// Keys of the AP `error` envelope that ApiError exposes as named fields; the
+// rest of the object is passed through as `errorFields`.
+const API_ERROR_ENVELOPE_KEYS = new Set(["code", "message", "import_code", "retryable"]);
+
+// Pydantic prefixes custom-validator messages with the error kind, which reads
+// as noise next to the sentence the validator wrote.
+const PYDANTIC_MESSAGE_PREFIX_RE = /^(?:Value error|Assertion failed), /;
+
+// Request sections FastAPI puts first in `loc`; they say where, not what.
+const VALIDATION_LOC_SECTIONS = new Set(["body", "query", "path", "header", "cookie"]);
+
+// A field path longer than this (deeply nested) is dropped rather than shown.
+const MAX_VALIDATION_PATH_CHARS = 32;
+
+/**
+ * The first readable message of a FastAPI 422 `detail: [{loc, msg}, ...]`
+ * list, prefixed with its field path when that is short (``limit: Input
+ * should be less than or equal to 100``). Null when no entry has a message.
+ */
+export function validationDetailMessage(detail: unknown): string | null {
+  if (!Array.isArray(detail)) return null;
+  for (const entry of detail) {
+    if (entry === null || typeof entry !== "object") continue;
+    const { msg, loc } = entry as { msg?: unknown; loc?: unknown };
+    if (typeof msg !== "string" || !msg.trim()) continue;
+    const text = msg.trim().replace(PYDANTIC_MESSAGE_PREFIX_RE, "");
+    const parts = Array.isArray(loc) ? loc.map(String) : [];
+    if (parts.length > 0 && VALIDATION_LOC_SECTIONS.has(parts[0])) parts.shift();
+    const path = parts.join(".");
+    return path && path.length <= MAX_VALIDATION_PATH_CHARS ? `${path}: ${text}` : text;
+  }
+  return null;
+}
 
 /**
  * Build an {@link ApiError} from a non-OK response, preferring the
@@ -55,26 +106,45 @@ export { parseRetryAfterMs };
  * `{"error_code": "…", "message": "…"}` envelope (e.g. a title the
  * workspace storage refuses), so that shape is read as well. A FastAPI
  * structured `detail: {code, message}` envelope is read too.
+ *
+ * A 422 request-validation list reads as its first message (see
+ * {@link validationDetailMessage}); import routes' `import_code` and
+ * `retryable` land on the ApiError.
  */
 export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let message = `${res.status} ${res.statusText}`.trim();
   let code: string | null = null;
+  let importCode: string | null = null;
+  let retryable: boolean | null = null;
+  const errorFields: Record<string, unknown> = {};
   try {
     const body = (await res.json()) as {
-      error?: { code?: string; message?: string };
+      error?: { code?: string; message?: string; import_code?: unknown; retryable?: unknown };
       detail?: unknown;
       message?: unknown;
       error_code?: unknown;
     };
+    if (body.error !== null && typeof body.error === "object") {
+      if (typeof body.error.import_code === "string" && body.error.import_code) {
+        importCode = body.error.import_code;
+      }
+      if (typeof body.error.retryable === "boolean") retryable = body.error.retryable;
+      for (const [key, value] of Object.entries(body.error)) {
+        if (!API_ERROR_ENVELOPE_KEYS.has(key)) errorFields[key] = value;
+      }
+    }
     // Validation arrays are not a structured error detail.
     const detail =
       body.detail !== null && typeof body.detail === "object" && !Array.isArray(body.detail)
         ? body.detail
         : {};
+    // Only a 422 list is a validation error; other statuses keep ignoring it.
+    const validationMessage = res.status === 422 ? validationDetailMessage(body.detail) : null;
     if (body.error?.message) message = body.error.message;
     else if (typeof body.detail === "string" && body.detail) message = body.detail;
     else if ("message" in detail && typeof detail.message === "string" && detail.message)
       message = detail.message;
+    else if (validationMessage !== null) message = validationMessage;
     else if (typeof body.message === "string" && body.message) message = body.message;
     if (body.error?.code) code = body.error.code;
     else if (typeof body.error_code === "string" && body.error_code) code = body.error_code;
@@ -84,5 +154,9 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   }
   // `headers` is optional on hand-built Response stand-ins.
   const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, retryAfterMs);
+  return new ApiError(message, res.status, code, retryAfterMs, {
+    importCode,
+    retryable,
+    errorFields,
+  });
 }

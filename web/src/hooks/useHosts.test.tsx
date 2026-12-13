@@ -164,7 +164,7 @@ describe("harness account routes", () => {
 
     await expect(startHarnessLogin("host_1", "codex-native")).rejects.toMatchObject({
       status: 422,
-      message: "422 Error",
+      message: "invalid",
     });
   });
 
