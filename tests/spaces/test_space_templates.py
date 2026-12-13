@@ -802,23 +802,24 @@ def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
 def test_a_rename_whose_settings_write_fails_leaves_the_name_where_it_was(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.spaces import service as service_module
+    from omnigent.stores.space_store import local as local_module
 
     owner = spaces.service(1)
     app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    real = service_module.SpaceService._save_settings
+    real_create_json = local_module.LocalSpaceFiles.create_json
 
-    def fail_name(self, space, **changes):  # type: ignore[no-untyped-def]
-        if "name" in changes:
-            raise OSError("synthetic failure after the metadata was renamed")
-        return real(self, space, **changes)
+    def fail_settings_write(self, path, value):  # type: ignore[no-untyped-def]
+        # The settings are written first, so a failure here leaves every name as it was.
+        if "/settings/current/" in path and "Second name" in repr(value):
+            raise OSError("synthetic failure writing the settings")
+        return real_create_json(self, path, value)
 
-    monkeypatch.setattr(service_module.SpaceService, "_save_settings", fail_name)
+    monkeypatch.setattr(local_module.LocalSpaceFiles, "create_json", fail_settings_write)
     with pytest.raises(OSError):
         owner.rename(app["id"], {"name": "Second name"})
-    monkeypatch.setattr(service_module.SpaceService, "_save_settings", real)
+    monkeypatch.setattr(local_module.LocalSpaceFiles, "create_json", real_create_json)
 
     # The settings are written first, so a refused rename changes no metadata.
     assert owner.get(app["id"])["name"] == "First name"
