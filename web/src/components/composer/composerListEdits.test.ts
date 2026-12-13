@@ -1,6 +1,7 @@
 // Markdown list edits for Space, the newline key, Tab and Shift+Tab, on drafts marked with
 // their caret or selection.
-import { describe, expect, it } from "vitest";
+import { unified } from "unified";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   type ComposerListEdit,
   composerListIndentEdit,
@@ -168,14 +169,22 @@ describe("composerListIndentEdit", () => {
     expect(press(draft, outdent)).toBe(expected);
   });
 
-  it("nests a long selected list in one pass", () => {
-    const items = Array.from({ length: 300 }, (_, index) => `${index + 1}. step ${index + 1}`);
-    const nested = items.map((_, index) => (index ? `   ${index}. step ${index + 1}` : items[0]));
-    const draft = items.join("\n");
-    const edit = composerListIndentEdit(draft, draft.indexOf("\n") + 1, draft.length, false)!;
-    expect(draft.slice(0, edit.start) + edit.text + draft.slice(edit.end)).toBe(nested.join("\n"));
-    // No item of a top-level list can move out.
-    expect(composerListIndentEdit(draft, 0, draft.length, true)).toBeNull();
+  it.each([
+    ["Tab", false],
+    ["Shift+Tab", true],
+  ])("parses a selected list a fixed number of times, however long, on %s", (_key, outdent) => {
+    const parse = vi.spyOn(Object.getPrototypeOf(unified()), "parse");
+    onTestFinished(() => parse.mockRestore());
+    const parsesFor = (count: number) => {
+      const draft = Array.from({ length: count }, (_, index) => `${index + 1}. step`).join("\n");
+      parse.mockClear();
+      const edit = composerListIndentEdit(draft, draft.indexOf("\n") + 1, draft.length, outdent);
+      expect(edit === null).toBe(outdent);
+      return parse.mock.calls.length;
+    };
+    const few = parsesFor(3);
+    expect(few).toBeGreaterThan(0);
+    expect(parsesFor(300)).toBe(few);
   });
 
   it.each([

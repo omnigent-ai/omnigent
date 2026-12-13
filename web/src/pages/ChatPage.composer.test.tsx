@@ -5232,7 +5232,13 @@ describe("Composer permission-mode shortcut", () => {
   });
 
   it("outdents a nested list item on Shift+Tab and cycles the mode from a top-level one", async () => {
-    const setMode = spyClaudeSetter();
+    // The real setter runs; the server confirms the mode it was asked for.
+    const update = vi.spyOn(sessionsApi, "updateSession").mockImplementation(
+      async (_sessionId, { claudePermissionMode }) =>
+        ({
+          labels: { "omnigent.claude_native.permission_mode": claudePermissionMode },
+        }) as unknown as Awaited<ReturnType<typeof sessionsApi.updateSession>>,
+    );
     const input = renderClaudeSession("cycle-list");
     const nested = "  - blah\n    - child";
     fireEvent.change(input, { target: { value: nested } });
@@ -5240,10 +5246,12 @@ describe("Composer permission-mode shortcut", () => {
 
     expect(pressShiftTab(input)).toBe(false);
     expect(input).toHaveValue("  - blah\n  - child");
-    expect(setMode).not.toHaveBeenCalled();
+    expect(chip()).toHaveTextContent("Manual");
+    expect(update).not.toHaveBeenCalled();
     expect(pressShiftTab(input)).toBe(false);
-    await waitFor(() => expect(setMode).toHaveBeenCalledOnce());
-    expect(setMode).toHaveBeenCalledWith("auto");
+    await waitFor(() => expect(chip()).toHaveTextContent("Auto"));
+    expect(update).toHaveBeenCalledExactlyOnceWith("cycle-list", { claudePermissionMode: "auto" });
+    expect(useChatStore.getState().claudePermissionMode).toBe("auto");
     expect(input).toHaveValue("  - blah\n  - child");
   });
 
@@ -6685,6 +6693,14 @@ describe("Composer native skill menu", () => {
       expect(props.onSend).toHaveBeenCalledExactlyOnceWith("please $review", undefined);
     },
   );
+
+  it("completes an inline skill on a list item that Tab could otherwise nest", () => {
+    render(<Composer {...composerProps({ isNativeWrapper: true })} />);
+    fireEvent.change(textarea(), { target: { value: "- first\n- please /rev" } });
+    expect(screen.getByTestId("slash-menu-item-review")).toHaveTextContent("$review");
+    expect(fireEvent.keyDown(textarea(), { key: "Tab" })).toBe(false);
+    expect(textarea()).toHaveValue("- first\n- please $review ");
+  });
 
   it("completes at the caret and preserves the suffix", async () => {
     render(<Composer {...composerProps({ isNativeWrapper: true })} />);
