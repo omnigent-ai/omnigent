@@ -418,9 +418,12 @@ export function FactoryRulesOverview({
           </div>
           <p>
             {owner ? "You own this project." : "You do not own this project."} Your access:{" "}
-            {({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
-              settings.permission_level
-            ] ?? "Not available yet"}
+            {(
+              { 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner", 5: "Commenter" } as Record<
+                number,
+                string
+              >
+            )[settings.permission_level] ?? "Not available yet"}
             .
           </p>
           {!manage ? (
