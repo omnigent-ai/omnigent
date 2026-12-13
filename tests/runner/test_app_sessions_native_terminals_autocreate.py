@@ -3880,7 +3880,16 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
 
     initial_prompt = "Reply with READY once.\nThen wait for a new instruction."
     snapshot: dict[str, Any] = {
-        "terminal_launch_args": [initial_prompt, "--permission-mode", "auto", "--verbose"],
+        "terminal_launch_args": [
+            initial_prompt,
+            "--permission-mode",
+            "auto",
+            "--verbose",
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format=stream-json",
+        ],
         "native_usage_baseline": {"cumulative_cost_usd": 1.25},
     }
     if snapshot_external_id is not None:
@@ -3984,6 +3993,10 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
     permission_mode_index = launched_args.index("--permission-mode")
     assert launched_args[permission_mode_index + 1] == "auto"
     assert "--verbose" in launched_args
+    # A new explicit prompt keeps its one-shot options; a reused launch must
+    # reach an interactive composer after that prompt was already consumed.
+    for option in ("--print", "--input-format", "--output-format=stream-json"):
+        assert (option in launched_args) is bool(expected_initial_prompt_count)
     assert launched_args.count(initial_prompt) == expected_initial_prompt_count, (
         "The stored prompt must reach the terminal once and must not be "
         "submitted again after the session already ran it."
