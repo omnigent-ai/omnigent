@@ -99,7 +99,7 @@ _IMPORT_TRIMMED_NOTICE_RESPONSE_ID = "import:trimmed"
 
 # Read budget for a Claude or Codex transcript: parsing stops once the kept records
 # reach this many bytes; ``None`` reads every transcript whole. A Codex fork without a
-# compaction baseline reads whole, keeping its inherited history.
+# compaction baseline, and a Claude full-history import, read whole.
 IMPORT_READ_BUDGET_BYTES: int | None = None
 
 
@@ -775,7 +775,7 @@ def _items_from_last_compaction(
             last = index
     if last is None:
         return items
-    kept = _claude_kept_record_uuids(transcript_path, items[last])
+    kept = _claude_kept_record_uuids(transcript_path, _claude_record_uuid(items[last]))
     if not kept:
         return items[last:]
     by_record: dict[str, list[ClaudeTranscriptItem]] = {uid: [] for uid in kept}
@@ -792,9 +792,8 @@ def _claude_record_uuid(item: ClaudeTranscriptItem) -> str:
     return item.source_id.partition(":")[0]
 
 
-def _claude_kept_record_uuids(transcript_path: Path, summary: ClaudeTranscriptItem) -> list[str]:
-    """Return the records a compaction kept outside ``summary``, in its snapshot's order."""
-    summary_uuid = _claude_record_uuid(summary)
+def _claude_kept_record_uuids(transcript_path: Path, summary_uuid: str) -> list[str]:
+    """Return the records the compaction of ``summary_uuid`` kept, in its snapshot's order."""
     try:
         snapshot = _claude_preserved_snapshot(
             _claude_compaction_records(transcript_path), summary_uuid
@@ -807,6 +806,49 @@ def _claude_kept_record_uuids(transcript_path: Path, summary: ClaudeTranscriptIt
     if snapshot is None:
         return []
     return [uid for uid, _ in snapshot.entries if uid != summary_uuid]
+
+
+def _claude_read_start(transcript_path: Path) -> int:
+    """Where a budgeted read of a compacted transcript starts: its first retained turn.
+
+    The turns a compaction kept precede its summary, and the agent resumes with them,
+    so the read begins at the earliest of them; with none, at the summary.
+    """
+    summary_offset = _last_claude_compaction_offset(transcript_path)
+    if summary_offset == 0:
+        return 0
+    with transcript_path.open("rb") as handle:
+        handle.seek(summary_offset)
+        summary = json.loads(handle.readline())
+    summary_uuid = summary.get("uuid")
+    kept = (
+        _claude_kept_record_uuids(transcript_path, summary_uuid)
+        if isinstance(summary_uuid, str)
+        else []
+    )
+    if not kept:
+        return summary_offset
+    return _first_record_offset(transcript_path, set(kept), before=summary_offset)
+
+
+def _first_record_offset(transcript_path: Path, uuids: set[str], *, before: int) -> int:
+    """Byte offset of the first record whose uuid is in ``uuids``, found ahead of ``before``."""
+    needles = [f'"{uuid}"'.encode() for uuid in uuids]
+    offset = 0
+    with transcript_path.open("rb") as handle:
+        for raw in handle:
+            if offset >= before:
+                break
+            if any(needle in raw for needle in needles):
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    entry = None
+                uuid = entry.get("uuid") if isinstance(entry, dict) else None
+                if isinstance(uuid, str) and uuid in uuids:
+                    return offset
+            offset += len(raw)
+    return before
 
 
 def _claude_compaction_records(transcript_path: Path) -> dict[str, dict[str, object]]:
@@ -1025,14 +1067,14 @@ def _read_claude_head(
 def _load_claude_budgeted(session_id: str, transcript_path: Path, size: int) -> LocalSessionImport:
     """:func:`load_claude_session` for a transcript past the read budget.
 
-    Starts at the last compaction boundary as the full read does, then keeps
-    the first items that fit.
+    Trims to the last compaction the way the full read does, keeping the turns it
+    retained, then keeps the first items that fit.
     """
-    start = 0
-    if size > _IMPORT_COMPACT_TRIM_BYTES:
-        start = _last_claude_compaction_offset(transcript_path)
+    compacted = size > _IMPORT_COMPACT_TRIM_BYTES
+    start = _claude_read_start(transcript_path) if compacted else 0
     parsed, stopped_early = _read_claude_head(transcript_path, start)
-    items = tuple(_claude_import_item(item) for item in parsed)
+    source_items = _items_from_last_compaction(parsed, transcript_path) if compacted else parsed
+    items = tuple(_claude_import_item(item) for item in source_items)
     if not items:
         raise SessionImportEmptyError(
             f"Claude Code session {session_id!r} has no importable history"
@@ -1069,7 +1111,8 @@ def load_claude_session(
             f"Claude Code session {session_id!r} is an Omnigent resume copy"
         )
     budgeted_size = _size_over_read_budget(transcript_path)
-    if budgeted_size is not None:
+    # A full-history import keeps every turn, so it is read whole.
+    if budgeted_size is not None and not full_history:
         return _load_claude_budgeted(session_id, transcript_path, budgeted_size)
 
     parsed = read_transcript_items_from_offset(

@@ -33,6 +33,7 @@ from omnigent.session_import.local import (
     load_local_session,
 )
 from omnigent.session_import.models import from_last_compaction
+from tests._helpers.claude_compaction import claude_record, retained_compaction_transcript
 
 _CLAUDE_ID = "a1b2c3d4-1234-5678-9abc-def012345670"
 
@@ -418,6 +419,14 @@ def _claude_tool_step(n: int) -> list[dict[str, Any]]:
     return _claude_turn(n)[1:]
 
 
+def _retained_compaction_transcript() -> list[dict[str, Any]]:
+    """A compaction that kept a request and its tool pair, then a turn after the summary."""
+    return [
+        *retained_compaction_transcript(session_id=_CLAUDE_ID),
+        claude_record("user", "next", "summary", "post-compaction request", session_id=_CLAUDE_ID),
+    ]
+
+
 def _summary(
     text: str = "This session is being continued from a previous conversation.",
 ) -> dict[str, Any]:
@@ -744,6 +753,37 @@ class ClaudeBudgetTest(BudgetTestCase):
         assert _text(session.items[0]) == "summary"
         assert session.later_history_omitted is True
         assert session.title == "turn 10"
+
+    def test_budgeted_read_keeps_the_turns_a_compaction_kept_before_its_summary(self) -> None:
+        # The turns a compaction kept sit before its summary, and the agent resumes with
+        # them after it; a read that starts at the summary drops them.
+        lines = [json.dumps(r) for r in _retained_compaction_transcript()]
+        _write_claude(self.home, _CLAUDE_ID, lines)
+        # The budget covers the file from the first kept turn on, not the older context.
+        self.budget(sum(len(line.encode()) + 1 for line in lines[1:]))
+        session = load_local_session("claude", _CLAUDE_ID)
+        full = self.full_read("claude", _CLAUDE_ID)
+        assert not _has_notice(session)
+        assert [(i.type, i.data) for i in session.items] == [(i.type, i.data) for i in full.items]
+        assert _text(session.items[1]) == "continue the retained request"
+
+    def test_budgeted_full_history_import_reads_the_whole_transcript(self) -> None:
+        lines = [json.dumps(r) for r in _retained_compaction_transcript()]
+        _write_claude(self.home, _CLAUDE_ID, lines)
+        self.budget(sum(len(line.encode()) + 1 for line in lines[1:]))
+        session = load_local_session("claude", _CLAUDE_ID, full_history=True)
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", 1 << 40):
+            full = load_local_session("claude", _CLAUDE_ID, full_history=True)
+        assert not _has_notice(session)
+        assert [i.type for i in session.items] == [
+            "message",
+            "message",
+            "function_call",
+            "function_call_output",
+            "compaction",
+            "message",
+        ]
+        assert [(i.type, i.data) for i in session.items] == [(i.type, i.data) for i in full.items]
 
     def test_native_title_comes_from_the_whole_file(self) -> None:
         records: list[dict[str, Any] | str] = [r for n in range(200) for r in _claude_turn(n)]
