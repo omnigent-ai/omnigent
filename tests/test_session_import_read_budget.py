@@ -390,6 +390,37 @@ class ReadBudgetTest(HomeTestCase):
     def test_kimi(self) -> None:
         self._assert_budgeted("kimi", "session_1", self.kimi("session_1", 200), "kimi")
 
+    def test_a_malformed_first_line_does_not_make_a_budgeted_session_empty(self) -> None:
+        # A junk first line must not start the budget, or the first importable record past
+        # it reads as an empty session. Each loader reads on from the junk to its first item.
+        cases = [
+            ("qwen", "q-junk", self.qwen("q-junk", 40), "user 0"),
+            ("kiro", "k-junk", self.kiro("k-junk", 200), "kiro 0"),
+            ("kimi", "session_junk", self.kimi("session_junk", 200), "kimi 0"),
+            ("pi", "pi-junk", self.pi("pi-junk", 200), "pi 0"),
+        ]
+        for source, session_id, path, first in cases:
+            with self.subTest(source=source):
+                body = path.read_bytes()
+                if source == "pi":
+                    # Pi finds a session by its header, which must stay the first line.
+                    header, _, rest = body.partition(b"\n")
+                    body = header + b"\nnot json\n" + rest
+                else:
+                    body = b"not json\n" + body
+                path.write_bytes(body)
+                # Smaller than any record, so only the first importable record can carry it.
+                with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", 50):
+                    session = load_local_session(source, session_id)  # type: ignore[arg-type]
+                assert _texts(session)[0] == first
+                assert session.later_history_omitted is True
+        with self.subTest(source="codex"):
+            sid = _CODEX_IDS[1]
+            self.codex(sid, [b"not json", *_codex_lines(sid, prompts=3)])
+            with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", 50):
+                session = load_local_session("codex", sid)
+            assert _texts(session)[0] == "p0"
+
     def test_within_budget_reads_unchanged(self) -> None:
         self.kimi("session_1", 3)
         with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", 1 << 20):

@@ -2039,6 +2039,15 @@ def _qwen_message_data(record: dict[str, object]) -> dict[str, object] | None:
     return data
 
 
+def _qwen_imports_line(raw: bytes) -> bool:
+    """Whether a raw Qwen transcript line is a record that can produce a history item."""
+    try:
+        record = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return False
+    return isinstance(record, dict) and _qwen_message_data(record) is not None
+
+
 def _qwen_records(lines: Iterable[str]) -> list[dict[str, object]]:
     """The JSON object lines of a Qwen transcript; undecodable lines are skipped."""
     records: list[dict[str, object]] = []
@@ -2104,7 +2113,7 @@ def load_qwen_session(
         )
     transcript_path = matches[0]
 
-    lines, stopped_early = _read_transcript_lines(transcript_path)
+    lines, stopped_early = _read_transcript_lines(transcript_path, first_record=_qwen_imports_line)
     # The active branch ends at the transcript's last record, which a budgeted read may not
     # reach, so the branch comes from the whole transcript. The budget keeps the part of it
     # that the read covered; a branch that starts past the budget keeps its first record with
@@ -2158,6 +2167,11 @@ def load_qwen_session(
     return _budgeted_session(session, stopped_early=stopped_early and len(kept) < len(history))
 
 
+def _kiro_imports_line(raw: bytes) -> bool:
+    """Whether a raw Kiro transcript line parses to a message that becomes an item."""
+    return parse_kiro_jsonl_line(raw.decode("utf-8", errors="replace")) is not None
+
+
 def load_kiro_session(
     session_id: str,
     *,
@@ -2183,7 +2197,9 @@ def load_kiro_session(
     workspace_value = metadata.get("cwd") if isinstance(metadata, dict) else None
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
     try:
-        lines, stopped_early = _read_transcript_lines(transcript_path)
+        lines, stopped_early = _read_transcript_lines(
+            transcript_path, first_record=_kiro_imports_line
+        )
         messages = [
             message for line in lines if (message := parse_kiro_jsonl_line(line)) is not None
         ]
@@ -2625,6 +2641,18 @@ def load_pi_session(
     return _budgeted_session(session, stopped_early=stopped_early)
 
 
+def _kimi_imports_line(raw: bytes) -> bool:
+    """Whether a raw wire-log line maps to a conversation item, as the row mapping below does."""
+    stripped = raw.decode("utf-8", errors="replace").strip()
+    if not stripped.startswith("{"):
+        return False
+    try:
+        row = json.loads(stripped)
+    except ValueError:
+        return False
+    return isinstance(row, dict) and _row_to_item(0, row) is not None
+
+
 def _read_kimi_wire_items_budgeted(wire_path: Path) -> tuple[list[KimiWireItem], bool]:
     """:func:`read_kimi_wire_items` from line 0, read no further than the byte budget.
 
@@ -2634,7 +2662,7 @@ def _read_kimi_wire_items_budgeted(wire_path: Path) -> tuple[list[KimiWireItem],
     """
     if _size_over_read_budget(wire_path) is None:
         return read_kimi_wire_items(wire_path, 0), False
-    lines, stopped_early = _read_transcript_lines(wire_path)
+    lines, stopped_early = _read_transcript_lines(wire_path, first_record=_kimi_imports_line)
     items: list[KimiWireItem] = []
     for line_no, line in enumerate(lines):
         stripped = line.strip()

@@ -634,6 +634,21 @@ class ClaudeBudgetTest(BudgetTestCase):
         assert session.items[:9] == full.items[:9]
         assert session.later_history_omitted is True
 
+    def test_a_malformed_first_line_does_not_make_a_budgeted_session_empty(self) -> None:
+        # A junk line yields no item, so the budget starts at the first real turn: the
+        # session still imports from its first turn and reports the later history. The
+        # response id hashes the record's position, which the junk line moves, so compare content.
+        _write_claude(self.home, _CLAUDE_ID, [r for n in range(200) for r in _claude_turn(n)])
+        self.budget(100)
+        clean = load_local_session("claude", _CLAUDE_ID)
+        _write_claude(
+            self.home, _CLAUDE_ID, ["not json", *(r for n in range(200) for r in _claude_turn(n))]
+        )
+        junk = load_local_session("claude", _CLAUDE_ID)
+        assert junk.items[0].data == clean.items[0].data
+        assert len(junk.items) == len(clean.items)
+        assert junk.later_history_omitted is True
+
     def test_a_full_cap_says_later_history_only_when_items_follow(self) -> None:
         # A cap of 5 leaves room for 4 items + the notice. Reading continues past
         # the cap only to see whether anything importable follows.
