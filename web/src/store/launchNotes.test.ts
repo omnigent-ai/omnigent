@@ -1,3 +1,4 @@
+// Guards launch-note expiry, replacement, and explicit cleanup.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   NOTE_SHOW_MS,

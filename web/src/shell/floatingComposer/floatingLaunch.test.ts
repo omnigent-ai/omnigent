@@ -120,6 +120,16 @@ describe("launchFromPanel", () => {
     expect(postEvent).toHaveBeenCalledTimes(1);
   });
 
+  it("withdraws nothing for a failed launch that had no note", async () => {
+    vi.mocked(postEvent).mockResolvedValue({ queued: false, denied: true } as Awaited<
+      ReturnType<typeof postEvent>
+    >);
+
+    await launchFromPanel(request({ text: "/review 12", skill: { name: "review", args: "12" } }));
+
+    expect(bridge.withdrawLaunchNote).not.toHaveBeenCalled();
+  });
+
   it("keeps the prompt when the server answers with a refusal", async () => {
     vi.mocked(postEvent).mockRejectedValue(
       new ApiError("The runner didn't come online", 503, "runner_unavailable"),
@@ -289,7 +299,7 @@ describe("launchFromPanel", () => {
       );
       expect(outcome).toEqual(delivered);
       expect(bridge.withdrawLaunchNote).not.toHaveBeenCalled();
-      // The post went through: the note is cleaned up, and nothing is shown or sent for it.
+      // The post succeeded, so the note is settled rather than withdrawn.
       expect(bridge.settleLaunchNote).toHaveBeenCalledWith("conv_1", shownNote().stableId);
     });
 

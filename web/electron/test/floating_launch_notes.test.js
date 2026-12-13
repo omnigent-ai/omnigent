@@ -157,24 +157,27 @@ test("a window that switches server drops the notes queued for its old one", (t)
   assert.deepEqual(queued.sent, [], "the note was dropped when the window changed server");
 });
 
-test("a panel that goes away withdraws the notes it delivered, sent or queued", (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const notes = createFloatingLaunchNotes({ log: () => {} });
-  const panel = page();
-  const holding = page();
-  notes.addTaker(holding, SERVER);
-  notes.deliver(holding, note, SERVER, panel);
-  const queued = page();
-  notes.deliver(queued, { ...note, stableId: "b".repeat(32) }, SERVER, panel);
+// A reload keeps the webContents, so only its navigation, not its destruction, ends its notes.
+for (const goneEvent of ["destroyed", "render-process-gone", "did-navigate"]) {
+  test(`a panel that goes away (${goneEvent}) withdraws the notes it delivered, sent or queued`, (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const notes = createFloatingLaunchNotes({ log: () => {} });
+    const panel = page();
+    const holding = page();
+    notes.addTaker(holding, SERVER);
+    notes.deliver(holding, note, SERVER, panel);
+    const queued = page();
+    notes.deliver(queued, { ...note, stableId: "b".repeat(32) }, SERVER, panel);
 
-  panel.emit("render-process-gone");
+    panel.emit(goneEvent);
 
-  assert.deepEqual(holding.sent.at(-1), [FLOATING_LAUNCH_NOTE_CHANNEL, withdrawal]);
-  notes.addTaker(queued, SERVER);
-  assert.deepEqual(queued.sent, [], "the queued note went with its panel");
-});
+    assert.deepEqual(holding.sent.at(-1), [FLOATING_LAUNCH_NOTE_CHANNEL, withdrawal]);
+    notes.addTaker(queued, SERVER);
+    assert.deepEqual(queued.sent, [], "the queued note went with its panel");
+  });
+}
 
-test("a document that is replaced takes its shown notes, so a later withdrawal reaches none", (t) => {
+test("a document that is replaced takes its shown notes, but a queued note waits for its page", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const notes = createFloatingLaunchNotes({ log: () => {} });
   const panel = page();
@@ -184,6 +187,13 @@ test("a document that is replaced takes its shown notes, so a later withdrawal r
   notes.forgetDocument(holding);
   notes.withdraw("conv_1", note.stableId, panel);
   assert.deepEqual(holding.sent, [[FLOATING_LAUNCH_NOTE_CHANNEL, show]]);
+
+  const queued = page();
+  const other = { ...note, stableId: "b".repeat(32) };
+  notes.deliver(queued, other, SERVER, panel);
+  notes.forgetDocument(queued);
+  notes.addTaker(queued, SERVER);
+  assert.deepEqual(queued.sent, [[FLOATING_LAUNCH_NOTE_CHANNEL, { kind: "show", note: other }]]);
 });
 
 test("a window that goes away drops its notes, so a later withdrawal sends nothing", (t) => {

@@ -58,13 +58,14 @@ function createFloatingLaunchNotes(options = {}) {
     }
   }
 
-  /** The panel that delivers notes: each time it goes away, its notes are withdrawn with it. */
+  /** The panel that delivers notes: when it goes away or reloads, its notes are withdrawn with it. */
   function watchOwner(owner) {
     if (watchedOwners.has(owner)) return;
     watchedOwners.add(owner);
     const gone = () => withdrawWhere((entry) => entry.owner === owner);
     owner.on?.("destroyed", gone);
     owner.on?.("render-process-gone", gone);
+    owner.on?.("did-navigate", gone);
   }
 
   return {

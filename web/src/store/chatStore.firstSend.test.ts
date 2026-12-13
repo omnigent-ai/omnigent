@@ -2878,8 +2878,7 @@ describe("chatStore — a floating-panel launch's note", () => {
   };
 
   it("shows a snapshot's copy of the panel's message once, beside no note", async () => {
-    window.history.replaceState({}, "", "/c/conv_snap");
-    onTestFinished(() => window.history.replaceState({}, "", "/"));
+    routeTo("conv_snap");
     seedSession("conv_snap", []);
     // The server holds the panel's message as a pending input, with its attachment's file id.
     seedPendingInputs("conv_snap", [

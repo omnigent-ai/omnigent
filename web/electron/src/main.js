@@ -5860,7 +5860,7 @@ function registerIpc() {
           : floatingComposerLaunchNote(launchNote, sessionPath.slice("/c/".length));
       // A launched session or a linked page comes forward, over the app the user was in.
       if (target) {
-        // The note goes first on the same channel, so it is in place when the route opens.
+        // Sent to the same webContents before the route, so the note is in place when it opens.
         if (note !== null)
           floatingLaunchNotes.deliver(target.webContents, note, serverUrl, event.sender);
         sendOpenPath(target, openPath);

@@ -27,7 +27,7 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** Ends a session's note, and its expiry, when it is still the note given. */
+/** Ends a session's note and its expiry; returns whether a note was held. */
 function end(sessionId: string): boolean {
   clearTimeout(expiries.get(sessionId));
   expiries.delete(sessionId);

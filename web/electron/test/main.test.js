@@ -4757,6 +4757,7 @@ describe("floating panel wiring", () => {
   });
 
   it("routes an unsubscribed window at once, and sends its note when the page subscribes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
     h.api.registerIpc();
@@ -5023,6 +5024,7 @@ describe("floating panel wiring", () => {
   });
 
   it("drops a queued note whose window has moved to another server before its page subscribes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
     h.api.registerIpc();
@@ -5042,6 +5044,7 @@ describe("floating panel wiring", () => {
   });
 
   it("ignores a withdrawal or settlement from a main window or a foreign origin, and still sends the queued note", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
     h.api.registerIpc();
@@ -5069,6 +5072,7 @@ describe("floating panel wiring", () => {
   });
 
   it("refuses to send notes to a window that subscribes without announcing support", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
     h.api.registerIpc();

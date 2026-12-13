@@ -56,11 +56,12 @@ export async function launchFromPanel(request: FloatingLaunchRequest): Promise<L
     ? "delivered"
     : await deliverFirstMessage(request, stableId).catch(() => "unknown" as const);
   // A message that didn't go through must not leave its note behind; one that did is settled.
-  if (delivery === "delivered") {
-    if (note !== null)
-      reportLaunchNote((shell) => shell.settleLaunchNote?.(request.sessionId, stableId));
-  } else {
-    reportLaunchNote((shell) => shell.withdrawLaunchNote?.(request.sessionId, stableId));
+  if (note !== null) {
+    reportLaunchNote((shell) =>
+      delivery === "delivered"
+        ? shell.settleLaunchNote?.(request.sessionId, stableId)
+        : shell.withdrawLaunchNote?.(request.sessionId, stableId),
+    );
   }
   if (delivery === "failed") return { error: SEND_FAILED_ERROR, freshComposer: false };
   if (delivery === "unknown") return { error: SEND_UNKNOWN_ERROR, freshComposer: false };
