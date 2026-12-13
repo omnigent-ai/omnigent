@@ -448,8 +448,11 @@ export const NewProjectButton = memo(function NewProjectButton({
         selectedWorkspace = createdWorkspace;
       } else {
         try {
+          // A retry after a taken name must not reach a host the user has since left.
           const create = (folder: string) =>
-            createDirectory.mutateAsync({ hostId: hostTarget, path: folder });
+            submission === submissionGeneration.current
+              ? createDirectory.mutateAsync({ hostId: hostTarget, path: folder })
+              : Promise.reject(new Error("The project submission was replaced."));
           const path = workingDirectoryRequired
             ? await createProjectFolder(trimmed, create)
             : await create(joinPath("~", trimmed));

@@ -534,6 +534,31 @@ describe("NewProjectButton project repositories", () => {
     expect(mocks.createProject).not.toHaveBeenCalled();
   });
 
+  it("stops a Factory folder's name retries once Run on changes", async () => {
+    // Guards against a taken-name retry creating a folder on the host the user left.
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+    };
+    let rejectDirectory: ((error: Error) => void) | undefined;
+    mocks.createDirectory.mockReturnValueOnce(
+      new Promise<string>((_resolve, reject) => {
+        rejectDirectory = reject;
+      }),
+    );
+    renderButton([laptop, desktop]);
+
+    nameProject("Garden");
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.createDirectory).toHaveBeenCalledTimes(1));
+
+    selectRunOn("Desktop");
+    await act(async () => rejectDirectory?.(new Error("The folder already exists.")));
+
+    expect(mocks.createDirectory).toHaveBeenCalledTimes(1);
+    expect(mocks.createProject).not.toHaveBeenCalled();
+  });
+
   it("reuses a successful checkout when only the name changes after a failed save", async () => {
     mocks.serverInfo = projectServerInfo;
     mocks.createProject.mockImplementationOnce(
