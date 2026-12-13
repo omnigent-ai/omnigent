@@ -179,6 +179,26 @@ function listItemOn(
   return visit(parsed.root, parsed.root);
 }
 
+/** Whether *list* is numbered all alike (`1.` `1.` `1.`), a convention edits keep. */
+function numberedAlike(lines: readonly string[], parsed: ParsedLines, list: MarkdownNode): boolean {
+  if (!list.ordered) return false;
+  const first = linePrefix(lines, parsed, list.children?.[0])?.marker;
+  return first !== undefined && first === linePrefix(lines, parsed, list.children?.[1])?.marker;
+}
+
+/** Whether line *index* lies in a code block, where list markers are only text. */
+function insideCode(parsed: ParsedLines, index: number): boolean {
+  const visit = (node: MarkdownNode): boolean =>
+    (node.children ?? []).some(
+      (child) =>
+        child.position !== undefined &&
+        firstLine(parsed, child) <= index &&
+        lastLine(parsed, child) >= index &&
+        (child.type === "code" || visit(child)),
+    );
+  return visit(parsed.root);
+}
+
 interface CodeLines {
   /** The line opening the code block. */
   first: number;
@@ -254,13 +274,13 @@ function rewriteItem(lines: string[], parsed: ParsedLines, item: MarkdownNode, p
  * numbered all alike (`1.` `1.` `1.`) is left alone unless *evenIfAlike*.
  */
 function renumberFrom(lines: string[], index: number, evenIfAlike = false) {
+  if (!isOrderedMarker(listItemPrefix(lines[index]!)?.marker ?? "")) return;
   const parsed = parseLines(lines);
   const placed = listItemOn(lines, parsed, index);
   if (!placed?.list.ordered) return;
+  if (!evenIfAlike && numberedAlike(lines, parsed, placed.list)) return;
   const siblings = placed.list.children ?? [];
   const markers = siblings.map((sibling) => linePrefix(lines, parsed, sibling)?.marker);
-  const alike = markers.length > 1 && markers[0] !== undefined && markers[0] === markers[1];
-  if (alike && !evenIfAlike) return;
   const position = siblings.indexOf(placed.item);
   const previous = position > 0 ? markers[position - 1] : undefined;
   if (position > 0 && previous === undefined) return;
@@ -277,16 +297,27 @@ function renumberFrom(lines: string[], index: number, evenIfAlike = false) {
   }
 }
 
+/** Where a moved item lands: its new prefix, and whether that list is numbered all alike. */
+interface Destination {
+  prefix: string;
+  alike: boolean;
+}
+
+/** The marker after *marker* in a list, kept as it is in a list numbered all alike. */
+function nextMarker(marker: string, alike: boolean): string {
+  return alike ? marker : followingMarker(marker);
+}
+
 /**
- * The prefix nesting the item under the item before it in its list: indented to that
- * item's content column, or continuing its child list. Null for a list's first item.
+ * Where the item nests under the item before it in its list: indented to that item's
+ * content column, or continuing its child list. Null for a list's first item.
  */
-function nestedPrefix(
+function nestedDestination(
   lines: readonly string[],
   parsed: ParsedLines,
   placed: PlacedListItem,
   item: ListItemPrefix,
-): string | null {
+): Destination | null {
   const siblings = placed.list.children ?? [];
   const index = siblings.indexOf(placed.item);
   if (index < 1) return null;
@@ -294,46 +325,70 @@ function nestedPrefix(
   const childList = previous.children?.at(-1);
   if (childList?.type === "list") {
     const child = linePrefix(lines, parsed, childList.children?.at(-1));
-    return child && " ".repeat(child.column) + followingMarker(child.marker);
+    const alike = numberedAlike(lines, parsed, childList);
+    return child && { prefix: " ".repeat(child.column) + nextMarker(child.marker, alike), alike };
   }
   const sibling = linePrefix(lines, parsed, previous);
   if (!sibling) return null;
   const marker = isOrderedMarker(item.marker) ? `1${item.marker.at(-1)}` : item.marker;
-  return " ".repeat(sibling.contentColumn) + marker;
+  return { prefix: " ".repeat(sibling.contentColumn) + marker, alike: false };
 }
 
 /**
- * The prefix that moves a nested item to its parent's level, continuing the parent's list.
- * Null for an item that isn't nested in another.
+ * Where the nested item lands at its parent's level, continuing the parent's list. Null
+ * for an item that isn't nested in another.
  */
-function parentLevelPrefix(
+function parentLevelDestination(
   lines: readonly string[],
   parsed: ParsedLines,
   placed: PlacedListItem,
-): string | null {
+): Destination | null {
   if (placed.listParent.type !== "listItem") return null;
   const parent = linePrefix(lines, parsed, placed.listParent);
-  return parent && " ".repeat(parent.column) + followingMarker(parent.marker);
+  if (!parent) return null;
+  const parentList = listItemOn(lines, parsed, firstLine(parsed, placed.listParent))?.list;
+  const alike = parentList !== undefined && numberedAlike(lines, parsed, parentList);
+  return { prefix: " ".repeat(parent.column) + nextMarker(parent.marker, alike), alike };
 }
 
 /**
- * Nest the item on line *index*, or move it out when *outdent*, with its nested lines, and
- * renumber the lists it left and joined. Returns its last line, or null if it can't move.
+ * Nest the item on line *index*, or move it out when *outdent*, with its nested lines and
+ * its siblings selected through *lastSelected*, each following the one before. Renumbers
+ * the lists they left and joined. Returns the last line moved, or null if none can move.
  */
-function moveItem(lines: string[], index: number, outdent: boolean): number | null {
+function moveItems(
+  lines: string[],
+  index: number,
+  lastSelected: number,
+  outdent: boolean,
+): number | null {
   const item = listItemPrefix(lines[index]!);
   if (!item) return null;
   const parsed = parseLines(lines);
   const placed = listItemOn(lines, parsed, index);
   if (!placed) return null;
-  const prefix = outdent
-    ? parentLevelPrefix(lines, parsed, placed)
-    : nestedPrefix(lines, parsed, placed, item);
-  if (prefix === null) return null;
+  const destination = outdent
+    ? parentLevelDestination(lines, parsed, placed)
+    : nestedDestination(lines, parsed, placed, item);
+  if (destination === null) return null;
   const siblings = placed.list.children ?? [];
-  const next = siblings[siblings.indexOf(placed.item) + 1];
+  let end = siblings.indexOf(placed.item) + 1;
+  while (
+    end < siblings.length &&
+    firstLine(parsed, siblings[end]!) <= lastSelected &&
+    linePrefix(lines, parsed, siblings[end])
+  ) {
+    end += 1;
+  }
+  const moving = siblings.slice(siblings.indexOf(placed.item), end);
+  const next = siblings[end];
   const nextPrefix = linePrefix(lines, parsed, next);
-  rewriteItem(lines, parsed, placed.item, prefix);
+  const indent = leadingWhitespace(destination.prefix);
+  let marker = destination.prefix.slice(indent.length);
+  for (const sibling of moving) {
+    rewriteItem(lines, parsed, sibling, indent + marker);
+    marker = nextMarker(marker, destination.alike);
+  }
   // Outdenting leaves the later items under the moved one, as a new list. Numbering it
   // from 1 first keeps it a list: a later number can't interrupt the moved item's text.
   const restartsNext = outdent && next && nextPrefix && isOrderedMarker(nextPrefix.marker);
@@ -343,7 +398,7 @@ function moveItem(lines: string[], index: number, outdent: boolean): number | nu
   }
   renumberFrom(lines, index);
   if (next) renumberFrom(lines, firstLine(parsed, next), Boolean(restartsNext));
-  return lastLine(parsed, placed.item);
+  return lastLine(parsed, moving.at(-1)!);
 }
 
 interface LinePosition {
@@ -417,7 +472,7 @@ export function composerListIndentEdit(
   for (let index = start.line; index <= lastSelected; index += 1) {
     // A selected child already moved with its parent.
     if (index <= movedThrough) continue;
-    const last = moveItem(lines, index, outdent);
+    const last = moveItems(lines, index, lastSelected, outdent);
     if (last === null) continue;
     moved = true;
     movedThrough = last;
@@ -444,6 +499,10 @@ export function composerListNewlineEdit(
   const lineEnd = lineEndIndex < 0 ? value.length : lineEndIndex;
   const match = value.slice(lineStart, selectionStart).match(LIST_ITEM_BEFORE_CARET);
   if (!match) return null;
+  const lineIndex = linePosition(value, selectionStart).line;
+  const draftLines = value.split("\n");
+  const parsed = parseLines(draftLines);
+  if (insideCode(parsed, lineIndex)) return null;
   const [, indent, marker, spacing, content] = match;
   const suffix = value.slice(selectionEnd, lineEnd);
   if (selectionStart === selectionEnd && !content!.trim() && !suffix.trim()) {
@@ -457,8 +516,10 @@ export function composerListNewlineEdit(
       }
     );
   }
+  const placed = listItemOn(draftLines, parsed, lineIndex);
+  const alike = placed !== null && numberedAlike(draftLines, parsed, placed.list);
   // Keep the typed bullet so the draft stays valid Markdown.
-  const inserted = `\n${indent}${followingMarker(marker!)}${spacing}`;
+  const inserted = `\n${indent}${nextMarker(marker!, alike)}${spacing}`;
   const caret = selectionStart + inserted.length;
   const continued = value.slice(0, selectionStart) + inserted + value.slice(selectionEnd);
   if (!isOrderedMarker(marker!)) {
@@ -496,6 +557,9 @@ export function composerListStartEdit(
   }
   const match = typed ?? swapped;
   if (!match) return null;
+  if (insideCode(parseLines(value.split("\n")), linePosition(value, selectionStart).line)) {
+    return null;
+  }
   const [, indent, marker] = match;
   const text = `${typed ? indent || "  " : indent}${marker} `;
   const caret = lineStart + text.length;

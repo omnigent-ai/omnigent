@@ -5241,8 +5241,9 @@ describe("Composer permission-mode shortcut", () => {
     expect(pressShiftTab(input)).toBe(false);
     expect(input).toHaveValue("  - blah\n  - child");
     expect(setMode).not.toHaveBeenCalled();
-    pressShiftTab(input);
-    await waitFor(() => expect(chip()).toHaveTextContent("Auto"));
+    expect(pressShiftTab(input)).toBe(false);
+    await waitFor(() => expect(setMode).toHaveBeenCalledOnce());
+    expect(setMode).toHaveBeenCalledWith("auto");
     expect(input).toHaveValue("  - blah\n  - child");
   });
 

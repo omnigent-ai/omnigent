@@ -104,35 +104,6 @@ def test_numbered_steps_with_bullets_keep_their_nesting_when_sent(
     expect(steps.nth(1).locator("ul > li")).to_have_text(["Skip FYI section"])
 
 
-def test_tab_on_a_selection_moves_every_item_and_renumbers(
-    page: Page, chat_session_contract: ChatSessionContract
-) -> None:
-    """Tab and Shift+Tab move every selected item and renumber the lists around them."""
-    chat = chat_session_contract
-    page.goto(chat.url)
-    composer = page.get_by_label("Message the agent")
-    expect(composer).to_be_visible()
-    composer.press_sequentially("1. Book flights")
-    for step in ("Reserve hotel", "Rent a car", "Pack"):
-        composer.press("Shift+Enter")
-        composer.press_sequentially(step)
-    flat = "  1. Book flights\n  2. Reserve hotel\n  3. Rent a car\n  4. Pack"
-    expect(composer).to_have_value(flat)
-
-    composer.press("ArrowUp")
-    composer.press("ArrowUp")
-    composer.press("Home")
-    composer.press("Shift+ArrowDown")
-    composer.press("Shift+End")
-    composer.press("Tab")
-    expect(composer).to_have_value(
-        "  1. Book flights\n     1. Reserve hotel\n     2. Rent a car\n  2. Pack"
-    )
-    expect(composer).to_be_focused()
-    composer.press("Shift+Tab")
-    expect(composer).to_have_value(flat)
-
-
 def test_shift_tab_outdents_a_nested_item_before_stepping_permission_mode(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:

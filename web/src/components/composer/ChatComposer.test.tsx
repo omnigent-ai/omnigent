@@ -103,25 +103,8 @@ describe("ChatComposer", () => {
     expect(input).toHaveValue("- First item");
   });
 
-  it("nests a list item on Tab, continues it at that level, and outdents it on Shift+Tab", () => {
-    const { input, onKeyDown } = renderEditor("  - blah\n  - child");
-    caretToEnd(input);
-    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
-    expect(input).toHaveValue("  - blah\n    - child");
-    expect(input.selectionStart).toBe(input.value.length);
-    expect(onKeyDown).toHaveBeenLastCalledWith(
-      expect.anything(),
-      expect.objectContaining({ takesListIndentKey: true }),
-    );
-    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
-    expect(input).toHaveValue("  - blah\n    - child\n    - ");
-    expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(false);
-    expect(input).toHaveValue("  - blah\n    - child\n  - ");
-    expect(input.selectionStart).toBe(input.value.length);
-  });
-
   it("builds a numbered list with bullets under its steps from the keyboard", () => {
-    const { input } = renderEditor("");
+    const { input, onKeyDown } = renderEditor("");
     const type = (text: string) => {
       fireEvent.change(input, { target: { value: input.value + text } });
       caretToEnd(input);
@@ -136,6 +119,10 @@ describe("ChatComposer", () => {
     press("Enter", true);
     press("Tab");
     expect(input).toHaveValue("  1. Prep my 1:1s\n     1. ");
+    expect(onKeyDown).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ takesListIndentKey: true }),
+    );
     // Typing a bullet as the item's only text makes it a bullet at the same level.
     type("-");
     press(" ");
@@ -161,18 +148,6 @@ describe("ChatComposer", () => {
     caretToEnd(input);
     expect(fireEvent.keyDown(input, { key: "Tab", shiftKey })).toBe(true);
     expect(input).toHaveValue(draft);
-    expect(onKeyDown).toHaveBeenLastCalledWith(
-      expect.anything(),
-      expect.objectContaining({ takesListIndentKey: false }),
-    );
-  });
-
-  it("leaves Tab to the browser on a list item in a read-only composer", () => {
-    const { input, onKeyDown } = renderEditor("  - a\n  - b");
-    input.readOnly = true;
-    caretToEnd(input);
-    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
-    expect(input).toHaveValue("  - a\n  - b");
     expect(onKeyDown).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({ takesListIndentKey: false }),

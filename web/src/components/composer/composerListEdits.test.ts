@@ -1,3 +1,5 @@
+// Markdown list edits for Space, the newline key, Tab and Shift+Tab, on drafts marked with
+// their caret or selection.
 import { describe, expect, it } from "vitest";
 import {
   type ComposerListEdit,
@@ -151,13 +153,26 @@ describe("composerListIndentEdit", () => {
     expect(press(draft, outdent)).toBe(expected);
   });
 
-  it("leaves a list numbered all alike as it is", () => {
-    expect(press("1. a\n1. b|\n1. c")).toBe("1. a\n   1. b|\n1. c");
+  it.each([
+    ["the list it left", "1. a\n1. b|\n1. c", false, "1. a\n   1. b|\n1. c"],
+    ["the list it joined", "- a\n  1. x\n  1. y\n- b|", false, "- a\n  1. x\n  1. y\n  1. b|"],
+    ["the parent's list", "1. a\n   1. x|\n1. b\n1. c", true, "1. a\n1. x|\n1. b\n1. c"],
+    [
+      "the parent's list, for a selection",
+      "1. a\n   1. [x\n   1. y]\n1. b",
+      true,
+      "1. a\n1. [x\n1. y]\n1. b",
+    ],
+  ])("keeps the numbering of %s when it's all alike", (_case, draft, outdent, expected) => {
+    expect(press(draft, outdent)).toBe(expected);
   });
 
-  it("nests a numbered step's bullets under it, as the ticket's example", () => {
-    const draft = "1. Prep my 1:1s\n2. Pull notes\n3. |";
-    expect(press(draft)).toBe("1. Prep my 1:1s\n2. Pull notes\n   1. |");
+  it("nests a long selected list in one pass", () => {
+    const items = Array.from({ length: 300 }, (_, index) => `${index + 1}. step ${index + 1}`);
+    const nested = items.map((_, index) => (index ? `   ${index}. step ${index + 1}` : items[0]));
+    const draft = items.join("\n");
+    const edit = composerListIndentEdit(draft, draft.indexOf("\n") + 1, draft.length, false)!;
+    expect(draft.slice(0, edit.start) + edit.text + draft.slice(edit.end)).toBe(nested.join("\n"));
   });
 
   it.each([
@@ -213,6 +228,7 @@ describe("composerListNewlineEdit", () => {
     ["a numbered item", "  9. a|", "  9. a\n  10. |"],
     ["text after the caret into the new item", "- a|b", "- a\n- |b"],
     ["a numbered item, renumbering the rest", "1. a|\n2. b\n3. c", "1. a\n2. |\n3. b\n4. c"],
+    ["a list numbered all alike", "1. a|\n1. b", "1. a\n1. |\n1. b"],
   ])("continues %s", (_case, draft, expected) => {
     expect(newline(draft)).toBe(expected);
   });
@@ -236,8 +252,13 @@ describe("composerListNewlineEdit", () => {
     expect(newline("- [selected text]")).toBe("- \n- []");
   });
 
-  it("leaves plain text alone", () => {
-    expect(newline("text|")).toBeNull();
+  it.each([
+    ["plain text", "text|"],
+    ["an item in a fenced code block", "```\n- a|\n```"],
+    ["an empty item in a fenced code block", "```\n- a\n- |\n```"],
+    ["an item in an indented code block", "    1. a|"],
+  ])("leaves %s alone", (_case, draft) => {
+    expect(newline(draft)).toBeNull();
   });
 });
 
@@ -267,6 +288,7 @@ describe("composerListStartEdit", () => {
     ["a marker after an item's text", "- a -|"],
     ["a marker after other text", "Step 1.|"],
     ["an empty item with text after the caret", "- -|x"],
+    ["a marker in a fenced code block", "```\n-|\n```"],
   ])("leaves Space alone on %s", (_case, draft) => {
     expect(space(draft)).toBeNull();
   });
