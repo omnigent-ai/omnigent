@@ -811,10 +811,12 @@ async def test_no_registered_source_polls_at_once_without_a_check(store) -> None
     assert store.get(task.id).next_run_at > task.next_run_at
 
 
-async def test_a_busy_session_wins_over_the_check(store, monkeypatch, db_uri: str) -> None:
-    # The real check would skip; a busy session defers its occurrence before the check
-    # is even asked, so no run is recorded and no source is read. The real github
-    # adapter is registered, so the outcome does not depend on a scripted answer.
+async def test_a_busy_session_wins_over_the_check(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The real check is eligible — the github adapter is registered and a live
+    # runner would answer its search — but a busy session defers its occurrence
+    # before the check is even asked, so no run is recorded and no source is read.
     conversation_store, conversation_id = _real_conversation(db_uri)
     runner = _github_runner('{"total_count": 0, "items": []}', conversation_id)
     lookup = _connect(monkeypatch, runner)
@@ -2750,11 +2752,19 @@ async def test_combined_keys_over_the_label_capacity_send_without_state(
     # An accepted run after the seen check, so the handled keys are valid and the case
     # reaches the label-capacity guard rather than the earlier unseen-item limit.
     seed_at = NOW - 1200
-    seen = format_seen(seed_at, handled, trigger_config_fingerprint(parse_trigger_config(prompt)))
+    fingerprint = trigger_config_fingerprint(parse_trigger_config(prompt))
+    seen = format_seen(seed_at, handled, fingerprint)
     runner = _ScriptedRunner({"a": _scope_reply(keys_a), "b": _scope_reply(keys_b)})
     _connect(monkeypatch, runner)
     register_trigger_check_adapter("fake", _ScopedAdapter())
-    conversations = _Conversations({SEEN_LABEL: seen})
+    # Accepted evidence covers the seeded debt, so the unseen items fit one poll
+    # and the label's own capacity is the limit the check hits.
+    conversations = _Conversations(
+        {
+            SEEN_LABEL: seen,
+            ACCEPTED_LABEL: format_accepted(fingerprint, "run-seed", seed_at + 60, 1),
+        }
+    )
     task = _task(store, prompt=prompt, last_run_at=NOW - 600)
     for at in (seed_at, seed_at + 60):
         store.create_run(
@@ -3238,9 +3248,8 @@ async def test_an_accepted_prompt_marks_the_run_and_validates_seen_keys(
     assert delivered.status == "succeeded"
     assert delivered.fired_at is not None
 
-    # The next check with nothing new answers "nothing new": the accepted run
-    # both validates the seen keys and anchors the window.
-    runner.reply = {"result": {"output": _search()}}
+    # The next check returns the same item: only the counted acceptance makes it
+    # handled, so the skip is proven by acceptance, not by an empty answer.
     # The fire stamped the real clock; the synthetic timeline resumes from the
     # accepted run's start, before the next occurrence is due.
     store.update(task_id, last_run_at=delivered.fired_at)
@@ -3352,14 +3361,20 @@ async def test_a_non_trigger_automation_keeps_the_origin_refusal_behavior(
 async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    # The runner's reply is larger than the response bound: it is never parsed, the
-    # check is inconclusive, its poll is sent, and no label moves — an oversized
-    # answer must not certify anything.
+    # The runner's reply is larger than the response bound but otherwise a valid
+    # empty answer: parsed, it would answer "nothing new" and skip. The size
+    # bound refuses it before any parsing, so the check is inconclusive, its poll
+    # is sent, and no label moves — an oversized answer must not certify anything,
+    # and the refusal is the size, not an invalid output.
     from omnigent.server.scheduled.trigger_check import TRIGGER_CHECK_RESPONSE_MAX_BYTES
 
     conversation_store, conversation_id = _real_conversation(db_uri)
+    empty = {"result": {"output": '{"total_count": 0, "items": []}'}}
+    oversized = (
+        json.dumps(empty) + " " * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)
+    ).encode()
     runner = _github_runner("", conversation_id)
-    runner.reply_content = b"x" * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)
+    runner.reply_content = oversized
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = build_trigger_check(_deps(conversation_store, task_store=store))
@@ -3375,19 +3390,18 @@ async def test_an_old_runner_answers_the_harness_fallback_with_its_own_listing(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
     # A runner from before the harness bridge ignores the ``harness_tools`` field
-    # and answers with its session's own listing: the search tool the session
-    # itself serves answers the check, exactly as the session's tools always did.
+    # and answers with its session's own listing. The session's tools genuinely
+    # lack the source's search tool, so the check falls back and asks for the
+    # harness listing — which the old runner answers with the same tool-less
+    # listing. Nothing usable comes back: the check is inconclusive, its poll is
+    # sent, and no label moves.
     conversation_store, conversation_id = _real_conversation(db_uri)
     runner = _Runner(
         session_id=conversation_id,
         schemas=[
             {
-                "name": "github__search_issues",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"query": {"type": "string"}, "perPage": {"type": "number"}},
-                    "required": ["query"],
-                },
+                "name": "notes__list",
+                "parameters": {"type": "object", "properties": {}},
             }
         ],
         reply={"result": {"output": '{"total_count": 0, "items": []}'}},
@@ -3397,13 +3411,13 @@ async def test_an_old_runner_answers_the_harness_fallback_with_its_own_listing(
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = build_trigger_check(_deps(conversation_store, task_store=store))
 
-    assert await check(store.get(task_id), NOW) is True
-    since_key, _ = trigger_check_label_keys(task_id)
-    saved = conversation_store.get_conversation(conversation_id, label_keys=(since_key,)).labels
-    assert saved == {since_key: format_since(NOW, GITHUB_FP)}
-    # The old runner answered the harness request with its session listing: one
-    # listing per check, never two.
-    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]
+    assert await check(store.get(task_id), NOW) is False
+    # The fallback listing was asked for and answered with the session's own.
+    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list"]
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    ).labels
+    assert saved == {}
 
 
 async def test_a_long_safety_net_never_certifies_an_unsearched_gap(

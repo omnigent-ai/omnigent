@@ -1070,17 +1070,15 @@ async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Con
         # No prospective seen label is pending: an ordinary poll, or state written
         # under another configuration. Nothing to attribute the run to.
         return
-    list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
-    if list_runs is None:
+    get_run = getattr(deps.scheduled_task_store, "get_run", None)
+    if get_run is None:
         return
     try:
-        runs, _ = await asyncio.to_thread(
-            list_runs, scheduled_task_id=task.id, limit=_ACCEPTED_RUN_SCAN
-        )
-        run = next(run for run in runs if run.id == context.run_id)
-    except (Exception, StopIteration):  # noqa: BLE001 — evidence only; a miss skips the write
+        # The run id is known; a primary-key read replaces a history scan.
+        run = await asyncio.to_thread(get_run, context.run_id)
+    except Exception:  # noqa: BLE001 — evidence only; a miss skips the write
         return
-    if run.fired_at is None:
+    if run is None or run.fired_at is None:
         return
     # Each accepted poll of this configuration counts once toward whatever deficit
     # the pending seen state carries, from the count that state started at.
@@ -1095,10 +1093,6 @@ async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Con
         )
     except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
         return
-
-
-#: How many of a task's recent runs one acceptance write scans for its own run.
-_ACCEPTED_RUN_SCAN = 20
 
 
 def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now: int) -> bool:

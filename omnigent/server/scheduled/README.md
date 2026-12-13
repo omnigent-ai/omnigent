@@ -518,35 +518,47 @@ A tool name that the session lists more than once (for example two servers offer
 
 Every stored value starts with a fingerprint of the trigger's source, event, scope and scope
 operator. A value written for another configuration is ignored, and a pending check started for
-one is discarded when the trigger is edited. Two labels on the manager session hold each trigger's
-state. Their names end with the first 16 hex characters of the SHA-256 of the trigger's task ID
-(`omnigent.trigger_check.since.<digest>`, `omnigent.trigger_check.seen.<digest>`), so triggers that
-share one manager and scope keep separate windows and do not skip on each other's answers. Each
-trigger adds two labels to the manager, and a label keeps its name when the trigger is edited:
+one is discarded when the trigger is edited. Three labels on the manager session hold each
+trigger's state. Their names end with the first 16 hex characters of the SHA-256 of the
+trigger's task ID (`omnigent.trigger_check.since.<digest>`,
+`omnigent.trigger_check.seen.<digest>`, `omnigent.trigger_check.accepted.<digest>`), so triggers
+that share one manager and scope keep separate windows and do not skip on each other's answers.
+Each trigger adds these labels to the manager, and a label keeps its name when the trigger is
+edited:
 
 - `omnigent.trigger_check.since.<digest>`: `<fingerprint> <ISO 8601 UTC>`, the time of the last
   "nothing new" answer.
-- `omnigent.trigger_check.seen.<digest>`: `<fingerprint> <ISO 8601 UTC> <hash>...`, the time of the
-  last check that sent a poll, then the first 10 hex characters of the SHA-256 of each key it
-  reported.
-  At most 20 hashes fit the 256-character cap, so a scope with more than 20 items in one window is
-  polled every time.
+- `omnigent.trigger_check.seen.<digest>`: `<fingerprint> <ISO 8601 UTC> <polls needed>
+  <acceptance base> <hash>...` — the time of the last check that sent a poll, how many accepted
+  polls cover its keys (one poll handles at most 10), the acceptance count that check measured
+  from, then the first 10 hex characters of the SHA-256 of each key it reported. The hashes that
+  fit the 256-character cap decide how many keys one label can hold; a window with more than that
+  is polled every time. While the debt is outstanding the label is left exactly as written, and
+  the window is clamped to that check's time so the unhandled keys stay inside it.
+- `omnigent.trigger_check.accepted.<digest>`: `<fingerprint> <run id> <start> <count>`, the run
+  whose prompt the runner last accepted for this configuration and how many accepted polls of it
+  have been counted. It is written only while the task's checks run and a seen label is pending,
+  so an ordinary poll adds no write.
 
 The search window starts at the later of the since time and a valid seen time, less a 5-minute
 overlap, the same overlap the manager's own search uses, so an item indexed a few minutes late is
 still inside the next window. A seen time is valid only when a run whose prompt the runner
 accepted — one that delivered it into the session, or is still running it — is recorded after
 it, so a deferred, busy-skipped, refused or failed send never hides an item: the next check
-re-answers "new" and the poll is sent again. `last_run_at` is not a window anchor, since a run
-stamps it when it ends. Without a valid time the window starts an hour back. A poll is sent once
+re-answers "new" and the poll is sent again. `last_run_at` is not a window anchor for a delivered poll, since a run
+stamps it when it ends. Without a valid time the window reaches back to the task's last actual
+poll, so a longer safety-net setting cannot let an empty answer certify a gap that went
+unsearched. A poll is sent once
 the safety-net window (one hour by default, configurable up to 24 hours) has passed since
 `last_run_at`, whatever the check says.
 An incomplete result writes neither label: the poll is sent and the window does not move, so older
 items the search did not return stay inside the next window. The manager handles at most 10
 sessions per run, so a complete check with more than 10 unseen items sends its poll and records
-nothing; the next check still answers "new", and the manager's own cursor
-carries the rest. A poll that handles fewer items than it was sent (for example, after a refused
-call) is retried at the hourly safety net.
+the whole burst as debt — every key the label can hold, with as many accepted polls as covering
+them needs. Until that many accepted polls are counted the keys stay unhandled, the next check
+still answers "new", and the window is clamped to the debt's own check time. A poll that handles
+fewer items than it was sent (for example, after a refused call) is retried at the hourly safety
+net.
 
 The check loads the manager with the labels the continued-session rules read (a fixed set, listed
 beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),

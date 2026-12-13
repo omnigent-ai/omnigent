@@ -315,7 +315,7 @@ class ClaudeSessionLaunch:
         self.selection = selection
 
 
-async def _session_claude_launch(
+def _session_claude_launch(
     terminal_registry: Any,
     harness: str | None,
     session_id: str,
@@ -457,12 +457,19 @@ async def _harness_mcp_execute(
             },
         )
     cwd = workspace
-    codex_home = _session_codex_home(harness, session_id)
-    claude_launch = (
-        await _session_claude_launch(terminal_registry, harness, session_id, cwd)
-        if harness in ("claude-native", "claude-sdk")
-        else ClaudeSessionLaunch(None, None)
-    )
+
+    def _discover() -> tuple[Path | None, ClaudeSessionLaunch]:
+        # Bounded synchronous discovery — a tmux pane read, a process-tree walk
+        # and small procfs/settings reads — run off the runner's event loop so
+        # it cannot delay unrelated runner work.
+        return (
+            _session_codex_home(harness, session_id),
+            _session_claude_launch(terminal_registry, harness, session_id, cwd)
+            if harness in ("claude-native", "claude-sdk")
+            else ClaudeSessionLaunch(None, None),
+        )
+
+    codex_home, claude_launch = await asyncio.to_thread(_discover)
     if claude_launch.declined is not None:
         return JSONResponse(
             status_code=200,

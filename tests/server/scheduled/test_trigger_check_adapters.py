@@ -242,6 +242,7 @@ ISSUE_SEARCH_RESULT = json.dumps(
 )
 
 
+# Replies the adapter reads into a usable or incomplete result.
 @pytest.mark.parametrize(
     ("output", "page_size", "expected"),
     [
@@ -282,12 +283,6 @@ ISSUE_SEARCH_RESULT = json.dumps(
             id="no-count-and-no-page-size",
         ),
         pytest.param(
-            json.dumps({"total_count": 1, "items": [_issue(1), _issue(2)]}),
-            PAGE,
-            None,
-            id="count-below-items-is-contradictory",
-        ),
-        pytest.param(
             json.dumps({"items": [{"node_id": f"N{n}"} for n in range(PAGE)]}),
             PAGE,
             CheckResult(tuple(f"N{n}" for n in range(PAGE)), False),
@@ -300,12 +295,39 @@ ISSUE_SEARCH_RESULT = json.dumps(
             id="top-level-list-keyed-by-repository-and-number",
         ),
         pytest.param(
+            PULL_REQUEST_SEARCH_RESULT,
+            PAGE,
+            CheckResult((PULL_REQUEST_URL,), True),
+            id="pull-request-search-result",
+        ),
+        pytest.param(
+            ISSUE_SEARCH_RESULT,
+            PAGE,
+            CheckResult((ISSUE_URL,), True),
+            id="issue-search-result",
+        ),
+    ],
+)
+def test_github_items_read_usable_and_incomplete_results(output, page_size, expected) -> None:
+    assert GithubSearchAdapter().items(output, SINCE, _call(page_size)) == expected
+
+
+# Replies the adapter refuses rather than misread.
+@pytest.mark.parametrize(
+    ("output", "page_size", "expected"),
+    [
+        pytest.param(
+            json.dumps({"total_count": 1, "items": [_issue(1), _issue(2)]}),
+            PAGE,
+            None,
+            id="count-below-items-is-contradictory",
+        ),
+        pytest.param(
             json.dumps({"total_count": 1, "items": [{"title": "no key"}]}),
             PAGE,
             None,
             id="item-without-a-key",
         ),
-        # Wrongly typed completeness metadata must be inconclusive.
         pytest.param(
             '{"total_count": 0, "items": [], "incomplete_results": "true"}',
             PAGE,
@@ -332,21 +354,9 @@ ISSUE_SEARCH_RESULT = json.dumps(
         ),
         pytest.param('{"total_count": "0", "items": []}', PAGE, None, id="string-count"),
         pytest.param('{"total_count": true, "items": []}', PAGE, None, id="boolean-count"),
-        pytest.param(
-            PULL_REQUEST_SEARCH_RESULT,
-            PAGE,
-            CheckResult((PULL_REQUEST_URL,), True),
-            id="pull-request-search-result",
-        ),
-        pytest.param(
-            ISSUE_SEARCH_RESULT,
-            PAGE,
-            CheckResult((ISSUE_URL,), True),
-            id="issue-search-result",
-        ),
     ],
 )
-def test_github_items_read_keys_and_completeness(output, page_size, expected) -> None:
+def test_github_items_refuses_malformed_replies(output, page_size, expected) -> None:
     assert GithubSearchAdapter().items(output, SINCE, _call(page_size)) == expected
 
 
@@ -517,6 +527,7 @@ def _ticket(key: str) -> dict[str, Any]:
     return {"key": key}
 
 
+# Replies the adapter reads into a usable or incomplete result.
 @pytest.mark.parametrize(
     ("output", "page_size", "expected"),
     [
@@ -568,13 +579,41 @@ def _ticket(key: str) -> dict[str, Any]:
             CheckResult((), True),
             id="empty-and-counted",
         ),
-        pytest.param(json.dumps({"issues": [{"summary": "no key"}]}), PAGE, None, id="no-key"),
         pytest.param(
             json.dumps({"isLast": False, "issues": []}),
             PAGE,
             CheckResult((), False),
             id="explicit-not-last-with-no-issues",
         ),
+        pytest.param(
+            json.dumps({"issues": [_ticket("ES-1")], "nextPageToken": "page-2"}),
+            PAGE,
+            CheckResult(("ES-1",), False),
+            id="next-page-token-means-more-results",
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "nextPage": 2}),
+            PAGE,
+            CheckResult((), False),
+            id="reproduced-number-next-page-means-more",
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "nextPageToken": None, "total": 0}),
+            PAGE,
+            CheckResult((), True),
+            id="null-token-means-no-more-pages",
+        ),
+    ],
+)
+def test_jira_items_read_usable_and_incomplete_results(output, page_size, expected) -> None:
+    assert JiraSearchAdapter().items(output, SINCE, _call(page_size)) == expected
+
+
+# Replies the adapter refuses rather than misread.
+@pytest.mark.parametrize(
+    ("output", "page_size", "expected"),
+    [
+        pytest.param(json.dumps({"issues": [{"summary": "no key"}]}), PAGE, None, id="no-key"),
         pytest.param(
             json.dumps({"isLast": True, "total": 5, "issues": []}),
             PAGE,
@@ -588,29 +627,10 @@ def _ticket(key: str) -> dict[str, Any]:
             id="total-below-issues-is-contradictory",
         ),
         pytest.param(
-            json.dumps({"issues": [_ticket("ES-1")], "nextPageToken": "page-2"}),
-            PAGE,
-            CheckResult(("ES-1",), False),
-            id="next-page-token-means-more-results",
-        ),
-        # Wrongly typed completeness metadata must be inconclusive.
-        pytest.param(
             json.dumps({"issues": [], "isLast": "false"}),
             PAGE,
             None,
             id="reproduced-string-last-flag",
-        ),
-        pytest.param(
-            json.dumps({"issues": [], "nextPage": 2}),
-            PAGE,
-            CheckResult((), False),
-            id="reproduced-number-next-page-means-more",
-        ),
-        pytest.param(
-            json.dumps({"issues": [], "nextPageToken": None, "total": 0}),
-            PAGE,
-            CheckResult((), True),
-            id="null-token-means-no-more-pages",
         ),
         pytest.param(
             json.dumps({"issues": [], "isLast": 0}), PAGE, None, id="last-flag-as-number"
@@ -631,7 +651,7 @@ def _ticket(key: str) -> dict[str, Any]:
         pytest.param('{"issues": [], "total": "0"}', PAGE, None, id="string-total"),
     ],
 )
-def test_jira_items_read_keys_and_completeness(output, page_size, expected) -> None:
+def test_jira_items_refuses_malformed_replies(output, page_size, expected) -> None:
     assert JiraSearchAdapter().items(output, SINCE, _call(page_size)) == expected
 
 
