@@ -98,6 +98,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    COMMENT_SHARING = "comment_sharing"
 
 
 class FeatureIntent(StrEnum):
@@ -706,6 +707,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.33.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMMENT_SHARING,
+        description="Comment-only session sharing level",
+        owner="sharing",
+        review_by_release="0.19.0",
+        # Surfaced as /v1/info comment_sharing_enabled instead, which also
+        # reflects a per-request override passed to create_app.
+        frontend_visible=False,
     ),
 )
 

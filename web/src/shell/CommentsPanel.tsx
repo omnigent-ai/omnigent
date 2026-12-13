@@ -6,6 +6,7 @@ import { useResizableCommentsPanel } from "@/hooks/useResizableCommentsPanel";
 import { replaceEmojiShortcodes } from "@/lib/emojiShortcodes";
 import { getCurrentUserId, getCurrentAuthorId } from "@/lib/identity";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { isOwnerLevel, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
@@ -66,7 +67,10 @@ export interface CommentsPanelProps {
   onEditComment: (id: string, body: string) => void | Promise<boolean>;
   onDeleteComment: (id: string) => void;
   onClickComment: (comment: Comment) => void;
-  /** When false, "Address All" is disabled (no agent registered). */
+  /**
+   * When false, "Address All" is disabled: no agent is registered, or the
+   * viewer can comment but not message the agent (below edit access).
+   */
   canAddress: boolean;
   /** Draft comments "Address All" sends, including other files'. Defaults to `comments.length`. */
   addressCount?: number;
@@ -77,8 +81,14 @@ export interface CommentsPanelProps {
    * When false, the add-comment form and all edit/delete buttons are hidden
    * (read-only access). When true, the add-comment form is shown, but the
    * per-comment edit/delete buttons appear only on the current user's own
-   * comments — see `canModify`. Defaults to true (single-user mode or
-   * owner/editor access).
+   * comments — see `canModify`. Defaults to `canEdit`, so a caller that
+   * passes only canEdit keeps its behavior.
+   */
+  canComment?: boolean;
+  /**
+   * Whether the viewer has edit access. Comments with no recorded author can
+   * be edited or deleted only by editors, not comment-only collaborators.
+   * Defaults to true (single-user mode or owner/editor access).
    */
   canEdit?: boolean;
   /** What the panel says to a viewer who can't comment; the default names a session. */
@@ -122,6 +132,7 @@ export function CommentsPanel({
   addressFileCount = 1,
   addressPending,
   canEdit = true,
+  canComment = canEdit,
   readOnlyMessage = "You have read-only access to this session.",
   pendingBodyRef,
   onCopyCommentLink,
@@ -154,10 +165,14 @@ export function CommentsPanel({
   // too; this just hides the affordances). A comment with no recorded author
   // (legacy comments, or single-user/local mode where currentAuthorId is null)
   // stays editable by any editor, matching the server's `created_by is None`
-  // fallback.
+  // fallback, which requires edit access.
   const currentAuthorId = projectOptions ? getCurrentUserId() : getCurrentAuthorId();
   const canModify = (c: Comment): boolean =>
-    canEdit && (c.created_by == null || c.created_by === currentAuthorId);
+    canComment && (c.created_by == null ? canEdit : c.created_by === currentAuthorId);
+  // Membership, not ``>=``: COMMENT (5) ranks above MANAGE (3) numerically.
+  const canDeleteAnyComment =
+    projectOptions !== undefined &&
+    (projectOptions.level === LEVEL_MANAGE || isOwnerLevel(projectOptions.level));
   const navigationSelection = viewedSelection ?? activeSelection;
   const activeSelectionStart = activeSelection?.start_index;
   const activeSelectionEnd = activeSelection?.end_index;
@@ -386,7 +401,7 @@ export function CommentsPanel({
         })}
       </div>
 
-      {!canEdit && (
+      {!canComment && (
         <div className="shrink-0 border-b border-border px-3 py-2 text-sm text-muted-foreground">
           {readOnlyMessage}
         </div>
@@ -403,7 +418,7 @@ export function CommentsPanel({
                   c.start_index === activeSelection.start_index &&
                   c.end_index === activeSelection.end_index,
               ))) &&
-          (canEdit ? (
+          (canComment ? (
             <Composer
               className="space-y-2 border-b border-border px-3 py-2"
               onSubmit={
@@ -526,7 +541,7 @@ export function CommentsPanel({
                     cardRef={isSelected ? selectedCardRef : undefined}
                     onClick={() => onClickComment(c)}
                     onDelete={
-                      canModify(c) || (projectOptions && projectOptions.level >= 3)
+                      canModify(c) || canDeleteAnyComment
                         ? () => onDeleteComment(c.id)
                         : undefined
                     }
@@ -560,7 +575,7 @@ export function CommentsPanel({
                   cardRef={isSelected ? selectedCardRef : undefined}
                   onClick={() => onClickComment(c)}
                   onDelete={
-                    canModify(c) || (projectOptions && projectOptions.level >= 3)
+                    canModify(c) || canDeleteAnyComment
                       ? () => onDeleteComment(c.id)
                       : undefined
                   }

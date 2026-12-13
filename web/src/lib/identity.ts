@@ -935,6 +935,9 @@ function waitUnlessAborted(
   });
 }
 
+/** Request header advertising the permission levels this client understands. */
+export const PERMISSION_LEVELS_HEADER = "X-Omnigent-Permission-Levels";
+
 async function fetchWithIdentity(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
@@ -950,6 +953,9 @@ async function fetchWithIdentity(
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
   }
+  // Ask for the comment level (5); a server shows it as read to a client that
+  // doesn't send this, since older bundles would read 5 as edit or owner.
+  if (!headers.has(PERMISSION_LEVELS_HEADER)) headers.set(PERMISSION_LEVELS_HEADER, "comment");
   // Route host-scoped requests with that host's key; other requests may use
   // the modal host for cache affinity. An explicit caller header wins.
   // OSS ingress deployments opt in to this routing.

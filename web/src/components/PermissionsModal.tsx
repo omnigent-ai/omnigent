@@ -3,7 +3,7 @@
  *
  * Displays current grants, allows granting/revoking access, and
  * toggling public visibility. Only accessible to users with
- * manage-level (3) permission on the session. An automation or a workflow
+ * manage access on the session. An automation or a workflow
  * is shared by its owner at read access only, with no public or link sharing.
  * A space is shared by its managers at Can use as template, Can view, Can edit or Can manage, also
  * without public or link sharing.
@@ -41,6 +41,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   AutomationCallout,
   AutomationLink,
@@ -61,7 +62,15 @@ import { copyText } from "@/lib/clipboard";
 import { updateSession } from "@/lib/sessionsApi";
 import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 import { getSessionSharePath, getShareableSessionLink } from "@/lib/shareLink";
-import { workspaceSharingBlocked } from "@/lib/permissionsApi";
+import {
+  grantCovers,
+  LEVEL_COMMENT,
+  LEVEL_EDIT,
+  LEVEL_MANAGE,
+  LEVEL_OWNER,
+  LEVEL_READ,
+  workspaceSharingBlocked,
+} from "@/lib/permissionsApi";
 import { useRebasePath } from "@/lib/routing";
 import { automationSharePath } from "@/lib/automationFromSession";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
@@ -76,10 +85,11 @@ const PUBLIC_USER = "__public__";
 
 /** Numeric permission level → role name, for fixed (non-editable) rows. */
 const LEVEL_LABELS: Record<number, string> = {
-  1: "Viewer",
-  2: "Editor",
-  3: "Manager",
-  4: "Owner",
+  [LEVEL_READ]: "Viewer",
+  [LEVEL_COMMENT]: "Comment",
+  [LEVEL_EDIT]: "Editor",
+  [LEVEL_MANAGE]: "Manager",
+  [LEVEL_OWNER]: "Owner",
 };
 
 /** A role the dialog offers, with what it lets someone do. */
@@ -89,28 +99,35 @@ interface RoleOption {
   description: string;
 }
 
+const VIEWER_ROLE: RoleOption = {
+  value: LEVEL_READ,
+  label: "Viewer",
+  description:
+    "Reads the chat and the agent's outputs. Can't send messages. Sees files only if Viewers can see files is on.",
+};
+
+const COMMENTER_ROLE: RoleOption = {
+  value: LEVEL_COMMENT,
+  label: "Comment",
+  description: "Everything a Viewer can do, plus leave comments. Always sees files.",
+};
+
+const EDITOR_ROLE: RoleOption = {
+  value: LEVEL_EDIT,
+  label: "Editor",
+  description:
+    "Everything a Viewer can do, plus send messages, approve tool calls, edit files, open terminals and merge PRs.",
+};
+
 /** The roles a session's dialog grants. Manage is never granted here; existing grants still show. */
-const SESSION_ROLES: readonly RoleOption[] = [
-  {
-    value: 1,
-    label: "Viewer",
-    description:
-      "Reads the chat and the agent's outputs. Can't send messages. Sees files only if Viewers can see files is on.",
-  },
-  {
-    value: 2,
-    label: "Editor",
-    description:
-      "Everything a Viewer can do, plus send messages, approve tool calls, edit files, open terminals and merge PRs.",
-  },
-];
+const SESSION_ROLES: readonly RoleOption[] = [VIEWER_ROLE, COMMENTER_ROLE, EDITOR_ROLE];
 
 /** The files setting's name, also used in messages that point to it. */
 const VIEWER_FILES_LABEL = "Viewers can see files";
 
 /** Role name for a level, e.g. `"Editor"`; an unknown level shows as a Viewer, the least access. */
 function roleLabel(level: number): string {
-  return LEVEL_LABELS[level] ?? LEVEL_LABELS[1];
+  return LEVEL_LABELS[level] ?? LEVEL_LABELS[LEVEL_READ];
 }
 
 /** A role menu option: its name, with what it lets someone do beneath. */
@@ -272,8 +289,11 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   );
   const publicMaxLevel =
     (livePublicMaxLevel ?? (info === "loading" ? "read" : info.public_sharing_max_level)) === "edit"
-      ? 2
-      : 1;
+      ? LEVEL_EDIT
+      : LEVEL_READ;
+  // Comment grants are opt-in per server; fail closed while the probe loads so
+  // the option never flashes in on a server that would reject it.
+  const commentSharingEnabled = info !== "loading" && info.comment_sharing_enabled;
   // In "off" mode never fetch the grant list — the modal short-circuits to a
   // notice below. Closing keeps the loaded list through the close animation.
   // With sharing off, a space's managers still see who has access, and can take it away.
@@ -293,9 +313,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const revoke = useRevokePermission(target);
 
   const [newUserId, setNewUserId] = useState("");
-  const [newLevel, setNewLevel] = useState("1");
+  const [newLevel, setNewLevel] = useState(String(LEVEL_READ));
   // The level a new grant starts at follows the mode: template use is the only one there.
-  useEffect(() => setNewLevel(templateMode ? "0" : "1"), [templateMode]);
+  useEffect(() => setNewLevel(templateMode ? "0" : String(LEVEL_READ)), [templateMode]);
   const [error, setError] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
@@ -306,6 +326,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const blockedNoticeId = useId();
   const generalAccessHeadingId = useId();
   const filesHeadingId = useId();
+  const filesDescriptionId = useId();
 
   // Whether the owner shared the workspace files with view-level collaborators.
   // Read from the (shared-cache) session snapshot; the toggle PATCHes it and
@@ -382,19 +403,24 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     space?.owner_id !== undefined
       ? {
           user_id: space.owner_id,
-          level: 4,
+          level: LEVEL_OWNER,
           display_name: space.owner_id === space.viewer_id ? "You" : space.owner_id,
         }
       : null;
   const publicGrant = (permissions ?? []).find((p) => p.user_id === PUBLIC_USER);
-  const publicLevel = publicGrant ? Math.min(publicGrant.level, publicMaxLevel) : 0;
+  // Public access is Read or Edit only; a clamp by value would read Comment (5) as Edit.
+  const publicLevel = !publicGrant
+    ? 0
+    : publicGrant.level === LEVEL_EDIT && publicMaxLevel === LEVEL_EDIT
+      ? LEVEL_EDIT
+      : LEVEL_READ;
   // The files switch only changes what Viewers see, so with none it has no effect yet. It stays
   // usable: Share file needs files shared before anyone is a Viewer. Unknown until the list loads.
   const filesSwitchHasNoEffect =
     !filePath &&
     permissions !== undefined &&
-    publicLevel !== 1 &&
-    !userGrants.some((userGrant) => userGrant.level === 1);
+    publicLevel !== LEVEL_READ &&
+    !userGrants.some((userGrant) => userGrant.level === LEVEL_READ);
 
   async function grantAccess(
     userId: string,
@@ -402,7 +428,8 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     existingLevel = 0,
     ensureMinimum = false,
   ) {
-    let accessGranted = existingLevel >= level;
+    // -1 is no grant (see handleGrant); it must not cover template use (0).
+    let accessGranted = existingLevel >= 0 && grantCovers(existingLevel, level);
     try {
       // A file share that can't turn workspace files on grants nothing until they're shared.
       await requireSharedWorkspaceFiles();
@@ -410,7 +437,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         const saved = await grant.mutateAsync({ userId, level, ensureMinimum });
         accessGranted = true;
         // The server kept a higher grant than the one asked for: say so instead of lowering it.
-        if (space && saved.level > level) {
+        if (space && !grantCovers(level, saved.level)) {
           const name = saved.display_name ?? saved.user_id;
           const current = SPACE_LEVELS.find((l) => l.value === saved.level)?.label;
           setError(`${name} already has ${current ?? "more access"}. Change it in the list above.`);
@@ -450,7 +477,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       const existingGrant = currentPermissions?.find((p) => p.user_id === trimmed);
       // Granting a space grantee less than they have would quietly take access away.
       const listed = space ? permissions?.find((p) => p.user_id === trimmed) : undefined;
-      if (listed && listed.level > parseInt(newLevel, 10)) {
+      if (listed && !grantCovers(parseInt(newLevel, 10), listed.level)) {
         const name = listed.display_name ?? listed.user_id;
         const current = SPACE_LEVELS.find((level) => level.value === listed.level)?.label;
         setError(`${name} already has ${current ?? "more access"}. Change it in the list above.`);
@@ -468,7 +495,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         )
       ) {
         setNewUserId("");
-        setNewLevel(templateMode ? "0" : "1");
+        setNewLevel(templateMode ? "0" : String(LEVEL_READ));
       }
     } catch (err) {
       setError((err as Error).message);
@@ -482,7 +509,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const isViewerManage = (userId: string) =>
     viewerId !== undefined &&
     userId === viewerId &&
-    (permissions?.find((p) => p.user_id === userId)?.level ?? 0) >= 3;
+    grantCovers(permissions?.find((p) => p.user_id === userId)?.level ?? 0, LEVEL_MANAGE);
   // Losing Can manage closes the dialog, whose list only managers may read, and refreshes the
   // space, which shows the viewer's new access.
   function afterSelfChange() {
@@ -508,7 +535,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   async function handleChangeLevel(userId: string, level: number, confirmed = false) {
     if (workspaceBlocked || fileShareUnavailable) return;
     setError(null);
-    if (!confirmed && level < 3 && isViewerManage(userId)) {
+    if (!confirmed && !grantCovers(level, LEVEL_MANAGE) && isViewerManage(userId)) {
       setSelfChange({ level });
       return;
     }
@@ -547,7 +574,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   } else if (filePath) {
     description = "This link opens the selected file in full screen.";
   } else if (sharingReadOnly) {
-    description = "This server allows read-only sharing, so people can only be added as Viewers.";
+    description = commentSharingEnabled
+      ? "This server allows read-only sharing, so people can only be added as Viewers or with Comment access."
+      : "This server allows read-only sharing, so people can only be added as Viewers.";
   }
 
   // "off" short-circuit: sharing is disabled server-wide, so skip the whole
@@ -685,6 +714,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                     levelDisabled
                     readOnly
                     levels={SPACE_LEVELS_WITH_OWNER}
+                    commentSharingEnabled={commentSharingEnabled}
                   />
                 )}
                 {userGrants.map((p) => (
@@ -702,12 +732,14 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                           ? // Read-only sharing still lets a grant go down to Can view, or
                             // to template use.
                             spaceLevels.filter(
-                              (level) => level.value <= 1 || level.value === p.level,
+                              (level) =>
+                                !grantCovers(level.value, LEVEL_EDIT) || level.value === p.level,
                             )
                           : spaceLevels
                         : undefined
                     }
                     youLabel={p.user_id === viewerId ? "you" : undefined}
+                    commentSharingEnabled={commentSharingEnabled}
                   />
                 ))}
               </div>
@@ -777,7 +809,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
               <div>
                 <span className="text-sm font-medium text-muted-foreground">Level</span>
                 <p className="mt-1 flex h-8 w-24 items-center px-3 text-ui text-muted-foreground">
-                  {LEVEL_LABELS[1]}
+                  {LEVEL_LABELS[LEVEL_READ]}
                 </p>
               </div>
             ) : (
@@ -814,18 +846,23 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                     className={space ? undefined : "w-72"}
                   >
                     {space
-                      ? // Read-only sharing caps new grants at view (or template use).
+                      ? // Read-only sharing caps new grants below Edit: view or template use.
                         spaceLevels
-                          .filter((level) => !sharingReadOnly || level.value <= 1)
+                          .filter(
+                            (level) => !sharingReadOnly || !grantCovers(level.value, LEVEL_EDIT),
+                          )
                           .map((level) => (
                             <SelectItem key={level.value} value={String(level.value)}>
                               {level.label}
                             </SelectItem>
                           ))
-                      : // Read-only sharing caps new grants at Viewer; hide Editor.
-                        SESSION_ROLES.filter((role) => !sharingReadOnly || role.value === 1).map(
-                          (role) => <RoleSelectItem key={role.value} role={role} />,
-                        )}
+                      : // Read-only sharing caps new grants at Viewer or Comment; hide Editor.
+                        // Comment is offered only where comment sharing is on.
+                        SESSION_ROLES.filter(
+                          (role) =>
+                            (role.value !== LEVEL_COMMENT || commentSharingEnabled) &&
+                            (!sharingReadOnly || role.value !== LEVEL_EDIT),
+                        ).map((role) => <RoleSelectItem key={role.value} role={role} />)}
                   </SelectContent>
                 </Select>
               </div>
@@ -864,7 +901,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
               <div className="flex shrink-0 items-center gap-2">
                 {/* A server that allows Editors through general access gets a role menu; with
                     Viewer the only choice, the switch says it all. */}
-                {publicLevel > 0 && publicMaxLevel === 2 && (
+                {publicLevel > 0 && publicMaxLevel === LEVEL_EDIT && (
                   <Select
                     value={String(publicLevel)}
                     onValueChange={handlePublicLevel}
@@ -876,9 +913,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                       <SelectValue>{roleLabel(publicLevel)}</SelectValue>
                     </SelectTrigger>
                     <SelectContent position="popper" align="start" className="w-72">
-                      <RoleSelectItem role={SESSION_ROLES[0]} disabled={!publicSharingEnabled} />
+                      <RoleSelectItem role={VIEWER_ROLE} disabled={!publicSharingEnabled} />
                       <RoleSelectItem
-                        role={SESSION_ROLES[1]}
+                        role={EDITOR_ROLE}
                         disabled={sharingReadOnly || !publicSharingEnabled}
                       />
                     </SelectContent>
@@ -887,7 +924,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                 <Switch
                   aria-label="General access"
                   checked={publicLevel > 0}
-                  onCheckedChange={(checked) => void handlePublicLevel(checked ? "1" : "0")}
+                  onCheckedChange={(checked) =>
+                    void handlePublicLevel(checked ? String(LEVEL_READ) : "0")
+                  }
                   // Turning it off always works; turning it on follows the sharing policy.
                   disabled={
                     isLoading ||
@@ -918,15 +957,31 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
               {filePath && <p className="mb-2 break-all font-mono text-sm">{filePath}</p>}
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="text-ui font-medium">{VIEWER_FILES_LABEL}</p>
-                  <p className="text-sm text-muted-foreground">
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-ui font-medium">{VIEWER_FILES_LABEL}</p>
+                    <Tooltip>
+                      <TooltipTrigger
+                        type="button"
+                        aria-label="About file access by role"
+                        className="shrink-0 rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        <InfoIcon className="size-3.5" />
+                      </TooltipTrigger>
+                      <TooltipContent className="max-w-64">
+                        Comment users always see files and can comment. Editors can also change
+                        files.
+                      </TooltipContent>
+                    </Tooltip>
+                  </div>
+                  <p id={filesDescriptionId} className="text-sm text-muted-foreground">
                     {!mayEnableWorkspaceFiles && !workspaceShared
                       ? "Turn this on in this session's Share dialog"
-                      : "The file tree, diffs and search. Applies to every Viewer, including general access. Editors always see files."}
+                      : "The file tree, diffs and search. Applies to every Viewer, including general access. Comment and Editor users always see files."}
                   </p>
                 </div>
                 <Switch
                   aria-label={VIEWER_FILES_LABEL}
+                  aria-describedby={filesDescriptionId}
                   checked={workspaceShared}
                   onCheckedChange={(checked) => {
                     // Where this dialog may not share workspace files, it can only stop sharing them.
@@ -1484,6 +1539,7 @@ function GrantRow({
   readOnly,
   levels,
   youLabel,
+  commentSharingEnabled,
 }: {
   permission: ShareGrant;
   onRevoke: (userId: string) => void;
@@ -1495,12 +1551,13 @@ function GrantRow({
   levels?: readonly { value: number; label: string }[];
   /** Marks the viewer's own row. */
   youLabel?: string;
+  commentSharingEnabled: boolean;
 }) {
-  const isOwner = permission.level === 4;
+  const isOwner = permission.level === LEVEL_OWNER;
   // Manage is not grantable from a session's dialog, so a pre-existing manage
   // grant renders as a fixed label rather than a dropdown choice. Unlike the
   // owner row it can still be revoked.
-  const isManage = permission.level === 3 && levels === undefined;
+  const isManage = permission.level === LEVEL_MANAGE && levels === undefined;
   // Read-only sharing mode: existing grants can't be re-leveled, so the level
   // shows as a fixed label (like owner/manage) — but the row stays revocable.
   const fixedLevel = isOwner || isManage || readOnly || (levels !== undefined && levels.length < 2);
@@ -1547,7 +1604,14 @@ function GrantRow({
                     {level.label}
                   </SelectItem>
                 ))
-              : SESSION_ROLES.map((role) => <RoleSelectItem key={role.value} role={role} />)}
+              : // Keep an existing comment grant's value renderable even after the server turns
+                // comment sharing off.
+                SESSION_ROLES.filter(
+                  (role) =>
+                    role.value !== LEVEL_COMMENT ||
+                    commentSharingEnabled ||
+                    permission.level === LEVEL_COMMENT,
+                ).map((role) => <RoleSelectItem key={role.value} role={role} />)}
           </SelectContent>
         </Select>
       )}

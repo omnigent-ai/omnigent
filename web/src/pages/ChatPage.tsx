@@ -106,6 +106,7 @@ import {
   isEditorLevel,
   isOwnerLevel,
   isPermissionLevelPending,
+  LEVEL_COMMENT,
 } from "@/lib/permissionsApi";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
@@ -2238,9 +2239,9 @@ interface ComposerProps {
   permissionPending?: boolean;
   /**
    * When non-null, the composer is forced read-only and the string is
-   * shown as the textarea placeholder. Distinct from
-   * ``permissionLevel === 1`` (which means "user has read-only
-   * grant") — this captures the "this session structurally can't be
+   * shown as the textarea placeholder. Distinct from a below-edit
+   * ``permissionLevel`` (a read or comment grant), which only means the
+   * user can't send. This captures the "this session structurally can't be
    * interacted with" case: e.g. a claude-native sub-agent whose
    * transcript is mirrored from disk and has no input surface. ``null``
    * leaves the existing ``permissionLevel`` gate alone.
@@ -2802,10 +2803,11 @@ function ComposerImpl(
   );
   const isStreaming = status === "streaming";
 
-  // Read-only when either the user lacks a write grant OR the session
-  // is structurally non-interactive (``readOnlyReason``). The
-  // structural reason takes priority for the placeholder text since it
-  // explains *why* this specific row can't receive input.
+  // Read-only when either the user lacks an edit grant (read and comment
+  // grants can't message the agent) OR the session is structurally
+  // non-interactive (``readOnlyReason``). The structural reason takes priority
+  // for the placeholder text since it explains *why* this specific row can't
+  // receive input.
   const isReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
   // This session's own blocking card parks the turn, so a message sent now
   // would sit unread: lock Send, but keep the textarea editable so focus and
@@ -4610,6 +4612,7 @@ function ComposerImpl(
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
+      isReadOnly ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
@@ -5419,7 +5422,9 @@ function ComposerImpl(
             : readOnlyReason !== null
               ? readOnlyReason
               : isReadOnly
-                ? "You have read-only access to this session"
+                ? permissionLevel === LEVEL_COMMENT
+                  ? "You have comment-only access to this session"
+                  : "You have read-only access to this session"
                 : sendBlockedOffline && sendDisabledReason === null
                   ? offlinePlaceholder
                   : hasPendingElicitation

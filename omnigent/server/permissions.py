@@ -16,7 +16,7 @@ from typing import Protocol
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.entities import Conversation, ResolvedAccess
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin, level_rank, level_satisfies
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -99,7 +99,8 @@ def project_level(
 ) -> int | None:
     """The session level *conversation*'s project gives *user_id*, when it could add to
     *own_level*; a project confers at most MANAGE, so MANAGE or more asks nothing."""
-    if own_level is not None and own_level >= LEVEL_MANAGE:
+    # A Comment grant's raw level (5) is above Manage's (3), so rank the levels.
+    if level_satisfies(own_level, LEVEL_MANAGE):
         return None
     return project_session_levels(user_id, [conversation]).get(conversation.id)
 
@@ -129,7 +130,7 @@ def check_session_access(
     :param conversation_id: The session to check, e.g.
         ``"conv_abc123"``.
     :param required_level: Minimum numeric level needed
-        (1=read, 2=edit, 3=manage).
+        (1=read, 2=edit, 3=manage, 5=comment).
     :param permission_store: Store for permission lookups.
     :param conversation_store: Store for conversation lookups
         (needed for sub-agent parent delegation).
@@ -165,7 +166,7 @@ def check_session_access(
     if permission_store.check_access(user_id, conversation_id, required_level):
         return True
     via_project = project_level(user_id, conv, None)
-    return via_project is not None and via_project >= required_level
+    return level_satisfies(via_project, required_level)
 
 
 def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:
@@ -180,15 +181,14 @@ def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:
 
     :param access: The resolved-access snapshot for one ``(user, conv)``.
     :param required_level: Minimum numeric level needed (1=read, 2=edit,
-        3=manage, 4=owner).
+        3=manage, 4=owner, 5=comment), compared by :func:`level_satisfies`.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
     if effective_admin(access.is_admin):
         return True
-    if access.user_grant_level is not None and access.user_grant_level >= required_level:
+    if level_satisfies(access.user_grant_level, required_level):
         return True
-    public_level = effective_public_level(access.public_grant_level)
-    if public_level is not None and public_level >= required_level:
+    if level_satisfies(effective_public_level(access.public_grant_level), required_level):
         return True
     return False
 
@@ -201,7 +201,7 @@ def resolved_level(access: ResolvedAccess) -> int | None:
     the capped public grant, or ``None`` if neither grants access.
 
     :param access: The resolved-access snapshot for one ``(user, conv)``.
-    :returns: Numeric level (1/2/3/4), or ``None`` when the user has no
+    :returns: Numeric level (1/2/3/4/5), or ``None`` when the user has no
         access.
     """
     if effective_admin(access.is_admin):
@@ -211,7 +211,7 @@ def resolved_level(access: ResolvedAccess) -> int | None:
         for level in (access.user_grant_level, effective_public_level(access.public_grant_level))
         if level is not None
     ]
-    return max(levels) if levels else None
+    return max(levels, key=level_rank) if levels else None
 
 
 def check_is_manager(

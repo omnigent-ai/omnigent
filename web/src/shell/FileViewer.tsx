@@ -134,6 +134,7 @@ import {
 } from "./workspaceTabs/WorkspaceSidebarLayout";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
+import { canCommentLevel, isEditorLevel } from "@/lib/permissionsApi";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
@@ -545,12 +546,15 @@ function FileViewerBody({
   sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
-  // LEVEL_EDIT = 2; levels below 2 are read-only.
   const project = useProjectFileScope(conversationId);
   const projectDocument = project !== null;
+  // Comment-only collaborators may write comments but not send them to the agent.
   const permissionCanEdit = project
-    ? project.level >= 2
-    : permissionLevel == null || permissionLevel >= 2;
+    ? isEditorLevel(project.level)
+    : isEditorLevel(permissionLevel ?? null);
+  const permissionCanComment = project
+    ? canCommentLevel(project.level)
+    : canCommentLevel(permissionLevel ?? null);
   // Same gate as the composer's "@"-mention menu, so "Attach to agent" only
   // shows when the session's agent will open the attached path.
   const sessionHarness = useChatStore((s) => s.sessionHarness);
@@ -726,6 +730,7 @@ function FileViewerBody({
     : undefined;
   const projectReadDenied = !!projectReadError;
   const canEdit = permissionCanEdit && !projectReadDenied;
+  const canComment = permissionCanComment && !projectReadDenied;
   const reportReadRefusal = project?.onReadRefusal;
   useEffect(() => {
     reportReadRefusal?.(projectReadDenied);
@@ -2885,6 +2890,7 @@ function FileViewerBody({
                   setActiveSelection(null);
               }}
               addressPending={sender?.isPending ?? false}
+              canComment={canComment}
               canEdit={canEdit}
               readOnlyMessage={
                 project ? "You have read-only access to this project's files." : undefined

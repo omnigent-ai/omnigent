@@ -14,6 +14,7 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -28,7 +29,8 @@ from omnigent.server.sharing_settings import PublicSharingMaxLevel
 _logger = logging.getLogger(__name__)
 
 # Levels a read-only sharing mode allows. Downstream deployments may patch this to add levels.
-READ_ONLY_MODE_LEVELS: frozenset[int] = frozenset({LEVEL_READ})
+# Comment is a reader that can comment, so read-only modes allow it too.
+READ_ONLY_MODE_LEVELS: frozenset[int] = frozenset({LEVEL_READ, LEVEL_COMMENT})
 
 # Levels an automation may grant; Edit would turn off its runs' orchestration. The
 # permission store enforces it; widening it needs no migration.
@@ -146,6 +148,8 @@ def require_public_grant_allowed(state: Any, *, level: int) -> None:
             code=ErrorCode.FORBIDDEN,
         )
     ceiling = getattr(state, "public_sharing_max_level", lambda: PublicSharingMaxLevel.READ)()
+    # A raw compare on purpose: Comment (5) exceeds both ceilings, so public Comment stays
+    # rejected; a rank compare would let it through the Edit ceiling.
     if level > ceiling.level:
         raise OmnigentError(
             f"Public access is limited to {ceiling.value} (level {ceiling.level})",

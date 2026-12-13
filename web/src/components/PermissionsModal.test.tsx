@@ -140,6 +140,7 @@ function serverInfo(overrides: Partial<ServerInfo> = {}): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -449,6 +450,118 @@ describe("PermissionsModal", () => {
       await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument());
     }
     /* oxlint-enable no-await-in-loop */
+  });
+
+  /** Open each level dropdown in turn and return its role names. */
+  async function levelOptionsPerDropdown(): Promise<string[][]> {
+    const result: string[][] = [];
+    // Only one listbox can be open, so each interaction must finish first.
+    /* oxlint-disable no-await-in-loop */
+    // Grant-level dropdowns only; "General access role" is the public-link select.
+    const triggers = screen
+      .getAllByRole("combobox")
+      .filter((trigger) => trigger.getAttribute("aria-label") !== "General access role");
+    for (const trigger of triggers) {
+      trigger.focus();
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      const listbox = await screen.findByRole("listbox");
+      result.push(optionNames(listbox));
+      fireEvent.keyDown(listbox, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument());
+    }
+    /* oxlint-enable no-await-in-loop */
+    return result;
+  }
+
+  describe("comment level", () => {
+    it("offers Comment between Viewer and Editor in every dropdown when the server enables it", async () => {
+      listMock.mockResolvedValue([
+        { user_id: "bob@example.com", conversation_id: "conv_abc", level: 1 },
+      ]);
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ comment_sharing_enabled: true }),
+      });
+      await waitFor(() => expect(screen.getByText("bob@example.com")).toBeInTheDocument());
+      // bob's row + the add-grant form.
+      expect(await levelOptionsPerDropdown()).toEqual([
+        ["Viewer", "Comment", "Editor"],
+        ["Viewer", "Comment", "Editor"],
+      ]);
+    });
+
+    it("grants level 5 when Comment is picked in the add form", async () => {
+      listMock.mockResolvedValue([]);
+      grantMock.mockResolvedValue({
+        user_id: "carol@example.com",
+        conversation_id: "conv_abc",
+        level: 5,
+      });
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ comment_sharing_enabled: true }),
+      });
+      await waitFor(() => expect(listMock).toHaveBeenCalledWith("conv_abc"));
+      fireEvent.change(screen.getByLabelText("User ID"), {
+        target: { value: "carol@example.com" },
+      });
+      const trigger = screen.getByRole("combobox", { name: "New user permission" });
+      trigger.focus();
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      fireEvent.click(await screen.findByRole("option", { name: "Comment" }));
+      fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+      await waitFor(() =>
+        expect(grantMock).toHaveBeenCalledWith("conv_abc", "carol@example.com", 5),
+      );
+    });
+
+    it("hides Comment when the server leaves comment sharing off", async () => {
+      listMock.mockResolvedValue([]);
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ comment_sharing_enabled: false }),
+      });
+      await waitFor(() => expect(listMock).toHaveBeenCalledWith("conv_abc"));
+      expect(await levelOptionsPerDropdown()).toEqual([["Viewer", "Editor"]]);
+    });
+
+    it("still renders an existing comment grant after the server turns comment sharing off", async () => {
+      listMock.mockResolvedValue([
+        { user_id: "dana@example.com", conversation_id: "conv_abc", level: 5 },
+      ]);
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ comment_sharing_enabled: false }),
+      });
+      await waitFor(() => expect(screen.getByText("dana@example.com")).toBeInTheDocument());
+      expect(
+        screen.getByRole("combobox", { name: "Permission level for dana@example.com" }),
+      ).toHaveTextContent(/^Comment$/);
+    });
+
+    it("offers Viewer and Comment (not Editor) under read-only sharing", async () => {
+      listMock.mockResolvedValue([]);
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ sharing_mode: "read_only", comment_sharing_enabled: true }),
+      });
+      await waitFor(() => expect(listMock).toHaveBeenCalledWith("conv_abc"));
+      expect(
+        screen.getByText(
+          "This server allows read-only sharing, so people can only be added as Viewers or with Comment access.",
+        ),
+      ).toBeInTheDocument();
+      expect(await levelOptionsPerDropdown()).toEqual([["Viewer", "Comment"]]);
+    });
+
+    it("shows an existing comment grant as a fixed Comment label under read-only sharing", async () => {
+      listMock.mockResolvedValue([
+        { user_id: "dana@example.com", conversation_id: "conv_abc", level: 5 },
+      ]);
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ sharing_mode: "read_only", comment_sharing_enabled: true }),
+      });
+      await waitFor(() => expect(screen.getByText("dana@example.com")).toBeInTheDocument());
+      // Read-only sharing renders existing grants as fixed labels, not selects.
+      const row = screen.getByTitle("dana@example.com").parentElement!;
+      expect(within(row).getByText("Comment")).toBeInTheDocument();
+      expect(within(row).queryByRole("combobox")).not.toBeInTheDocument();
+    });
   });
 
   it("does not fetch permissions when closed", () => {
@@ -2148,7 +2261,10 @@ describe("PermissionsModal", () => {
       });
 
       await screen.findByText("bob@example.com");
-      const toggle = within(screen.getByTestId("share-workspace-files")).getByRole("switch");
+      const toggle = screen.getByRole("switch", { name: "Viewers can see files" });
+      expect(toggle).toHaveAccessibleDescription(
+        "The file tree, diffs and search. Applies to every Viewer, including general access. Comment and Editor users always see files.",
+      );
       expect(toggle).toHaveAttribute("aria-checked", "false");
       expect(toggle).toBeEnabled();
 
