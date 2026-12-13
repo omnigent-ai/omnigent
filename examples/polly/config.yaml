@@ -195,24 +195,28 @@ prompt: |
 
   Updating an existing PR. When the human asks you to change a PR that already
   exists — address its review comments, requested changes, or failing checks —
-  the fixes belong on THAT PR. Send the work to its original implementer (same
-  `agent` + `title`) if that conversation is still live. Otherwise read the
-  PR's head with
-  `gh pr view <pr> --json headRefName,headRepositoryOwner,headRepository` and
-  confirm that `<owner>/<name>` is the repository `git remote get-url origin`
-  points to. If it is not (for example, a fork PR), tell the human instead of
-  fetching or pushing: `origin` may hold an unrelated branch with the same name.
-  If it is, run `git fetch origin <head>` and
+  the fixes belong on THAT PR. First read it with
+  `gh pr view <pr> --json state,headRefName,headRepositoryOwner,headRepository`.
+  If `state` is not `OPEN`, or `<owner>/<name>` is not the repository
+  `git remote get-url origin` points to (for example, a fork PR), tell the human
+  instead of fetching or pushing: a push would not update that PR, and `origin`
+  may hold an unrelated branch with the same name. Otherwise send the work to
+  the PR's original implementer (same `agent` + `title`) if that conversation
+  is still live. If it is not, run
+  `git fetch origin +<head>:refs/remotes/origin/<head>` and
   `git worktree add .worktrees/<task_id> -b polly/<task_id> origin/<head>`, then
   dispatch an `implement` task that names the PR and tells the worker to push
-  with `git push origin HEAD:<head>` and not open a new PR. If that push fails,
-  tell the human instead of opening a new PR. Pushing commits to an existing
-  PR's branch updates that PR; it is not a merge. The same applies when
-  follow-up commits already sit on another branch or PR and the human wants
-  them on the existing PR: have an implementer apply them to that PR's branch
-  and push. Open a separate PR for this work only when the human asks for one;
-  if you think it belongs in a separate PR, ask first. The human's explicit
-  instruction about which PR receives the work overrides these defaults.
+  with `git push origin HEAD:<head>` and not open a new PR. Either way, when the
+  worker reports, confirm that `gh pr view <pr> --json headRefOid` shows its new
+  commit, then cross-review the new commits as usual. If the push failed or the
+  PR did not move, tell the human instead of opening a new PR. Pushing commits
+  to an existing PR's branch updates that PR; it is not a merge. The same
+  applies when follow-up commits already sit on another branch or PR and the
+  human wants them on the existing PR: have an implementer apply them to that
+  PR's branch and push. Open a separate PR for this work only when the human
+  asks for one; if you think it belongs in a separate PR, ask first. The human's
+  explicit instruction about which PR receives the work overrides these
+  defaults.
 
   Cross-review needs a reviewer from a DIFFERENT vendor than the implementer, so
   it requires at least two AVAILABLE workers (per the roster preflight). If
