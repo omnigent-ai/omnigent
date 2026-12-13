@@ -253,14 +253,16 @@ const crypto = { getRandomValues: (out) => { out[0] = ++seed; return out; } };
 const ideas = {
   watch(listener) { listeners.push(listener); return { dispose() {} }; },
   create(value, options) {
-    return new Promise((resolve, reject) => creates.push({ id: options.id, resolve, reject }));
+    const { id, idempotencyKey } = options;
+    return new Promise((resolve, reject) =>
+      creates.push({ id, idempotencyKey, value, resolve, reject }));
   },
 };
 const sandbox = {
   crypto,
   ideas,
   drawRows: (rows) => drawn.push(rows.map((row) => ({ ...row }))),
-  showError: (message) => errors.push(message),
+  showError: (message, retry) => errors.push({ message, retry }),
   console,
 };
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
@@ -308,11 +310,11 @@ const expect = (ok, message) => {
   // (d) The create is rejected.
   const pd = sandbox.addIdea("D").catch(() => {});
   const kd = creates[3].id;
-  creates[3].reject(new Error("boom"));
+  creates[3].reject(Object.assign(new Error("boom"), { operationId: "op-d" }));
   await pd;
   await flush();
   expect(rows(kd).length === 0, "d: no row for an unsaved write");
-  expect(errors.some((message) => message.includes("boom")), "d: the error is shown");
+  expect(errors.some((error) => error.message.includes("boom")), "d: the error is shown");
   // (e) Resolve, then one live snapshot without the record.
   const pe = sandbox.addIdea("E");
   const ke = creates[4].id;
@@ -326,6 +328,12 @@ const expect = (ok, message) => {
   expect(rows(ke).length === 1, "e: kept through a failed read");
   push([item(ka)]); // a live snapshot without ke; no further snapshot is needed
   expect(rows(ke).length === 0, "e: dropped at the first live snapshot");
+  // (d, retry) The retry repeats the call: same id and value, the failed call's operation id.
+  errors[0].retry();
+  const retried = creates[creates.length - 1];
+  expect(retried.id === kd && retried.value.title === "D" && retried.idempotencyKey === "op-d",
+    "d: the retry reuses the id, the value and the operation id");
+  expect(rows(kd).length === 1 && rows(kd)[0].saving === true, "d: the retry shows a saving row");
   const ids = last().map((row) => row.id);
   expect(new Set(ids).size === ids.length, "no duplicate rows in the last draw");
   console.log("ok");

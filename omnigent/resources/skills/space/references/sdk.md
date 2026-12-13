@@ -513,20 +513,25 @@ ideas.watch((snapshot) => {
   }
   render();
 });
-async function addIdea(title) {
+function newKey() {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
-  const key = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function addIdea(title, key = newKey(), idempotencyKey = undefined) {
   pending.set(key, { value: { title }, saved: false, seen: false });
   render();
   try {
-    await ideas.create({ title }, { id: key });
+    await ideas.create({ title }, idempotencyKey ? { id: key, idempotencyKey } : { id: key });
     const entry = pending.get(key);
     entry.saved = true;
     if (entry.seen) pending.delete(key); // the watch already has the record
   } catch (error) {
     pending.delete(key);
-    showError("Could not add " + JSON.stringify(title) + ": " + error.message);
+    // The retry reuses the id, the value and the failed call's operation id, so it cannot add the record twice.
+    showError("Could not add " + JSON.stringify(title) + ": " + error.message, () =>
+      addIdea(title, key, error.operationId),
+    );
   }
   render();
 }
@@ -548,10 +553,10 @@ async function addIdea(title) {
   stopped; until then the row stays. A read already under way at the resolve can predate the record, so the row
   can disappear for one read until the SDK's follow-up read shows it. Once that snapshot arrives, the row does not
   stay for a record that is gone or outside the watched first page (at most 100 records).
-- On rejection, drop the entry and show the error (with a retry), so the page never shows a write that was not
-  saved. To retry a write whose outcome is unknown, retry the same call (the original `id` and value) with
-  `idempotencyKey: error.operationId`; the replay is looked up per record, so a different `id` targets another
-  record.
+- On rejection, drop the entry and show the error with a retry, so the page never shows a write that was not
+  saved. The retry repeats the same call (the original `id` and value) with `idempotencyKey: error.operationId`,
+  so a write whose outcome was unknown is not applied twice; the replay is looked up per record, so calling
+  `addIdea(title)` again would generate a new `id` and add another record.
 - Do not seed records from the watch listener: a listener that calls `create` whenever `snapshot.items` is empty
   creates over and over. The first snapshot is `loading` with empty `items`, a failed first read arrives as
   `reconnecting` or `stale` with empty `items`, and while a create is unresolved the watch keeps showing an
