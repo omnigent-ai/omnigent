@@ -11,13 +11,15 @@ const HEADER_HEIGHT = "2.75rem";
 /** A board session's transcript and composer, for a quick reply beside the board. */
 export function ProjectSessionPanel({
   sessionId,
+  panelTitle,
   onClose,
 }: {
   sessionId: string;
+  panelTitle?: string;
   onClose: () => void;
 }) {
   const { session } = useSession(sessionId);
-  const title = session?.title || "Session";
+  const title = panelTitle || session?.title || "Session";
   return (
     <section
       aria-label={title}

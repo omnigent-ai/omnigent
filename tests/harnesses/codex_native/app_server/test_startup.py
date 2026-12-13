@@ -28,6 +28,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_certificate_failure,
     record_certificate_failure,
 )
+from omnigent.mcp_disabled_servers import CodexLaunchPlan
 from omnigent.process_logging import HARNESS_STDERR_ENABLED_ENV_VAR
 from tests.budgets import budget
 from tests.harnesses.codex_native.app_server._support import (
@@ -95,6 +96,10 @@ class _RespawnHarness:
 
 _SILENT_PID = 4242
 _SILENT_STDERR = ["api_key=synthetic-token-marker"]
+_RESOURCE_STDERR = (
+    "Thread spawn failed.: Os { code: 11, kind: WouldBlock, "
+    'message: "Resource temporarily unavailable" }'
+)
 
 
 def _silent_timeout(server: CodexNativeAppServer) -> CodexAppServerSilentStartTimeout:
@@ -119,7 +124,7 @@ def _respawn_harness(
     readiness: Callable[[CodexNativeAppServer], Awaitable[_FakeStartupClient]],
 ) -> _RespawnHarness:
     """
-    Build the mocked server shared by the silent-start respawn tests.
+    Build the mocked server shared by the startup recovery tests.
 
     :param tmp_path: Test temp directory.
     :param monkeypatch: Pytest monkeypatch fixture.
@@ -238,29 +243,84 @@ async def test_start_respawns_on_silent_startup_timeout(
         await server.close()
 
 
-async def test_start_fails_on_second_silent_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("first_failure", ["silent", "resource"])
+@pytest.mark.parametrize("second_failure", ["silent", "resource"])
+async def test_start_fails_on_second_retryable_startup_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_failure: str,
+    second_failure: str,
 ) -> None:
-    """A second silent timeout fails start() with a plain RuntimeError and no third spawn."""
+    """Silent and resource failures share one replacement, with the final cause retained."""
+    from omnigent.harnesses.codex_native import app_server as module
 
-    async def _always_timeout(_self: CodexNativeAppServer) -> _FakeStartupClient:
-        raise _silent_timeout(_self)
+    original_readiness = CodexNativeAppServer._wait_until_ready
+    failures = iter((first_failure, second_failure))
 
-    harness = _respawn_harness(tmp_path, monkeypatch, _always_timeout)
+    async def _always_fail(_self: CodexNativeAppServer) -> _FakeStartupClient:
+        if next(failures) == "silent":
+            raise _silent_timeout(_self)
+        _self.proc = Mock(returncode=1, pid=_SILENT_PID)
+        _self.recent_stderr = [_RESOURCE_STDERR]
+        await original_readiness(_self)
+        raise AssertionError("An exited app-server cannot initialize")
+
+    harness = _respawn_harness(tmp_path, monkeypatch, _always_fail)
 
     with pytest.raises(RuntimeError) as excinfo:
         await harness.server.start()
 
     assert type(excinfo.value) is RuntimeError
-    assert isinstance(excinfo.value.__cause__, CodexAppServerSilentStartTimeout)
+    expected_cause = (
+        CodexAppServerSilentStartTimeout
+        if second_failure == "silent"
+        else module._CodexAppServerStartupResourceUnavailable
+    )
+    assert isinstance(excinfo.value.__cause__, expected_cause)
     assert len(harness.spawn_calls) == 2
-    # Both attempts were torn down: the silent one before the respawn, the
-    # replacement by start()'s failure cleanup.
-    assert len(harness.kill_calls) == 2
+    assert harness.server.proc is None
+    # Silent children are alive and must be killed; resource-refused children exited.
+    assert len(harness.kill_calls) == (first_failure, second_failure).count("silent")
 
 
-_SILENT_THEN_LISTENING_APP_SERVER = '''\
-"""Fake ``codex app-server``: alive but silent on spawn 1, listening on spawn 2."""
+async def test_start_resource_backoff_can_be_cancelled_before_respawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation after the resource failure cannot leave a replacement running."""
+    retry_started = asyncio.Event()
+    original_readiness = CodexNativeAppServer._wait_until_ready
+    original_snapshot = CodexNativeAppServer._startup_snapshot_event
+
+    async def _resource_failure(_self: CodexNativeAppServer) -> _FakeStartupClient:
+        _self.proc = Mock(returncode=1, pid=_SILENT_PID)
+        _self.recent_stderr = [_RESOURCE_STDERR]
+        await original_readiness(_self)
+        raise AssertionError("An exited app-server cannot initialize")
+
+    def _snapshot(
+        self: CodexNativeAppServer, event_name: str, exc: Exception, **attributes: object
+    ) -> dict[str, object]:
+        retry_started.set()
+        return original_snapshot(self, event_name, exc, **attributes)
+
+    harness = _respawn_harness(tmp_path, monkeypatch, _resource_failure)
+    monkeypatch.setattr(CodexNativeAppServer, "_startup_snapshot_event", _snapshot)
+    task = asyncio.create_task(harness.server.start())
+    try:
+        await asyncio.wait_for(retry_started.wait(), timeout=5)
+        assert harness.server.proc is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(harness.spawn_calls) == 1
+        assert harness.server.proc is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+_RETRYABLE_THEN_LISTENING_APP_SERVER = '''\
+"""Fake app-server: a retryable failure on spawn 1, listening on spawn 2."""
 import asyncio
 import json
 import os
@@ -274,8 +334,13 @@ from websockets.asyncio.server import serve
 state_dir = Path(os.environ["FAKE_APP_SERVER_STATE_DIR"])
 attempt = len(list(state_dir.glob("attempt-*"))) + 1
 (state_dir / f"attempt-{attempt}").write_text(str(os.getpid()))
+(state_dir / f"argv-{attempt}").write_text(json.dumps(sys.argv[1:]))
 host, port = sys.argv[sys.argv.index("--listen") + 1].removeprefix("ws://").split(":")
 first_mode = os.environ.get("FAKE_APP_SERVER_FIRST_MODE", "no_listener")
+if attempt == 1 and first_mode == "resource_unavailable":
+    print('Thread spawn failed.: Os { code: 11, kind: WouldBlock, '
+          'message: "Resource temporarily unavailable" }', file=sys.stderr, flush=True)
+    sys.exit(1)
 if attempt == 1 and first_mode == "no_listener":
     # Bound but never listening: connects are refused; the sleep outlasts the
     # test's readiness budget without lingering if teardown ever regresses.
@@ -325,11 +390,14 @@ def _free_port_outside_the_ephemeral_range() -> int:
     raise RuntimeError("no free loopback port between 20000 and 29999")
 
 
-@pytest.mark.parametrize("first_mode", ["no_listener", "no_initialize"])
-async def test_start_respawns_a_silent_app_server_on_the_same_transport(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_mode: str
+@pytest.mark.parametrize("first_mode", ["no_listener", "no_initialize", "resource_unavailable"])
+async def test_start_recovers_a_preinitialization_failure_on_the_same_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first_mode: str,
 ) -> None:
-    """An app-server that never initializes is replaced on the URL callers already hold."""
+    """Recoverable startup failures replace the child on the URL callers already hold."""
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
     source_home = tmp_path / "source-codex-home"
@@ -346,11 +414,18 @@ async def test_start_respawns_a_silent_app_server_on_the_same_transport(
         "_start_codex_model_discovery_process",
         AsyncMock(side_effect=OSError("no provider attribution probe in this test")),
     )
+    disabled_override = "mcp_servers.synthetic.enabled=false"
+    if first_mode == "resource_unavailable":
+        # Resource pressure must not trigger the fallback that removes MCP overrides.
+        plan = CodexLaunchPlan((disabled_override,), (), "applied", ("synthetic",))
+        monkeypatch.setattr(
+            "omnigent.mcp_disabled_servers.plan_codex_launch", lambda *_args, **_kwargs: plan
+        )
 
     state_dir = tmp_path / "app-server-state"
     state_dir.mkdir()
     script = tmp_path / "fake_app_server.py"
-    script.write_text(_SILENT_THEN_LISTENING_APP_SERVER)
+    script.write_text(_RETRYABLE_THEN_LISTENING_APP_SERVER)
     codex = tmp_path / "codex"
     codex.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     codex.chmod(0o755)
@@ -376,10 +451,22 @@ async def test_start_respawns_a_silent_app_server_on_the_same_transport(
             "attempt-2",
         ]
         assert (state_dir / "initialize-received").exists() is (first_mode == "no_initialize")
+        if first_mode == "resource_unavailable":
+            for attempt in (1, 2):
+                arguments = json.loads((state_dir / f"argv-{attempt}").read_text())
+                assert disabled_override in arguments
+            records = [
+                record
+                for record in caplog.records
+                if getattr(record, "event_name", None) == "codex_app_server_resource_start_respawn"
+            ]
+            assert len(records) == 1
+            assert records[0].attributes["app_server_state"] == "exited"
+            assert records[0].attributes["app_server_returncode"] == 1
         assert server.listen_url == listen_url
-        silent_pid = int((state_dir / "attempt-1").read_text())
-        # close() awaited the child, so it is reaped, not merely terminated.
-        assert not psutil.pid_exists(silent_pid)
+        first_pid = int((state_dir / "attempt-1").read_text())
+        # The first child must be reaped, not merely terminated.
+        assert not psutil.pid_exists(first_pid)
         assert server.proc is not None and server.proc.returncode is None
         # The runner and ``omnigent codex`` connect with the URL they captured
         # before start(); the replacement must answer there.
@@ -884,8 +971,26 @@ async def test_wait_until_ready_timeout_reports_listen_target_and_budget(
     assert excinfo.value.last_error_type == "ConnectionRefusedError"
 
 
-async def test_wait_until_ready_fails_at_once_when_the_process_exited(tmp_path: Path) -> None:
-    """An exited app-server raises a plain RuntimeError, never the respawnable subclass."""
+@pytest.mark.parametrize(
+    ("stderr", "retryable"),
+    [
+        (["Exit error"], False),
+        ([], False),
+        (["Error: invalid config.toml: duplicate key"], False),
+        (["Error: authentication rejected (HTTP 401)"], False),
+        (["WARN Resource temporarily unavailable (os error 11)"], False),
+        (["Error: failed to open state DB: Permission denied (os error 13)"], False),
+        ([_RESOURCE_STDERR], True),
+        (
+            ["Error: failed to open memories DB: Resource temporarily unavailable (os error 11)"],
+            True,
+        ),
+    ],
+)
+async def test_wait_until_ready_classifies_an_exited_process(
+    tmp_path: Path, stderr: list[str], retryable: bool
+) -> None:
+    """Only fatal local resource refusals get a startup replacement."""
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
     workspace = tmp_path / "workspace"
@@ -897,12 +1002,17 @@ async def test_wait_until_ready_fails_at_once_when_the_process_exited(tmp_path: 
         workspace,
     )
     server.proc = Mock(returncode=1)
-    server.recent_stderr = ["Exit error"]
+    server.recent_stderr = stderr
 
-    with pytest.raises(RuntimeError, match="exited early: Exit error") as excinfo:
+    with pytest.raises(RuntimeError, match="exited early:") as excinfo:
         await server._wait_until_ready()
 
-    assert type(excinfo.value) is RuntimeError
+    expected = (
+        codex_native_app_server._CodexAppServerStartupResourceUnavailable
+        if retryable
+        else RuntimeError
+    )
+    assert type(excinfo.value) is expected
     assert not isinstance(excinfo.value, codex_native_app_server.CodexAppServerSilentStartTimeout)
 
 
@@ -1351,20 +1461,50 @@ async def test_malformed_config_read_keeps_the_launch_model_provider_pin(
     assert [method for method, _params in client.requests] == ["config/read"]
 
 
-@pytest.mark.parametrize("saved", [False, True])
-@pytest.mark.parametrize("active", [None, [], ["codex"]])
+# The switch matrix, plus strict alone and strict beside an active disable.
+_HOOK_CASES = [
+    *((active, saved, False) for active in (None, [], ["codex"]) for saved in (False, True)),
+    (None, False, True),
+    (["codex"], True, True),
+]
+
+
+@pytest.mark.parametrize(
+    ("active", "saved", "strict", "command_config"),
+    [
+        *((*case, None) for case in _HOOK_CASES),
+        *(
+            (None, False, True, command)
+            for command in (
+                "direct",
+                "env",
+                "env-context",
+                "opaque",
+                "changed-home",
+                "removed-home",
+            )
+        ),
+    ],
+)
 async def test_disabled_mcp_launch_hook_uses_prepared_private_config(
-    tmp_path, monkeypatch, active, saved
+    tmp_path, monkeypatch, active, saved, strict, command_config
 ):
-    from tests._helpers.mcp_disabled_servers import launch_activation
+    from tests._helpers.mcp_disabled_servers import (
+        isolate_codex_system_layers,
+        launch_activation,
+        write_mcp_inheritance,
+    )
 
     active = launch_activation(active)
 
     from omnigent import mcp_disabled_servers as disabled
 
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    isolate_codex_system_layers(monkeypatch, tmp_path / "etc-codex")
     if saved:
         disabled.set_disabled(disabled.ServerKey("codex", "fixture"), True)
+    if strict:
+        write_mcp_inheritance({"inherit": False})
 
     async def ready(server):
         return _FakeStartupClient()
@@ -1372,9 +1512,42 @@ async def test_disabled_mcp_launch_hook_uses_prepared_private_config(
     harness = _respawn_harness(tmp_path, monkeypatch, ready)
     server = harness.server
     server.active_harnesses = active
+    if command_config:
+        server.app_server_command = ("codex", "-c", 'mcp_servers.extra.command="true"')
+        if command_config == "env":
+            server.app_server_command = ("env", "--", *server.app_server_command)
+        elif command_config == "env-context":
+            wrapped_cwd = tmp_path / "wrapped"
+            wrapped_cwd.mkdir()
+            (wrapped_cwd / ".codex").mkdir()
+            (wrapped_cwd / ".codex/config.toml").write_text(
+                '[mcp_servers.wrapped]\ncommand="true"\n'
+            )
+            server.app_server_command = (
+                "env",
+                "-C",
+                str(wrapped_cwd),
+                "WRAPPER_MARKER=1",
+                *server.app_server_command,
+            )
+        elif command_config == "opaque":
+            server.app_server_command = ("env", "-v", *server.app_server_command)
+        elif command_config == "changed-home":
+            server.app_server_command = (
+                "env",
+                f"CODEX_HOME={tmp_path / 'foreign-home'}",
+                *server.app_server_command,
+            )
+        elif command_config == "removed-home":
+            server.app_server_command = ("env", "-u", "CODEX_HOME", *server.app_server_command)
 
     (tmp_path / "source-codex-home/config.toml").write_text(
         '[mcp_servers.fixture]\ncommand="true"\n'
+        + (
+            f'[projects.{json.dumps(str(wrapped_cwd))}]\ntrust_level="trusted"\n'
+            if command_config == "env-context"
+            else ""
+        )
     )
     real_plan = disabled.plan_codex_launch
 
@@ -1382,19 +1555,33 @@ async def test_disabled_mcp_launch_hook_uses_prepared_private_config(
         private_home = kwargs["codex_home"]
         assert private_home == server.codex_home
         assert "fixture" in (private_home / "config.toml").read_text()
-        assert kwargs["cwd"] == server.cwd
+        assert kwargs["cwd"] == (wrapped_cwd if command_config == "env-context" else server.cwd)
         return real_plan(*args, **kwargs)
 
     hook = Mock(side_effect=plan)
     monkeypatch.setattr(disabled, "plan_codex_launch", hook)
+    if command_config in {"opaque", "changed-home", "removed-home"}:
+        with pytest.raises(disabled.McpStrictModeError, match="supported env wrapper"):
+            await server.start()
+        hook.assert_not_called()
+        return
     await server.start()
     try:
         hook.assert_called_once()
         assert hook.call_args.kwargs["executor"] == "codex-native"
         assert hook.call_args.kwargs["active_harnesses"] == active
+        assert hook.call_args.kwargs["launch_args"] == (
+            ("-c", 'mcp_servers.extra.command="true"') if command_config else ()
+        )
         baseline = tuple(hook.call_args.args[0])
+        denied_names = ["extra"] if strict and command_config else []
+        if command_config == "env-context":
+            denied_names.append("wrapped")
+        if (active and saved) or strict:
+            denied_names.append("fixture")
         expected = (
-            (*baseline, "mcp_servers.fixture.enabled=false") if active and saved else baseline
+            *baseline,
+            *(f"mcp_servers.{name}.enabled=false" for name in sorted(denied_names)),
         )
         assert tuple(server.config_overrides) == expected
     finally:
@@ -1479,11 +1666,15 @@ async def test_disabled_mcp_early_exit_retries_once(
         await harness.server.close()
 
 
-@pytest.mark.parametrize("last_attempt", ["ready", "silent", "exited"])
+@pytest.mark.parametrize(
+    ("last_attempt", "mixed_switch"),
+    [("ready", False), ("silent", False), ("exited", False), ("ready", True)],
+)
 async def test_disabled_mcp_retry_then_silent_respawn_keeps_fallback(
-    tmp_path, monkeypatch, caplog, last_attempt
+    tmp_path, monkeypatch, caplog, last_attempt, mixed_switch
 ):
     from omnigent import mcp_disabled_servers as disabled
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
 
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
     disabled.set_disabled(disabled.ServerKey("codex", "fixture"), True)
@@ -1501,7 +1692,10 @@ async def test_disabled_mcp_retry_then_silent_respawn_keeps_fallback(
     harness = _respawn_harness(tmp_path, monkeypatch, ready)
     (tmp_path / "source-codex-home/config.toml").write_text(
         '[mcp_servers.fixture]\ncommand="true"\n'
+        + ('[mcp_servers.strict_fixture]\ncommand="true"\n' if mixed_switch else "")
     )
+    if mixed_switch:
+        write_mcp_inheritance({"inherit": False, "allow": ["fixture"]})
     harness.server.active_harnesses = ["codex"]
     try:
         if last_attempt == "ready":
@@ -1512,6 +1706,9 @@ async def test_disabled_mcp_retry_then_silent_respawn_keeps_fallback(
         assert len(attempts) == len(harness.spawn_calls) == 3
         assert attempts[0] == (*attempts[1], "mcp_servers.fixture.enabled=false")
         assert attempts[1] == attempts[2]
+        if mixed_switch:
+            assert "mcp_servers.strict_fixture.enabled=false" in attempts[1]
+            assert "mcp_servers.fixture.enabled=false" not in attempts[1]
         assert caplog.text.count(disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT) == 1
     finally:
         await harness.server.close()

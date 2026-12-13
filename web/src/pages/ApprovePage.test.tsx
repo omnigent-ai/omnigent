@@ -90,6 +90,23 @@ describe("ApprovePage states", () => {
     expect(bold.parentElement?.textContent).toBe("Claude wants to call Bash");
   });
 
+  it("shows a Bash command's text on a directory-grant approval page", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValueOnce(
+      jsonResponse({
+        status: "pending",
+        message: "Claude wants to call **Bash**",
+        policy_name: "claude_native_permission",
+        content_preview: 'Bash({"command": "git push\\norigin release"})',
+        permission_directories: ["/worktrees/branch"],
+      }),
+    );
+    renderPage();
+
+    expect(await screen.findByTestId("approval-card-command")).toHaveTextContent(
+      "git push origin release",
+    );
+  });
+
   it.each([
     {
       button: "Approve & allow directories for this session",

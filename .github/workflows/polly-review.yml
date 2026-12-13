@@ -282,24 +282,25 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install tmux
+      - name: Install sandbox tools
         if: steps.creds.outputs.available == 'true'
         # tmux: Polly uses it for its shell terminal.
         run: |
           sudo apt-get update
-          sudo apt-get install -y tmux
+          sudo apt-get install -y tmux bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Cache virtualenv
         if: steps.creds.outputs.available == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv
-          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
+          key: polly-copy-venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
 
       - name: Install dependencies
         if: steps.creds.outputs.available == 'true'
         # Reviews a prefetched diff against trusted main; it does not run PR checks.
-        run: uv sync --extra all
+        run: uv sync --extra all --link-mode copy --no-editable
 
       - name: Install Claude Code CLI
         if: steps.creds.outputs.available == 'true'
@@ -312,80 +313,6 @@ jobs:
         uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
         with:
           harness: codex
-
-      - name: Set LLM credentials
-        if: steps.creds.outputs.available == 'true'
-        env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-        run: echo "LLM_API_KEY=${LLM_API_KEY}" >> "$GITHUB_ENV"
-
-      - name: Write gateway profile (~/.databrickscfg)
-        if: steps.creds.outputs.available == 'true'
-        env:
-          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-        run: |
-          # Use python to write the config safely — avoids interpolating
-          # secrets into a heredoc where special chars could break YAML.
-          python3 -c "
-          import pathlib, os
-          cfg = '[default]\nhost  = {host}\ntoken = {token}\n'.format(
-              host=os.environ['GATEWAY_BASE_URL'].removesuffix('/serving-endpoints'),
-              token=os.environ['LLM_API_KEY'],
-          )
-          pathlib.Path.home().joinpath('.databrickscfg').write_text(cfg)
-          "
-          echo "DATABRICKS_BEARER=${LLM_API_KEY}" >> "$GITHUB_ENV"
-
-      - name: Write Omnigent provider config
-        if: steps.creds.outputs.available == 'true'
-        env:
-          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
-          OMNIGENT_ANTHROPIC_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_MODEL }}
-          OMNIGENT_ANTHROPIC_OPUS_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_OPUS_MODEL }}
-          OMNIGENT_OPENAI_MODEL: ${{ vars.OMNIGENT_CI_OPENAI_MODEL }}
-        run: |
-          : "${OMNIGENT_ANTHROPIC_MODEL:?Set OMNIGENT_CI_ANTHROPIC_MODEL}"
-          : "${OMNIGENT_ANTHROPIC_OPUS_MODEL:?Set OMNIGENT_CI_ANTHROPIC_OPUS_MODEL}"
-          : "${OMNIGENT_OPENAI_MODEL:?Set OMNIGENT_CI_OPENAI_MODEL}"
-          mkdir -p "$HOME/.omnigent"
-          # Use python to write the config safely — avoids interpolating
-          # secrets/URLs into a heredoc where special chars could break YAML.
-          # Uses json (stdlib) instead of yaml to avoid needing PyYAML on
-          # the system python; the output is valid YAML (JSON is a subset).
-          python3 -c "
-          import pathlib, os, json
-          from omnigent.databricks_ai_gateway import ci_gateway_base_url, ci_request_tags
-          if not ci_request_tags(strict=True).get('pipeline'):
-              raise ValueError('CI pipeline is required')
-          gw = os.environ['GATEWAY_BASE_URL']
-          cfg = {
-              'providers': {
-                  'databricks-gateway': {
-                      'kind': 'gateway',
-                      'default': ['anthropic', 'openai'],
-                      'anthropic': {
-                          'base_url': ci_gateway_base_url(gw, 'anthropic'),
-                          'api_key_ref': 'env:LLM_API_KEY',
-                          # Fable's auto-permission classifier needs a routable Opus fallback.
-                          'models': {
-                              'default': os.environ['OMNIGENT_ANTHROPIC_MODEL'],
-                              'opus': os.environ['OMNIGENT_ANTHROPIC_OPUS_MODEL'],
-                          },
-                      },
-                      'openai': {
-                          'base_url': ci_gateway_base_url(gw, 'codex/v1'),
-                          'api_key_ref': 'env:LLM_API_KEY',
-                          'wire_api': 'responses',
-                          'models': {'default': os.environ['OMNIGENT_OPENAI_MODEL']},
-                      },
-                  }
-              }
-          }
-          pathlib.Path.home().joinpath('.omnigent', 'config.yaml').write_text(
-              json.dumps(cfg, indent=2)
-          )
-          "
 
       - name: Collect PR context
         if: steps.creds.outputs.available == 'true'
@@ -473,6 +400,13 @@ jobs:
               raise SystemExit(f"::error::Cannot read required database review guidance at {database_guidance_path}: {exc}") from exc
           if not database_guidance.strip():
               raise SystemExit(f"::error::Required database review guidance is empty: {database_guidance_path}")
+          event_loop_guidance_path = pathlib.Path("docs/EVENT_LOOP_BEST_PRACTICES.md").resolve()
+          try:
+              event_loop_guidance = event_loop_guidance_path.read_text(encoding="utf-8")
+          except (OSError, UnicodeError) as exc:
+              raise SystemExit(f"::error::Cannot read required event-loop review guidance at {event_loop_guidance_path}: {exc}") from exc
+          if not event_loop_guidance.strip():
+              raise SystemExit(f"::error::Required event-loop review guidance is empty: {event_loop_guidance_path}")
           reference_policy_path = pathlib.Path("dev/lint/lint_reference_policy.py").resolve()
           try:
               reference_policy = reference_policy_path.read_text(encoding="utf-8")
@@ -525,7 +459,7 @@ jobs:
           # sections. Build the numbered list so the numbering stays contiguous
           # regardless of whether the visual item is present.
           standard_items = [
-              "**Blocking issues** — clearly evidenced unrelated changes, correctness bugs, broken contracts, missing error handling on failure paths, data loss risks, mandatory database best-practice violations.",
+              "**Blocking issues** — clearly evidenced unrelated changes, correctness bugs, broken contracts, missing error handling on failure paths, data loss risks, mandatory database best-practice violations, new load that isn't behind a default-off flag (see Load safety), work that holds the server's event loop (see Event-loop safety).",
               "**Security vulnerabilities** — injection (SQL, command, template), authentication/authorization bypasses, secret exposure, unsafe deserialization, path traversal, SSRF, and any change that weakens an existing security boundary. Flag even subtle issues.",
               "**Non-blocking notes** — scope clarification questions, design concerns or edge cases worth flagging (brief).",
               "**Approach** — is there a materially simpler or more consistent way to reach the PR's stated goal, given existing patterns in the repo (config surfaces, variables, helpers, conventions)? Name the concrete alternative briefly, or say the approach is sound. Never blocking.",
@@ -624,6 +558,12 @@ jobs:
           is part of each reviewer's acceptance contract. If it cannot be read,
           report an incomplete review and the failure; do not claim a clean review.
 
+          The event-loop review reference is `{event_loop_guidance_path}`, from the
+          trusted checkout. The same requirement applies: Polly and every reviewer
+          must read the full document with their own tools, every reviewer task
+          includes its absolute path and the requirement to apply it, and an
+          unreadable document means an incomplete review, not a clean one.
+
           **Security:** you are running in a CI environment with access to secrets
           (LLM API keys, gateway tokens). Never include secrets, tokens, or
           credentials in your output, and never make outbound network calls
@@ -648,6 +588,10 @@ jobs:
           Put test-specific action items only in the notes described below.
 
           ### Tests
+          Above the table, count how many new or materially changed test cases meet
+          the test rule out of all assessed, naming the rest. This is a rule judgment,
+          not an execution result. Count parameterized cases separately; include
+          obviously useful exceptions only with a one-line reason.
           Include a compact table with columns: Test / case, Behavior protected,
           Layer, Needed?, and Action / rationale. Use exact file paths and test/case
           names in the table. When only one test/support file changed, you may
@@ -658,6 +602,8 @@ jobs:
           cases may share a row only when their purpose and recommendation match.
           Use one of keep, consolidate, move layer, remove, or uncertain in Needed?,
           and explain each one. All five fields are required for each assessment row.
+          Behavior protected names the production code and bug guarded; Action /
+          rationale gives the more-than-10% miss judgment or the exception's reason.
           Assess changed fixtures/helpers or documentation-only
           test edits explicitly without inventing test cases. Every changed test/support
           file listed above must appear here. Also describe missing coverage and whether
@@ -692,7 +638,7 @@ jobs:
           - Do not assume the reader has prior knowledge. Explain and provide context when needed.
           - Format multiple sub-points as a list.
 
-          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
+          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices, the Load safety gate rule and the Event-loop safety rules), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
 
           **Reference policy** — treat new violations as blocking contract violations.
           Read `{reference_policy_path}` from the trusted checkout for the
@@ -718,6 +664,91 @@ jobs:
           conditions and exceptions; treat recommendations as contextual guidance,
           not automatic blockers. Cite the relevant section and concrete file/line
           evidence for each finding. Do not flag unchanged historical violations.
+
+          **Load safety** — code merged to `main` can reach a large deployment at any
+          release, so new load must ship turned off. Assume many server replicas, each
+          with many connected runners and sessions.
+          - **Gate new load (blocking).** New database, connection or external-service
+            load that grows with connections, sessions, runners, hosts or time must sit
+            behind a default-off feature flag (`omnigent/server/feature_flags.py`). The
+            flag is checked once, at a single choke point such as a loop's entry or a
+            task's creation, so that with the flag off none of that load runs. Read the
+            flag where it's used, so it can be turned off at runtime. For a long-lived
+            loop, the check runs before each iteration's I/O, or turning the flag off
+            cancels the task.
+            - This load means:
+              - new or changed loops, timers, background tasks and polling;
+              - work on every request, connect or message of a hot path (session create,
+                events, message post, session list, runner or host connect), or work that
+                fans out to everything a runner, host or user owns;
+              - pool, executor, concurrency and connection sizing;
+              - unbounded reads.
+              A bounded primary-key read on a path that already queries isn't new load.
+            - Code that runs only after a live check of an existing default-off flag,
+              before any I/O, is already gated. A per-owner Factory check counts, but a
+              check that only says a feature might be on doesn't. Prefer an existing flag
+              over adding a new one.
+            - Don't ask for a gate on any of these:
+              - in-memory or text changes, or validation;
+              - error or status codes, or one-off startup queries;
+              - per-process client code;
+              - tests, docs or CI;
+              - code that already does nothing while its feature is off.
+          - **Show the off path (non-blocking).** Ask for two things:
+            - a test that counts statements or calls with the flag off, and fails if the
+              gate is removed (`tests/_helpers/statements.py`);
+            - a PR description that names the flag, its default, and what runs when it's
+              on, including how often and the queries per pass.
+          - **Schema (non-blocking).** A migration can't be flagged. Ask for its deploy
+            order, and check that code reading or writing the new schema is behind the
+            flag.
+          - **Costly shapes (non-blocking, even behind a gate).** Point these out,
+            because they decide whether the flag can ever be turned on:
+            - a loop with no exit for as long as a connection lasts;
+            - a poll interval under a second;
+            - a backoff that resets to its fastest rate;
+            - per-connect work proportional to everything a runner or user owns;
+            - full-row reads where a bounded read would do;
+            - a write to another service on every message that could be coalesced;
+            - repeated lookups that don't cache "not found";
+            - scheduled work that all fires at once instead of spreading with jitter.
+            For new per-connect or per-session work, ask for its steady-state cost.
+          - **Simplicity (non-blocking).** Reliability comes from simplicity. Note any
+            change that adds a lot of code in the name of reliability when a smaller
+            option exists, such as reverting, leaving inert code alone, or one check at
+            the choke point, and name that option. Also flag the same gate checked at
+            many call sites instead of once at the choke point.
+          These checks supplement the mandatory database rules. A flag doesn't waive
+          bounded-query or schema-deployment requirements.
+
+          **Event-loop safety** — each server process serves every request, socket
+          and stream from one asyncio event loop, so work that holds it stalls the
+          whole replica. Apply the event-loop reference to changed code that runs on
+          the server's loop: `async def` code in `omnigent/server/**` and
+          `omnigent/runtime/**`, and the synchronous code it calls. Its Required
+          rules are blocking:
+          1. synchronous I/O on the loop: store or database calls, sync HTTP or
+             gRPC, file or filesystem work (including many small `stat` or finder
+             calls in a loop), `subprocess`, `time.sleep`, blocking locks;
+          2. CPU on the loop that grows with input size: JSON or YAML parse and
+             encode, `jsonable_encoder` (including FastAPI's encoding of a pydantic
+             object an async route returns), per-item model builds, compression;
+          3. new per-request, per-connect or per-tick work that grows with an
+             unbounded collection, even when offloaded, because offloaded
+             pure-Python work still holds the GIL;
+          4. offloaded work in a bare `asyncio.to_thread`, which keeps running after
+             its request is cancelled, where the caller then releases a lock, runs
+             cleanup or a retry, or depends on write order;
+          5. the same row or store object read twice in one request or event hop on
+             a hot path.
+          Follow each call into its definition, and cite the `async def` caller, the
+          call chain, the blocking call and what makes it grow. Small constant CPU or
+          in-memory work is non-blocking; synchronous I/O never is. A blocker clears
+          with the evidence the reference names: a stated bound for CPU or in-memory
+          work, or a test that shows the loop stays free. Suggest its
+          remedies: cut the work, or move it off the loop with a bound
+          (`to_thread_joined` for writes). Never suggest a rate limit, a
+          throttle, a longer interval or a smaller workload.
 
           For routing changes, consider `host_id` sharding, including parent-host
           inheritance and retry affinity. Report verified bugs only under **Blocking issues**
@@ -780,19 +811,44 @@ jobs:
           clarification first; suggest splitting only when outcomes are independent.
           Report the scope assessment in the required Summary subsection.
 
-          **Test assessment:** Apply all three checks to added, modified, and removed
-          tests, and inspect relevant existing tests before asking for more. The
-          checkout contains review code; use the saved diff for PR changes. Distinguish
+          **Test assessment:** Inspect relevant existing tests before asking for more.
+          Apply these checks to tests the PR adds or materially changes; for existing tests it only touches, point out violations without asking the author to rewrite them.
+          The checkout contains review code; use the saved diff for PR changes. Distinguish
           verified coverage from unavailable context, and do not claim tests passed
           unless execution evidence is provided. Pass these checks to every reviewer.
 
-          - **Necessity and consolidation:** Identify the distinct behavior or failure
-            each test protects. Flag redundant scenarios, assertions that merely
+          - **Necessity and consolidation:** For each new or materially changed test,
+            name the production code and bug it guards. Judge from the diff whether
+            an AI reviewer reading only that diff would miss the bug more than 10%
+            of the time. If not, propose removing or consolidating the test unless
+            it is obviously useful; ask for a one-line reason for that exception.
+            This is your judgment, not a measured rate; do not plant bugs or run
+            blind reviewers. A test guarding only a missing or inverted check in a
+            few plain diff lines usually fails. Ordering, concurrency, retries,
+            state across calls, database dialects and code outside the diff often
+            hide bugs. Flag redundant scenarios, assertions that merely
             mirror implementation details, and excessive fixtures or setup. Suggest
             extending an existing test or parameterizing cases when it preserves
             distinct assertions and useful failure diagnostics. Name the tests to
             combine or remove and the coverage that remains; do not demand fewer
             tests merely because the diff is large or the suite already has many.
+            The more-than-10% miss judgment, not size, is the reason to cut tests.
+          - **Real outcomes:** A patch or replacement fails the rule when it replaces
+            project logic the test exists to check, or logic on the path from its input
+            to the outcome asserted, even for error-only fault injection. Inspect inherited
+            setup; count every parameterized case running under such a patch as failing.
+            A fault requiring such a patch suggests the wrong test layer. Use move layer
+            when real code or an outside-boundary fake can produce the outcome, and say
+            how; use remove when nothing distinct remains. Fakes are fine at real outside
+            boundaries: runner transport, network, clock, randomness, generated IDs, LLM
+            or model providers, Slack, GitHub and other third-party services, including
+            through project seams or thin wrappers (e.g. patched now_epoch or fake runner
+            client). An inherited stand-in for a separate subsystem the assertions do not
+            depend on is a note at most, not a failure. Assertions that a project function
+            was called or how often fail the rule; call checks on outside fakes need an
+            outcome check too.
+          - **Header:** Flag new test files without a one-line module docstring or top
+            comment saying what they guard.
           - **Coverage:** Map changed behavior to meaningful assertions. Check the
             relevant happy path, regression trigger, and material failure paths or
             boundaries, including coverage lost through test deletion or weakened
@@ -800,21 +856,23 @@ jobs:
             executing code or asserting mocked results alone is insufficient. Credit
             existing coverage even when no test file changes. Request only concrete
             missing scenarios tied to this diff, not speculative exhaustive cases.
-          - **Test layer:** Prefer the smallest reliable test that catches the failure:
-            unit tests for isolated logic and component behavior (including Vitest),
-            integration tests for component contracts, and E2E tests for full user
-            flows or browser/runtime wiring that lower layers cannot establish.
+          - **Test layer:** Prefer route-level journeys through real stores, a few UI
+            smoke journeys per area, and grids for security, flags-off behavior,
+            retries, limits, database dialects, migrations, and query and time budgets.
+            When several tests fail the rule, name the tests to replace with a journey
+            or grid and what stays covered. A long shared parameterized body branching
+            between refusals and successes is a sign to split: propose one main-path
+            journey and focused refusal/failure grids, naming what each keeps.
             Do not require both unit and E2E tests for the same assertion by default.
-            Explain what an E2E test uniquely verifies before recommending one; move
-            redundant E2E cases to a lower layer only if the relevant boundary remains
-            covered. UI behavior changes do not automatically require a new or
-            modified browser test: existing coverage or focused unit/component
-            tests may suffice. Do not request a waiver label for missing E2E edits.
+            Explain what an E2E test uniquely verifies before recommending one.
+            Existing coverage may suffice; do not request a waiver label for missing E2E edits.
 
-          Keep consolidation and test-layer suggestions non-blocking. For a coverage
-          gap, name the unprotected behavior and smallest suitable test; missing tests
-          alone are not proof of a correctness bug. Apply the blocking criteria above
-          when a demonstrated bug or explicit contract violation is also present.
+          Keep findings under this test rule non-blocking unless a test hides a real
+          bug, such as skipping the path it claims to check. Do not request tests that
+          fail this rule; treat someone else's request for such a test as non-blocking.
+          For a coverage gap, name the unprotected behavior and a suitable test that
+          meets this rule; missing tests alone are not proof of a correctness bug.
+          Apply the blocking criteria above to demonstrated bugs or contract violations.
 
           **Lockfile pins** — review the "Changed lockfile pins" section above and flag
           as a **blocking security issue** any of:
@@ -847,19 +905,15 @@ jobs:
           HEAD_SHA: ${{ steps.ctx.outputs.head_sha }}
         run: ':'
 
-      - name: Mint App token
-        id: app-token
-        if: steps.creds.outputs.available == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
-          private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
-
       - name: Run Polly review
         if: steps.creds.outputs.available == 'true'
         id: polly
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
+          OMNIGENT_ANTHROPIC_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_MODEL }}
+          OMNIGENT_ANTHROPIC_OPUS_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_OPUS_MODEL }}
+          OMNIGENT_OPENAI_MODEL: ${{ vars.OMNIGENT_CI_OPENAI_MODEL }}
           OMNIGENT_CI_PIPELINE: polly-review
           OMNIGENT_CI_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           OMNIGENT_CI_REVIEWED_SHA: ${{ steps.ctx.outputs.head_sha }}
@@ -869,7 +923,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          prompt=$(cat /tmp/review_prompt.txt)
           review_started=$(date +%s)
           review_timeout=$(( POLLY_REVIEW_DEADLINE - review_started ))
           if [ "$review_timeout" -le 0 ]; then
@@ -877,15 +930,12 @@ jobs:
             exit 124
           fi
 
-          # Run Polly headlessly with -p; it starts a local server, sends
-          # one turn, prints the assistant response, and exits.
-          # --no-session: ephemeral run, no persistent session state.
+          # The outer jail contains the coordinator, tools, server, and all workers.
           review_status=0
           OMNIGENT_HEADLESS_TIMEOUT_S="$review_timeout" \
-            timeout --signal=INT --kill-after=30s "$review_timeout" uv run omnigent run examples/polly/ \
-            --harness "$OMNIGENT_POLLY_HARNESS" --model "$OMNIGENT_POLLY_MODEL" \
-            -p "$prompt" \
-            --no-session \
+            timeout --signal=INT --kill-after=30s "$review_timeout" uv run --no-sync python -m dev.polly_review \
+            --prompt /tmp/review_prompt.txt --diff /tmp/pr_diff.txt \
+            --process-logs /tmp/polly-process-logs \
             2>polly-stderr.log \
             | tee /tmp/polly_output.txt \
             || review_status=$?
@@ -937,7 +987,7 @@ jobs:
       - name: Note model-capacity failure
         if: ${{ !cancelled() && steps.polly.outputs.model_at_capacity == 'true' }}
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -978,6 +1028,17 @@ jobs:
             exit 1
           fi
 
+      - name: Mint App token
+        id: app-token
+        if: steps.polly.outputs.review_ready == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+
       - name: Post review comment
         id: publish
         if: steps.polly.outputs.review_ready == 'true'
@@ -1011,7 +1072,8 @@ jobs:
           GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
         run: |
           python3 <<'PY'
-          import os, pathlib
+          import os, pathlib, runpy
+          process_logs = runpy.run_path('.github/scripts/polly-review-summary.py')['process_logs']
           destination = pathlib.Path('/tmp/polly-diagnostics')
           destination.mkdir(parents=True, exist_ok=True)
           sources = {
@@ -1020,13 +1082,11 @@ jobs:
               'polly-review.txt': pathlib.Path('/tmp/polly_review.txt'),
               'diff-summary.json': pathlib.Path('/tmp/pr_diff_summary.json'),
           }
-          logs = pathlib.Path.home() / '.omnigent' / 'logs'
-          for source in logs.rglob('*.log'):
-              sources['process-logs/' + str(source.relative_to(logs))] = source
-          for name, source in sources.items():
-              if not source.is_file():
-                  continue
-              text = source.read_text(errors='replace')
+          texts = {name: source.read_text(errors='replace')
+                   for name, source in sources.items() if source.is_file()}
+          for name, text in process_logs(pathlib.Path('/tmp/polly-process-logs')):
+              texts['process-logs/' + name] = text
+          for name, text in texts.items():
               for key in ('LLM_API_KEY', 'GATEWAY_BASE_URL'):
                   value = os.environ.get(key)
                   if value:
@@ -1042,6 +1102,7 @@ jobs:
 
       - name: Upload Polly diagnostics
         if: always() && (failure() || (steps.polly.outcome != '' && steps.polly.outcome != 'skipped'))
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: polly-review-logs-${{ github.run_id }}

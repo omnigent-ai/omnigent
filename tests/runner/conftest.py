@@ -208,6 +208,9 @@ class _FakeMcpManager:
         return f"called {tool_name}"
 
 
+_snapshot_json_dumps = json.dumps
+
+
 class _ScriptedHarnessClient:
     """Records every POST body; streams a scripted SSE response on request."""
 
@@ -226,6 +229,9 @@ class _ScriptedHarnessClient:
         :returns: None.
         """
         self.posted_bodies: list[dict[str, Any]] = []
+        # Bodies alias the live history list, so snapshot each POST's exact
+        # JSON at post time for assertions about individual turns.
+        self.posted_snapshots: list[str] = []
         self._sse_frames = sse_frames
         self._stream_finished = stream_finished
         self.patched_events: list[dict[str, Any]] = []
@@ -234,6 +240,7 @@ class _ScriptedHarnessClient:
         """Capture body + return a context manager streaming scripted frames."""
         del method, url, timeout
         self.posted_bodies.append(json)
+        self.posted_snapshots.append(_snapshot_json_dumps(json))
         scripted = self._sse_frames
         stream_finished = self._stream_finished
 
@@ -921,3 +928,13 @@ def pinned_runner_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr("omnigent.process_logging._current_process_log_path", log_path)
     monkeypatch.setenv(PROCESS_LOG_FILE_ENV_VAR, str(log_path))
     return log_path
+
+
+@pytest.fixture
+def latest_instructions(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Give the test an empty map of saved session instructions, keyed by session id."""
+    from omnigent.runner import session_instructions
+
+    latest: dict[str, str] = {}
+    monkeypatch.setattr(session_instructions, "_latest", latest)
+    return latest

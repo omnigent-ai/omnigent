@@ -11,9 +11,18 @@ from playwright.sync_api import Page, Route, expect
 from tests._helpers.session import bundle_files
 
 
-@pytest.mark.parametrize("strip_if_match", [False, True], ids=["if-match", "no-if-match"])
-@pytest.mark.parametrize("strip_etag", [False, True], ids=["etag", "no-etag"])
-@pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
+# Without an ETag the client sends no If-Match, so there is no If-Match left to strip.
+@pytest.mark.parametrize(
+    ("mobile", "strip_etag", "strip_if_match"),
+    [
+        pytest.param(False, False, False, id="desktop-etag-if-match"),
+        pytest.param(False, False, True, id="desktop-etag-no-if-match"),
+        pytest.param(False, True, False, id="desktop-no-etag-if-match"),
+        pytest.param(True, False, False, id="mobile-etag-if-match"),
+        pytest.param(True, False, True, id="mobile-etag-no-if-match"),
+        pytest.param(True, True, False, id="mobile-no-etag-if-match"),
+    ],
+)
 def test_custom_agent_edit_preserves_fields_and_recovers_conflict(
     page: Page, live_server: str, mobile: bool, strip_etag: bool, strip_if_match: bool
 ) -> None:

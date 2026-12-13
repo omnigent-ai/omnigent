@@ -1853,13 +1853,15 @@ async def test_background_task_result_wakes_session_whose_turn_ended(
             f"background task {handle['handle_id']} (sys_session_list) finished (completed)"
             in wake_text
         )
-    noun = "result" if pending == 1 else "results"
-    assert f"{pending} {noun} waiting in inbox" in wake_text
+    assert "results waiting in inbox" in wake_text
     assert "sys_read_inbox" in wake_text
 
 
 @pytest.mark.asyncio
-async def test_parent_idle_with_stuck_wake_flag_posts_recovery_wake() -> None:
+@pytest.mark.parametrize("delayed_ack", [False, True], ids=["immediate", "delayed-ack"])
+async def test_parent_idle_with_stuck_wake_flag_posts_recovery_wake(
+    delayed_ack: bool, tmp_path: Path
+) -> None:
     """
     Unread results keep a parent busy through its recovery wake.
 
@@ -1874,7 +1876,39 @@ async def test_parent_idle_with_stuck_wake_flag_posts_recovery_wake() -> None:
     child_b = "06bc724cd3a9b5ee75c95a057a561cfb"
     child_c = "8cc1d911d72dee40ec6956d369f0b55a"
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    server_client = _WakeRecordingServerClient(parent_id)
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    # Real intake distinguishes a needed recovery episode from a transport replay.
+    receiver = create_runner_app(
+        process_manager=HarnessProcessManager(tmp_parent=tmp_path / "wake-receiver"),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    receiver_id = "wake-delivery-receiver"
+    receiver.state.begin_turn_slot(receiver_id)
+    receiver_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=receiver), base_url="http://receiver"
+    )
+    release_ack, ack_returned = asyncio.Event(), asyncio.Event()
+    accepted: list[str] = []
+
+    class DelayedAcknowledgement(_WakeRecordingServerClient):
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url == self._parent_events_path:
+                data = kwargs["json"]["data"]
+                response = await receiver_client.post(
+                    f"/v1/sessions/{receiver_id}/events",
+                    json={"type": "message", **data, "persisted_item_id": data["stable_id"]},
+                )
+                assert response.status_code == 202, response.text
+                accepted.append(response.json()["status"])
+                result = await super().post(url, **kwargs)
+                if len(self.wake_posts) == 2 and delayed_ack:
+                    await release_ack.wait()
+                    ack_returned.set()
+                return result
+            return await super().post(url, **kwargs)
+
+    server_client = DelayedAcknowledgement(parent_id)
     gate = asyncio.Event()
     harness_client = _BlockingHarnessClient(
         [
@@ -1960,6 +1994,12 @@ async def test_parent_idle_with_stuck_wake_flag_posts_recovery_wake() -> None:
                 f"parent goes idle, got {wakes_before_idle}."
             )
 
+            # The receiver consumed both wakes, but the second acknowledgement can lag.
+            consumed = receiver.state.session_message_buffers.pop(receiver_id)
+            receiver.state.begin_turn_slot(receiver_id, inputs=consumed)
+            receiver.state.on_proxy_stream_end(receiver_id)
+            receiver.state.begin_turn_slot(receiver_id)
+
             # End the parent turn with unread results, then await the recovery wake.
             gate.set()
             try:
@@ -1979,6 +2019,11 @@ async def test_parent_idle_with_stuck_wake_flag_posts_recovery_wake() -> None:
                 f"Expected the recovery wake to bring the count to 3, got "
                 f"{len(server_client.wake_posts)}."
             )
+            assert accepted == ["buffered", "buffered", "buffered"], accepted
+            release_ack.set()
+            if delayed_ack:
+                await asyncio.wait_for(ack_returned.wait(), timeout=5)
+
             parent_statuses = [
                 event["status"]
                 for event in _drain_session_event_queue(
@@ -2019,6 +2064,8 @@ async def test_parent_idle_with_stuck_wake_flag_posts_recovery_wake() -> None:
             for _ in range(10):
                 await asyncio.sleep(0)
     finally:
+        release_ack.set()
+        await receiver_client.aclose()
         gate.set()
         subagent_work.unregister_subagent_work(child_a)
         subagent_work.unregister_subagent_work(child_b)
@@ -2037,15 +2084,14 @@ async def test_parent_idle_with_stuck_wake_flag_posts_recovery_wake() -> None:
         f"{len(server_client.wake_posts)}."
     )
     # Recovery wake (3rd) names child B — the latest completed at turn end, not
-    # C — and reports the 2 results stranded then (A + B, before C).
+    # C. Its text stays unchanged when the inbox count changes during a retry.
     recovery_text = server_client.wake_posts[2]["data"]["content"][0]["text"]
     assert "sub-agent gpt/debate finished (completed)" in recovery_text, (
         f"Recovery wake should name child B (gpt/debate), the latest "
         f"completed child at turn end; got: {recovery_text!r}"
     )
-    assert "2 results waiting in inbox" in recovery_text, (
-        f"Recovery wake should report the 2 results stranded at turn end "
-        f"(A's + B's, before C); got: {recovery_text!r}"
+    assert "results waiting in inbox" in recovery_text, (
+        f"Recovery wake should say results are waiting; got: {recovery_text!r}"
     )
     assert "sys_read_inbox" in recovery_text
 
@@ -2414,7 +2460,7 @@ async def test_repeat_identical_recovery_wake_is_suppressed() -> None:
             )
             recovery_text = server_client.wake_posts[2]["data"]["content"][0]["text"]
             assert "sub-agent gp/fanout finished (completed)" in recovery_text
-            assert "2 results waiting in inbox" in recovery_text
+            assert "results waiting in inbox" in recovery_text
             await _wait_turn_idle()
 
             # 4. Start T2 (clears the flag). Drain one inbox item, then child C
@@ -2578,7 +2624,7 @@ async def test_recovery_wake_fires_again_for_an_episode_after_a_full_drain() -> 
                 f"{len(server_client.wake_posts)}."
             )
             assert (
-                "2 results waiting in inbox"
+                "results waiting in inbox"
                 in (server_client.wake_posts[2]["data"]["content"][0]["text"])
             )
 
@@ -2999,6 +3045,28 @@ async def test_message_turn_lifecycle_status_suppressed_for_terminal_backed_harn
         # decide whether a PTY watcher owns this session's status.
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
     )
+    browser_labels: list[object] = []
+    relay_labels = {"omnigent.test/source": "first-turn-fallback"}
+    if harness == "antigravity-native":
+        from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+        from omnigent.tools import browser_agent_tools
+
+        async def labels(**_kwargs: Any) -> dict[str, str]:
+            return relay_labels
+
+        async def skip_auto_create(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("exercise the first-turn relay fallback")
+
+        async def filter_browser_tools(schemas: Any, **kwargs: Any) -> Any:
+            browser_labels.append(kwargs.get("session_labels"))
+            return schemas
+
+        monkeypatch.setattr(agy_bridge, "_BRIDGE_ROOT", tmp_path / "agy-bridges")
+        monkeypatch.setattr(runner_app, "_session_labels_for_runner_spawn", labels)
+        monkeypatch.setattr(runner_app, "_auto_create_antigravity_terminal", skip_auto_create)
+        monkeypatch.setattr(
+            browser_agent_tools, "filter_native_relay_browser_tools", filter_browser_tools
+        )
     stream_finished = asyncio.Event()
     harness_client = _ScriptedHarnessClient([], stream_finished=stream_finished)
     app = create_runner_app(
@@ -3061,6 +3129,8 @@ async def test_message_turn_lifecycle_status_suppressed_for_terminal_backed_harn
         # DELETE cancels the background turn so it can't outlive the test.
         await client.delete(f"/v1/sessions/{session_id}")
 
+    if harness == "antigravity-native":
+        assert browser_labels == [relay_labels]
     assert statuses == expected_statuses, (
         f"harness={harness}: expected runner turn lifecycle statuses "
         f"{expected_statuses!r}, got {statuses!r}. Claude-native must rely "

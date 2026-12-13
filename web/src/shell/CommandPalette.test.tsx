@@ -13,11 +13,41 @@ import * as commandPaletteModule from "./CommandPalette";
 import { CommandPalette } from "./CommandPalette";
 import type { WorkspaceHistoryFacts } from "./workspaceCommands/model";
 import { useWorkspaceHistoryCommands } from "./workspaceCommands/useWorkspaceHistoryCommands";
+import type * as ServerOriginModule from "@/lib/serverOrigin";
+import type { Session } from "@/lib/types";
+import { FileActionHost } from "./fileCommands/FileActionHost";
+import { publishFocusedFile, useFocusedFileStore } from "./fileCommands/focusedFile";
+import { WORKSPACE_FILES_NOT_SHARED_REASON } from "./fileCommands/model";
+import { resolveFileCommandTarget } from "./fileCommands/target";
+import { useFileCommands } from "./fileCommands/useFileCommands";
+import { useFilePaletteCommands } from "./fileCommands/useFilePaletteCommands";
+import { FileViewerContext } from "./FileViewerContext";
+import { isCommandListed, usePaletteCommandsStore } from "@/store/paletteCommands";
+
+// Share file opens this stand-in, which names the file and session it shares.
+vi.mock("@/components/PermissionsModal", () => ({
+  PermissionsModal: ({
+    sessionId,
+    filePath,
+    open,
+  }: {
+    sessionId: string;
+    filePath?: string;
+    open: boolean;
+  }) => (open ? <div role="dialog" aria-label={`Share ${filePath} in ${sessionId}`} /> : null),
+}));
+
+// The test origin is localhost, where sharing is unavailable; the Share file cases are remote.
+vi.mock("@/lib/serverOrigin", async (importOriginal) => ({
+  ...(await importOriginal<typeof ServerOriginModule>()),
+  isCurrentServerLocal: () => false,
+}));
 
 const navigate = vi.fn();
 vi.mock("@/lib/routing", () => ({
   useNavigate: () => navigate,
   useLocation: () => ({ pathname: "/", search: "", hash: "", state: null, key: "default" }),
+  useRebasePath: () => (path: string) => path,
 }));
 
 const useConversations = vi.fn();
@@ -37,6 +67,13 @@ let sidebarSessions: { pages: { data: unknown[] }[] } | undefined;
 vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
   ...(await importOriginal<typeof SidebarDataModule>()),
   useOptionalLoadedConversations: () => sidebarSessions,
+  useLoadedConversationsSelector: (
+    select: Parameters<typeof SidebarDataModule.useLoadedConversationsSelector>[0],
+  ) =>
+    select({
+      rows: sidebarSessions?.pages.flatMap((page) => page.data) as Conversation[] | undefined,
+      isLoading: false,
+    }),
 }));
 
 function conv(
@@ -318,7 +355,8 @@ describe("CommandPalette — sessions", () => {
     ]);
     const { onOpenChange } = renderPalette({ sessionsOnly: true });
     fireEvent.change(screen.getByTestId("command-palette-input"), { target: { value: "fxprs" } });
-    expect(screen.getByText("Fix the parser")).toBeTruthy();
+    // By name: a palette that marks each fuzzy-matched letter splits the label's text.
+    expect(screen.getByRole("option", { name: /Fix the parser/ })).toBeTruthy();
     expect(screen.queryByText("Deploy API")).toBeNull();
     expect(screen.queryByText("Unrelated")).toBeNull();
     expect(screen.queryByText("Go to Inbox")).toBeNull();
@@ -692,6 +730,53 @@ describe("CommandPalette — match preview", () => {
   });
 });
 
+describe("CommandPalette — focus as it closes", () => {
+  /** A palette ⌘K opens from a terminal's input, with no trigger button, as the app does. */
+  function ShortcutOpenedPalette() {
+    const [open, setOpen] = useState(false);
+    return (
+      <>
+        <textarea
+          aria-label="Terminal input"
+          onKeyDown={(event) => {
+            if (event.metaKey && event.key === "k") setOpen(true);
+          }}
+        />
+        <CommandPalette
+          open={open}
+          onOpenChange={setOpen}
+          onToggleLeftSidebar={vi.fn()}
+          onToggleRightSidebar={vi.fn()}
+        />
+      </>
+    );
+  }
+
+  async function openFromTerminal() {
+    render(<ShortcutOpenedPalette />, { wrapper: withQueryClient() });
+    const terminal = screen.getByRole("textbox", { name: "Terminal input" });
+    terminal.focus();
+    fireEvent.keyDown(terminal, { key: "k", metaKey: true });
+    const input = await screen.findByTestId("command-palette-input");
+    await vi.waitFor(() => expect(input).toHaveFocus());
+    return { terminal, input };
+  }
+
+  it("gives the keyboard back to the field it opened from on Escape", async () => {
+    const { terminal, input } = await openFromTerminal();
+    fireEvent.keyDown(input, { key: "Escape" });
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await vi.waitFor(() => expect(terminal).toHaveFocus());
+  });
+
+  it("gives it back after running a command that leaves focus alone", async () => {
+    const { terminal } = await openFromTerminal();
+    fireEvent.click(await screen.findByRole("option", { name: /Toggle conversations sidebar/ }));
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await vi.waitFor(() => expect(terminal).toHaveFocus());
+  });
+});
+
 describe("CommandPalette — input", () => {
   it("uses the sessions-first placeholder", () => {
     renderPalette();
@@ -936,6 +1021,37 @@ describe("CommandPalette — title and content groups", () => {
 
     fireEvent.keyDown(input, { key: "Enter" });
     expect(navigate).toHaveBeenCalledWith("/c/second");
+  });
+
+  it("steps the rows with Ctrl-N and Ctrl-P as the arrows do, leaving Ctrl+J alone", () => {
+    setSessions([conv("c1", "Fix the parser"), conv("c2", "Deploy API"), conv("c3", "Ship it")]);
+    render(
+      <CommandPalette
+        open
+        onOpenChange={vi.fn()}
+        onToggleLeftSidebar={vi.fn()}
+        onToggleRightSidebar={vi.fn()}
+      />,
+      { wrapper: withQueryClient() },
+    );
+    const input = screen.getByTestId("command-palette-input");
+    input.focus();
+    const selected = () => screen.getByRole("option", { selected: true }).textContent;
+    expect(selected()).toContain("Fix the parser");
+    fireEvent.keyDown(input, { key: "n", code: "KeyN", ctrlKey: true });
+    expect(selected()).toContain("Deploy API");
+    // The arrows and Ctrl-N/Ctrl-P walk the same selection.
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(selected()).toContain("Fix the parser");
+    fireEvent.keyDown(input, { key: "n", code: "KeyN", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "n", code: "KeyN", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "p", code: "KeyP", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "j", code: "KeyJ", ctrlKey: true });
+    // Neither key types into the field or takes focus from it.
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(navigate).toHaveBeenCalledWith("/c/c2");
   });
 
   it("selects the top row again when the palette reopens", () => {
@@ -1493,4 +1609,191 @@ describe("CommandPalette — commands a mounted feature offers", () => {
       expect(screen.queryByRole("option", { name: /Go back in the workspace/ })).toBeNull();
     },
   );
+});
+
+// Either palette's dialog content.
+const PALETTE_CONTENT = "[data-command-palette], [data-quick-pick-dialog]";
+
+/**
+ * Gives the palette's content an enter animation while open and an exit one once closing, so
+ * Radix keeps it mounted until the exit ends, as in the app.
+ */
+function stubExitAnimation() {
+  let animationName = "enter";
+  const computedStyle = window.getComputedStyle.bind(window);
+  const styleSpy = vi.spyOn(window, "getComputedStyle").mockImplementation((element) => {
+    const style = computedStyle(element);
+    if (!(element instanceof HTMLElement) || !element.matches(PALETTE_CONTENT)) return style;
+    return new Proxy(style, {
+      get: (target, property) =>
+        property === "animationName" ? animationName : Reflect.get(target, property),
+    });
+  });
+  onTestFinished(() => styleSpy.mockRestore());
+  return {
+    exitNext: () => {
+      animationName = "exit";
+    },
+    stop: () => {
+      animationName = "none";
+      styleSpy.mockRestore();
+    },
+  };
+}
+
+describe("CommandPalette reopened during its exit animation", () => {
+  let setOpen: (open: boolean) => void = () => undefined;
+  function Opener() {
+    const [open, setOpenState] = useState(false);
+    setOpen = setOpenState;
+    return (
+      <>
+        <textarea aria-label="Editor" />
+        <CommandPalette
+          open={open}
+          onOpenChange={setOpenState}
+          onToggleLeftSidebar={vi.fn()}
+          onToggleRightSidebar={vi.fn()}
+        />
+      </>
+    );
+  }
+
+  it("focuses its search field again after a row click left focus on the list", async () => {
+    const animation = stubExitAnimation();
+    render(<Opener />, { wrapper: withQueryClient() });
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Editor" });
+    editor.focus();
+    act(() => setOpen(true));
+    await vi.waitFor(() => expect(screen.getByTestId("command-palette-input")).toHaveFocus());
+    animation.exitNext();
+    // Clicking a row focuses the list, and the row's command closes the palette.
+    act(() => screen.getByRole("listbox").focus());
+    act(() => setOpen(false));
+    expect(document.querySelector(PALETTE_CONTENT)).not.toBeNull();
+
+    // ⌘K again while it animates out.
+    act(() => setOpen(true));
+    const input = screen.getByTestId("command-palette-input");
+    await vi.waitFor(() => expect(input).toHaveFocus());
+    // The replaced content's late close doesn't pull focus back to the editor.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: "settings" } });
+    expect(input).toHaveValue("settings");
+
+    // Cancelling still returns focus to where the user was before the first opening.
+    animation.stop();
+    fireEvent.keyDown(input, { key: "Escape" });
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Radix returns focus just after the content unmounts.
+    await vi.waitFor(() => expect(editor).toHaveFocus());
+  });
+});
+
+/** The viewer's context for the session whose file the Share file cases share. */
+const SHARE_FILE_VIEWER = {
+  openFile: vi.fn(),
+  registerNavigationGuard: () => () => {},
+  openGithubTab: vi.fn(),
+  isChangedPath: () => false,
+  conversationId: "conv_1",
+  workspaceRoot: "/repo",
+  workspaceHome: null,
+  sessionHostId: null,
+};
+
+describe("CommandPalette — Share file", () => {
+  /** A surface listing the viewed file's actions in ⌘K, with no Share of its own there. */
+  function ViewedFile() {
+    useFilePaletteCommands("viewer", useFileCommands("docs/guide.md"), true);
+    return null;
+  }
+
+  afterEach(() => useFocusedFileStore.setState({ target: null, element: null }));
+
+  /** An open palette that closes as a command runs, as the app's does. */
+  function ClosingPalette() {
+    const [open, setOpen] = useState(true);
+    return (
+      <CommandPalette
+        open={open}
+        onOpenChange={setOpen}
+        onToggleLeftSidebar={vi.fn()}
+        onToggleRightSidebar={vi.fn()}
+      />
+    );
+  }
+
+  async function openWithFocusedRow(shareWorkspaceFiles: boolean) {
+    // ⌘K lists file commands only when the workspace_sidebar_v2 feature is on.
+    serverInfo.mockReturnValue({
+      session_search_scope: true,
+      single_user: false,
+      sharing_mode: "on",
+      features: { workspace_sidebar_v2: true },
+    });
+    const queryClient = new QueryClient();
+    queryClient.setQueryData<Partial<Session>>(["session", "conv_1"], {
+      id: "conv_1",
+      permissionLevel: 4,
+      parentSessionId: null,
+      workspace: "/repo",
+      shareWorkspaceFiles,
+    });
+    render(
+      <FileViewerContext.Provider value={SHARE_FILE_VIEWER}>
+        <ViewedFile />
+        <FileActionHost />
+      </FileViewerContext.Provider>,
+      { wrapper: withQueryClient(queryClient) },
+    );
+    // The Files tree row for the same file the viewer shows has keyboard focus.
+    const row = document.createElement("button");
+    document.body.append(row);
+    onTestFinished(() => row.remove());
+    const target = resolveFileCommandTarget("docs/guide.md", {
+      root: "/repo",
+      hostId: null,
+      conversationId: "conv_1",
+    });
+    act(() => {
+      row.focus();
+      publishFocusedFile(row, target);
+    });
+    render(<ClosingPalette />, { wrapper: withQueryClient(queryClient) });
+    fireEvent.change(screen.getByTestId("command-palette-input"), {
+      target: { value: "Share file" },
+    });
+    return screen.findAllByRole("option", { name: /^Share file/ });
+  }
+
+  it("lists one Share file, the focused row's, and it opens that file's Share dialog", async () => {
+    const shares = await openWithFocusedRow(true);
+    expect(shares).toHaveLength(1);
+    expect(shares[0]).not.toHaveAttribute("aria-disabled", "true");
+    // The viewed file's own actions are listed too, without a Share of their own.
+    const viewed = Object.entries(usePaletteCommandsStore.getState().groups).find(([source]) =>
+      source.startsWith("file:viewer:"),
+    )?.[1];
+    expect(viewed?.commands.map((command) => command.id)).toContain("file.copy-path");
+    const viewedShare = viewed?.commands.find((command) => command.id === "file.share");
+    expect(viewedShare === undefined || !isCommandListed(viewedShare.availability)).toBe(true);
+
+    // Enter runs the selected row, once the rows have settled.
+    await vi.waitFor(() => expect(shares[0]).toHaveAttribute("aria-selected", "true"));
+    fireEvent.keyDown(screen.getByTestId("command-palette-input"), { key: "Enter" });
+    expect(
+      await screen.findByRole("dialog", { name: "Share docs/guide.md in conv_1" }),
+    ).toBeInTheDocument();
+  });
+
+  it("greys the focused row's Share file with how to share the workspace's files", async () => {
+    const shares = await openWithFocusedRow(false);
+    expect(shares).toHaveLength(1);
+    expect(shares[0]).toHaveAttribute("aria-disabled", "true");
+    expect(shares[0].textContent).toContain(WORKSPACE_FILES_NOT_SHARED_REASON);
+  });
 });

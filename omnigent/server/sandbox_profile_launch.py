@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import Request
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
@@ -79,15 +80,19 @@ async def record_profile(
     session_id: str,
     snapshot: dict[str, Any] | None,
     conversation_store: ConversationStore,
+    *,
+    cleanup_on_failure: bool = True,
 ) -> None:
     if snapshot is not None:
         try:
-            await asyncio.to_thread(
+            # Joined, so a create undone after a cancellation deletes its labels too.
+            await to_thread_joined(
                 request.app.state.sandbox_profiles.bind_session, session_id, snapshot
             )
         except Exception:
             try:
-                await conversation_store.delete_conversation(session_id)
+                if cleanup_on_failure:
+                    await conversation_store.delete_conversation(session_id)
             except Exception:
                 _logger.exception("Failed to remove session after sandbox profile binding failed")
             raise

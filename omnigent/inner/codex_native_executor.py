@@ -119,7 +119,9 @@ _CODEX_STARTUP_WAIT_MESSAGE = (
     "Codex is still starting in this session's terminal. Your message will be sent "
     "once it's ready, so you don't need to send it again."
 )
-_COMPACTION_WAIT_TIMEOUT_SECONDS = 60.0
+# Large-thread compaction can take longer than a minute. Retain refused input
+# through a bounded recovery window while still honoring cancellation and rebinds.
+_COMPACTION_WAIT_TIMEOUT_SECONDS = 240.0
 _DELIVERY_RPC_TIMEOUT_SECONDS = 30.0
 _GOAL_RPC_TIMEOUT_SECONDS = 30.0
 _DELIVERY_RECEIPT_TIMEOUT_SECONDS = 2.0
@@ -491,6 +493,9 @@ async def _read_native_delivery_receipt(
     except (TimeoutError, OSError, RuntimeError, WebSocketException):
         # A missing/unreadable receipt leaves delivery uncertain; it never permits replay.
         _logger.debug("Codex delivery receipt unavailable", exc_info=True)
+    finally:
+        # The read-only probe must not add another close wait after its deadline.
+        client.discard_transport()
     return None
 
 
@@ -561,6 +566,8 @@ async def _native_delivery_request_once(
             rpc_error_code=exc.code if isinstance(exc, CodexAppServerResponseError) else None,
         )
         if isinstance(exc, (OSError, WebSocketException)):
+            # A failed delivery connection cannot hold up the independent receipt read.
+            client.discard_transport()
             if isinstance(client_message_id, str):
                 confirmed_turn = await _read_native_delivery_receipt(
                     client,

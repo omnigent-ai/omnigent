@@ -690,7 +690,10 @@ def test_write_runs_in_callers_workspace_scope(recording_store: _RecordingStore)
     assert seen == [4242], "write thread did not observe the caller's bound workspace"
 
 
-def test_dropped_write_evicts_dedupe_entry_for_retry() -> None:
+@pytest.mark.parametrize("logging_fails", [False, True])
+def test_dropped_write_evicts_dedupe_entry_for_retry(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, logging_fails: bool
+) -> None:
     """A dropped best-effort write must not pin a stale dedupe entry.
 
     ``persist_live_status`` records the value in its dedupe cache before
@@ -708,6 +711,12 @@ def test_dropped_write_evicts_dedupe_entry_for_retry() -> None:
                 raise RuntimeError("boom")  # first attempt fails
             super().set_session_live_status(conversation_id, status)
 
+    if logging_fails:
+
+        def warning(*args: object, **kwargs: object) -> None:
+            raise OSError("log destination unavailable")
+
+        monkeypatch.setattr(session_live_state._logger, "warning", warning)
     store = _FlakyStore()
     session_live_state.configure(store)  # type: ignore[arg-type]
     try:
@@ -729,6 +738,11 @@ def test_dropped_write_evicts_dedupe_entry_for_retry() -> None:
 
     assert calls == [("conv_1", "running"), ("conv_1", "running")]
     assert store.status_writes == [("conv_1", "running")], "retry never landed"
+    if not logging_fails:
+        assert (
+            "session live-state write failed (live_status): session=conv_1 status=running"
+            in caplog.text
+        )
 
 
 def test_unencodable_status_is_dropped_before_enqueue(

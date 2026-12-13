@@ -466,7 +466,7 @@ class TestCodexExecutor(unittest.TestCase):
         )
         self.assertIn('model="databricks-gpt-5-4-mini"', overrides)
         self.assertIn('model_provider="omnigent_databricks"', overrides)
-        self.assertIn("model_supports_reasoning_summaries=true", overrides)
+        self.assertNotIn("model_supports_reasoning_summaries=true", overrides)
         self.assertTrue(any("/ai-gateway/codex/v1" in item for item in overrides))
         self.assertFalse(any("/serving-endpoints" in item for item in overrides))
         self.assertTrue(any('auth={command="sh"' in item for item in overrides))
@@ -4127,25 +4127,27 @@ def test_populate_codex_skills_copy_mode_keeps_skill_symlinks_as_links(
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="requires symlink support")
-@pytest.mark.parametrize("linked_entry", ["skill_dir", "skills_root"])
+@pytest.mark.parametrize("linked_entry", ["skill_dir", "skills_root", "nested_under_skills_root"])
 def test_populate_codex_skills_copy_mode_never_materializes_linked_skills(
     tmp_path: Path, linked_entry: str
 ) -> None:
     """A linked skill directory or skills root stays a link in copy mode.
 
     ``copytree`` follows a linked *source*, which would copy an external
-    directory's private files into the tree sandboxes are granted.
+    directory's private files into the tree sandboxes are granted. A skill
+    nested in a grouping directory under a linked root is covered too.
     """
     from omnigent.inner.codex_executor import _populate_codex_skills
 
     external = tmp_path / "external"
-    _make_skill_dir(external, "alpha")
+    skill_parent = external / "group" if linked_entry == "nested_under_skills_root" else external
+    _make_skill_dir(skill_parent, "alpha")
     canary = "external-canary-must-not-be-materialized"
-    (external / "alpha" / "private.txt").write_text(canary)
+    (skill_parent / "alpha" / "private.txt").write_text(canary)
     bundle_skills = tmp_path / "bundle" / "skills"
     if linked_entry == "skill_dir":
         bundle_skills.mkdir(parents=True)
-        (bundle_skills / "alpha").symlink_to(external / "alpha", target_is_directory=True)
+        (bundle_skills / "alpha").symlink_to(skill_parent / "alpha", target_is_directory=True)
     else:
         bundle_skills.parent.mkdir()
         bundle_skills.symlink_to(external, target_is_directory=True)
@@ -4155,7 +4157,7 @@ def test_populate_codex_skills_copy_mode_never_materializes_linked_skills(
 
     staged = target / "alpha"
     assert staged.is_symlink()
-    assert (staged / "SKILL.md").resolve() == (external / "alpha" / "SKILL.md").resolve()
+    assert (staged / "SKILL.md").resolve() == (skill_parent / "alpha" / "SKILL.md").resolve()
     regular_files = [
         Path(parent, name)
         for parent, _, names in os.walk(target)
@@ -5006,6 +5008,86 @@ def test_app_server_start_uses_real_home_for_private_inherited_codex_home(
         assert fake_proc.terminated
 
     _run(_t())
+
+
+async def test_app_server_starts_when_windows_chmod_leaves_codex_home_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Native Windows ``os.chmod`` only toggles read-only, so directories report 0o777."""
+    real_chmod = os.chmod
+
+    def _windows_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        if os.path.isdir(path):
+            mode = 0o777 if mode & stat.S_IWRITE else 0o555
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", _windows_chmod)
+    monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    fake_proc = _FakeProcess()
+    recorded_env: dict[str, str] = {}
+
+    async def _fake_create_subprocess_exec(*args: str, **kwargs: Any) -> _FakeProcess:
+        recorded_env.update(kwargs["env"])
+        return fake_proc
+
+    session = _CodexAppServerSession(
+        codex_path="/bin/echo",
+        cwd=str(workspace),
+        env={},
+        tool_executor=None,
+    )
+    session._request = AsyncMock(return_value={"result": {}})
+
+    with patch(
+        "omnigent.inner.codex_executor._create_subprocess_exec",
+        new=_fake_create_subprocess_exec,
+    ):
+        await session.start()
+        codex_home = Path(recorded_env["CODEX_HOME"])
+        assert codex_home.is_dir()
+        await session.close()
+
+    assert not codex_home.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="requires POSIX uids")
+async def test_app_server_rejects_codex_home_chmod_cannot_make_private_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With POSIX uids, an unsigned session still requires a 0o700 home."""
+    real_chmod = os.chmod
+
+    def _chmod_leaving_dirs_writable(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        real_chmod(path, 0o777 if os.path.isdir(path) else mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", _chmod_leaving_dirs_writable)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    spawn = AsyncMock(return_value=_FakeProcess())
+    session = _CodexAppServerSession(
+        codex_path="/bin/echo",
+        cwd=str(workspace),
+        env={},
+        tool_executor=None,
+    )
+    session._request = AsyncMock(return_value={"result": {}})
+
+    with (
+        patch("omnigent.inner.codex_executor._create_subprocess_exec", new=spawn),
+        pytest.raises(OSError, match="unsafe signer CODEX_HOME"),
+    ):
+        await session.start()
+
+    spawn.assert_not_called()
+    assert not list(tmp_path.rglob("omnigent-codex-home-*"))
 
 
 def test_app_server_start_preserves_custom_home_from_inherited_private_symlink(
@@ -6285,6 +6367,112 @@ def test_select_codex_skill_dirs_none_and_list(tmp_path: Path) -> None:
     assert set(select_codex_skill_dirs(["x"], [a])) == {"x"}
 
 
+def test_select_codex_skill_dirs_finds_skills_in_grouping_dirs(tmp_path: Path) -> None:
+    """A grouping directory without its own SKILL.md is scanned for skills."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    _mk_codex_skill(root, "flat-skill")
+    _mk_codex_skill(root / "shared", "example-skill")
+    _mk_codex_skill(root / "admin" / "team", "deep-skill")
+
+    out = select_codex_skill_dirs("all", [root])
+    assert out == {
+        "flat-skill": root / "flat-skill",
+        "example-skill": root / "shared" / "example-skill",
+        "deep-skill": root / "admin" / "team" / "deep-skill",
+    }
+    assert set(select_codex_skill_dirs(["example-skill"], [root])) == {"example-skill"}
+
+
+def test_select_codex_skill_dirs_shallowest_skill_wins_within_source(tmp_path: Path) -> None:
+    """A top-level skill shadows a nested skill with the same name, whatever the sort order."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    _mk_codex_skill(root / "aaa", "dup")
+    _mk_codex_skill(root, "dup")
+
+    assert select_codex_skill_dirs("all", [root])["dup"] == root / "dup"
+
+
+def test_select_codex_skill_dirs_does_not_descend_into_skill_dirs(tmp_path: Path) -> None:
+    """A skill directory's own subdirectories are its assets, not further skills."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    _mk_codex_skill(root, "outer")
+    _mk_codex_skill(root / "outer", "bundled")
+
+    assert set(select_codex_skill_dirs("all", [root])) == {"outer"}
+
+
+def test_select_codex_skill_dirs_depth_limit_matches_codex(tmp_path: Path) -> None:
+    """Skills are found at the depth Codex itself scans (six directory levels), not deeper."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    within = root.joinpath(*[f"g{i}" for i in range(5)])
+    _mk_codex_skill(within, "at-limit")
+    beyond = root.joinpath(*[f"g{i}" for i in range(6)])
+    _mk_codex_skill(beyond, "past-limit")
+
+    out = select_codex_skill_dirs("all", [root])
+    assert "at-limit" in out
+    assert "past-limit" not in out
+
+
+def test_select_codex_skill_dirs_skips_symlinked_grouping_dirs(tmp_path: Path) -> None:
+    """A symlinked grouping directory is not entered, so the scan stays inside the source."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    outside = tmp_path / "outside"
+    _mk_codex_skill(outside, "external")
+    root.mkdir()
+    (root / "linked-group").symlink_to(outside, target_is_directory=True)
+
+    assert "external" not in select_codex_skill_dirs("all", [root])
+
+
+def test_select_codex_skill_dirs_skips_hidden_grouping_dirs(tmp_path: Path) -> None:
+    """Codex's hidden ``.system`` directory is Codex-managed, so it is not scanned."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    _mk_codex_skill(root / ".system", "create-statusline")
+
+    assert select_codex_skill_dirs("all", [root]) == {}
+
+
+def test_select_codex_skill_dirs_nested_first_source_wins(tmp_path: Path) -> None:
+    """Across sources, the earlier source wins even when its copy is nested."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    _mk_codex_skill(first / "group", "shared")
+    _mk_codex_skill(second, "shared")
+
+    assert select_codex_skill_dirs("all", [first, second])["shared"] == first / "group" / "shared"
+
+
+def test_populate_codex_skills_links_nested_host_skills(tmp_path: Path) -> None:
+    """Skills grouped under a host directory are staged into the private CODEX_HOME."""
+    from omnigent.inner.codex_executor import _populate_codex_skills
+
+    host_skills = tmp_path / "host"
+    _mk_codex_skill(host_skills, "flat-skill")
+    _mk_codex_skill(host_skills / "shared", "example-skill")
+    target = tmp_path / "codex_home_skills"
+
+    _populate_codex_skills(target, "all", [host_skills])
+
+    assert sorted(p.name for p in target.iterdir()) == ["example-skill", "flat-skill"]
+    assert (target / "example-skill").resolve() == (
+        host_skills / "shared" / "example-skill"
+    ).resolve()
+
+
 def test_codex_skill_sources_order_bundle_then_host(tmp_path: Path) -> None:
     """Bundle and Codex-specific skills take precedence over shared skills."""
     from omnigent.inner.codex_executor import CodexSkillSources, codex_skill_sources
@@ -6677,28 +6865,77 @@ def test_run_turn_tools_do_not_widen_filesystem_permissions(
     _run(run())
 
 
-def test_run_turn_cli_config_passes_no_model_to_thread_create():
-    """On the cli-config path (model_provider_override set), model=None is passed
-    to thread/create so the codex binary uses its own configured model rather than
-    forwarding an unresolvable alias (e.g. gpt-5.6) to the Databricks UC API."""
+@pytest.mark.parametrize(
+    ("spec_model", "request_model", "compatible_provider", "expected_model"),
+    [
+        (None, None, True, None),
+        ("native-model-alias", None, True, None),
+        ("system.ai.example-model", None, True, "system.ai.example-model"),
+        ("databricks-example-model", None, True, "databricks-example-model"),
+        ("databricks/databricks-example-model", None, True, "databricks/databricks-example-model"),
+        (
+            "system.ai.example-default",
+            "system.ai.example-selected",
+            True,
+            "system.ai.example-selected",
+        ),
+        ("system.ai.example-default", "native-model-alias", True, None),
+        ("system.ai.example-model", None, False, None),
+    ],
+)
+def test_run_turn_cli_config_preserves_databricks_model_selection(
+    spec_model: str | None,
+    request_model: str | None,
+    compatible_provider: bool,
+    expected_model: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Explicit Databricks models survive the provider pin; native aliases use CLI defaults."""
 
-    async def _t():
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_home = tmp_path / "custom-codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    endpoint = (
+        "https://workspace.ai-gateway.example.test/codex/v1"
+        if compatible_provider
+        else "https://gateway.example.com/codex/v1"
+    )
+    (codex_home / "config.toml").write_text(
+        'model_provider = "Other"\n'
+        '[model_providers.Other]\nbase_url = "https://gateway.example.com/codex/v1"\n'
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n'
+    )
+
+    async def run() -> None:
         fake_session = _FakeAppSession([[TurnComplete(response="done")]])
+        factory = Mock(return_value=fake_session)
         executor = CodexExecutor(
             codex_path="/bin/echo",
-            model="gpt-5.6",
+            model=spec_model,
             model_provider_override="Databricks",
-            app_session_factory=lambda **kwargs: fake_session,
+            app_session_factory=factory,
         )
-        async for _ in executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}],
-            [],
-            "",
-        ):
-            pass
-        assert fake_session.calls[0]["model"] is None
+        try:
+            async for _ in executor.run_turn(
+                [{"role": "user", "content": "hi", "session_id": "s1"}],
+                [],
+                "",
+                ExecutorConfig(model=request_model),
+            ):
+                pass
+            assert fake_session.calls[0]["model"] == expected_model
+            assert (
+                'model_provider="Databricks"' in factory.call_args.kwargs["codex_config_overrides"]
+            )
+        finally:
+            await executor.close_session("s1")
 
-    _run(_t())
+    _run(run())
 
 
 def test_default_factory_wires_fresh_typed_signer_per_session(tmp_path: Path) -> None:
@@ -7290,9 +7527,10 @@ def test_completed_turn_clears_certificate_evidence(turn: dict):
 @pytest.fixture
 def disabled_mcp_session(tmp_path, monkeypatch):
     from omnigent import mcp_disabled_servers as disabled
-    from tests._helpers.mcp_disabled_servers import launch_activation
+    from tests._helpers.mcp_disabled_servers import isolate_codex_system_layers, launch_activation
 
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    isolate_codex_system_layers(monkeypatch, tmp_path / "etc-codex")
     source_home = tmp_path / "source-codex-home"
     source_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(source_home))
@@ -7575,6 +7813,68 @@ async def test_disabled_mcp_not_applied_early_exit_does_not_retry(disabled_mcp_s
         await harness.session.start()
     assert harness.spawns == [("/bin/echo", "app-server", "-c", "base=true")]
     assert RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Codex reads /etc layers only on POSIX")
+async def test_strict_mcp_refuses_launch_before_spawn(disabled_mcp_session):
+    from omnigent import mcp_disabled_servers as disabled
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
+
+    harness = disabled_mcp_session
+    write_mcp_inheritance({"inherit": False})
+    disabled.CODEX_SYSTEM_CONFIG_PATH.parent.mkdir(parents=True)
+    disabled.CODEX_SYSTEM_CONFIG_PATH.write_text("[mcp_servers.system\n")
+    with pytest.raises(disabled.McpStrictModeError, match="codex launch"):
+        await harness.session.start()
+    assert harness.spawns == []
+
+
+@pytest.mark.parametrize("mixed_switch", [False, True], ids=["strict", "strict-and-switch"])
+async def test_strict_mcp_early_exit_keeps_disables(disabled_mcp_session, caplog, mixed_switch):
+    from omnigent import mcp_disabled_servers as disabled
+    from omnigent.mcp_disabled_servers import RELAUNCH_WITHOUT_OVERRIDES_EVENT
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
+
+    harness = disabled_mcp_session
+    disabled.set_disabled(disabled.ServerKey("codex", "fixture"), mixed_switch)
+    write_mcp_inheritance({"inherit": False, "allow": ["fixture"] if mixed_switch else []})
+    if mixed_switch:
+        with (harness.source_home / "config.toml").open("a") as config:
+            config.write('[mcp_servers.strict_fixture]\ncommand="true"\n')
+
+    async def initialize(*_args, **_kwargs):
+        if mixed_switch and len(harness.spawns) == 2:
+            return {"result": {}}
+        harness.processes[-1].returncode = 1
+        raise BrokenPipeError
+
+    harness.initialize.side_effect = initialize
+    if mixed_switch:
+        await harness.session.start()
+        baseline = (
+            "/bin/echo",
+            "app-server",
+            "-c",
+            "base=true",
+            "-c",
+            "mcp_servers.strict_fixture.enabled=false",
+        )
+        assert harness.spawns == [(*baseline, "-c", "mcp_servers.fixture.enabled=false"), baseline]
+        assert caplog.text.count(RELAUNCH_WITHOUT_OVERRIDES_EVENT) == 1
+    else:
+        with pytest.raises(BrokenPipeError):
+            await harness.session.start()
+        assert harness.spawns == [
+            (
+                "/bin/echo",
+                "app-server",
+                "-c",
+                "base=true",
+                "-c",
+                "mcp_servers.fixture.enabled=false",
+            )
+        ]
+        assert RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
 
 
 @pytest.mark.parametrize("active", [None, [], ["codex"]])

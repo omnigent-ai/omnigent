@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_ORCHESTRATOR_SKILL,
     CAP_WORKFLOWS,
     HostSkillsFrame,
     HostSkillsResultFrame,
@@ -18,6 +19,7 @@ from omnigent.host.frames import (
 )
 from omnigent.memory_availability import without_memory_tools
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -80,6 +82,7 @@ def create_skills_router(
         spec: AgentSpec | None = None
         host = None
         if session_id is not None:
+            await require_session_scope(request, session_id, "read")
             if any(value is not None for value in (host_id, harness, path, agent_id)):
                 raise HTTPException(
                     status_code=422,
@@ -144,9 +147,18 @@ def create_skills_router(
             if host is not None:
                 raise host_absent_error(host)
             raise HTTPException(status_code=503, detail="session host is offline")
-        workflows_enabled = CAP_WORKFLOWS in conn.hello.capabilities and getattr(
-            request.app.state, "feature_flags", FeatureFlags()
-        ).enabled(Feature.WORKFLOWS)
+        flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+        workflows_enabled = CAP_WORKFLOWS in conn.hello.capabilities and flags.enabled(
+            Feature.WORKFLOWS
+        )
+        # An older host's runner has neither the skill nor its subscription tool. The
+        # same live predicate as /v1/info, so a server without automations lists none.
+        triggers_available = getattr(request.app.state, "session_triggers_available", None)
+        session_triggers_enabled = bool(
+            CAP_ORCHESTRATOR_SKILL in conn.hello.capabilities
+            and triggers_available is not None
+            and triggers_available()
+        )
         result = await request_host_skills(
             host_registry=host_registry,
             host_conn=conn,
@@ -158,6 +170,7 @@ def create_skills_router(
             sub_agent_name=sub_agent_name,
             skills_filter=spec.skills_filter if spec is not None else "all",
             workflows_enabled=workflows_enabled,
+            session_triggers_enabled=session_triggers_enabled,
         )
         if result.status != "ok":
             raise HTTPException(
@@ -194,12 +207,20 @@ def create_skills_router(
                 and CAP_MEMORY_IMPORT_SKILL in conn.hello.capabilities
                 else without_memory_tools(spec)
             )
-            # Framework skills come last, as in resolve_session_skills.
+            # Framework skills come last, as in resolve_session_skills; the menu lists
+            # only those people invoke.
             listed = reserved | {skill.name for skill in skills}
+            # Reads and parses the bundled skill files, so off the event loop.
+            bundled = await asyncio.to_thread(
+                framework_skills,
+                framework_spec,
+                workflows_enabled=workflows_enabled,
+                session_triggers_enabled=session_triggers_enabled,
+            )
             skills += [
                 SkillSummary(name=skill.name, description=skill.description)
-                for skill in framework_skills(framework_spec, workflows_enabled=workflows_enabled)
-                if skill.name not in listed
+                for skill in bundled
+                if skill.user_invocable and skill.name not in listed
             ]
         return SkillsResponse(skills=skills, warnings=result.warnings)
 
@@ -218,6 +239,7 @@ async def request_host_skills(
     sub_agent_name: str | None = None,
     skills_filter: str | list[str] = "all",
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
 ) -> HostSkillsResultFrame:
     """Request skill metadata over the host tunnel, with bounded waiting and cleanup."""
     request_id = secrets.token_hex(8)
@@ -237,6 +259,7 @@ async def request_host_skills(
                     sub_agent_name=sub_agent_name,
                     skills_filter=skills_filter,
                     workflows_enabled=workflows_enabled,
+                    session_triggers_enabled=session_triggers_enabled,
                 )
             ),
         )

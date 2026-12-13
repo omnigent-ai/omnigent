@@ -39,6 +39,7 @@ unaffected.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import logging
@@ -135,6 +136,19 @@ def configure(
         _active_child_counts.clear()
 
 
+def records_recovery_turns(store: ConversationStore) -> bool:
+    """
+    Whether :func:`record_recovery_turn` can record anything into *store*.
+
+    Reads only configuration, so a caller on the event loop can skip the worker hop.
+
+    :param store: The store the caller would record into.
+    :returns: ``True`` when a recovery integration is configured for *store*.
+    """
+    recoverer = _host_session_recoverer
+    return recoverer is not None and recoverer.store is store and store.supports_session_recovery
+
+
 def record_recovery_turn(
     store: ConversationStore,
     session_id: str,
@@ -227,7 +241,13 @@ def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type
         try:
             return fn(*args)
         except Exception:  # best-effort display state
-            _logger.warning("session live-state write failed (%s)", description, exc_info=True)
+            with contextlib.suppress(Exception):
+                _logger.warning(
+                    "session live-state write failed (%s): session=%s status=%s",
+                    description,
+                    *(args if description == "live_status" else (None, None)),
+                    exc_info=True,
+                )
             if on_failure is not None:
                 on_failure()
 

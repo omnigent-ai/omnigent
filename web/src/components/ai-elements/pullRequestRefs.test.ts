@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import type { PullRequestInfo } from "@/hooks/usePullRequests";
 import {
@@ -67,6 +68,12 @@ describe("splitPullRequestRefs", () => {
     ["omnigent-ai/omnigent#9882", [`${PULL_REQUEST_REF_HREF_PREFIX}omnigent-ai/omnigent/9882`]],
     ["octocat/hello-world#5", [`${PULL_REQUEST_REF_HREF_PREFIX}octocat/hello-world/5`]],
     ["octo-org/.github#12", [`${PULL_REQUEST_REF_HREF_PREFIX}octo-org/.github/12`]],
+    // A managed user's login is the user's name, `_`, and the enterprise's short code.
+    ["name_corp/app#12", [`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`]],
+    ["octo-user_acme/app#2", [`${PULL_REQUEST_REF_HREF_PREFIX}octo-user_acme/app/2`]],
+    ["See name_corp/app#12.", [`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`]],
+    // Accepted: a name with one `_` reads the same as a managed user's login.
+    ["my_pkg/utils#12", [`${PULL_REQUEST_REF_HREF_PREFIX}my_pkg/utils/12`]],
     // Accepted: an all-digit hex color reads the same as a PR number.
     ["#123456", [`${PULL_REQUEST_REF_HREF_PREFIX}123456`]],
     ["Fixed in #1234", [`${PULL_REQUEST_REF_HREF_PREFIX}1234`]],
@@ -94,6 +101,36 @@ describe("splitPullRequestRefs", () => {
     [
       "See #1 and #123.",
       [`${PULL_REQUEST_REF_HREF_PREFIX}1`, `${PULL_REQUEST_REF_HREF_PREFIX}123`],
+    ],
+    // After a PR word the number alone links, and a plural word starts a list.
+    ["PR 10010284 merged earlier today", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-10010284`]],
+    [
+      "Open PRs 10010747 and 10010666 still need review",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-10010747`, `${PULL_REQUEST_REF_HREF_PREFIX}pr-10010666`],
+    ],
+    ...["PRs 12, 34 and 56", "PRs 12, 34, & 56", "pull requests 12, 34, and 56"].map(
+      (text): [string, string[]] => [
+        text,
+        ["12", "34", "56"].map((number) => `${PULL_REQUEST_REF_HREF_PREFIX}pr-${number}`),
+      ],
+    ),
+    ["pr 12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    ["Pull Request 12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    ["(PR 1234)", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1234`]],
+    ["Merged PR 1234.", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1234`]],
+    // A singular word names one PR: the year is text.
+    ["PR 12, 2024", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    [
+      "PRs 12 and #34",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`, `${PULL_REQUEST_REF_HREF_PREFIX}34`],
+    ],
+    // A list doesn't run on past a line break.
+    ["PRs 1,\n2", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1`]],
+    // An owner that starts like the word form is still an explicit reference.
+    ["pr-team/app#12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-team/app/12`]],
+    [
+      "PR 12 and name_corp/app#34",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`, `${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/34`],
     ],
   ])("links %j", (text, hrefs) => {
     expect(refHrefs(text)).toEqual(hrefs);
@@ -124,6 +161,21 @@ describe("splitPullRequestRefs", () => {
     "feature/login#12",
     "docs/README#3",
     "acme-/app#12",
+    // A managed user's login has one `_`, between a name and a short code.
+    "acme_/app#12",
+    "_acme/app#12",
+    "a_b_c/app#1",
+    "a__b/c#1",
+    "acme-_corp/app#12",
+    // Emails and paths through an underscored name stay text.
+    "name_corp@example.com#12",
+    "name_corp@example.com/app#12",
+    "src/name_corp/app#12",
+    "./name_corp/app#12",
+    "~/name_corp/app#12",
+    "C:\\name_corp\\app#12",
+    "name_corp/app.md#12",
+    "github.com/name_corp/app#12",
     "naïve/app#12",
     "résumé#1234",
     "docs/说明#1234",
@@ -137,8 +189,30 @@ describe("splitPullRequestRefs", () => {
     "Read #4242.json",
     "acme/app#12.txt",
     "cache/build.tsbuildinfo#1234",
+    "PR 1.5",
+    "PR 1,234",
+    "PR 12/7",
+    "PR 12abc",
+    // Unspaced, it reads as an identifier rather than prose.
+    "PR1234",
+    "APR 12",
+    "SPR 12",
+    "PR S 12",
+    "PR 12#3",
+    "PR 12.json",
+    "PR 12-3",
+    "PR 12\u201413",
+    "PR 12\u201313",
+    // A line break ends the sentence the word was in.
+    "the last PR\n12 tests failed",
+    "pull\nrequest 5",
   ])("leaves %j as text", (text) => {
     expect(splitPullRequestRefs(text)).toEqual([{ type: "text", value: text }]);
+  });
+
+  it("doesn't hang on a long run of PR lists", () => {
+    const text = "PRs 1, ".repeat(20_000);
+    expect(splitPullRequestRefs(text).filter((node) => node.type === "link")).toHaveLength(20_000);
   });
 
   it("keeps the boundary check free of lookbehind, which Safari < 16.4 can't parse", () => {
@@ -277,6 +351,8 @@ describe("remarkPullRequestRefs", () => {
   it.each([
     ["an escaped hash and reference", "a &#35;1234 \\#2345 #5678", "a #1234 #2345 #5678", ["5678"]],
     ["a numeric reference", "a &#1234; #5678", "a \u04d2 #5678", ["5678"]],
+    // A PR word's number holds no `#`, so the hashes after it still map one to one.
+    ["a PR word between hashes", "\\#1 PR 5 \\#6 #7", "#1 PR 5 #6 #7", ["pr-5", "7"]],
     // A source that doesn't account for every `#` links nothing.
     ["a misread source", "a b c", "a #1234", []],
     // Neither does a node the source can't place.
@@ -326,12 +402,30 @@ describe("parsePullRequestRefHref", () => {
       repo: null,
       number: "12",
     });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`)).toEqual({
+      repo: null,
+      number: "12",
+      afterWord: true,
+    });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}pr-team/app/12`)).toEqual({
+      repo: "pr-team/app",
+      number: "12",
+    });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`)).toEqual({
+      repo: "name_corp/app",
+      number: "12",
+    });
     for (const href of [
       undefined,
       "#omnigent-file",
       `${PULL_REQUEST_REF_HREF_PREFIX}012`,
       `${PULL_REQUEST_REF_HREF_PREFIX}a/b/c/12`,
       `${PULL_REQUEST_REF_HREF_PREFIX}a/../12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}pr-012`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}pr-`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}name_/app/12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}_name/app/12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}a_b_c/app/12`,
       "https://github.com/acme/app/pull/12",
       // A hand-written fragment can't forge a parked reference.
       "#omnigent-pr-1234",
@@ -344,6 +438,9 @@ describe("parsePullRequestRefHref", () => {
 describe("gitHubPullRequestUrl", () => {
   it("builds a github.com pull URL only from well-formed parts", () => {
     expect(gitHubPullRequestUrl("acme/app", "12")).toBe("https://github.com/acme/app/pull/12");
+    expect(gitHubPullRequestUrl("name_corp/app", "12")).toBe(
+      "https://github.com/name_corp/app/pull/12",
+    );
     const malformed = ["a/b?x", "../x", "a/..", "a/b/c", "javascript:alert(1)", "a/b#c", "a b/c"];
     for (const repo of malformed) {
       expect(gitHubPullRequestUrl(repo, "12")).toBeNull();
@@ -364,6 +461,8 @@ describe("linkedPullRequestUrl", () => {
       prs: [
         linked("https://github.com/acme/app/pull/4242"),
         linked("https://github.com/other/lib/pull/14971", "created"),
+        // A managed user's repository.
+        linked("https://github.com/name_corp/app/pull/12"),
       ],
     });
     expect(pullRequestRefUrl({ repo: null, number: "4242" }, session)).toBe(
@@ -372,6 +471,9 @@ describe("linkedPullRequestUrl", () => {
     // Not the workspace's repo: the link names where the PR actually is.
     expect(pullRequestRefUrl({ repo: null, number: "14971" }, session)).toBe(
       "https://github.com/other/lib/pull/14971",
+    );
+    expect(pullRequestRefUrl({ repo: null, number: "12" }, session)).toBe(
+      "https://github.com/name_corp/app/pull/12",
     );
   });
 
@@ -478,5 +580,117 @@ describe("pullRequestRefUrl", () => {
       workspace_repo: { name_with_owner: "acme/app", host: "gitlab.com" },
     });
     expect(pullRequestRefUrl(ref, gitlab)).toBeNull();
+  });
+});
+
+describe("pullRequestRefUrl after a PR word", () => {
+  // Their number ranges: 7302 to 29208, and 5000898 to 20003594.
+  const app = linked("https://github.com/acme/app/pull/14604");
+  const lib = {
+    url: "https://ghe.example.com/other/lib/pull/10001797",
+    host: "ghe.example.com",
+    repository: "other/lib",
+    number: 10001797,
+    relationship: "attached" as const,
+  };
+  const word = (number: string) => ({ repo: null, number, afterWord: true });
+
+  it("links a PR word's number to the one linked repo whose numbers it falls near", () => {
+    const session = info({ prs: [app, lib] });
+    expect(pullRequestRefUrl(word("10010284"), session)).toBe(
+      "https://ghe.example.com/other/lib/pull/10010284",
+    );
+    expect(pullRequestRefUrl(word("15000"), session)).toBe(
+      "https://github.com/acme/app/pull/15000",
+    );
+    expect(pullRequestRefUrl(word("2024"), session)).toBeNull();
+    expect(pullRequestRefUrl(word("6000000"), info({ prs: [app] }))).toBeNull();
+    // `#15000` still links only a PR the session links.
+    expect(pullRequestRefUrl({ repo: null, number: "15000" }, session)).toBeNull();
+    expect(pullRequestRefUrl(word("15000"), undefined)).toBeNull();
+  });
+
+  it("leaves a number two repos' ranges cover as text, unless a linked PR has it", () => {
+    const session = info({ prs: [app, linked("https://github.com/other/app/pull/20000")] });
+    expect(pullRequestRefUrl(word("15000"), session)).toBeNull();
+    expect(pullRequestRefUrl(word("14604"), session)).toBe(app.url);
+  });
+
+  it("builds a link only from a stored `/pull/<n>` link, and only for providers that use #N", () => {
+    const stored = linked("https://github.com/acme/app/pull/14604/?tab=files");
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [stored] }))).toBe(
+      "https://github.com/acme/app/pull/15000",
+    );
+    const forge = {
+      ...lib,
+      url: "https://code.example.com/acme/app/pulls/14604",
+      host: "code.example.com",
+      number: 14604,
+    };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [forge] }))).toBeNull();
+    // A repo whose links can't be built from still makes the number ambiguous.
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [app, forge] }))).toBeNull();
+    // A linked PR whose number isn't the one its link ends in gives no pattern.
+    const mismatched = { ...app, url: "https://github.com/acme/app/pull/14605" };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [mismatched] }))).toBeNull();
+  });
+
+  it("covers half the lowest to twice the highest linked number, exactly", () => {
+    const session = info({ prs: [linked("https://github.com/acme/app/pull/101")] });
+    expect(pullRequestRefUrl(word("50"), session)).toBeNull();
+    expect(pullRequestRefUrl(word("51"), session)).toBe("https://github.com/acme/app/pull/51");
+    expect(pullRequestRefUrl(word("202"), session)).toBe("https://github.com/acme/app/pull/202");
+    expect(pullRequestRefUrl(word("203"), session)).toBeNull();
+  });
+
+  it("counts one repo once, whatever its links' scheme or subpage", () => {
+    const session = info({
+      prs: [
+        linked("https://github.com/acme/app/pull/14000"),
+        {
+          ...linked("https://github.com/acme/app/pull/14604/files"),
+          url: "http://github.com/acme/app/pull/14604/files",
+        },
+      ],
+    });
+    expect(pullRequestRefUrl(word("15000"), session)).toBe(
+      "https://github.com/acme/app/pull/15000",
+    );
+  });
+
+  it("weighs PRs of every provider, but builds a link only for one that writes #N", () => {
+    const display = (id: string) => ({
+      id,
+      display_name: id,
+      request_name: "pull request",
+      number_prefix: "!",
+    });
+    const azure = {
+      url: "https://dev.azure.example.com/acme/proj/_git/app/pullrequest/14700",
+      host: "dev.azure.example.com",
+      repository: "acme/proj/app",
+      number: 14700,
+      relationship: "attached" as const,
+      provider: "azure_devops",
+      provider_display: display("azure_devops"),
+    };
+    const withAzure = info({ prs: [app, azure] });
+    // The word names a pull request, so the session's own PR 14700 is meant.
+    expect(pullRequestRefUrl(word("14700"), withAzure)).toBe(azure.url);
+    expect(pullRequestRefUrl(word("15000"), withAzure)).toBeNull();
+    // On that provider `#14700` is a work item.
+    expect(pullRequestRefUrl({ repo: null, number: "14700" }, withAzure)).toBeNull();
+    const gitlab = {
+      ...azure,
+      url: "https://gitlab.example.com/acme/app/-/merge_requests/14700",
+      host: "gitlab.example.com",
+      repository: "acme/app",
+      provider: "gitlab",
+      provider_display: display("gitlab"),
+    };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [app, gitlab] }))).toBeNull();
+    // Shaped like a GitHub link, but its provider's PR numbers aren't written `#N`.
+    const hashless = { ...gitlab, url: "https://gitlab.example.com/acme/app/pull/14700" };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [hashless] }))).toBeNull();
   });
 });

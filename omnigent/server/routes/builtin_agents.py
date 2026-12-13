@@ -478,18 +478,23 @@ def create_builtin_agents_router(
         """
         user_id = _require_user(request, auth_provider)
         if scope != "user":
-            page = agent_store.list(limit=limit, after=after, before=before, order=order)
+            page = await asyncio.to_thread(
+                agent_store.list, limit=limit, after=after, before=before, order=order
+            )
             # Written at lifespan startup; absent when the app never seeded.
             suppressed: frozenset[str] = getattr(
                 request.app.state, "suppressed_agent_names", frozenset()
             )
             return AgentList(
-                data=[
-                    _to_agent_object(a, agent_cache)
-                    for a in page.data
-                    # The proactive agent runs only from its hidden tasks.
-                    if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
-                ],
+                # On a cache miss each spec load reads the bundle from the artifact store.
+                data=await asyncio.to_thread(
+                    lambda: [
+                        _to_agent_object(a, agent_cache)
+                        for a in page.data
+                        # The proactive agent runs only from its hidden tasks.
+                        if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
+                    ]
+                ),
                 first_id=page.first_id,
                 last_id=page.last_id,
                 has_more=page.has_more,
@@ -568,6 +573,7 @@ def create_builtin_agents_router(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
         if spec.name is None:  # validate_agent_bundle rejects this; narrows the type
             raise OmnigentError("agent spec has no name", code=ErrorCode.INVALID_INPUT)

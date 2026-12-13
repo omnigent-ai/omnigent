@@ -21,6 +21,7 @@ from omnigent.inner.native_attachments import (
     attachment_cache_dir,
     attachment_reference_line,
     codex_resize_metadata_path,
+    decode_data_uri,
     filesystem_attachment_capability,
     has_unresolved_file_id,
     inline_filesystem_attachment_name,
@@ -85,6 +86,24 @@ def test_parse_data_uri_without_comma_raises() -> None:
     """
     with pytest.raises(ValueError, match="no comma separator"):
         parse_data_uri("data:image/png;base64")
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        (_PNG_DATA_URI, (base64.b64decode(_PNG_B64), "image/png")),
+        # No payload after the comma.
+        ("data:image/png;base64,", None),
+        # Not valid base64.
+        ("data:image/png;base64,A", None),
+        ("data:image/png;base64", None),
+    ],
+)
+def test_decode_data_uri_returns_bytes_or_none(
+    uri: str, expected: tuple[bytes, str] | None
+) -> None:
+    """decode_data_uri decodes a usable payload and reports an unusable one as None."""
+    assert decode_data_uri(uri) == expected
 
 
 def test_materialize_attachment_writes_decoded_bytes(tmp_path: Path) -> None:
@@ -454,7 +473,16 @@ def test_attachment_cache_defaults_to_omnigent_folder(
 
 @pytest.mark.parametrize(
     "filename",
-    ["archive.zip", "report.docx", "sheet.xlsx", "deck.pptx", "app.sqlite3", "clip.MP4"],
+    [
+        "archive.zip",
+        "report.docx",
+        "sheet.xlsx",
+        "deck.pptx",
+        "app.sqlite3",
+        "clip.MP4",
+        "Screen Recording.mov",
+        "demo.WEBM",
+    ],
 )
 def test_requires_filesystem_allowed(filename: str) -> None:
     """Default binary formats are delivered through filesystem tools."""
@@ -549,6 +577,8 @@ def test_uses_filesystem_delivery(filename: str, metadata: object, expected: boo
         (["a.zip", "b.docx"], CAP_FILESYSTEM_ATTACHMENTS),
         (["a.zip", "trace.gz"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
         (["clip.MP4"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
+        (["a.zip", "Screen Recording.mov"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
+        (["demo.webm"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
     ],
 )
 def test_filesystem_attachment_capability(filenames: list[str], capability: str) -> None:
