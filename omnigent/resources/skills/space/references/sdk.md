@@ -484,19 +484,20 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
 ### Showing a write before it is saved
 
 A `create` resolves only once the server has saved the record, and a watch's `items` change on its next read,
-so a page that renders only `items` shows nothing for the second or so the create takes. Keep each create the
-page has started in a map keyed by an id the page chooses, and render the watched `items` plus the pending
-entries, marked as saving (`omni-working`, per `references/design.md`):
+so a page that renders only `items` shows nothing while the create runs. Keep each create the page has
+started in a map keyed by an id the page chooses, and render the watched `items` plus the pending entries,
+marked as saving (`omni-working`, per `references/design.md`):
 
 ```js
-const pending = new Map(); // key -> { value, saved }
+const pending = new Map(); // key -> { value, saved, seen }
 let latest = null;
 function render() {
   const rows = latest ? latest.items.map((doc) => ({ ...doc.value, id: doc.id })) : [];
   for (const [key, entry] of pending) {
-    // The record in items wins over the pending copy; a resolved entry is dropped here, not
-    // where the create resolves, which would empty the row until the re-read lands.
+    // The record in items wins over the pending copy, so a record another viewer deleted while
+    // the create was in flight cannot come back as a stale pending row.
     if (latest && latest.items.some((doc) => doc.id === key)) {
+      entry.seen = true; // the watch shows the record; drop the entry once the create resolved
       if (entry.saved) pending.delete(key);
       continue;
     }
@@ -509,11 +510,13 @@ async function addIdea(title) {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
   const key = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  pending.set(key, { value: { title }, saved: false });
+  pending.set(key, { value: { title }, saved: false, seen: false });
   render();
   try {
     await ideas.create({ title }, { id: key });
-    pending.get(key).saved = true;
+    const entry = pending.get(key);
+    entry.saved = true;
+    if (entry.seen) pending.delete(key); // the watch already has the record
   } catch (error) {
     pending.delete(key);
     showError("Could not add " + JSON.stringify(title) + ": " + error.message);
@@ -528,16 +531,18 @@ async function addIdea(title) {
   from `crypto.getRandomValues`: `crypto.randomUUID()` is defined only in a secure context, and a space page
   runs wherever the app does, including self-hosts over plain `http`.
 - The create resolves with the saved document, whose `version` later edits need; do not edit a record whose
-  create has not resolved. The example covers `create` only: a `replace` is already in `items`, so the skip
-  above would hide its pending value — render the pending value in place of that record's row, and drop the
-  entry once the watched `version` differs from the one the write started from, or the call fails. A record
-  beyond the watch's first page (at most 100 records) never enters `items`; drop its entry on resolve instead.
+  create has not resolved. The example covers `create` only. For a `replace`, allow one pending write per
+  record: keep its row's edit controls disabled while it is pending, show the pending value in place of the
+  record's row, and drop the entry when the call fails, when the watched `version` differs from the one this
+  write started from, or when the watch no longer has the record. A record beyond the watch's first page (at
+  most 100 records) never enters `items`; drop its entry on resolve instead.
 - On rejection, drop the entry and show the error (with a retry), so the page never shows a write that was not
   saved; to retry a write whose outcome is unknown, reuse `idempotencyKey: error.operationId`.
 - Do not seed records from the watch listener: a listener that calls `create` whenever `snapshot.items` is
-  empty creates over and over — the first snapshot is `loading` with empty `items`, a `cached` page can be
-  empty, and while a create is unresolved the watch keeps showing an empty list until its next read. Seed
-  once, after the first snapshot that is neither `loading` nor `cached`, and never while a create is pending.
+  empty creates over and over. The first snapshot is `loading` with empty `items`, a failed first read arrives
+  as `reconnecting` with empty `items`, and while a create is unresolved the watch keeps showing an empty list
+  until its next read. Seed once, after the first `live` snapshot without the `cached` flag — a cached page can
+  be out of date, so do not act on it — and never while a create is pending.
 - The client allows at most 8 calls in flight at once (reads and actions included) and refuses more with
   `RESOURCE_EXHAUSTED`. A page that can start many writes at once — a bulk add, or fast repeated clicks —
   should send them one after another or a few at a time, and treat that code as retry later.
