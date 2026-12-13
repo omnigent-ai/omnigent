@@ -10,7 +10,9 @@ without a workspace:
   asked to model the SDK versions whose request logger fails instead.
 - ``list_directory_contents`` returns files before directories, each group in
   insertion order — not name order.
-- ``delete_directory`` on a non-empty directory raises ``BadRequest``;
+- ``delete_directory`` on a non-empty directory raises ``BadRequest``, and
+  on a file raises ``NotFound``; ``create_directory`` on a file raises
+  ``ResourceConflict``;
   metadata lookups of a missing path raise ``NotFound`` whose ``error_code``
   is ``None``, and ``get_metadata`` of a directory path raises ``NotFound``.
 
@@ -222,10 +224,8 @@ class FakeDatabricksFiles:
         self._calls.append(f"delete_directory:{directory_path}")
         with self._lock:
             found = self._get(directory_path)
-            if found is None:
+            if found is None or not found.is_directory:
                 raise NotFound(f"no directory at {directory_path}")
-            if not found.is_directory:
-                raise BadRequest(f"not a directory: {directory_path}")
             children = [path for path in self._entries if path.startswith(f"{directory_path}/")]
             if children:
                 raise BadRequest(f"{directory_path} is not empty")
@@ -253,7 +253,7 @@ class FakeDatabricksFiles:
         with self._lock:
             found = self._get(directory_path)
             if found is not None and not found.is_directory:
-                raise BadRequest(f"a file is at {directory_path}")
+                raise ResourceConflict(f"a file is at {directory_path}")
             self._create_parents(directory_path)
             self._entries.setdefault(directory_path, _Entry(is_directory=True))
 
