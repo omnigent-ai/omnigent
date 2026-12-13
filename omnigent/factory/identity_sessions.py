@@ -179,7 +179,52 @@ async def _ready_role_session(
     return started
 
 
+async def _release_replaced_role_sandbox(
+    request: Request, factory: FactoryRuntime, replaced_session_id: str
+) -> None:
+    """Tear down the managed sandbox a replaced role session still holds, best-effort.
+
+    A stopped role keeps its host binding, so its sandbox would outlive the restart. Only an
+    archived or closed session's sandbox is released; a host another session is still bound
+    to is kept, and a laptop host is never touched.
+    """
+    from omnigent.server.managed_hosts import terminate_managed_host
+
+    hosts = request.app.state.host_store
+    conversations = factory.conversation_store
+    if hosts is None or conversations is None:
+        return
+    try:
+        replaced = await asyncio.to_thread(conversations.get_conversation, replaced_session_id)
+        # A start may also replace a live session it doesn't count as the role's; keep that one's.
+        live = replaced is not None and not (
+            replaced.archived or is_session_closed(replaced.labels, replaced.title)
+        )
+        if replaced is None or replaced.host_id is None or live:
+            return
+        host = await asyncio.to_thread(hosts.get_host, replaced.host_id)
+        if host is None or host.sandbox_provider is None:
+            return
+        await asyncio.to_thread(
+            conversations.clear_host_binding,
+            replaced.id,
+            expected_host_id=host.host_id,
+            expected_sandbox_id=host.sandbox_id,
+            clear_profile=True,
+        )
+        await terminate_managed_host(
+            host, hosts, request.app.state.sandbox_config, keep_if_bound=True
+        )
+    except Exception:
+        _logger.warning(
+            "Failed to release the sandbox of replaced role session %s",
+            replaced_session_id,
+            exc_info=True,
+        )
+
+
 async def _adopt_role_session(
+    request: Request,
     factory: FactoryRuntime,
     role_sessions: RoleSessions,
     project_id: str,
@@ -223,6 +268,8 @@ async def _adopt_role_session(
         if exc.code in {ErrorCode.UNAUTHORIZED, ErrorCode.CONFLICT}:
             await discard_candidate()
         raise
+    if bound and expected is not None and expected != started.session_id:
+        await _release_replaced_role_sandbox(request, factory, expected)
     if not bound:
         # Another process may have created a different session for the same start.
         await discard_candidate()
@@ -802,7 +849,7 @@ async def _start_identity_session(
             if remote:
                 ready = ready.model_copy(update={"joined": True})
             await _adopt_role_session(
-                factory, role_sessions, project.id, snapshot.id, expected, ready
+                request, factory, role_sessions, project.id, snapshot.id, expected, ready
             )
 
         try:
@@ -835,7 +882,7 @@ async def _start_identity_session(
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
         started = await _adopt_role_session(
-            factory, role_sessions, project.id, snapshot.id, expected, started
+            request, factory, role_sessions, project.id, snapshot.id, expected, started
         )
     return {
         "object": "project.identity.session",
