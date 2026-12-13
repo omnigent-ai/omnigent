@@ -11212,38 +11212,41 @@ async def _relay_runner_stream(
                     extra={"session_id": session_id},
                 )
             else:
-                # Publish a failed status so the client's SSE stream sees a
-                # clean error event instead of silent truncation (#1114).
-                disconnect_error = ErrorDetail(
-                    code="runner_disconnected",
-                    message="Runner disconnected unexpectedly.",
-                )
-                turn_id = _session_active_response_cache.get(session_id)
-                _publish_status(
-                    session_id,
-                    "failed",
-                    disconnect_error,
-                    failure_origin="runner_disconnected_mid_turn",
-                )
-                await record_subagent_activity(
-                    session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
-                )
-                # Persist the disconnect cause as durable labels so the
-                # distinction survives into snapshots and child-session
-                # summaries. Without this the relay-fed cache only carries a
-                # generic ``failed`` and ``last_task_error`` is dropped,
-                # leaving the UI unable to tell a benign runner disconnect
-                # from a real task failure (Option B: render a "Disconnected"
-                # pill, not the red "Failed" pill). Cleared on the next
-                # ``running`` edge by the session.status handler, exactly
-                # like other failure labels.
-                await _persist_session_status_error_labels(
-                    session_id,
-                    disconnect_error,
-                    conversation_store,
-                    owner_runner_id=runner_id,
-                )
+                await _fail_turn_lost_with_runner(session_id, conversation_store, runner_id)
             return
+
+
+async def _fail_turn_lost_with_runner(
+    session_id: str, conversation_store: ConversationStore, runner_id: str | None
+) -> None:
+    """
+    Fail a turn whose runner is gone, as a runner disconnect.
+
+    Publish a failed status so the client's SSE stream sees a clean error event
+    instead of silent truncation (#1114). The cause is also persisted as durable
+    labels, so snapshots and child summaries can tell a benign disconnect from a
+    real task failure; the next ``running`` edge clears them like other failures.
+    """
+    disconnect_error = ErrorDetail(
+        code="runner_disconnected",
+        message="Runner disconnected unexpectedly.",
+    )
+    turn_id = _session_active_response_cache.get(session_id)
+    _publish_status(
+        session_id,
+        "failed",
+        disconnect_error,
+        failure_origin="runner_disconnected_mid_turn",
+    )
+    await record_subagent_activity(
+        session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
+    )
+    await _persist_session_status_error_labels(
+        session_id,
+        disconnect_error,
+        conversation_store,
+        owner_runner_id=runner_id,
+    )
 
 
 async def _relay_runner_stream_once(

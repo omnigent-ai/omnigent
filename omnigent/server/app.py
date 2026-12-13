@@ -6238,6 +6238,13 @@ def create_app(
             interrupted_at=int(time.time()),
         )
 
+    def _runner_runs_no_turn(response: httpx.Response) -> bool:
+        """Whether a session-init reply says the runner has no turn running for it."""
+        try:
+            return response.json().get("status") == "idle"
+        except (ValueError, AttributeError):
+            return False
+
     async def _on_runner_connect(runner_id: str, connection: RunnerSession) -> None:
         """Attach bound streams, then recover independent session trees concurrently."""
         from omnigent.entities import Conversation
@@ -6250,10 +6257,13 @@ def create_app(
             restore_active_children,
         )
         from omnigent.server.routes._sessions.common import (
+            _next_status_intake,
+            _session_last_applied_intake,
             _session_sandbox_status_cache,
             _session_status_cache,
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
+        from omnigent.server.routes._sessions.orchestration import _fail_turn_lost_with_runner
         from omnigent.server.routes.sessions import (
             _ensure_runner_relay,
             _publish_runner_recovered_status,
@@ -6520,6 +6530,7 @@ def create_app(
                             ),
                         )
                     if initialize_runtime:
+                        init_intake = _next_status_intake()
                         response = await runner_session_initializer.initialize(
                             conv,
                             client,
@@ -6542,6 +6553,16 @@ def create_app(
                         if is_session_agent_removed(response):
                             return
                         response.raise_for_status()
+                        # A fresh runner under the same id doesn't run the dead one's turn.
+                        # A status edge applied since init began is newer evidence; keep it.
+                        if (
+                            _runner_runs_no_turn(response)
+                            and _session_status_cache.get(conv.id, conv.live_status) == "running"
+                            and _session_last_applied_intake.get(conv.id, 0) <= init_intake
+                        ):
+                            await _fail_turn_lost_with_runner(
+                                conv.id, conversation_store, runner_id
+                            )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
                     # Children retain interruption evidence until continuation runs.
