@@ -416,6 +416,24 @@ async def test_a_turn_started_after_the_reconnect_is_not_failed(
     assert store.get_conversation(root.id).live_status == "running"
 
 
+async def test_a_root_rebound_while_its_old_runner_initializes_is_not_failed(
+    budget_app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The session moves to another runner while the reconnected one is still answering init.
+    root = _running_root(budget_app)
+    store = budget_app.state.runner_router._conversation_store
+    sessions._session_status_cache[root.id] = "running"
+    async with _reconnect(
+        budget_app,
+        caplog,
+        fake_init=True,
+        turn_running=False,
+        before_reply=lambda session_id: store.replace_runner_id(session_id, _OTHER_RUNNER),
+    ):
+        assert sessions._session_status_cache.get(root.id) == "running"
+    assert sessions._last_task_error_from_labels(store.get_conversation(root.id).labels) is None
+
+
 async def test_a_turn_edge_received_before_the_settle_still_wins(
     budget_app: FastAPI, caplog: pytest.LogCaptureFixture
 ) -> None:

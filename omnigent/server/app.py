@@ -6563,11 +6563,22 @@ def create_app(
                         response.raise_for_status()
                         # A fresh runner under the same id doesn't run the dead one's turn,
                         # unless host recovery is resuming it. The publish skips an edge
-                        # newer than the connect. No await from here to the publish.
+                        # newer than the connect.
+                        owner = None
+                        if _runner_runs_no_turn(response) and not _host_recovery_owns_turn(
+                            recovery, conv
+                        ):
+                            # The session may have moved to another runner during the init.
+                            async with store_slots:
+                                owner = await asyncio.to_thread(
+                                    conversation_store.get_conversation, conv.id
+                                )
+                        # No await from here to the publish.
                         failure = (
                             _publish_turn_lost_with_runner(conv.id, status_intake=connect_intake)
-                            if _runner_runs_no_turn(response)
-                            and not _host_recovery_owns_turn(recovery, conv)
+                            if owner is not None
+                            and owner.runner_id == runner_id
+                            and owner.host_id == conv.host_id
                             and _session_status_cache.get(conv.id, conv.live_status) == "running"
                             else None
                         )
