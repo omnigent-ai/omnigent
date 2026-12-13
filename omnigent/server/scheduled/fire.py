@@ -1551,10 +1551,7 @@ async def archive_idle_launched_sessions(
     if deps.automation_idle_archive_s <= 0 or not task.idle_archive_enabled:
         return
     from omnigent.inner._subprocess_lifecycle import await_joined
-    from omnigent.server.routes._sessions.helpers import (
-        _prune_session_read_state,
-        archive_teardown_is_elsewhere,
-    )
+    from omnigent.server.routes._sessions.helpers import archive_teardown_is_elsewhere
     from omnigent.server.routes._sessions.orchestration import _spawn_archive_stop
 
     store = deps.conversation_store
@@ -1619,11 +1616,15 @@ async def archive_idle_launched_sessions(
                     waits for the archive write to finish and its teardown to
                     be scheduled before the cancellation propagates, so a
                     session is never left archived with its runner alive.
+
+                    Read-state is not pruned here: a firing can retire many
+                    sessions, and stale entries are harmless — archived
+                    sessions never surface in a list — and age out of the
+                    per-user caches' LRU eviction.
                     """
 
                     if not await asyncio.to_thread(store.archive_if_idle, member_id, cutoff):
                         return
-                    _prune_session_read_state(member_id)
                     _spawn_archive_stop(
                         member_id,
                         store,

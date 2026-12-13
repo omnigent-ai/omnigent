@@ -33,6 +33,7 @@ from datetime import UTC
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+import cachetools
 import httpx
 from fastapi import (
     HTTPException,
@@ -248,6 +249,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _NATIVE_POLICY_NOT_ENFORCED_CODE,
     _NATIVE_TERMINAL_ENSURE_FAILED_CODE,
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
+    _READ_STATE_CACHE_MAX_SESSIONS,
     _RUNNER_CONVICTION_POLL_S,
     _RUNNER_FORWARD_TIMEOUT,
     _SERVER_STREAM_EVENT_ADAPTER,
@@ -650,6 +652,11 @@ def _claude_native_remember_host(tool_name: str, tool_input: Any) -> str | None:
     return host
 
 
+def _bounded_read_state_map() -> cachetools.LRUCache:
+    """A per-user read-state map bounded to the long-unseen sessions dropping."""
+    return cachetools.LRUCache(maxsize=_READ_STATE_CACHE_MAX_SESSIONS)
+
+
 def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None, bool]:
     """
     Read the caller's read-state for one session, for embedding in the
@@ -662,7 +669,7 @@ def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None,
     """
     key = _discovery_key(user_id)
     last_seen = _read_last_seen.get(key, {}).get(session_id)
-    unread = session_id in _read_explicit_unread.get(key, set())
+    unread = session_id in _read_explicit_unread.get(key, {})
     return last_seen, unread
 
 
@@ -676,27 +683,30 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
     :param unread: Whether the session is explicitly flagged unread.
     """
     key = _discovery_key(user_id)
-    _read_last_seen.setdefault(key, {})[session_id] = last_seen
+    # Each user's sessions are a bounded LRU, so entries for sessions archived
+    # without a per-viewer prune (automation retention) age out here.
+    _read_last_seen.setdefault(key, _bounded_read_state_map())[session_id] = last_seen
     _read_state_owners.setdefault(session_id, set()).add(key)
     if unread:
-        _read_explicit_unread.setdefault(key, set()).add(session_id)
+        _read_explicit_unread.setdefault(key, _bounded_read_state_map())[session_id] = True
     else:
-        unread_set = _read_explicit_unread.get(key)
-        if unread_set is not None:
-            unread_set.discard(session_id)
+        unread_flags = _read_explicit_unread.get(key)
+        if unread_flags is not None:
+            unread_flags.pop(session_id, None)
 
 
 def _prune_session_read_state(session_id: str) -> None:
     """
     Drop a session's read-state from every user's caches.
 
-    Called when a session leaves the default view for good — on delete, and
-    on archive (archived sessions are hidden and never show the unread dot).
-    This bounds the otherwise-monotonic ``_read_last_seen`` growth to live,
-    non-archived sessions. Read-state is a session-level removal (the session
-    is gone/archived for everyone), so it clears across all users. Unarchiving
-    does NOT restore the prior state — the session reads as seen, which is the
-    intended "done with it" semantics of archiving.
+    Called on the user-initiated paths that retire a session — delete and the
+    archive route — which touch one session at a time. The automation-retention
+    path does NOT prune: it can retire many sessions per firing, so walking
+    each one's viewers does not belong on it; its sessions' read-state entries
+    age out through the per-user caches' LRU eviction instead, and unarchiving
+    simply shows the state the session had. Read-state is a session-level
+    removal (the session is gone/archived for everyone), so it clears across
+    all users.
 
     :param session_id: Session/conversation identifier.
     """
@@ -708,7 +718,7 @@ def _prune_session_read_state(session_id: str) -> None:
             seen.pop(session_id, None)
         unread = _read_explicit_unread.get(key)
         if unread is not None:
-            unread.discard(session_id)
+            unread.pop(session_id, None)
 
 
 def archive_teardown_is_elsewhere(

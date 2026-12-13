@@ -6707,6 +6707,9 @@ async def test_an_ordinary_continued_automation_firing_archives_its_idle_workers
         store.set_labels(member.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"})
     store.set_labels(pinned.id, {pinned_label_key("alice"): "1"})
     _age_session(store, worker.id, int(time.time()) - 3_600)
+    from omnigent.server.routes._sessions.helpers import _read_state_entry, _set_read_state
+
+    _set_read_state("alice@example.com", worker.id, 123, True)
 
     monkeypatch.setattr(
         "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
@@ -6738,3 +6741,6 @@ async def test_an_ordinary_continued_automation_firing_archives_its_idle_workers
     assert store.get_conversation(worker.id).archived
     assert not store.get_conversation(pinned.id).archived
     assert not store.get_conversation(kept.id).archived
+    # Retention leaves read state alone: archived sessions never surface, and
+    # the entry ages out of the per-user cache's LRU instead of a viewer walk.
+    assert _read_state_entry("alice@example.com", worker.id) == (123, True)

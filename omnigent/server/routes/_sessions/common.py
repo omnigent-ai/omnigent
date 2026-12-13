@@ -14,6 +14,7 @@ import re
 import time
 import weakref
 from collections import deque
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from itertools import count
 from typing import Any
@@ -727,14 +728,26 @@ _session_background_agents_cache: WorkspaceScopedCache[str, list[BackgroundTaskI
 _session_blocked_on_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 
 
-_read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
+# Read-state is bounded per user: each user's map of sessions is an LRU
+# (helpers creates those), because automation retention archives sessions
+# without a per-viewer prune on that path — their entries age out through
+# eviction instead (a user's long-unseen sessions drop first).
+_READ_STATE_CACHE_MAX_SESSIONS = 4096
+_read_last_seen: WorkspaceScopedCache[str, MutableMapping[str, int]] = WorkspaceScopedCache()
 
 
-_read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+# The explicit-unread flags ride the same per-user bound.
+_read_explicit_unread: WorkspaceScopedCache[str, MutableMapping[str, bool]] = (
+    WorkspaceScopedCache()
+)
 
 # The sessions each user key has read state for, so pruning one archived or
-# deleted session touches its own viewers instead of every user's cache.
-_read_state_owners: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+# deleted session touches its own viewers instead of every user's cache. The
+# session dimension is bounded the same way, so tracking cannot outgrow the
+# caches it mirrors.
+_read_state_owners: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=_READ_STATE_CACHE_MAX_SESSIONS)
+)
 
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
