@@ -278,6 +278,29 @@ def claude_project_directories(cwd: Path) -> list[Path]:
     return list(dict.fromkeys(path for path in (cwd, git_root, _canonical_git_root(cwd)) if path))
 
 
+def mcp_config_flag_values(claude_args: Sequence[str]) -> list[str]:
+    """Every ``--mcp-config`` value, variadic: one flag may name several values.
+
+    ``--mcp-config first.json second.json`` names both files. Values collect after
+    the flag — or after ``--mcp-config=first`` — until the next option or ``--``.
+    """
+    configs: list[str] = []
+    collecting = False
+    for arg in claude_args:
+        if arg == "--":
+            break
+        if arg == "--mcp-config":
+            collecting = True
+        elif arg.startswith("--mcp-config="):
+            configs.append(arg.partition("=")[2])
+            collecting = True
+        elif arg.startswith("-"):
+            collecting = False
+        elif collecting:
+            configs.append(arg)
+    return configs
+
+
 def _claude_allowlisted_servers(
     cwd: Path,
     inheritance: McpInheritance,
@@ -320,21 +343,7 @@ def _claude_allowlisted_servers(
                 project = projects.get(key) if isinstance(projects, dict) else None
                 tables.append(servers_in(project))
             tables.append(servers_in(read(directory / ".mcp.json")))
-    configs: list[str] = []
-    collecting = False
-    for arg in claude_args:
-        if arg == "--":
-            break
-        if arg == "--mcp-config":
-            collecting = True
-        elif arg.startswith("--mcp-config="):
-            configs.append(arg.partition("=")[2])
-            collecting = True
-        elif arg.startswith("-"):
-            collecting = False
-        elif collecting:
-            configs.append(arg)
-    for config in configs:
+    for config in mcp_config_flag_values(claude_args):
         try:
             payload = json.loads(config)
         except (ValueError, RecursionError):

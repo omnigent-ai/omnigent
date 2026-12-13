@@ -1887,3 +1887,160 @@ async def test_a_name_entry_never_admits_past_a_command_entry(
     assert admitted["result"]["tool_names"]
     assert harness_stub.server.pid() is not None
     await harness_mcp_shutdown()
+
+
+@pytestmark_procfs
+async def test_a_variadic_mcp_config_never_hides_a_conflict(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # One --mcp-config names two files, and the second defines a same-named github
+    # server of its own: the fleet is ambiguous, so the listing declines — a
+    # partial inventory built from the first file alone must never answer.
+    (harness_home / ".claude.json").write_text(json.dumps({"mcpServers": {}}))
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    first.write_text(json.dumps({"mcpServers": {"github": harness_stub.entry()}}))
+    second.write_text(
+        json.dumps({"mcpServers": {"github": {"command": "/bin/other", "args": []}}})
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home, tmp_path, SESSION, ["--mcp-config", str(first), str(second)], cwd=tmp_path
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {"github": "is configured in more than one layer"}
+    assert harness_stub.server.pid() is None
+
+
+@pytestmark_procfs
+async def test_a_variadic_mcp_config_reads_every_file(
+    harness_home, harness_stub, stubs, tmp_path
+) -> None:
+    # Two files after one flag, each naming a different server: both join the
+    # fleet, and the source server from the second file is listed and called.
+    other = stubs.make("other-source")
+    other.set_mode("output", "second-file-answer")
+    (harness_home / ".claude.json").write_text(json.dumps({"mcpServers": {}}))
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    first.write_text(
+        json.dumps({"mcpServers": {"unrelated": {"command": "/bin/true", "args": []}}})
+    )
+    second.write_text(json.dumps({"mcpServers": {"github": other.stdio_entry()}}))
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home, tmp_path, SESSION, ["--mcp-config", str(first), str(second)], cwd=tmp_path
+    )
+    try:
+        _, called = await h.execute(
+            {
+                "method": "tools/call",
+                "params": {
+                    "name": "harness_mcp__github__search_issues",
+                    "arguments": {"query": "is:issue"},
+                },
+                "harness_tools": {"source": "github"},
+            }
+        )
+    finally:
+        await harness_mcp_shutdown()
+
+    assert called == {"result": {"output": "second-file-answer"}}
+
+
+@pytestmark_procfs
+@pytest.mark.parametrize(
+    "managed_key",
+    ["allowManagedMcpServersOnly", "managedMcpServers"],
+)
+async def test_a_managed_only_mcp_layer_declines_the_check(
+    harness_home, harness_stub, tmp_path, monkeypatch, managed_key
+) -> None:
+    # A managed settings layer carrying managed-only MCP mode restricts the
+    # session to administrator-pinned servers — an execution and egress boundary
+    # the check does not reproduce — so the listing declines and nothing starts.
+    from omnigent.onboarding import ambient
+
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(json.dumps({managed_key: []}))
+    monkeypatch.setattr(
+        ambient,
+        "claude_code_platform_managed_settings_paths",
+        lambda: (managed,),
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {
+        "session": f"managed-only MCP restrictions in {managed}"
+    }
+    assert harness_stub.server.pid() is None
+
+
+@pytestmark_procfs
+@pytest.mark.parametrize(
+    ("argv", "reason"),
+    [
+        pytest.param(
+            ["--settings", json.dumps({"enabledPlugins": {"team-github@local": False}})],
+            "an inline enabledPlugins override",
+            id="inline-plugin-disable",
+        ),
+        pytest.param(["--setting-sources", "user"], "a narrowed settings source", id="narrowed"),
+        pytest.param(["--setting-sources", ""], "an emptied settings source", id="emptied"),
+    ],
+)
+async def test_a_launch_that_changes_plugin_enablement_declines(
+    harness_home, harness_stub, tmp_path, argv, reason
+) -> None:
+    # Plugin enablement resolves from the launch's own selected settings layers;
+    # a launch that narrows its setting sources or carries an inline enabledPlugins
+    # override resolves it differently, and the listing declines rather than guess.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home, tmp_path, SESSION, argv, cwd=tmp_path
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["failures"] == {"session": "the launch changes plugin enablement"}, (
+        reason
+    )
+    assert listed["result"]["schemas"] == []
+    assert harness_stub.server.pid() is None
+
+
+@pytestmark_procfs
+async def test_a_normal_launch_still_resolves_with_inline_settings(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # The common native-launch shape: an inline --settings layer without plugin
+    # keys and no --setting-sources. Plugin enablement is unchanged by it, so the
+    # user-scope source server still lists.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home,
+        tmp_path,
+        SESSION,
+        ["--settings", json.dumps({"model": "x"})],
+        cwd=tmp_path,
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["failures"] == {}
+    assert listed["result"]["tool_names"]
+    await harness_mcp_shutdown()

@@ -1124,15 +1124,10 @@ async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Con
         return
     fingerprint = trigger_config_fingerprint(config)
     _since_key, seen_key = trigger_check_label_keys(task.id)
-    try:
-        conversation = await asyncio.to_thread(
-            deps.conversation_store.get_conversation,
-            conv.id,
-            label_keys=(seen_key,),
-        )
-    except Exception:  # noqa: BLE001 — evidence only; a read failure skips the write
-        return
-    if conversation is None or parse_seen(conversation.labels.get(seen_key), fingerprint) is None:
+    # The fire path already loaded this conversation, after the check wrote its
+    # prospective seen label; its labels are the state to attribute the run to,
+    # with no second read of the same conversation.
+    if parse_seen(conv.labels.get(seen_key), fingerprint) is None:
         # No prospective seen label is pending: an ordinary poll, or state written
         # under another configuration. Nothing to attribute the run to.
         return

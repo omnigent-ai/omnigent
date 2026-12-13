@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from collections.abc import Mapping
 from contextlib import suppress
@@ -240,18 +241,42 @@ def _claude_mcp_admission(
                     raise ValueError(f"an unevaluable {key} entry in {origin}")
                 collected.append(entry)
 
+    managed_roots = _managed_settings_roots()
     for path in candidates:
         data = _read_json_if_parseable(path)
         if data is None:
             if path.exists():
                 raise ValueError(f"an unreadable settings file: {path}")
             continue
+        if path in managed_roots and (
+            "allowManagedMcpServersOnly" in data or "managedMcpServers" in data
+        ):
+            # Managed-only MCP mode restricts the session to administrator-pinned
+            # servers, an execution and egress boundary the check does not
+            # reproduce: the whole listing declines rather than model it.
+            raise ValueError(f"managed-only MCP restrictions in {path}")
         collect(data, path)
     if selection is not None:
         # The launch's inline --settings layers apply in flag order, after the files.
         for layer in selection.settings_layers:
             collect(layer, "an inline --settings value")
     return allow, deny
+
+
+def _managed_settings_roots() -> set[Path]:
+    """Every managed settings file and drop-in an admission read may see."""
+    from omnigent.onboarding import ambient
+
+    roots: set[Path] = set()
+    for managed in ambient.claude_code_platform_managed_settings_paths():
+        roots.add(managed)
+        drop_ins = managed.with_name("managed-settings.d")
+        try:
+            names = sorted(name for name in os.listdir(drop_ins) if name.endswith(".json"))
+        except (FileNotFoundError, NotADirectoryError, OSError):
+            continue
+        roots.update(drop_ins / name for name in names)
+    return roots
 
 
 def _known_restriction_entry(entry: Mapping[str, Any]) -> bool:

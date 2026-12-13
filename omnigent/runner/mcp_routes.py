@@ -30,6 +30,7 @@ from omnigent.llms.summarize import (
     build_summarization_prompt,
     extract_summary_text,
 )
+from omnigent.mcp_disabled_servers import mcp_config_flag_values
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.runner.app_support import (
     SpecResolver,
@@ -247,7 +248,10 @@ def _parse_launch_arguments(
             return None
         settings.append(parsed)
     mcp_tables: list[Mapping[str, object]] = []
-    for value in _flag_values(argv, "--mcp-config"):
+    # Variadic, as the CLI parses it: one --mcp-config may name several values,
+    # and every one of them joins the launch's fleet — a server named by two of
+    # them is ambiguous, not merely hidden behind the first.
+    for value in mcp_config_flag_values(list(argv)):
         parsed = _parse_launch_json(value, launch_cwd)
         if parsed is None:
             return None

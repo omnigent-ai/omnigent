@@ -208,6 +208,16 @@ def _claude_servers(
         is_native=True,
     )
     if not strict:
+        if (
+            session_config
+            and selection is not None
+            and _launch_changes_plugin_enablement(selection)
+        ):
+            # Plugin enablement resolves from the user, project and local settings
+            # files; a launch that narrows those sources, or carries an inline
+            # --settings layer naming enabledPlugins, resolves it differently.
+            # The check declines rather than guess which plugins the session loads.
+            raise ValueError("the launch changes plugin enablement")
         if session_config and unreadable is not None:
             # A session check refuses to certify a listing built over unreadable
             # plugin layers; the host inventory UI keeps its best-effort behaviour.
@@ -244,6 +254,14 @@ def _claude_servers(
                 and (summary := _summary(name, config, "claude")) is not None
             ]
     return out
+
+
+def _launch_changes_plugin_enablement(selection: ClaudeLaunchSelection) -> bool:
+    """Whether the launch's settings layers or sources could change plugin enablement."""
+    if any("enabledPlugins" in layer for layer in selection.settings_layers):
+        return True
+    sources = selection.setting_sources
+    return sources is not None and set(sources) != {"user", "project", "local"}
 
 
 def _collect_unreadable_plugin_layers(ctx: SkillSourceContext, unreadable: list[Path]) -> None:
