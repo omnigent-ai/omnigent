@@ -70,14 +70,13 @@ class HostLivenessTest(ImportPatchTestCase):
 
         asyncio.run(scenario())
 
-    def test_legacy_host_ignores_the_cancel_frame(self) -> None:
+    def test_unknown_and_stale_import_frames_are_ignored(self) -> None:
         async def scenario() -> None:
             host = TunnelPair().host
             recorder = RecordingWs()
             sent = recorder.sent
 
-            # The cancel kind decodes on this build; an older build drops it the same
-            # way it drops this unknown kind.
+            # An older build drops an unknown kind; a cancel for no active import sends nothing.
             await host._handle_raw_message(
                 recorder.as_ws(),
                 json.dumps({"kind": "host.import_local_future", "request_id": "r"}),

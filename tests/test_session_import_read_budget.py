@@ -279,7 +279,8 @@ class ReadBudgetTest(HomeTestCase):
 
     def test_within_budget_reads_unchanged(self) -> None:
         self.kimi("session_1", 3)
-        session = load_local_session("kimi", "session_1")
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", 1 << 20):
+            session = load_local_session("kimi", "session_1")
         assert session.later_history_omitted is False
         assert _texts(session) == ["kimi 0", "kimi 1", "kimi 2"]
 

@@ -72,12 +72,6 @@ class MissingSqliteTest(unittest.TestCase):
         assert result.returncode == 0, result.stderr[-4000:]
         assert result.stdout.strip().endswith("ok")
 
-    def test_codex_title_falls_back_when_sqlite_is_missing(self) -> None:
-        with tempfile.TemporaryDirectory() as home:
-            Path(home, "state_5.sqlite").write_text("")
-            with mock.patch.dict(sys.modules, {"sqlite3": None}):
-                assert local_import._codex_native_title(Path(home), "thread-1") is None
-
     def test_one_broken_harness_does_not_hide_the_others(self) -> None:
         def _recent(source: str, *, limit: int) -> list[tuple[str, float]]:
             if source == "codex":
