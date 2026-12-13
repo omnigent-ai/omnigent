@@ -2039,6 +2039,19 @@ def _qwen_message_data(record: dict[str, object]) -> dict[str, object] | None:
     return data
 
 
+def _qwen_records(lines: Iterable[str]) -> list[dict[str, object]]:
+    """The JSON object lines of a Qwen transcript; undecodable lines are skipped."""
+    records: list[dict[str, object]] = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
 def _qwen_active_branch(records: list[dict[str, object]]) -> list[dict[str, object]]:
     """Return Qwen records on the current leaf's root-to-leaf path."""
     linked = [record for record in records if isinstance(record.get("uuid"), str)]
@@ -2092,26 +2105,32 @@ def load_qwen_session(
     transcript_path = matches[0]
 
     lines, stopped_early = _read_transcript_lines(transcript_path)
-    records: list[dict[str, object]] = []
-    for line in lines:
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
-            continue
-        records.append(record)
+    # The active branch ends at the transcript's last record, which a budgeted read may not
+    # reach, so the branch comes from the whole transcript. The budget keeps the part of it
+    # that the read covered; a branch that starts past the budget keeps its first record with
+    # history, as the Pi loader does.
+    covered_count = len(_qwen_records(lines)) if stopped_early else 0
+    if stopped_early:
+        lines = _read_transcript_lines(transcript_path, budgeted=False)[0]
+    records = _qwen_records(lines)
+    position = {id(record): index for index, record in enumerate(records)}
 
     workspace: str | None = None
-    items: list[NewConversationItem] = []
+    history: list[tuple[int, dict[str, object], dict[str, object]]] = []
     for record_number, record in enumerate(_qwen_active_branch(records), start=1):
         if workspace is None:
             cwd = record.get("cwd")
             if isinstance(cwd, str) and cwd.strip():
                 workspace = cwd.strip()
         data = _qwen_message_data(record)
-        if data is None:
-            continue
+        if data is not None:
+            history.append((record_number, record, data))
+    kept = history
+    if stopped_early:
+        kept = [entry for entry in history if position[id(entry[1])] < covered_count]
+        kept = kept or history[:1]
+    items: list[NewConversationItem] = []
+    for record_number, record, data in kept:
         record_id = record.get("uuid")
         response_id = (
             f"qwen:{record_id}"
@@ -2136,7 +2155,7 @@ def load_qwen_session(
         workspace=workspace,
         items=tuple(items),
     )
-    return _budgeted_session(session, stopped_early=stopped_early)
+    return _budgeted_session(session, stopped_early=stopped_early and len(kept) < len(history))
 
 
 def load_kiro_session(

@@ -275,6 +275,63 @@ class ReadBudgetTest(HomeTestCase):
         assert not [text for text in _texts(session) if text.startswith("x")]
         assert path.exists()
 
+    def test_qwen_budget_keeps_the_active_branch_not_the_prefix_leaf(self) -> None:
+        # The transcript's last record is the active leaf and lies past the budget. The
+        # prefix's last record is a stale sibling, which the import must not follow.
+        records: list[dict[str, Any]] = [
+            {
+                "uuid": "root-user",
+                "parentUuid": None,
+                "type": "user",
+                "cwd": "/w",
+                "message": {"parts": [{"text": "start"}]},
+            },
+            {
+                "uuid": "stale-assistant",
+                "parentUuid": "root-user",
+                "type": "assistant",
+                "message": {"parts": [{"text": "stale answer"}]},
+            },
+            {
+                "uuid": "active-user",
+                "parentUuid": "root-user",
+                "type": "user",
+                "message": {"parts": [{"text": "try again"}]},
+            },
+        ]
+        self.jsonl(self.home / ".qwen" / "projects" / "p" / "chats" / "q-fork.jsonl", records)
+        assert _texts(load_local_session("qwen", "q-fork")) == ["start", "try again"]
+        budget = sum(len(json.dumps(r).encode()) + 1 for r in records[:2])
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", budget):
+            session = load_local_session("qwen", "q-fork")
+        assert _texts(session) == ["start"]
+        assert session.later_history_omitted is True
+
+    def test_qwen_budget_ended_before_the_first_history_record_keeps_that_record(self) -> None:
+        # The budget ends on a record with no history, so the branch's first history record
+        # lies past it. That is a long session, not an empty one, so that record is kept.
+        records: list[dict[str, Any]] = [
+            {"uuid": "root", "parentUuid": None, "type": "system", "cwd": "/w"},
+            {
+                "uuid": "first",
+                "parentUuid": "root",
+                "type": "user",
+                "message": {"parts": [{"text": "first"}]},
+            },
+            {
+                "uuid": "second",
+                "parentUuid": "first",
+                "type": "assistant",
+                "message": {"parts": [{"text": "second"}]},
+            },
+        ]
+        self.jsonl(self.home / ".qwen" / "projects" / "p" / "chats" / "q-quiet.jsonl", records)
+        budget = len(json.dumps(records[0]).encode()) + 1
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", budget):
+            session = load_local_session("qwen", "q-quiet")
+        assert _texts(session) == ["first"]
+        assert session.later_history_omitted is True
+
     def test_pi_record_with_an_unhashable_type_is_skipped_under_the_budget(self) -> None:
         # A record whose "type" is a list is malformed: the budgeted read must skip it,
         # not raise, and the messages around it still import.
