@@ -1645,6 +1645,8 @@ class TestProviderManagedProfiles:
                 agent_id=env.agent_id,
                 execution_target="managed_sandbox",
                 workspace=None,
+                # A failed launch checks whether the task is a Slack manager's first start.
+                prompt="Check the sandbox profile",
             ),
             uuid.uuid4().hex,
             _STAGED_LAUNCH_ERRORS,

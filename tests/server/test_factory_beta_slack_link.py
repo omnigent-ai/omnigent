@@ -8,6 +8,7 @@ import re
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -156,9 +157,14 @@ def _sql_failure(engine: Any, fragment: str, *, error: Exception | None = None) 
 
 
 async def _fire(
-    app: FastAPI, task: Any, *, runtime: Any = None
+    app: FastAPI,
+    task: Any,
+    *,
+    runtime: Any = None,
+    prompts: list[str] | None = None,
 ) -> tuple[list[tuple[str, str]], Any]:
     from omnigent.server.scheduled.fire import FireDeps, build_on_fire
+    from omnigent.server.scheduled.source_session import run_prompt_text
     from tests.server.scheduled.test_fire import _drain
 
     state = app.state
@@ -167,6 +173,8 @@ async def _fire(
 
     async def dispatch(conversation: Any, effective: Any) -> None:
         delivered.append((conversation.id, effective.prompt))
+        if prompts is not None:
+            prompts.append(run_prompt_text(effective))
 
     deps = FireDeps(
         scheduled_task_store=state.scheduled_task_store,
@@ -1080,3 +1088,64 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
             f"{path}/{existing.json()['id']}", json={"add_labels": [label]}
         )
         assert refused.status_code == 400, refused.text
+
+
+# ── A connected-host Repair carries the replaced manager's checkpoint ─────────
+
+
+# Guards the checkpoint a connected Repair carries: once, into the first run only, kept by a
+# second Repair; a reviewer would miss it because the stored cursor and the per-run note differ.
+@pytest.mark.asyncio
+async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
+    make: Any,
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+
+    app, client, project, binding, original = await _manager(make)
+    checked = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reply = MessageData(
+        role="assistant",
+        agent="manager",
+        content=[{"type": "output_text", "text": f"Done.\n\nCHECKED_THROUGH: {checked}"}],
+    )
+    app.state.factory.conversation_store.append(
+        original.session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
+    )
+
+    def stored() -> Any:
+        doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        return doc.payload["slack_checked_through"]
+
+    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert result.status_code == 200, result.text
+    assert result.json()["manager_residual"].startswith("Deliveries the replaced manager")
+    replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
+    prompts: list[str] = []
+    await _fire(app, replacement, prompts=prompts)
+    await _fire(app, replacement, prompts=prompts)
+    assert f"checked Slack through CHECKED_THROUGH: {checked}" in prompts[0]
+    assert checked not in prompts[1]
+    # A second Repair, before the replacement wrote a reply of its own, keeps the cursor.
+    again = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert again.status_code == 200, again.text
+    assert stored() == checked
+
+
+# Queries one bound connected poll runs, excluding connection PRAGMAs.
+BOUND_CONNECTED_POLL_STATEMENTS = 47
+
+
+# Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
+# the gate change looks behaviour-neutral.
+@pytest.mark.asyncio
+async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any) -> None:
+    app, _client, _project, _binding, task = await _manager(make)
+    await _fire(app, task)
+    # Real polls are minutes apart, so each one writes its last_run_at stamp.
+    app.state.scheduled_task_store.update(task.id, last_run_at=1)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, _run = await _fire(app, task)
+    assert len(delivered) == 1
+    # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
+    queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+    assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
