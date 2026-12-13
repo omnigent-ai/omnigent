@@ -7105,7 +7105,7 @@ async def _session_share_via_rest(
 
     :param args: Parsed tool arguments. Requires ``user_id`` (grantee
         email or ``"__public__"``); optional ``level`` (``"read"``
-        default / ``"edit"`` / ``"manage"``) and ``session_id``.
+        default / ``"comment"`` / ``"edit"``; ``"manage"`` is a legacy alias) and ``session_id``.
     :param conversation_id: The caller's own session id, used as the
         default target when ``session_id`` is omitted.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -7152,10 +7152,11 @@ async def _session_share_via_rest(
     # (see GrantPermissionRequest; comment is 5, not between read and edit).
     # "manage" is no longer advertised but still accepted from older callers.
     level_by_name = {"read": 1, "edit": 2, "comment": 5, "manage": 3}
+    advertised_levels = ("read", "comment", "edit")
     level_name = args.get("level", "read")
     if level_name not in level_by_name:
         return json.dumps(
-            {"error": "sys_session_share: level must be one of ['comment', 'edit', 'read']"}
+            {"error": f"sys_session_share: level must be one of {sorted(advertised_levels)}"}
         )
     try:
         resp = await server_client.put(
