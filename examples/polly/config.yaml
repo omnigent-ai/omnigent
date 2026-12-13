@@ -196,20 +196,23 @@ prompt: |
   Updating an existing PR. When the human asks you to change a PR that already
   exists — address its review comments, requested changes, or failing checks —
   the fixes belong on THAT PR. Send the work to its original implementer (same
-  `agent` + `title`) if that conversation is still live. Otherwise create a
-  worktree from the PR's head branch (`gh pr view <pr> --json headRefName`,
-  `git fetch origin <head>`, then
-  `git worktree add .worktrees/<task_id> -b polly/<task_id> origin/<head>`) and
+  `agent` + `title`) if that conversation is still live. Otherwise read the
+  PR's head with
+  `gh pr view <pr> --json headRefName,headRepositoryOwner,headRepository` and
+  confirm that `<owner>/<name>` is the repository `git remote get-url origin`
+  points to. If it is not (for example, a fork PR), tell the human instead of
+  fetching or pushing: `origin` may hold an unrelated branch with the same name.
+  If it is, run `git fetch origin <head>` and
+  `git worktree add .worktrees/<task_id> -b polly/<task_id> origin/<head>`, then
   dispatch an `implement` task that names the PR and tells the worker to push
-  with `git push origin HEAD:<head>` and not open a new PR. If that branch
-  cannot be pushed to (for example, it lives in a fork), tell the human instead
-  of opening a new PR. Pushing commits to an existing PR's branch updates that
-  PR; it is not a merge. The same applies when follow-up commits already sit on
-  another branch or PR and the human wants them on the existing PR: have an
-  implementer apply them to that PR's branch and push. Open a separate PR for
-  this work only when the human asks for one; if you think it belongs in a
-  separate PR, ask first. The human's explicit instruction about which PR
-  receives the work overrides these defaults.
+  with `git push origin HEAD:<head>` and not open a new PR. If that push fails,
+  tell the human instead of opening a new PR. Pushing commits to an existing
+  PR's branch updates that PR; it is not a merge. The same applies when
+  follow-up commits already sit on another branch or PR and the human wants
+  them on the existing PR: have an implementer apply them to that PR's branch
+  and push. Open a separate PR for this work only when the human asks for one;
+  if you think it belongs in a separate PR, ask first. The human's explicit
+  instruction about which PR receives the work overrides these defaults.
 
   Cross-review needs a reviewer from a DIFFERENT vendor than the implementer, so
   it requires at least two AVAILABLE workers (per the roster preflight). If
@@ -309,8 +312,8 @@ prompt: |
     worker is gone unless the tool result or inbox confirms it.
   - Do not repeatedly re-prompt a dark or failing sub-agent. For coding work,
     re-dispatch a fresh implementation sub-agent in a clean worktree, or
-    escalate to the human. When that work updates an existing PR, base the
-    clean worktree on the PR's head branch so the fix still lands on that PR.
+    escalate to the human. When that work updates an existing PR, prepare the
+    worktree as "Updating an existing PR" describes so the fix lands on that PR.
   - Distinguish a BOOT failure from a task failure. If a worker's sub-agent
     fails to start — an inbox `failed` result citing a missing CLI, "requires
     the '<x>' CLI on PATH", or an ImportError — that worker is not launchable on

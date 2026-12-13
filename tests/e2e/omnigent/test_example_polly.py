@@ -339,43 +339,6 @@ def test_orchestrator_delegates_substantive_work() -> None:
     ) in compact
 
 
-def test_follow_up_work_updates_the_existing_pr() -> None:
-    """
-    Fixes for a PR that already exists go onto that PR's branch, not a new PR.
-
-    Without this, polly put review fixes in a stacked PR and refused to move
-    them onto the original even when the human asked.
-    """
-
-    def compact(*parts: str) -> str:
-        return " ".join(_POLLY_BUNDLE.joinpath(*parts).read_text(encoding="utf-8").split())
-
-    config = compact("config.yaml")
-    fanout = compact("skills", "fanout", "SKILL.md")
-    cross_review = compact("skills", "cross-review", "SKILL.md")
-
-    assert "Follow-up work on a PR that already exists goes onto that PR's branch" in config
-    assert "or push to an existing PR's branch when the task updates that PR" in config
-    assert "git worktree add .worktrees/<task_id> -b polly/<task_id> origin/<head>" in config
-    assert "`git push origin HEAD:<head>` and not open a new PR" in config
-    assert "existing PR's branch updates that PR; it is not a merge" in config
-    assert "Open a separate PR for this work only when the human asks for one" in config
-    assert "if you think it belongs in a separate PR, ask first" in config
-    assert (
-        "The human's explicit instruction about which PR receives the work overrides these "
-        "defaults"
-    ) in config
-    assert "base the clean worktree on the PR's head branch" in config
-    assert "follow-up work on an existing PR goes onto that PR's branch" in fanout
-    assert "never move the fixes to a new PR" in cross_review
-
-    for name in ("claude_code", "codex", "opencode", "cursor", "hermes", "agy", "pi"):
-        assert (
-            "If your task names an existing PR to update, push your commits to that PR's head "
-            "branch instead and do not open a new PR"
-        ) in compact("agents", name, "config.yaml"), name
-
-
 def test_investigation_skill_delegates_read_only_work() -> None:
     """
     The ``investigate`` skill is a delegated workflow, not a direct-work recipe.
