@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from omnigent.cli_invocation import cli_invocation
 from omnigent.db.utils import builtin_agent_id, generate_item_id, now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs, debug_event
@@ -576,7 +577,8 @@ def _host_not_connected_error() -> LocalImportError:
     """the 404 for a host this server never registered."""
     return LocalImportError(
         "This machine isn't connected to this Omnigent server. "
-        "Run `omnigent host --server <your Omnigent server URL>` on it, then import again.",
+        f"Run `{cli_invocation()} host --server <your Omnigent server URL>` on it, "
+        "then import again.",
         import_code=ImportErrorCode.HOST_NOT_CONNECTED,
         code=ErrorCode.NOT_FOUND,
         http_status=404,

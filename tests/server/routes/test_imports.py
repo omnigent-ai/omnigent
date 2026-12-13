@@ -73,9 +73,19 @@ def _seed_claude_agent(db_uri: str) -> str:
         (None, "alice@example.com", 404),
     ],
 )
+@pytest.mark.parametrize("wrapper", ["", "example-cli omni"], ids=["no-wrapper", "wrapper"])
 async def test_import_checks_host_ownership_before_persisting(
-    db_uri: str, owner: str | None, caller: str, expected_status: int
+    db_uri: str,
+    owner: str | None,
+    caller: str,
+    expected_status: int,
+    wrapper: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if wrapper:
+        monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", wrapper)
+    else:
+        monkeypatch.delenv("OMNIGENT_WRAPPER_COMMAND", raising=False)
     _seed_claude_agent(db_uri)
     host_id = "0123456789abcdef0123456789abcdef"
     host_store = HostStore(db_uri)
@@ -120,6 +130,8 @@ async def test_import_checks_host_ownership_before_persisting(
     if expected_status == 404:
         # An unregistered host is refused with the connect hint, not a bare "host not found".
         assert response.json()["error"]["import_code"] == ImportErrorCode.HOST_NOT_CONNECTED
+        # The hint names the CLI as this deployment spells it.
+        assert f"Run `{wrapper or 'omnigent'} host --server" in response.json()["error"]["message"]
     conversation = conversation_store.find_conversation_by_external_session_id("owned-host-import")
     if expected_status == 201:
         assert conversation is not None
