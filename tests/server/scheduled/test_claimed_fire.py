@@ -3677,3 +3677,71 @@ async def test_events_claimed_together_go_out_in_one_prompt(
     assert len({r.conversation_id for r in delivered}) == 1
     assert delivered[0].conversation_id is not None
     assert all(r.lease_expires_at is None for r in delivered)
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["before-send", "after-send"])
+async def test_a_crashed_group_recovers_to_at_most_one_running_run(store, sent: bool) -> None:
+    """Recovery decides each expired run alone, as every release does; see its rules in
+    ``ClaimedRunExecutor.recover``. A run claimed with another has no session until the
+    outcome, so it is never found ``running`` beside the one that has it."""
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    created = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review the finished sessions.",
+        session_triggers.EVENT_TRIGGER_RULE,
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    created = store.update(created.id, max_retries=1)
+    keys = [event_trigger_key("omnigent", f"s{i}:turn.completed:r{i}") for i in (1, 2, 3)]
+    store.record_event_runs(
+        created, events=[(key, 1_000) for key in keys], now=1_000, max_runs_per_minute=60
+    )
+    clock = FakeClock(1_001)
+    first = sorted(store.list_pending_runs(), key=lambda run: (run.scheduled_at, run.id))[0]
+    claimed = store.claim_pending_event_runs(
+        first, now=int(clock.now()), lease_seconds=_LEASE_SECONDS, limit=50
+    )
+    assert claimed is not None
+    task, run, followers = claimed
+    lease = StartupLease(
+        store, run, now=clock.now, lease_seconds=_LEASE_SECONDS, followers=followers
+    )
+    await lease.check()
+    if sent:
+        # The prompt went out and its new session was recorded; then the server died.
+        await lease.begin_dispatch()
+        await lease.attach_session(_CONV_ID)
+
+    # The session shows the prompt arrived and its turn still going.
+    conversations = _RecoveryConversationStore(
+        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID),
+        live_status="running",
+        items=[_PROMPT, _RUNNER_STARTED],
+    )
+    executor = ClaimedRunExecutor(_deps(store, conversation_store=conversations))
+    clock.advance(_LEASE_SECONDS + 1)
+    scheduler = PersistentTaskScheduler(store, AsyncMock(), executor.recover, now=clock.now)
+    await scheduler._reconcile()
+
+    runs = {r.id: r for r in store.list_runs(task.id)[0]}
+    group = [runs[r.id] for r in (run, *followers)]
+    assert all(r.status != "starting" for r in group)
+    assert sum(r.status == "running" for r in group) <= 1
+    retries = [r for r in runs.values() if (r.trigger_key or "").startswith("retry:")]
+    if sent:
+        # The run with the session is running; the others were delivered with it but
+        # are recorded failed, and are not sent again.
+        assert [r.status for r in group] == ["running", "failed", "failed"]
+        assert retries == []
+    else:
+        # Nothing went out: every event gets a retry of its own.
+        assert [r.status for r in group] == ["failed"] * 3
+        assert len(retries) == 3

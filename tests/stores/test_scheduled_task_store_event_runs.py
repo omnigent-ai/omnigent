@@ -594,35 +594,6 @@ def test_a_retryable_failure_without_a_retry_left_fails_the_whole_group(
     ] == [("failed", "host_offline")] * 2
 
 
-def test_recovery_leaves_one_run_of_a_delivered_group_running(
-    store: SqlAlchemyScheduledTaskStore,
-) -> None:
-    task = _event_task(store)
-    _record_batch(store, task, ["s1", "s2", "s3"])
-    pending = _pending_by_occurrence(store)
-    claimed = store.claim_pending_event_runs(pending["s1"], now=1_001, lease_seconds=120, limit=50)
-    assert claimed is not None
-    _, leader, followers = claimed
-    ids = [run.id for run in followers]
-    conversation = _uid("conversation")
-    renewed = store.renew_starting_run(
-        leader.id, now=lambda: 1_002, lease_seconds=120, dispatching=True, followers=ids
-    )
-    assert renewed is not None
-    store.transition_starting_run(
-        renewed, now=lambda: 1_003, status="starting", conversation_id=conversation, followers=ids
-    )
-    # The server stopped once the prompt went out; recovery finds each run's session
-    # running, one run at a time.
-    expired = store.list_expired_starting_runs(2_000)
-    assert len(expired) == 3
-    for run in expired:
-        store.transition_starting_run(run, now=lambda: 2_000, status="running", expired=True)
-    statuses = sorted(run.status for run in store.list_runs(task.id)[0])
-    assert statuses == ["running", "succeeded", "succeeded"]
-    assert store.get_running_run_by_conversation(conversation) is not None
-
-
 def test_events_that_each_get_a_fresh_sandbox_are_claimed_alone(
     store: SqlAlchemyScheduledTaskStore, db_uri: str
 ) -> None:

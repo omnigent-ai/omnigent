@@ -745,20 +745,6 @@ def _claim_event_followers(
     return [_run_to_entity(row) for row in joined]
 
 
-def _other_running_run(session: Session, row: SqlScheduledTaskRun) -> str | None:
-    """Another ``running`` run of *row*'s session, by the conversation-status index."""
-    return session.scalar(
-        select(SqlScheduledTaskRun.id)
-        .where(
-            SqlScheduledTaskRun.workspace_id == row.workspace_id,
-            SqlScheduledTaskRun.conversation_id == row.conversation_id,
-            SqlScheduledTaskRun.status == _RUNNING,
-            SqlScheduledTaskRun.id != row.id,
-        )
-        .limit(1)
-    )
-
-
 def _mirror_on_followers(
     session: Session,
     leader: SqlScheduledTaskRun,
@@ -771,13 +757,19 @@ def _mirror_on_followers(
 ) -> None:
     """Give the runs claimed with *leader* the outcome its transition just recorded.
 
+    A transition that keeps it ``starting`` (attaching its session) leaves them as they
+    are.
+
     *lease_expires_at* is the lease they shared with it before; a run whose lease no
     longer matches was taken by recovery and is left alone. A run that joined a
     delivered prompt that started a session finishes ``succeeded``, since that session
     keeps only the leader ``running``. After a failure whose retry now waits, they are
     pending runs again, and the retry delivers them; without one, they fail with it.
     """
-    if not follower_ids or lease_expires_at is None:
+    if not follower_ids or lease_expires_at is None or status == "starting":
+        # Attaching its session leaves them without one until the outcome. Recovery takes
+        # a run without one as undelivered (unsent, or failed once dispatch began) on
+        # every release, so none of them can be recovered as ``running`` beside it.
         return
     rows = session.scalars(
         select(SqlScheduledTaskRun)
@@ -790,9 +782,6 @@ def _mirror_on_followers(
         .with_for_update()
     ).all()
     for row in rows:
-        if status == "starting":
-            row.conversation_id = leader.conversation_id
-            continue
         if returned:
             row.status = _PENDING
             row.lease_expires_at = None
@@ -3475,15 +3464,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if conversation_id is not None:
                 row.conversation_id = conversation_id
             outcome = status
-            if (
-                outcome == "running"
-                and is_event_trigger_key(row.trigger_key)
-                and row.conversation_id is not None
-                and _other_running_run(session, row) is not None
-            ):
-                # Runs claimed together share one session, which keeps one run
-                # ``running``: recovery found another of them already there.
-                outcome = "succeeded"
             row.status = encode_scheduled_task_run_status(outcome)
             if outcome != "starting":
                 row.lease_expires_at = None

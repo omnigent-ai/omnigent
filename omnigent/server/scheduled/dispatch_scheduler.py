@@ -429,13 +429,9 @@ class StartupLease:
             if run.status != "starting":
                 self.followers = []
             elif self.followers:
-                # They share its lease and session.
+                # They share its lease; the session reaches them only with the outcome.
                 self.followers = [
-                    replace(
-                        follower,
-                        lease_expires_at=run.lease_expires_at,
-                        conversation_id=run.conversation_id,
-                    )
+                    replace(follower, lease_expires_at=run.lease_expires_at)
                     for follower in self.followers
                 ]
             # Runs even if the caller was cancelled, so committed outcomes are logged.

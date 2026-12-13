@@ -560,18 +560,24 @@ through the `(workspace, task, status, trigger_kind, scheduled_at, id)` index an
 keeps those for that host. A task whose events each get a fresh sandbox has no
 shared host, so its runs are claimed alone, without that read. Those runs are
 `starting` with the claimed run's `lease_expires_at`; the lease passes their ids as
-`followers` to every renewal and transition, which gives them the same lease,
-session and outcome, and leaving some out happens under the lease lock. A prompt
+`followers` to every renewal and transition, which gives them the same lease and
+dispatch state, and leaving some out happens under the lease lock. They get the
+session only with the outcome, in the same write that records it. A prompt
 that starts a session keeps only the claimed run `running`, since a session has
 at most one, and finishes the others `succeeded`. After a retryable failure the
 claimed run gets its retry as usual, and if one now waits the others are pending
 again; a first try waits while a retry of another of the task's events waits for
 the same host (one read of the task's 20 oldest waiting retries), and that retry
 takes it along. With no retry left, they fail with it. If a lease expires,
-recovery checks each run on its own, as every one carries the session and dispatch
-state; a run it finds `running` in a session that already has a `running` run
-finishes `succeeded`. While `session_triggers` is off, an event run is claimed
-alone, as before, and its fire skips it.
+recovery checks each run on its own, by the same rules on every release: a run
+without a session is undelivered, `unsent` (a retry of its own) while its dispatch
+never began and `failed` after. So after a crash before the prompt went out, each
+event gets its own retry; after it went out, the claimed run is decided from its
+session as usual and the others are recorded `failed`, though their events were
+delivered, as a single run that crashed before recording its session is. None of
+them can be found `running` beside it, on an older release either. While
+`session_triggers` is off, an event run is claimed alone, as before, and its fire
+skips it.
 
 When the runs fire, `render_events_prompt` rebuilds each event from its key, a
 retry's from the key it retries, and appends them to the task's prompt in one
