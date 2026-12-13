@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -802,28 +803,61 @@ def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
 def test_a_rename_whose_settings_write_fails_leaves_the_name_where_it_was(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.stores.space_store import local as local_module
-
     owner = spaces.service(1)
     app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    real_create_json = local_module.LocalSpaceFiles.create_json
 
-    def fail_settings_write(self, path, value):  # type: ignore[no-untyped-def]
-        # The settings are written first, so a failure here leaves every name as it was.
-        if "/settings/current/" in path and "Second name" in repr(value):
-            raise OSError("synthetic failure writing the settings")
-        return real_create_json(self, path, value)
+    def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
+        # The settings are written first; the filesystem refuses that commit, so nothing else runs.
+        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "/settings/current/" in os.fspath(target) and "Second name" in Path(
+                source
+            ).read_text(errors="replace"):
+                raise OSError("synthetic failure at the filesystem commit of the settings")
+            return real(source, target, *args, **kwargs)
 
-    monkeypatch.setattr(local_module.LocalSpaceFiles, "create_json", fail_settings_write)
+        return commit
+
+    monkeypatch.setattr(os, "replace", refuse_settings_commit(os.replace))
+    monkeypatch.setattr(os, "link", refuse_settings_commit(os.link))
     with pytest.raises(OSError):
         owner.rename(app["id"], {"name": "Second name"})
-    monkeypatch.setattr(local_module.LocalSpaceFiles, "create_json", real_create_json)
 
     # The settings are written first, so a refused rename changes no metadata.
     assert owner.get(app["id"])["name"] == "First name"
     assert owner.template(app["template_id"])["name"] == "First name"
+
+
+def test_a_rename_whose_metadata_write_fails_after_its_settings_is_repaired_on_the_next_read(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The settings name ran ahead of the metadata; the next read brings the settings back in line
+    # with the metadata, so the rename is undone and the template follows. A retry then succeeds.
+    owner = spaces.service(1)
+    app = owner.create("First name", as_template=True)
+    created = revision(owner, app)
+    app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    real_replace = os.replace
+    armed = {"on": True}
+
+    def failing_metadata_commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        # The settings are saved first; the metadata commit then fails at the filesystem.
+        if armed["on"] and os.fspath(target).endswith("/space.json"):
+            armed["on"] = False
+            raise OSError("synthetic failure committing the metadata after the settings")
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", failing_metadata_commit)
+    with pytest.raises(OSError):
+        owner.rename(app["id"], {"name": "Second name"})
+    assert armed["on"] is False
+
+    # The next read repairs the settings to the metadata's name, and the template follows.
+    assert owner.get(app["id"])["name"] == "First name"
+    assert owner.template(app["template_id"])["name"] == "First name"
+    assert owner.rename(app["id"], {"name": "Second name"})["name"] == "Second name"
+    assert owner.template(app["template_id"])["name"] == "Second name"
 
 
 def test_a_rename_waits_out_another_change_holding_the_space(spaces: Fixture) -> None:

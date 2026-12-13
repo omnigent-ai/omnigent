@@ -12,15 +12,24 @@ override :meth:`SpaceOwnership.routing_key` to match its own router.
 
 Before enabling ``space_owner_cache``:
 
+Caching needs the feature flag on *and* an ownership provider that attests to the write fence
+(:meth:`SpaceOwnership.writers_fenced` is True). Without attestation a process serves every
+request uncached, writes included, so turning the flag on alone never makes stale reads
+possible. The OSS default attests only when the operator sets ``owner_cache_single_process``
+(``create_app(owner_cache_single_process=True)``), which asserts one server process with
+exclusive access to the space storage.
+
 1. Serve each space from one process at a time: the default :class:`SingleProcessOwnership`
-   (one server process with exclusive access to the space storage), or a provider that
-   guarantees exclusive ownership and reports a cache epoch. Do not enable it when several
-   processes share one local store.
-2. Run a build with this feature on every process that serves the deployment, then turn the
-   flag on.
-3. To roll back, turn the flag off and wait for the drain to end (epoch 0), then roll back. A
-   process without the feature, or with the flag off, must not write Spaces data while an
-   epoch is positive.
+   under that attestation, or a provider that guarantees exclusive ownership and reports a
+   cache epoch. Do not enable it when several processes share one local store.
+2. A multi-process provider attests only while every process that could write Spaces data runs
+   the write fence. It withdraws the attestation before any writer without the fence can run,
+   including during a rollback. A withdrawal stops cached serving in each process at its next
+   request; cached serving resumes only after the warm-up that follows re-attestation.
+3. To roll back, turn the flag off and wait for the drain to end (the epoch reaches 0). During the
+   drain, new requests are served uncached, while ownership refusals and write fencing stay on;
+   the cache is dropped only when the drain ends. A process with the flag off writes without the
+   fence, so the provider's attestation (item 2) must already be withdrawn before it runs.
 4. A flag change must reach every process within the warm-up and the drain, 5 minutes each by
    default.
 5. Clients that send the routing key ship first; that is the API break.
@@ -98,6 +107,17 @@ class SpaceOwnership(ABC):
             except Exception:
                 _logger.exception("space ownership listener failed")
 
+    def writers_fenced(self) -> bool:
+        """Whether every process that could write Spaces data runs the write fence, so this
+        process may serve cached reads. ``False`` by default: a provider must attest.
+
+        Called on every owner-cache decision, so it must not block and must be safe from any
+        thread. It is True only while no writer without the fence can commit, including during a
+        rollback. When it turns False, this process stops serving from its cache at the next
+        request; cached serving resumes only after the warm-up that follows it turns True.
+        """
+        return False
+
     def cache_epoch(self) -> int | None:
         """The owner cache's epoch: 0 while the cache is off, a positive number while it is on.
 
@@ -106,8 +126,10 @@ class SpaceOwnership(ABC):
         treated like turning the cache on: the cache is dropped and warms up again. So turning the
         cache back on must use a new, higher epoch than any used before, and an epoch value is
         never reused. ``None`` (the default) lets the feature flag decide: 1 while the
-        ``space_owner_cache`` feature is on, 0 while it is off. Release features only change at
-        restart, so the default needs no further rule.
+        ``space_owner_cache`` feature is on, 0 while it is off, for a
+        :class:`SingleProcessOwnership` that attests. A provider that is not single-process and
+        gives no epoch serves every read uncached. The flag may change while the process runs;
+        each change follows the epoch rules.
         """
         return None
 
@@ -131,8 +153,8 @@ class SpaceOwnership(ABC):
     def owns(self, space_id: str) -> bool | None:
         """``True`` when this process owns the space, ``False`` when another does.
 
-        ``None`` means the process cannot tell: the space is served without the owner's
-        cache, and nothing is refused.
+        ``None`` means the process cannot tell: reads are served without the owner's cache, and
+        writes are refused with a retryable error.
         """
 
     def routing_key(self, workspace_id: int | str | None, space_id: str) -> str:
@@ -141,7 +163,18 @@ class SpaceOwnership(ABC):
 
 
 class SingleProcessOwnership(SpaceOwnership):
-    """The OSS default: one process, which owns every space."""
+    """The OSS default: one process, which owns every space.
+
+    It attests to the write fence only when *attested* is set, which asserts that one server
+    process has exclusive access to the space storage. Off by default, so turning the owner
+    cache on alone keeps reads uncached.
+    """
+
+    def __init__(self, *, attested: bool = False) -> None:
+        self._attested = attested
 
     def owns(self, space_id: str) -> bool | None:  # noqa: ARG002
         return True
+
+    def writers_fenced(self) -> bool:
+        return self._attested

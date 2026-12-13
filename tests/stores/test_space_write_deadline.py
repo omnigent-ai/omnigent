@@ -3,6 +3,7 @@ ownership has moved."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -92,28 +93,26 @@ def test_a_rename_inside_its_deadline_is_seen_by_the_new_owner(tmp_path: Path) -
     assert new_owner.get(space.id).name == "Renamed"
 
 
-def _clock_that_advances_in_staging(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[float]:
-    """Drive only the deadline module's clock; after each temp file is staged, the clock jumps
-    past a 1 s deadline, as a slow filesystem would."""
+def _slow_filesystem_while_staging(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Make the staged write slow at the filesystem: the deadline passes while the temp file is
+    being written, so the fence checked after staging must refuse. Only the file-open boundary is
+    patched; the store's own staging and checks run unchanged."""
     now = [0.0]
     monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    real_staged = local_module._staged
+    real_fdopen = os.fdopen
 
-    def staged_then_late(directory: Path, data: bytes) -> str:
-        path = real_staged(directory, data)
+    def slow_fdopen(fd, mode="r", *args, **keywords):  # type: ignore[no-untyped-def]
         now[0] = 5.0
-        return path
+        return real_fdopen(fd, mode, *args, **keywords)
 
-    monkeypatch.setattr(local_module, "_staged", staged_then_late)
+    monkeypatch.setattr(os, "fdopen", slow_fdopen)
     return now
 
 
 def test_a_replace_whose_deadline_passes_while_staged_leaves_the_target_and_no_temp_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clock_that_advances_in_staging(monkeypatch)
+    _slow_filesystem_while_staging(monkeypatch)
     temporary = tmp_path / "tmp"
     temporary.mkdir()
     target = tmp_path / "space.json"
@@ -129,7 +128,7 @@ def test_a_replace_whose_deadline_passes_while_staged_leaves_the_target_and_no_t
 def test_a_create_whose_deadline_passes_while_staged_leaves_no_file_and_no_temp_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _clock_that_advances_in_staging(monkeypatch)
+    _slow_filesystem_while_staging(monkeypatch)
     files = _files(tmp_path)
 
     with pytest.raises(WriteDeadlineExceeded), write_fence(1.0):
