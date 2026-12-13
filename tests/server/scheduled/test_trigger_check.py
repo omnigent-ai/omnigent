@@ -75,6 +75,7 @@ from omnigent.server.scheduled.trigger_check import (
     trigger_check_accepted_key,
     trigger_check_label_keys,
     trigger_config_fingerprint,
+    trigger_prompt_certifiable,
 )
 from omnigent.server.scheduled.trigger_check_adapters import (
     register_builtin_trigger_check_adapters,
@@ -683,7 +684,7 @@ async def test_a_long_template_body_still_checks_but_an_oversized_header_does_no
     # reaches past the bound does not.
     conversation_store, conversation_id = _real_conversation(db_uri)
     _connect(monkeypatch, _Runner(session_id=conversation_id))
-    long_body = TRIGGER_BODY + "\n" + ("line of template body text\n" * 5000)
+    long_body = TRIGGER_BODY + "\n" + ("line of template body text\n" * 3000)
     prompt = _generated_prompt(FAKE_CONFIG, long_body)
     task = _task(store, session_id=conversation_id, prompt=prompt)
     register_trigger_check_adapter("fake", _FakeAdapter(False))
@@ -696,6 +697,23 @@ async def test_a_long_template_body_still_checks_but_an_oversized_header_does_no
     oversized = f"<!-- omnigent-trigger v1 {header} -->\n" + long_body
     assert parse_trigger_config(oversized) is None
     assert await check(_task(store, seed="oversized-header", prompt=oversized), NOW) is False
+
+    # A body longer than the certification bound is never hashed: the check is
+    # inconclusive with its own reason and the poll is sent, before any
+    # certification work runs.
+    from omnigent.server.scheduled.trigger_check import TRIGGER_CERTIFIABLE_BODY_MAX_BYTES
+
+    overlong = TRIGGER_BODY + "\n" + ("line of template body text\n" * 6000)
+    assert len(overlong) > TRIGGER_CERTIFIABLE_BODY_MAX_BYTES
+    task = _task(
+        store,
+        session_id=conversation_id,
+        seed="oversized-body",
+        prompt=_generated_prompt(FAKE_CONFIG, overlong),
+    )
+    assert parse_trigger_config(task.prompt) is not None
+    assert trigger_prompt_certifiable(task.prompt) == "prompt_oversized"
+    assert await check(task, NOW) is False
 
 
 async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
@@ -1948,7 +1966,13 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
     register_trigger_check_adapter("fake", _FakeAdapter(False))
     task = _task(store)
     scheduler, clock = _scheduler(store, trigger_check=held)
-    fire = AsyncMock()
+    fired: list[str] = []
+
+    async def fire(delivered_task, lease):
+        # A real delivery: the run finishes, so later occurrences can fire too.
+        fired.append(delivered_task.id)
+        await lease.finish("succeeded", conversation_id=delivered_task.session_id)
+
     scheduler._on_fire = fire
     clock["now"] = task.next_run_at
 
@@ -1984,9 +2008,27 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
     await scheduler.poll_once()
     await _drain(scheduler)
 
-    fire.assert_not_awaited()
-    assert calls == [SESSION_ID, expected_second]
-    assert store.get(task.id).next_run_at == task.next_run_at
+    if expected_reason is None:
+        # A certifiable change discards the pending answer and re-checks; no
+        # occurrence is lost, so nothing fires while the check is pending.
+        assert fired == []
+        assert calls == [SESSION_ID, expected_second]
+        assert store.get(task.id).next_run_at == task.next_run_at
+    else:
+        # An uncertifiable prompt polls at once: the pending answer is
+        # discarded, no second check starts, and the due occurrence fires.
+        assert len(fired) == 1
+        assert calls == [SESSION_ID]
+        # Through the following passes the trigger polls at its normal cadence:
+        # no new check starts, and every due occurrence fires.
+        checks_before = len(calls)
+        for _ in range(2):
+            task = store.get(task.id)
+            clock["now"] = task.next_run_at + 1
+            await scheduler.poll_once()
+            await _drain(scheduler)
+        assert len(calls) == checks_before, "no new check starts for an uncertifiable prompt"
+        assert len(fired) == 3, "every due occurrence polls normally"
     await scheduler.stop()
 
     if expected_reason is not None:
@@ -2001,6 +2043,8 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
         )
         assert conversations.labels == {}
 
+        # Through the following scheduler passes the uncertifiable prompt polls
+        # at once: no new check starts, and each due occurrence fires normally.
     if change == "scope-edited":
         # The edit must also defeat a persisted, completed old-scope acceptance:
         # an old-scope run the runner accepted is no evidence and no anchor for
@@ -3573,7 +3617,9 @@ async def test_a_long_safety_net_never_certifies_an_unsearched_gap(
 
 def test_one_check_reads_the_agent_row_once() -> None:
     # Admission and runtime-compatibility routing share one agent-row read inside
-    # a check's read scope: the store's get is called once for both.
+    # a check's read scope. Both production consumers run here: admission reads
+    # the task's agent row, compatibility reads the conversation's — the same
+    # row, read once.
     from omnigent.server.runtime_compatibility import (
         agent_read_scope,
         require_session_runtime_support,
@@ -3600,8 +3646,8 @@ def test_one_check_reads_the_agent_row_once() -> None:
 
     store, conv = _Store(), _Conv()
     with agent_read_scope():
-        # Admission reads the task's agent; compatibility reads the
-        # conversation's — the same row, read once.
+        # Admission's read (through the same scoped helper the check uses) and
+        # compatibility's read name the same agent: one store hit for both.
         scoped_agent_row(store, "agent-1")
         require_session_runtime_support(
             conv, capabilities=(), component="runner", agent_store=store, agent_cache=_Cache()

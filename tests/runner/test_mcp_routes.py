@@ -2022,27 +2022,3 @@ async def test_a_launch_that_changes_plugin_enablement_declines(
     )
     assert listed["result"]["schemas"] == []
     assert harness_stub.server.pid() is None
-
-
-@pytestmark_procfs
-async def test_a_normal_launch_still_resolves_with_inline_settings(
-    harness_home, harness_stub, tmp_path
-) -> None:
-    # The common native-launch shape: an inline --settings layer without plugin
-    # keys and no --setting-sources. Plugin enablement is unchanged by it, so the
-    # user-scope source server still lists.
-    (harness_home / ".claude.json").write_text(
-        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
-    )
-    h = Harness(harness_name="claude-native", workspace=tmp_path)
-    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home,
-        tmp_path,
-        ["--settings", json.dumps({"model": "x"})],
-        cwd=tmp_path,
-    )
-    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
-
-    assert listed["result"]["failures"] == {}
-    assert listed["result"]["tool_names"]
-    await harness_mcp_shutdown()

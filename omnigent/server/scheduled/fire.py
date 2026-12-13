@@ -1147,7 +1147,8 @@ async def _run_trigger_check_once(
     adapter = trigger_check_adapter(config.get("source")) if config is not None else None
     if config is None or adapter is None or task.session_id is None:
         return False
-    reason = trigger_prompt_certifiable(task.prompt)
+    # Bounded by the header and body caps; hashed off the event loop.
+    reason = await asyncio.to_thread(trigger_prompt_certifiable, task.prompt)
     if reason is not None:
         # The check answers for the configuration the trigger form saved; a
         # prompt it cannot certify — a newer header version, a body edited as

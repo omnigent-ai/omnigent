@@ -213,10 +213,8 @@ def _claude_servers(
             and selection is not None
             and _launch_changes_plugin_enablement(selection)
         ):
-            # Plugin enablement resolves from the user, project and local settings
-            # files; a launch that narrows those sources, or carries an inline
-            # --settings layer naming enabledPlugins, resolves it differently.
-            # The check declines rather than guess which plugins the session loads.
+            # Decline launches that narrow settings sources or set plugin
+            # enablement inline.
             raise ValueError("the launch changes plugin enablement")
         if session_config and unreadable is not None:
             # A session check refuses to certify a listing built over unreadable

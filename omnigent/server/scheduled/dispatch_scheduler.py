@@ -842,13 +842,34 @@ class PersistentTaskScheduler:
         config = parse_trigger_config(task.prompt)
         fingerprint = trigger_config_fingerprint(config or {})
         key = (task.workspace_id, task.id)
+        # Bounded by the header and body caps; hashed off the event loop.
+        reason = await asyncio.to_thread(trigger_prompt_certifiable, task.prompt)
         run = self._trigger_checks.get(key)
+        if reason is not None:
+            # An uncertifiable prompt never benefits from a check: cancel any
+            # pending one and send this poll at once, at the trigger's normal
+            # cadence, rather than deferring behind checks that cannot answer.
+            if run is not None:
+                run.check.cancel()
+                self._trigger_checks.pop(key, None)
+            _log_event(
+                _logger.info,
+                "Trigger check for task %s was inconclusive (%s); sending its prompt",
+                task.id,
+                reason,
+                extra=debug_event(
+                    "scheduled_trigger_check_inconclusive",
+                    task_id=task.id,
+                    task_workspace_id=task.workspace_id,
+                    reason=reason,
+                ),
+            )
+            return "send"
         if (
             run is None
             or run.occurrence != task.next_run_at
             or run.fingerprint != fingerprint
             or run.session_id != task.session_id
-            or trigger_prompt_certifiable(task.prompt) is not None
         ):
             if run is not None:
                 run.check.cancel()

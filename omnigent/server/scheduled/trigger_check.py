@@ -298,9 +298,11 @@ TRIGGER_HEADER_MAX_BYTES = 8 * 1024
 TRIGGER_FINGERPRINT_MAX_BYTES = 2 * 1024
 #: The only trigger header version the form and the check both understand.
 TRIGGER_HEADER_VERSION = 1
+#: The longest body a check will certify: beyond it, hashing is not worth doing.
+TRIGGER_CERTIFIABLE_BODY_MAX_BYTES = 128 * 1024
 
 
-def _match_trigger_header(prompt: str) -> tuple[int, str, str] | None:
+def _match_trigger_header(prompt: str) -> tuple[int, str, int] | None:
     """The prompt's trigger header as (version, payload, body), or ``None``.
 
     Only the opening header line is bounded, not the prompt: rendered template bodies
@@ -317,7 +319,8 @@ def _match_trigger_header(prompt: str) -> tuple[int, str, str] | None:
     match = _TRIGGER_HEADER.match(prompt)
     if match is None:
         return None
-    return int(match[1]), match[2], prompt[match.end() :]
+    payload: str = match[2]
+    return int(match[1]), payload, match.end()
 
 
 def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
@@ -357,13 +360,14 @@ def trigger_prompt_certifiable(prompt: str) -> str | None:
     A check answers for the configuration the trigger form saved, so it certifies
     only supported header versions whose stored fingerprint still matches the
     configuration and the body it rendered — the same integrity the form's edit
-    detection applies. Anything else — a newer version, a body edited as free
-    text, a missing or unverifiable fingerprint — is a reason to poll normally.
+    detection applies, over a body no longer than the certification bound.
+    Anything else — a newer version, a body edited as free text, an oversized
+    body, a missing or unverifiable fingerprint — is a reason to poll normally.
     """
     match = _match_trigger_header(prompt)
     if match is None:
         return "prompt_unreadable"
-    version, payload, body = match
+    version, payload, body_start = match
     if version != TRIGGER_HEADER_VERSION:
         return "prompt_version_unsupported"
     try:
@@ -375,8 +379,12 @@ def trigger_prompt_certifiable(prompt: str) -> str | None:
     stored = config.get("fingerprint")
     if not isinstance(stored, str):
         return "prompt_unverifiable"
+    if len(prompt) - body_start > TRIGGER_CERTIFIABLE_BODY_MAX_BYTES:
+        # The bound is checked before the body is sliced or hashed, so the
+        # certification work stays bounded whatever the prompt holds.
+        return "prompt_oversized"
     rendered = {key: value for key, value in config.items() if key != "fingerprint"}
-    if trigger_body_fingerprint(rendered, body) != stored:
+    if trigger_body_fingerprint(rendered, prompt[body_start:]) != stored:
         return "prompt_edited"
     return None
 

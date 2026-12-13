@@ -342,10 +342,7 @@ def _session_claude_launch(
         )
     if harness != "claude-native":
         return ClaudeSessionLaunch(None, None)
-    # The launch's effective Claude process decides both: a native terminal may
-    # run the CLI through any wrapper chain, so the live process's own
-    # environment, directory and argv — read from procfs, never reconstructed —
-    # are the ones its MCP selection actually uses.
+    # Read the live CLI's environment, cwd and argv from its process tree.
     if workspace is None:
         return ClaudeSessionLaunch(None, None, declined="unknown explicit workspace")
     if terminal_registry is None:
