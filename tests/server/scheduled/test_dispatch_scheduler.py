@@ -3440,3 +3440,97 @@ async def test_a_factory_manager_records_no_runs_while_factory_is_off(
     await _drain(scheduler)
     fire.assert_awaited_once()
     assert len(store.list_runs(task.id)[0]) == 1
+
+
+def _continuing_event_task(store):
+    from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
+
+    return store.create(
+        uuid.uuid4().hex,
+        "main",
+        "prompt",
+        EVENT_TRIGGER_RULE,
+        None,
+        uuid.uuid4().hex,
+        "UTC",
+        host_id=uuid.uuid4().hex,
+        session_mode="continue",
+        session_id=uuid.uuid4().hex,
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+
+
+def _record_events(store, task, occurrences, at):
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    outcomes = store.record_event_runs(
+        task,
+        events=[(event_trigger_key("omnigent", o), at) for o in occurrences],
+        now=at,
+        max_runs_per_minute=60,
+    )
+    assert set(outcomes.values()) == {"recorded"}
+
+
+async def test_events_wait_while_the_continued_session_is_busy_then_go_out_together(
+    store,
+) -> None:
+    from omnigent.server.scheduled.dispatch_scheduler import EVENT_HOLD_MAX_SECONDS
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    busy = True
+    session_busy = AsyncMock(side_effect=lambda _task: busy)
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), session_busy=session_busy, now=clock.now
+    )
+    _record_events(store, task, ["s1", "s2", "s3"], int(clock.now()))
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    # The session is read once a poll for the task, not once per event.
+    assert session_busy.await_count == 1
+    assert len(store.list_pending_runs()) == 3
+
+    # Once the session is free, one startup delivers all three.
+    busy = False
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    [(_, lease)] = [call.args for call in fire.await_args_list]
+    assert len([lease.run, *lease.followers]) == 3
+    assert store.list_pending_runs() == []
+
+    # Held no longer than the limit, even while the session stays busy.
+    busy = True
+    fire.reset_mock()
+    _record_events(store, task, ["s4"], int(clock.now()))
+    clock.advance(EVENT_HOLD_MAX_SECONDS - 1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    clock.advance(1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_awaited_once()
+
+
+async def test_a_wake_polls_before_the_interval(store) -> None:
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), now=clock.now, poll_seconds=3_600
+    )
+    await scheduler.start()
+    try:
+        # The first poll runs at start; the next is an hour away.
+        await poll_until_async(lambda: scheduler._wake_loop is not None)
+        await asyncio.sleep(0.2)
+        _record_events(store, task, ["s1"], int(clock.now()))
+        # Woken from another thread, as the trigger worker does.
+        await asyncio.to_thread(scheduler.wake)
+        await poll_until_async(lambda: fire.await_count == 1, timeout_s=10)
+    finally:
+        await scheduler.stop()

@@ -3138,6 +3138,8 @@ def create_app(
                     max_startups=dispatch_config.max_startups,
                     recovery_seconds=dispatch_config.recovery_seconds,
                 )
+                # Events recorded, or a continued session gone idle, start a poll at once.
+                session_triggers.install_scheduler_wake(scheduled_task_scheduler.wake)
             app_inst.state.scheduled_task_scheduler = None
 
             async def start_scheduled_tasks() -> None:
@@ -3300,7 +3302,9 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
-            # Another app in this process must not record into this one's stores.
+            # Record the events the trigger worker still holds, briefly; then another app
+            # in this process must not record into this one's stores.
+            await asyncio.to_thread(session_triggers.flush)
             session_triggers.configure(None)
             await pull_request_refresher.aclose()
             if app.state.factory_retention_task is not None:

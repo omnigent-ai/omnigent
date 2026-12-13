@@ -86,7 +86,9 @@ class _Stores:
 
 
 @pytest.fixture()
-def stores(db_uri: str) -> Iterator[_Stores]:
+def stores(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Stores]:
+    # Each event is written as it is matched; batching has its own tests.
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 0)
     stores = _Stores(db_uri)
     session_triggers.configure(stores.tasks, stores.conversations, stores.permissions)
     try:
@@ -134,7 +136,7 @@ def test_one_tasks_recording_failure_leaves_later_matches_their_run(
 ) -> None:
     first, second = stores.task(), stores.task()
     conv = stores.session()
-    record = stores.tasks.record_event_run
+    record = stores.tasks.record_event_runs
     failed: list[str] = []
 
     def fail_first(task: ScheduledTask, **kwargs: Any) -> Any:
@@ -143,7 +145,7 @@ def test_one_tasks_recording_failure_leaves_later_matches_their_run(
             raise RuntimeError("store unavailable")
         return record(task, **kwargs)
 
-    monkeypatch.setattr(stores.tasks, "record_event_run", fail_first)
+    monkeypatch.setattr(stores.tasks, "record_event_runs", fail_first)
     _notify("turn.completed", conv.id, occurrence="r1")
     [failed_id] = failed
     [recorded] = [t for t in (first, second) if t.id != failed_id]
@@ -972,19 +974,25 @@ def test_configuring_triggers_while_off_makes_no_worker(db_uri: str) -> None:
     session_triggers.configure(
         stores.tasks, stores.conversations, stores.permissions, is_enabled=lambda: enabled
     )
+    wakes: list[None] = []
+    session_triggers.install_scheduler_wake(lambda: wakes.append(None))
     try:
         conv = stores.session()
+        stores.task(session_mode="continue", session_id=conv.id)
         assert session_triggers.notify("turn.completed", conv.id, occurrence="r1") is None
-        assert session_triggers._executor is None
+        # Going idle and shutting down do nothing either.
+        session_triggers.notify_session_idle(conv.id)
+        session_triggers.flush()
+        assert (session_triggers._worker, wakes) == (None, [])
         # Turned on live, the first event makes the worker.
         enabled = True
         future = session_triggers.notify("turn.completed", conv.id, occurrence="r2")
         assert future is not None
         future.result(timeout=10)
-        assert session_triggers._executor is not None
+        assert session_triggers._worker is not None
     finally:
         session_triggers.configure(None)
-    assert session_triggers._executor is None
+    assert session_triggers._worker is None
 
 
 def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated() -> None:
@@ -1008,3 +1016,64 @@ def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated()
     assert SessionTriggerConfig.model_validate(
         {"provider": "omnigent", "events": ["turn.completed"] * 3}
     ).events == ["turn.completed"]
+
+
+def test_events_matched_together_are_recorded_in_one_write_per_task(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 0.5)
+    first, second = stores.task(), stores.task()
+    conv = stores.session()
+    writes: list[tuple[str, int]] = []
+    record = stores.tasks.record_event_runs
+
+    def counting(task: ScheduledTask, **kwargs: Any) -> Any:
+        writes.append((task.id, len(kwargs["events"])))
+        return record(task, **kwargs)
+
+    monkeypatch.setattr(stores.tasks, "record_event_runs", counting)
+    futures = [
+        session_triggers.notify("turn.completed", conv.id, occurrence=f"r{i}") for i in range(3)
+    ]
+    for future in futures:
+        assert future is not None
+        future.result(timeout=10)
+    # One write per task, each with its three events, and a run for every event.
+    assert sorted(writes) == sorted([(first.id, 3), (second.id, 3)])
+    assert len(stores.events(first)) == len(stores.events(second)) == 3
+
+
+def test_a_shutdown_records_the_events_the_worker_holds(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 600)
+    task = stores.task()
+    conv = stores.session()
+    future = session_triggers.notify("turn.completed", conv.id, occurrence="r1")
+    assert future is not None
+    session_triggers.flush(timeout=10)
+    assert future.done()
+    assert len(stores.events(task)) == 1
+
+
+def test_a_continued_session_going_idle_wakes_the_scheduler(stores: _Stores) -> None:
+    watched = stores.session()
+    other = stores.session()
+    stores.task(session_mode="continue", session_id=watched.id)
+    wakes: list[None] = []
+    session_triggers.install_scheduler_wake(lambda: wakes.append(None))
+    try:
+        # Nothing is known before the worker has listed the tasks.
+        session_triggers.notify_session_idle(watched.id)
+        assert wakes == []
+        # Recording the event's run wakes it too, so the run goes out without a wait.
+        _notify("turn.completed", other.id, occurrence="r1")
+        assert wakes == [None]
+        wakes.clear()
+        # Now the task list is cached: only the session the task continues wakes it.
+        session_triggers.notify_session_idle(other.id)
+        assert wakes == []
+        session_triggers.notify_session_idle(watched.id)
+        assert wakes == [None]
+    finally:
+        session_triggers.install_scheduler_wake(None)

@@ -338,3 +338,217 @@ def test_a_trigger_form_prompt_never_takes_an_event_trigger(
     stored = store.get(scheduled.id)
     assert stored is not None and stored.trigger_config is None
     assert stored.prompt == form_prompt
+
+
+def _record_batch(
+    store: SqlAlchemyScheduledTaskStore,
+    task: ScheduledTask,
+    occurrences: list[str],
+    *,
+    now: int = 1_000,
+    cap: int = 10,
+) -> dict[str, str]:
+    """Record several events of *task* in one write; each outcome by occurrence."""
+    keys = {event_trigger_key("omnigent", occurrence): occurrence for occurrence in occurrences}
+    outcomes = store.record_event_runs(
+        task,
+        events=[(key, now - len(keys) + index) for index, key in enumerate(keys)],
+        now=now,
+        max_runs_per_minute=cap,
+    )
+    return {keys[key]: outcome for key, outcome in outcomes.items()}
+
+
+def test_a_batch_records_one_run_per_event_and_skips_recorded_ones(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _event_task(store)
+    assert _record(store, task, "s1") == "recorded"
+    # The batch repeats s1, and names s2 twice.
+    assert _record_batch(store, task, ["s1", "s2", "s2", "s3"]) == {
+        "s1": "duplicate",
+        "s2": "recorded",
+        "s3": "recorded",
+    }
+    pending = sorted(store.list_pending_runs(), key=lambda run: run.scheduled_at)
+    assert [run.trigger_key for run in pending] == [
+        event_trigger_key("omnigent", occurrence) for occurrence in ("s2", "s3", "s1")
+    ]
+    # Each run is dated when its event was matched, and keeps the task's host.
+    assert [run.scheduled_at for run in pending] == [998, 999, 1_000]
+    assert {run.host_id for run in pending} == {task.host_id}
+
+
+def test_the_per_minute_cap_counts_a_whole_batch(store: SqlAlchemyScheduledTaskStore) -> None:
+    task = _event_task(store)
+    assert _record(store, task, "s0", cap=3) == "recorded"
+    assert _record_batch(store, task, ["s1", "s2", "s3", "s4"], cap=3) == {
+        "s1": "recorded",
+        "s2": "recorded",
+        "s3": "rate_limited",
+        "s4": "rate_limited",
+    }
+    assert _record_batch(store, task, ["s5"], cap=3) == {"s5": "rate_limited"}
+    runs, _ = store.list_runs(task.id)
+    # One visible skip for the minute, however many batches were cut.
+    assert [run.trigger_key for run in runs if run.status == "skipped"] == [
+        f"rate_limited:{1_000 // 60}"
+    ]
+
+
+def test_a_batch_for_a_task_changed_since_it_was_listed_records_nothing(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    listed = _event_task(store)
+    store.update(listed.id, trigger_config={"provider": "omnigent", "events": ["comment.created"]})
+    assert _record_batch(store, listed, ["s1", "s2"]) == {"s1": "stale", "s2": "stale"}
+    paused = store.update(listed.id, state="paused")
+    assert _record_batch(store, paused, ["s1"]) == {"s1": "inactive"}
+    assert store.list_pending_runs() == []
+
+
+def test_recording_deletes_finished_event_runs_past_the_newest_ones(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "EVENT_RUN_HISTORY_KEEP", 3)
+    monkeypatch.setattr(sqlalchemy_store, "_EVENT_RUN_PRUNE_LIMIT", 2)
+    task = _event_task(store)
+    # A Run now request is the task's history too, and is not an event run.
+    store.request_manual_run(task, now=900, trigger_key="manual:old", host_id=None)
+    assert _record_batch(store, task, [f"old{i}" for i in range(5)]) == {
+        f"old{i}": "recorded" for i in range(5)
+    }
+    with store._session_immediate("finish_runs") as session:
+        session.execute(update(SqlScheduledTaskRun).values(status=4, finished_at=1_000))
+        session.commit()
+
+    def kept() -> list[str]:
+        return sorted(run.trigger_key or "" for run in store.list_runs(task.id)[0])
+
+    # Each recording deletes at most two of the five finished event runs beyond three.
+    assert _record_batch(store, task, ["new1"], now=1_100) == {"new1": "recorded"}
+    assert len(kept()) == 5
+    assert _record_batch(store, task, ["new2"], now=1_200) == {"new2": "recorded"}
+    assert kept() == sorted(
+        [
+            "manual:old",
+            *(event_trigger_key("omnigent", f"old{i}") for i in (2, 3, 4)),
+            event_trigger_key("omnigent", "new1"),
+            event_trigger_key("omnigent", "new2"),
+        ]
+    )
+    # A deleted run frees its key: that event could be recorded again.
+    assert _record_batch(store, task, ["old0"], now=1_300) == {"old0": "recorded"}
+
+
+def _pending_by_occurrence(store: SqlAlchemyScheduledTaskStore) -> dict[str, Any]:
+    return {
+        (run.trigger_key or "").removeprefix("event:omnigent:"): run
+        for run in store.list_pending_runs()
+    }
+
+
+def test_an_event_claim_takes_the_tasks_other_pending_events_for_its_host(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+
+    task = _event_task(store)
+    other = _event_task(store, "other")
+    _record_batch(store, task, ["s1", "s2", "s3", "s4"])
+    _record_batch(store, other, ["o1"])
+    pending = _pending_by_occurrence(store)
+    # s4 was recorded for another host, such as an earlier sandbox.
+    with store._session_immediate("move_host") as session:
+        session.execute(
+            update(SqlScheduledTaskRun)
+            .where(SqlScheduledTaskRun.trigger_key == pending["s4"].trigger_key)
+            .values(host_id=_uid("another host"))
+        )
+        session.commit()
+
+    claimed = store.claim_pending_event_runs(pending["s2"], now=1_001, lease_seconds=120, limit=2)
+    assert claimed is not None
+    _, leader, followers = claimed
+    # Within the limit, the oldest join it, under its lease.
+    assert leader.trigger_key == pending["s2"].trigger_key
+    assert [run.trigger_key for run in followers] == [pending["s1"].trigger_key]
+    assert all(
+        (run.status, run.lease_expires_at) == ("starting", leader.lease_expires_at)
+        for run in followers
+    )
+    # Another task's events and another host's stay pending.
+    assert set(_pending_by_occurrence(store)) == {"s3", "s4", "o1"}
+
+
+def test_runs_claimed_together_share_the_lease_and_the_outcome(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _event_task(store)
+    _record_batch(store, task, ["s1", "s2", "s3"])
+    pending = _pending_by_occurrence(store)
+    claimed = store.claim_pending_event_runs(pending["s1"], now=1_001, lease_seconds=120, limit=50)
+    assert claimed is not None
+    _, leader, followers = claimed
+    ids = [run.id for run in followers]
+    renewed = store.renew_starting_run(
+        leader.id, now=lambda: 1_050, lease_seconds=120, dispatching=True, followers=ids
+    )
+    assert renewed is not None and renewed.lease_expires_at == 1_170
+    conversation = _uid("conversation")
+    attached = store.transition_starting_run(
+        renewed, now=lambda: 1_060, status="starting", conversation_id=conversation, followers=ids
+    )
+    assert attached is not None
+    # The prompt started a session: it tracks the leader alone, and the rest are delivered.
+    store.transition_starting_run(
+        attached, now=lambda: 1_070, status="running", conversation_id=conversation, followers=ids
+    )
+    runs = {run.id: run for run in store.list_runs(task.id)[0]}
+    assert runs[leader.id].status == "running"
+    assert [(runs[i].status, runs[i].conversation_id, runs[i].lease_expires_at) for i in ids] == [
+        ("succeeded", conversation, None)
+    ] * 2
+
+
+def test_a_retryable_failure_returns_the_others_to_wait_for_the_retry(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = store.update(_event_task(store).id, max_retries=1)
+    _record_batch(store, task, ["s1", "s2", "s3"])
+    pending = _pending_by_occurrence(store)
+    claimed = store.claim_pending_event_runs(pending["s1"], now=1_001, lease_seconds=120, limit=50)
+    assert claimed is not None
+    _, leader, followers = claimed
+    store.transition_starting_run(
+        leader,
+        now=lambda: 1_010,
+        status="failed",
+        error_code="host_offline",
+        retryable=True,
+        followers=[run.id for run in followers],
+    )
+    # One retry, for the run that led; the others are pending again, unclaimed.
+    waiting = _pending_by_occurrence(store)
+    retry_key = f"retry:1:{leader.trigger_key}"
+    assert set(waiting) == {"s2", "s3", retry_key}
+    assert all(waiting[o].lease_expires_at is None for o in ("s2", "s3"))
+    # They wait for the retry, which delivers them.
+    assert (
+        store.claim_pending_event_runs(waiting["s2"], now=1_011, lease_seconds=120, limit=50)
+        is None
+    )
+    claimed = store.claim_pending_event_runs(
+        waiting[retry_key], now=1_011, lease_seconds=120, limit=50
+    )
+    assert claimed is not None
+    assert sorted(run.trigger_key for run in claimed[2]) == sorted(
+        waiting[o].trigger_key for o in ("s2", "s3")
+    )

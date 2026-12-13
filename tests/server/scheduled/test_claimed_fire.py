@@ -3572,10 +3572,10 @@ async def test_an_event_run_out_of_its_tasks_project_is_skipped(
     assert claimed is not None
     task, run = claimed
 
-    def out_of_scope(*_args: Any, **_kwargs: Any) -> str:
+    def out_of_scope(*_args: Any, **_kwargs: Any) -> None:
         raise session_triggers.EventOutOfScope("its project moved")
 
-    monkeypatch.setattr(session_triggers, "render_event_prompt", out_of_scope)
+    monkeypatch.setattr(session_triggers, "_check_event_scope", out_of_scope)
     dispatch = AsyncMock()
     deps = _deps(store)
     session_triggers.configure(store, deps.conversation_store, None, is_enabled=lambda: True)
@@ -3589,3 +3589,80 @@ async def test_an_event_run_out_of_its_tasks_project_is_skipped(
     dispatch.assert_not_awaited()
     [finished] = store.list_runs(task.id)[0]
     assert (finished.status, finished.error_code) == ("skipped", "event_out_of_scope")
+
+
+async def test_events_claimed_together_go_out_in_one_prompt(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    created = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review the finished sessions.",
+        session_triggers.EVENT_TRIGGER_RULE,
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    keys = [event_trigger_key("omnigent", f"s{i}:turn.completed:r{i}") for i in (1, 2, 3)]
+    # Matched within one second: their order is kept all the same.
+    store.record_event_runs(
+        created, events=[(key, 1_000) for key in keys], now=1_003, max_runs_per_minute=60
+    )
+    first = next(run for run in store.list_pending_runs() if run.trigger_key == keys[0])
+    claimed = store.claim_pending_event_runs(
+        first, now=1_004, lease_seconds=_LEASE_SECONDS, limit=50
+    )
+    assert claimed is not None
+    task, run, followers = claimed
+    check = session_triggers._check_event_scope
+
+    def first_moved(wiring: Any, task: Any, event: dict[str, Any], cache: Any) -> None:
+        if event["session_id"] == "s1":
+            raise session_triggers.EventOutOfScope("its project moved")
+        check(wiring, task, event, cache)
+
+    monkeypatch.setattr(session_triggers, "_check_event_scope", first_moved)
+    prompts: list[str] = []
+
+    async def dispatch(conv: Any, fired: ScheduledTask) -> None:
+        prompts.append(fired.prompt)
+
+    deps = _deps(store)
+    session_triggers.configure(store, deps.conversation_store, None, is_enabled=lambda: True)
+    try:
+        executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
+        await executor.fire(
+            task,
+            StartupLease(
+                store,
+                run,
+                now=FakeClock(1_004).now,
+                lease_seconds=_LEASE_SECONDS,
+                followers=followers,
+            ),
+        )
+    finally:
+        session_triggers.configure(None)
+
+    # One prompt, with the two events still in scope, oldest first.
+    [prompt] = prompts
+    lines = prompt.split("<omnigent-trigger-events>\n")[1].split("\n")
+    assert lines[0].startswith("This run was started by the following 2 Omnigent events")
+    assert [json.loads(line)["session_id"] for line in lines[1:3]] == ["s2", "s3"]
+    finished = {r.trigger_key: r for r in store.list_runs(task.id)[0]}
+    assert (finished[keys[0]].status, finished[keys[0]].error_code) == (
+        "skipped",
+        "event_out_of_scope",
+    )
+    # The other two share the delivery and its session.
+    delivered = [finished[key] for key in keys[1:]]
+    assert {r.status for r in delivered} <= {"running", "succeeded"}
+    assert len({r.conversation_id for r in delivered}) == 1
+    assert delivered[0].conversation_id is not None
+    assert all(r.lease_expires_at is None for r in delivered)

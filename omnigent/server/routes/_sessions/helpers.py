@@ -5843,6 +5843,13 @@ def _publish_status(
         _session_background_agents_cache.pop(session_id, None)
     if previous_status != status:
         _publish_child_status_to_parent(session_id, status)
+    if (
+        status in ("idle", "failed")
+        and previous_status in ("running", "waiting")
+        and persist_live_status
+    ):
+        # Events an automation held while this session was busy can go out now.
+        session_triggers.notify_session_idle(session_id)
     if status == "idle" and previous_status in ("running", "waiting") and persist_live_status:
         # A turn can open or merge a PR while nobody watches, and the first turn's
         # reply can name a session better than its first message did. Stops and
