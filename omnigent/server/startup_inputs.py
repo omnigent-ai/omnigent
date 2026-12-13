@@ -115,6 +115,11 @@ def _unlinked_manager_input(app: Any, conv: Any) -> bool:
     return task is None or task.state == "deleted" or manager_factory(app.state, task) is None
 
 
+def _stopped(store: ConversationStore, session_id: str) -> bool:
+    """Whether a stop has cancelled the session's startup."""
+    return store.get_labels(session_id, (STARTUP_LABEL,)).get(STARTUP_LABEL) == "cancelled"
+
+
 class PendingInputRetryResult(NamedTuple):
     changed: bool
     waiting: bool
@@ -321,30 +326,44 @@ class StartupInputContext:
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = await self.factory_cap_enabled(store, session_id, conversation=conversation)
-        transition = partial(
-            store.transition_pending_input,
-            session_id,
-            self.input_id,
-            expected="in_progress",
-            status="incomplete",
-            created_at=self.input_created_at,
-        )
-        if capped and self.factory_level_cap is not None:
-            try:
-                won = await write_with_input_cap(
-                    store,
-                    session_id,
-                    self.input_id,
-                    self.factory_level_cap,
-                    transition,
-                )
-            except OmnigentError as error:
-                if error.code != ErrorCode.FACTORY_ROUTER_UNAVAILABLE:
-                    raise
-                self.deferred = True
-                return False
-        else:
-            won = await to_thread_joined(transition)
+        claimed: list[bool] = []
+
+        def transition(**changes: Any) -> bool:
+            won = store.transition_pending_input(
+                session_id,
+                self.input_id,
+                expected="in_progress",
+                status="incomplete",
+                created_at=self.input_created_at,
+                **changes,
+            )
+            claimed[:] = [won]
+            return won
+
+        try:
+            if capped and self.factory_level_cap is not None:
+                try:
+                    won = await write_with_input_cap(
+                        store,
+                        session_id,
+                        self.input_id,
+                        self.factory_level_cap,
+                        transition,
+                    )
+                except OmnigentError as error:
+                    if error.code != ErrorCode.FACTORY_ROUTER_UNAVAILABLE:
+                        raise
+                    self.deferred = True
+                    return False
+            else:
+                won = await to_thread_joined(transition)
+        except BaseException:
+            # A cancel can land after this claim committed: put back only the input it won,
+            # unless a stop cancelled the session's startup, which settles that input itself.
+            won_claim = bool(claimed) and claimed[-1]
+            if won_claim and not await asyncio.to_thread(_stopped, store, session_id):
+                await self._unclaim(store, session_id)
+            raise
         if won and self.factory_level_cap is not None and not capped:
             # Caps were switched off while the capped input waited, so it fails, not runs uncapped.
             await self._unclaim(store, session_id)

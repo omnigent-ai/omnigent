@@ -576,6 +576,47 @@ async def test_full_cap_rolls_back_claim_and_leaves_input_retryable(capped_input
     )
 
 
+# Guards that a claim cancelled after its transaction commits puts its input back in the queue;
+# a reviewer would miss it because the thread finishes the claim before the cancel is raised.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [LEVEL_EDIT, None], ids=["capped", "uncapped"])
+async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(capped_input, cap):
+    import sqlalchemy as sa
+
+    store, sid = capped_input
+    inputs = ManagedStartupInputs(store, None)
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Investigate."}]},
+    )
+    saved = await inputs.enqueue(
+        sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=cap
+    )
+    context = StartupInputContext(
+        _forwarded_caps_app(), Headers(), None, saved.id, factory_level_cap=cap
+    )
+    reached, release = threading.Event(), threading.Event()
+
+    def hold_claim(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        # Pause the claim's own transition, so the cancel lands while its thread still runs.
+        if statement.lstrip().upper().startswith("UPDATE") and "conversation_items" in statement:
+            reached.set()
+            release.wait(30)
+
+    db_event.listen(sa.Engine, "after_cursor_execute", hold_claim)
+    try:
+        claim = asyncio.create_task(context.claim(store, sid))
+        assert await asyncio.to_thread(reached.wait, 30)
+        claim.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await claim
+    finally:
+        db_event.remove(sa.Engine, "after_cursor_execute", hold_claim)
+    assert store.get_item(sid, saved.id).status == "in_progress"
+    assert await context.claim(store, sid)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("original_cap", [None, LEVEL_EDIT])
 async def test_conflicting_retry_preserves_original_cap(capped_input, original_cap):
