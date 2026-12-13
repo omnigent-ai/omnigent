@@ -771,11 +771,13 @@ def cleanup_pending_manager(
             target=target,
         )
     else:
+        # The scheduler's deleted-task purge finishes the watcher's run history.
         action = retire_manager(
             tasks,
             project_id,
             binding,
             actor=actor,
+            defer_history=True,
             permissions=factory.slack_manager_permissions,
             snapshot=snapshot,
             target=target,

@@ -696,11 +696,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 retired = "manager_removed"
                 if task_id:
                     # Keep the claim and polling hold until retirement succeeds, so failures retry.
+                    # The scheduler's deleted-task purge finishes the watcher's run history.
                     retired = retire_manager(
                         tasks,
                         caller.project.id,
                         payload,
                         actor=caller.user_id,
+                        defer_history=True,
                         permissions=request.app.state.factory.slack_manager_permissions,
                         snapshot=previous,
                         target=(caller.project.id, key),
