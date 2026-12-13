@@ -562,3 +562,77 @@ async def test_a_turn_admitted_during_a_reset_initializes_only_after_it(
         await turn
         await _settle()
     assert len(_init_bodies(requests)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("init", ["sent", "preparing"])
+async def test_an_edit_during_a_sessions_initialization_lets_it_finish_without_a_reset(
+    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str, init: str
+) -> None:
+    """A reset would cancel or race that init, which a reconnect may need to restore children."""
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+
+    client, app = factory_app
+    requests: list[httpx.Request] = []
+    init_sent = asyncio.Event()
+    gates = [init_sent] if init == "sent" else []
+    _attach_runner(app, requests, capabilities=[], runner=_stepped_runner(requests, gates))
+    project_id = await _project(client, db_uri)
+    session_id = _live_session(db_uri, project_id)
+    # The init reads the session's agent before it sends anything; hold that read.
+    agent_read, release_read = threading.Event(), threading.Event()
+
+    def hold_agent_read(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if init == "preparing" and "FROM agents" in statement and not agent_read.is_set():
+            agent_read.set()
+            release_read.wait(timeout=10)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", hold_agent_read)
+    try:
+        with _status(session_id, "idle"):
+            turn = asyncio.create_task(_initialize(app, db_uri, session_id))
+            if init == "sent":
+                await poll_until_async(lambda: len(requests) == 1, timeout_s=10.0)
+            else:
+                assert await asyncio.to_thread(agent_read.wait, 10)
+            await _edit_mandate(client, project_id, "Ship weekly.")
+            init_sent.set()
+            release_read.set()
+            await turn
+    finally:
+        release_read.set()
+        sa.event.remove(engine, "before_cursor_execute", hold_agent_read)
+    assert _resets(requests) == []
+    assert len(_init_bodies(requests)) == 1
+
+
+@pytest.mark.asyncio
+async def test_disabling_factory_during_a_pass_starts_no_further_session_work(
+    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, app = factory_app
+    requests: list[httpx.Request] = []
+    gates: list[asyncio.Event] = []
+    _attach_runner(
+        app,
+        requests,
+        capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH],
+        runner=_stepped_runner(requests, gates),
+    )
+    project_id = await _project(client, db_uri)
+    for _ in range(3):
+        await _initialize(app, db_uri, _live_session(db_uri, project_id))
+    requests.clear()
+    first_push = asyncio.Event()
+    gates.append(first_push)
+
+    await _edit_mandate_nowait(client, project_id, "Ship weekly.")
+    await poll_until_async(lambda: len(requests) == 1, timeout_s=10.0, interval_s=0.01)
+    # The owner turns Factory off while the first push is with the runner.
+    monkeypatch.setattr(app.state, "factory_enabled_for", lambda _owner_id: False)
+    first_push.set()
+    await _settle()
+    assert len(_pushed(requests)) == 1

@@ -101,12 +101,15 @@ async def relaunch_once(
             response = await initializer.reset(
                 conversation,
                 routed.client,
-                routed.client.post(
+                lambda: routed.client.post(
                     f"/v1/sessions/{quote(session_id, safe='')}/reset-state",
                     timeout=_RESET_TIMEOUT_S,
                     extensions=extensions,
                 ),
             )
+            if response is None:
+                # Initializing or already resetting: left alone, so its init isn't broken.
+                return False
             response.raise_for_status()
         except Exception:
             _logger.warning(

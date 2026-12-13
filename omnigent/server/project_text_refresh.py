@@ -117,7 +117,7 @@ async def _run_project_refresh(
     try:
         scope = identity_id
         while _enabled(app, owner_id):
-            await _refresh_project_sessions(app, project_id, scope)
+            await _refresh_project_sessions(app, project_id, owner_id, scope)
             if not refresh.dirty:
                 return
             # One dirty scope covers the next pass; several cover the whole project.
@@ -214,7 +214,11 @@ async def _refresh_session(app: Any, conversation: Any, harness: str, *, initial
         return charged
 
 
-async def _refresh_project_sessions(app: Any, project_id: str, identity_id: str | None) -> None:
+async def _refresh_project_sessions(
+    app: Any, project_id: str, owner_id: str | None, identity_id: str | None
+) -> None:
+    """One pass over the project's sessions. The owner's flag is rechecked before each page
+    and each session, so a project disabled mid-pass starts no further work."""
     factory = getattr(app.state, "factory", None)
     conversations = factory.conversation_store if factory is not None else None
     initializer = getattr(app.state, "runner_session_initializer", None)
@@ -223,6 +227,8 @@ async def _refresh_project_sessions(app: Any, project_id: str, identity_id: str 
     handled = skipped = examined = 0
     after: str | None = None
     for _ in range(PAGES_PER_PASS):
+        if not _enabled(app, owner_id):
+            return
         page = await asyncio.to_thread(
             conversations.project_text_refresh_page,
             project_id,
@@ -242,6 +248,8 @@ async def _refresh_project_sessions(app: Any, project_id: str, identity_id: str 
                 if handled >= MAX_SESSIONS_PER_EDIT:
                     skipped += len(chunk)
                     continue
+                if not _enabled(app, owner_id):
+                    return
                 harnesses = await asyncio.to_thread(_native_harnesses, chunk)
                 for conversation in chunk:
                     harness = harnesses.get(conversation.id)
@@ -249,6 +257,8 @@ async def _refresh_project_sessions(app: Any, project_id: str, identity_id: str 
                         continue
                     if handled >= MAX_SESSIONS_PER_EDIT:
                         skipped += 1
+                    elif not _enabled(app, owner_id):
+                        return
                     elif await _refresh_session(
                         app, conversation, harness, initializer=initializer
                     ):

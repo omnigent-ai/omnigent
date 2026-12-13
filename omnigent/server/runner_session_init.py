@@ -6,7 +6,7 @@ import asyncio
 import functools
 import logging
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -132,6 +132,8 @@ class RunnerSessionInitializer:
         self._recovery_ids: dict[tuple[str, int, str, str, str | None, bool], str] = {}
         # A session's runner-state reset in flight; its next initialization waits for it.
         self._resets: dict[str, asyncio.Task[httpx.Response]] = {}
+        # Initializations of a session still preparing; a reset isn't admitted meanwhile.
+        self._preparing: dict[str, int] = {}
 
     def log_decision(
         self,
@@ -287,9 +289,47 @@ class RunnerSessionInitializer:
         agent_id = conversation.agent_id
         if runner_id is None or agent_id is None:
             raise ValueError("runner session initialization requires runner_id and agent_id")
-        if (reset := self._resets.get(conversation.id)) is not None:
+        while (reset := self._resets.get(conversation.id)) is not None:
             # A turn admitted during a reset starts after it, so the reset can't end its process.
             await asyncio.gather(asyncio.shield(reset), return_exceptions=True)
+        self._preparing[conversation.id] = self._preparing.get(conversation.id, 0) + 1
+        try:
+            return await self._initialize(
+                conversation,
+                runner_client,
+                runner_id=runner_id,
+                agent_id=agent_id,
+                timeout=timeout,
+                suppress_recovery_turn=suppress_recovery_turn,
+                resume_interrupted_turn=resume_interrupted_turn,
+                recovery_id=recovery_id,
+                recovery_prompt=recovery_prompt,
+                generation=generation,
+                store_slots=store_slots,
+                trigger=trigger,
+            )
+        finally:
+            if self._preparing[conversation.id] == 1:
+                del self._preparing[conversation.id]
+            else:
+                self._preparing[conversation.id] -= 1
+
+    async def _initialize(
+        self,
+        conversation: Conversation,
+        runner_client: httpx.AsyncClient,
+        *,
+        runner_id: str,
+        agent_id: str,
+        timeout: float,
+        suppress_recovery_turn: bool,
+        resume_interrupted_turn: bool,
+        recovery_id: str | None,
+        recovery_prompt: str | None,
+        generation: int | None,
+        store_slots: asyncio.Semaphore | None,
+        trigger: str,
+    ) -> httpx.Response:
         if generation is None:
             generation = self.generation_for(runner_id, runner_client)
         self.require_generation(runner_id, runner_client, generation)
@@ -448,30 +488,40 @@ class RunnerSessionInitializer:
         self,
         conversation: Conversation,
         runner_client: httpx.AsyncClient,
-        send: Coroutine[Any, Any, httpx.Response],
-    ) -> httpx.Response:
-        """Forget this session's readiness on its current tunnel, then await *send*, its reset.
+        send: Callable[[], Coroutine[Any, Any, httpx.Response]],
+    ) -> httpx.Response | None:
+        """Forget this session's readiness on its current tunnel, then send its reset.
 
-        Its keys are built directly, with no scan of other sessions. Initialization of the
-        session waits until the reset ends, so a new turn's process starts after it.
+        A session that is initializing, or already resetting, is left alone and ``None`` is
+        returned, so a reset never cancels or overlaps an initialization. Its keys are built
+        directly, with no scan of other sessions. Initialization of the session waits until
+        the reset ends, so a new turn's process starts after it.
         """
         runner_id, agent_id = conversation.runner_id, conversation.agent_id
-        if runner_id is not None and agent_id is not None:
-            generation = self.generation_for(runner_id, runner_client)
-            for recovery in (False, True):
-                key = (
-                    runner_id,
-                    generation,
-                    conversation.id,
-                    agent_id,
-                    conversation.sub_agent_name,
-                    recovery,
-                )
-                task = self._tasks.pop(key, None)
-                if task is not None and not task.done():
-                    task.cancel()
-                self._recovery_ids.pop(key, None)
-        task = asyncio.create_task(send, name=f"runner-session-reset-{uuid4().hex}")
+        if runner_id is None or agent_id is None:
+            return None
+        generation = self.generation_for(runner_id, runner_client)
+        keys = [
+            (
+                runner_id,
+                generation,
+                conversation.id,
+                agent_id,
+                conversation.sub_agent_name,
+                recovery,
+            )
+            for recovery in (False, True)
+        ]
+        if (
+            conversation.id in self._resets
+            or conversation.id in self._preparing
+            or any((task := self._tasks.get(key)) is not None and not task.done() for key in keys)
+        ):
+            return None
+        for key in keys:
+            self._tasks.pop(key, None)
+            self._recovery_ids.pop(key, None)
+        task = asyncio.create_task(send(), name=f"runner-session-reset-{uuid4().hex}")
         self._resets[conversation.id] = task
         task.add_done_callback(functools.partial(self._drop_reset, conversation.id))
         return await _await_attempt(task)
