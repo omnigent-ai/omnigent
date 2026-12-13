@@ -55,6 +55,7 @@ import {
 } from "@/lib/factoryRuntimeConfig";
 import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
+import { createProjectFolder, PROJECT_FOLDER_PARENT, projectFolderSlug } from "@/lib/projectFolder";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
@@ -237,6 +238,7 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
         projectName: string;
+        defaultFolder: boolean;
       })
     | null
   >(null);
@@ -305,6 +307,7 @@ export const NewProjectButton = memo(function NewProjectButton({
   const destinationDefault = repoName ? joinPath(cloneParent, repoName) : "";
   const destinationShown = destinationOverride ?? destinationDefault;
   const folderCreationDisabled = isPending || (!hostsLoading && hostTarget === null);
+  const defaultFolderLabel = `New folder: ${PROJECT_FOLDER_PARENT}/${projectFolderSlug(name)}`;
 
   useEffect(() => {
     if (open && workingDirectoryRequired) setWorkingDirectoryOpen(true);
@@ -430,7 +433,11 @@ export const NewProjectButton = memo(function NewProjectButton({
         setSubmitError("Connect a host before creating a working directory.");
         return;
       }
-      if (createdWorkspace?.hostId === hostTarget && createdWorkspace.projectName === trimmed) {
+      if (
+        createdWorkspace?.hostId === hostTarget &&
+        createdWorkspace.projectName === trimmed &&
+        !createdWorkspace.defaultFolder
+      ) {
         selectedWorkspace = createdWorkspace;
       } else {
         try {
@@ -440,7 +447,29 @@ export const NewProjectButton = memo(function NewProjectButton({
           });
           if (submission !== submissionGeneration.current) return;
           selectedWorkspace = { hostId: hostTarget, path };
-          setCreatedWorkspace({ ...selectedWorkspace, projectName: trimmed });
+          setCreatedWorkspace({ ...selectedWorkspace, projectName: trimmed, defaultFolder: false });
+        } catch (error) {
+          if (submission !== submissionGeneration.current) return;
+          setSubmitError(friendlyDirectoryError(error));
+          return;
+        }
+      }
+    } else if (workingDirectoryRequired && selectedWorkspace === null && hostTarget !== null) {
+      // A Factory project needs a folder, so one left unpicked gets a new one of its own.
+      if (
+        createdWorkspace?.hostId === hostTarget &&
+        createdWorkspace.projectName === trimmed &&
+        createdWorkspace.defaultFolder
+      ) {
+        selectedWorkspace = createdWorkspace;
+      } else {
+        try {
+          const path = await createProjectFolder(trimmed, (folder) =>
+            createDirectory.mutateAsync({ hostId: hostTarget, path: folder }),
+          );
+          if (submission !== submissionGeneration.current) return;
+          selectedWorkspace = { hostId: hostTarget, path };
+          setCreatedWorkspace({ ...selectedWorkspace, projectName: trimmed, defaultFolder: true });
         } catch (error) {
           if (submission !== submissionGeneration.current) return;
           setSubmitError(friendlyDirectoryError(error));
@@ -880,9 +909,7 @@ export const NewProjectButton = memo(function NewProjectButton({
               <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-1 rounded-sm text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
                 <span className="font-medium text-ui">
                   Working directory{" "}
-                  <span className="font-normal text-muted-foreground">
-                    ({workingDirectoryRequired ? "required" : "optional"})
-                  </span>
+                  <span className="font-normal text-muted-foreground">(optional)</span>
                 </span>
                 <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
               </CollapsibleTrigger>
@@ -923,7 +950,12 @@ export const NewProjectButton = memo(function NewProjectButton({
                     <span className="truncate">
                       {createWorkspaceFolder
                         ? joinPath("~", name.trim() || "Project name")
-                        : workspace?.path || (hostsLoading ? "Loading hosts…" : "Choose a folder…")}
+                        : workspace?.path ||
+                          (hostsLoading
+                            ? "Loading hosts…"
+                            : workingDirectoryRequired
+                              ? defaultFolderLabel
+                              : "Choose a folder…")}
                     </span>
                   </span>
                   <span className="shrink-0 text-muted-foreground text-sm">Browse</span>

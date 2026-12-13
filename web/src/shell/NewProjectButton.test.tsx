@@ -881,7 +881,7 @@ describe("Factory during project creation", () => {
     ).toBeVisible();
   });
 
-  it("opens a connected-host working directory whenever Factory makes it required", async () => {
+  it("opens a connected-host working directory, still optional, whenever Factory is on", async () => {
     mocks.serverInfo = {
       ...projectServerInfo,
       features: { ...projectServerInfo.features, factory: true },
@@ -889,10 +889,10 @@ describe("Factory during project creation", () => {
     renderButton([laptop]);
 
     const workingDirectory = screen.getByRole("button", {
-      name: "Working directory (required)",
+      name: "Working directory (optional)",
     });
     const factory = screen.getByRole("switch", { name: "Factory" });
-    expect(workingDirectory).toHaveTextContent("Working directory (required)");
+    expect(workingDirectory).toHaveTextContent("Working directory (optional)");
     expect(
       screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
     ).toBeVisible();
@@ -906,7 +906,7 @@ describe("Factory during project creation", () => {
     expect(workingDirectory).toHaveTextContent("Working directory (optional)");
 
     fireEvent.click(factory);
-    expect(workingDirectory).toHaveTextContent("Working directory (required)");
+    expect(workingDirectory).toHaveTextContent("Working directory (optional)");
     expect(
       screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
     ).toBeVisible();
@@ -1232,28 +1232,37 @@ describe("Factory during project creation", () => {
   it.each([
     ["an explicitly selected host", [laptop, desktop], true],
     ["the visible default host", [laptop], false],
-  ] as const)("blocks a host-only Factory project with %s", (_case, hosts, selectDesktop) => {
-    mocks.serverInfo = {
-      ...projectServerInfo,
-      features: { ...projectServerInfo.features, factory: true },
-    };
-    renderButton([...hosts]);
-    chooseName();
-    if (selectDesktop) {
-      fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
-        button: 0,
-        pointerType: "mouse",
-      });
-      fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
-    }
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
+  ] as const)(
+    "gives a host-only Factory project a new folder with %s",
+    async (_case, hosts, selectDesktop) => {
+      mocks.serverInfo = {
+        ...projectServerInfo,
+        features: { ...projectServerInfo.features, factory: true },
+      };
+      renderButton([...hosts]);
+      chooseName();
+      if (selectDesktop) {
+        fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
+          button: 0,
+          pointerType: "mouse",
+        });
+        fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+      }
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
 
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Choose a working directory on the selected host.",
-    );
-    expect(mocks.createProject).not.toHaveBeenCalled();
-    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
-  });
+      const host = selectDesktop ? desktop.host_id : laptop.host_id;
+      await waitFor(() =>
+        expect(mocks.createProject).toHaveBeenCalledWith(
+          expect.objectContaining({ config: { host_id: host, workspace: "/Users/me/Garden" } }),
+          expect.anything(),
+        ),
+      );
+      expect(mocks.createDirectory).toHaveBeenCalledWith({
+        hostId: host,
+        path: "~/omnigent-projects/garden",
+      });
+    },
+  );
 
   it("does not expose an unrelated project error that mentions a host path", () => {
     mocks.projectError = new Error("Internal host path /private/service-state");
