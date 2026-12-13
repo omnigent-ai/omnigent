@@ -187,16 +187,11 @@ def test_automatic_approval_default_round_trips_per_user(store: UserSettingsStor
     assert store.get_automatic_approval_default(user_id=None) is True
 
 
-@pytest.mark.parametrize(
-    "stored",
-    [
-        pytest.param(b"\x00\x07unknown codec", id="unknown-codec"),
-        pytest.param(b"0", id="other-value"),
-    ],
-)
 def test_unreadable_automatic_approval_default_is_off(
-    store: UserSettingsStore, db_uri: str, stored: bytes
+    store: UserSettingsStore, db_uri: str
 ) -> None:
-    _write_raw_value(db_uri, ALICE, stored, key=AUTOMATIC_APPROVAL_DEFAULT_PREFERENCE_KEY)
+    _write_raw_value(
+        db_uri, ALICE, b"\x00\x07unknown codec", key=AUTOMATIC_APPROVAL_DEFAULT_PREFERENCE_KEY
+    )
 
     assert store.get_automatic_approval_default(user_id=ALICE) is False

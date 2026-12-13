@@ -60,7 +60,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.harness_aliases import is_native_harness
+from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
     HARNESS_CLI_UNRESPONSIVE,
@@ -85,6 +85,10 @@ from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
+from omnigent.native.bridge_labels import (
+    CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY,
+    CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+)
 from omnigent.native.failure_telemetry import (
     FailureContext,
     normalize_failure_context,
@@ -100,6 +104,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
 )
+from omnigent.native.permission_modes import automatic_review_launch_args
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.policies.types import (
     ElicitationRequest,
@@ -508,6 +513,7 @@ from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX, public_profile
+from omnigent.stores.user_settings_store import open_user_settings_store
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon
@@ -13827,12 +13833,6 @@ async def _automatic_approval_launch_args(
     :param user_id: The caller, or ``None`` in single-user mode.
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
-    from omnigent.harness_aliases import canonicalize_harness
-    from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY
-    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
-    from omnigent.native.permission_modes import automatic_review_launch_args
-    from omnigent.stores.user_settings_store import open_user_settings_store
-
     if body.automatic_approval is False:
         return None
     # Codex's full bypass rides a label rather than launch args.
@@ -13840,7 +13840,10 @@ async def _automatic_approval_launch_args(
         return None
     # A bridged terminal (a CLI-wrapped session or a native /clear replacement)
     # already runs in the mode it was launched with.
-    if BRIDGE_ID_LABEL_KEY in body.labels or CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in body.labels:
+    if (
+        CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY in body.labels
+        or CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in body.labels
+    ):
         return None
     native_agent = native_coding_agent_for_agent_name(agent.name)
     harness = (
@@ -13854,13 +13857,19 @@ async def _automatic_approval_launch_args(
     if spec is not None and canonicalize_harness(_spec_harness(spec)) == harness:
         if any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS):
             return None
-    if body.automatic_approval is None:
-        store = open_user_settings_store(conversation_store)
-        if store is None or not await asyncio.to_thread(
-            store.get_automatic_approval_default, user_id=user_id
-        ):
-            return None
+    if body.automatic_approval is None and not await asyncio.to_thread(
+        _saved_automatic_approval_default, conversation_store, user_id
+    ):
+        return None
     return launch_args
+
+
+def _saved_automatic_approval_default(
+    conversation_store: ConversationStore, user_id: str | None
+) -> bool:
+    """Whether *user_id* saved the automatic approval default; off without settings storage."""
+    store = open_user_settings_store(conversation_store)
+    return store is not None and store.get_automatic_approval_default(user_id=user_id)
 
 
 def _factory_project_active(factory: Any, project_id: str | None) -> bool:

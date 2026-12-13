@@ -121,6 +121,7 @@ def test_a_mode_that_skips_approval_is_not_inherited(
         ("devin-native", ["--permission-mode", "smart"]),
         # Antigravity's only other mode skips approval, so it keeps its default.
         ("antigravity-native", None),
+        ("claude-sdk", None),
     ],
 )
 def test_automatic_review_launch_args(harness: str, expected: list[str] | None) -> None:

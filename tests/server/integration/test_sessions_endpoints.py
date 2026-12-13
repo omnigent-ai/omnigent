@@ -13062,11 +13062,6 @@ _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
         pytest.param(False, {"harness": "claude-native"}, {}, None, id="setting-off"),
         pytest.param(True, {"harness": "claude-native"}, {}, _CLAUDE_AUTO, id="claude"),
         pytest.param(True, {"harness": "codex-native"}, {}, _APPROVE_FOR_ME, id="codex"),
-        pytest.param(True, {"harness": "cursor-native"}, {}, ["--auto-review"], id="cursor"),
-        pytest.param(
-            True, {"harness": "devin-native"}, {}, ["--permission-mode", "smart"], id="devin"
-        ),
-        pytest.param(True, {"harness": "claude-sdk"}, {}, None, id="harness-without-modes"),
         pytest.param(
             True,
             {"harness": "claude-native"},
