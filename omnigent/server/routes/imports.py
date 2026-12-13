@@ -326,6 +326,14 @@ _HOST_IMPORT_TIMEOUT_S: float = 60.0
 _HOST_STALE_PING_MULTIPLE = 1.5
 
 
+def _host_command() -> str:
+    """How the recovery hints spell the host command: the configured wrapper, else ``omnigent``.
+
+    Read from this server's environment, as the connect hint is.
+    """
+    return f"{cli_invocation()} host"
+
+
 def _host_label(host: object) -> str:
     """A human name for the machine in import messages."""
     name = getattr(host, "name", None)
@@ -377,15 +385,14 @@ def _host_offline_error(host: Host) -> LocalImportError:
     else:
         seen = ""
     status = getattr(host, "status", None)
+    command = _host_command()
     if isinstance(status, str) and isinstance(updated_at, int) and host_is_live(host):
         message = (
             f"{label} isn't connected right now{seen}. It usually reconnects within a "
-            "minute — try again shortly, or restart `omnigent host` on that machine."
+            f"minute — try again shortly, or restart `{command}` on that machine."
         )
     else:
-        message = (
-            f"{label} is offline{seen}. Start `omnigent host` on that machine, then try again."
-        )
+        message = f"{label} is offline{seen}. Start `{command}` on that machine, then try again."
     return LocalImportError(
         message,
         import_code=ImportErrorCode.HOST_OFFLINE,
@@ -545,9 +552,10 @@ def _interrupted_import_error(
     of_total = f" of {total}" if total is not None else ""
     progress = f"after {processed}{of_total} session{'s' if (total or processed) != 1 else ''}"
     code = exc.import_code
+    command = _host_command()
     if code == ImportErrorCode.HOST_DISCONNECTED:
         message = (
-            f"{label} disconnected {progress}. Reconnect it (run `omnigent host`) and "
+            f"{label} disconnected {progress}. Reconnect it (run `{command}`) and "
             "import again — sessions already imported are skipped."
         )
     elif code == ImportErrorCode.HOST_UNRESPONSIVE:
@@ -555,7 +563,7 @@ def _interrupted_import_error(
         quiet = f" (nothing for {silent} s)" if isinstance(silent, int) else ""
         message = (
             f"{label} stopped responding {progress}{quiet}. Check that the machine is "
-            "awake and `omnigent host` is running, then import again — sessions "
+            f"awake and `{command}` is running, then import again — sessions "
             "already imported are skipped."
         )
     elif code == ImportErrorCode.HOST_UNREACHABLE:
@@ -563,7 +571,7 @@ def _interrupted_import_error(
         quiet = f" (nothing heard for {_ago(silent)})" if isinstance(silent, int) else ""
         message = (
             f"{label} isn't responding{quiet}. Check that the machine is awake and "
-            "online and `omnigent host` is running, then try again."
+            f"online and `{command}` is running, then try again."
         )
     else:
         return exc

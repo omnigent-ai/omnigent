@@ -1758,6 +1758,37 @@ async def test_create_collision_names_the_import_without_another_lookup(
     assert finds == ["race-2"]
 
 
+@pytest.mark.parametrize(
+    "wrapper, command", [("", "omnigent host"), ("example-cli omni", "example-cli omni host")]
+)
+def test_host_recovery_hints_spell_the_configured_cli(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str, command: str
+) -> None:
+    """An installation that requires a wrapper refuses a bare ``omnigent host``."""
+    from omnigent.server.routes import imports as imports_module
+    from tests._helpers.import_host_harness import host_record
+
+    if wrapper:
+        monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", wrapper)
+    else:
+        monkeypatch.delenv("OMNIGENT_WRAPPER_COMMAND", raising=False)
+    offline = imports_module._host_offline_error(host_record(age_s=600))
+    assert f"Start `{command}` on that machine" in offline.message
+    messages = [offline.message]
+    for code in (
+        ImportErrorCode.HOST_DISCONNECTED,
+        ImportErrorCode.HOST_UNRESPONSIVE,
+        ImportErrorCode.HOST_UNREACHABLE,
+    ):
+        restated = imports_module._interrupted_import_error(
+            LocalImportError("lost", import_code=code), host=None, processed=1, imported=1, total=2
+        )
+        assert f"`{command}`" in restated.message
+        messages.append(restated.message)
+    if wrapper:
+        assert not [message for message in messages if "`omnigent host`" in message]
+
+
 async def test_host_disconnect_marker_ends_the_import_as_host_disconnected() -> None:
     """A tunnel that drops mid-import ends the stream with the retryable disconnect code."""
     from omnigent.server.routes import imports as imports_module
