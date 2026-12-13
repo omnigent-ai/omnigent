@@ -575,6 +575,7 @@ class ScheduledTaskDispatchHooks:
     dispatch_enabled: DispatchEnabled = _always_enabled
     poll_interval: PollInterval | None = None
     fire_stagger: FireStagger | None = None
+    trigger_poll_policy: Callable[[], Callable[[ScheduledTask], int]] | None = None
     delivers_event_groups: bool = False
 
     @property
@@ -608,6 +609,7 @@ class PersistentTaskScheduler:
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
         fire_stagger: FireStagger | None = None,
+        trigger_poll_policy: Callable[[], Callable[[ScheduledTask], int]] | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
         groups_events: bool = False,
@@ -630,6 +632,10 @@ class PersistentTaskScheduler:
         store.check_dispatch_support()
         store.configure_dispatch(True)
         store.configure_trigger_polling(TRIGGER_POLL_SECONDS if busy_until is not None else None)
+        self._trigger_poll_seconds: Callable[[ScheduledTask], int] = lambda _task: (
+            TRIGGER_POLL_SECONDS
+        )
+        self._trigger_poll_policy = trigger_poll_policy
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
@@ -795,6 +801,20 @@ class PersistentTaskScheduler:
         async with self._poll_lock:
             if self._stopped or not self._dispatching():
                 return
+            if self._trigger_poll_policy is not None:
+                try:
+                    policy = await asyncio.to_thread(self._trigger_poll_policy)
+                except Exception:
+                    _logger.warning(
+                        "Could not refresh trigger poll policy; using its default", exc_info=True
+                    )
+                    policy = None
+                self._trigger_poll_seconds = (
+                    policy if callable(policy) else lambda _task: TRIGGER_POLL_SECONDS
+                )
+                if self._busy_until is not None:
+                    # Writes until the next scan use these delays without reading the policy.
+                    self._store.configure_trigger_polling(self._trigger_poll_seconds)
             if self._recovery is None or self._recovery.done():
                 self._recovery = asyncio.create_task(
                     self._recover(), name="scheduled-task-recovery"
@@ -1021,12 +1041,13 @@ class PersistentTaskScheduler:
     async def _next_occurrence(self, task: ScheduledTask, now: int) -> int | None:
         """The saved schedule's next occurrence, or sooner for a trigger the server can check.
 
-        A trigger polls every ``TRIGGER_POLL_SECONDS`` but never past its saved schedule's
-        next occurrence, so a schedule that ends (``COUNT`` or ``UNTIL``) still ends it.
+        A trigger uses the live poll delay (default ``TRIGGER_POLL_SECONDS``), never past
+        its saved schedule's next occurrence, so ``COUNT`` or ``UNTIL`` still ends it.
         """
         occurrence = await asyncio.to_thread(next_scheduled_time, task, now)
         if occurrence is not None and self._busy_until is not None and is_trigger_automation(task):
-            return min(occurrence, now + TRIGGER_POLL_SECONDS)
+            delay = await asyncio.to_thread(self._trigger_poll_seconds, task)
+            return min(occurrence, now + delay)
         return occurrence
 
     async def _skip_busy_occurrence(self, task: ScheduledTask, *, now: int, next_run: int) -> bool:
@@ -1351,6 +1372,10 @@ class PersistentTaskScheduler:
         transition.add_done_callback(
             lambda done: _log_safely(lambda: _log_late_recovery_failure(run, done))
         )
+
+    def trigger_poll_seconds(self, task: ScheduledTask) -> int:
+        """Seconds until a trigger automation's next check, from the latest scan's policy."""
+        return self._trigger_poll_seconds(task)
 
     def _fire_stagger_seconds(self) -> float:
         """Return the live fire-stagger window, or 0 if there is none or it is unusable."""

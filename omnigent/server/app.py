@@ -3240,7 +3240,7 @@ def create_app(
                     fire_deps, fire_identity=dispatch_hooks.fire_identity
                 )
 
-                scheduled_task_scheduler = PersistentTaskScheduler(
+                scheduled_task_scheduler = persistent_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
                     on_expired=dispatch_hooks.on_expired or executor.recover,
@@ -3248,9 +3248,20 @@ def create_app(
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
                     fire_stagger=dispatch_hooks.fire_stagger,
+                    trigger_poll_policy=dispatch_hooks.trigger_poll_policy,
                     # Skipping assumes the built-in executor's continued-session delivery.
                     busy_until=(
-                        build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
+                        build_busy_until(
+                            fire_deps,
+                            # A running session is checked again after its trigger's delay.
+                            trigger_poll_seconds=(
+                                lambda task: persistent_scheduler.trigger_poll_seconds(task)
+                            )
+                            if dispatch_hooks.trigger_poll_policy is not None
+                            else None,
+                        )
+                        if dispatch_hooks.on_fire is None
+                        else None
                     ),
                     session_busy=build_session_busy(fire_deps),
                     groups_events=dispatch_hooks.groups_events,

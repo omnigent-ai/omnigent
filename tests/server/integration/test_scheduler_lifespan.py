@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -300,6 +301,8 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from omnigent.entities import ScheduledTask
+
     monkeypatch.setenv("OMNIGENT_FEATURES", "automations_v2")
     store = SqlAlchemyScheduledTaskStore(db_uri)
 
@@ -312,6 +315,9 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
     def fire_stagger() -> float:
         return 120
 
+    def trigger_poll_policy() -> Callable[[ScheduledTask], int]:
+        return lambda task: 300
+
     app = _build_app(
         db_uri,
         tmp_path,
@@ -320,6 +326,7 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
             dispatch_enabled=dispatch_enabled,
             poll_interval=poll_interval,
             fire_stagger=fire_stagger,
+            trigger_poll_policy=trigger_poll_policy,
         ),
     )
     async with app.router.lifespan_context(app):
@@ -328,6 +335,7 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
         assert scheduler._dispatch_enabled is dispatch_enabled
         assert scheduler._poll_interval is poll_interval
         assert scheduler._fire_stagger is fire_stagger
+        assert scheduler._trigger_poll_policy is trigger_poll_policy
 
 
 @pytest.mark.parametrize("features", ["-automations_v2", "automations_v2,-automations_v2"])

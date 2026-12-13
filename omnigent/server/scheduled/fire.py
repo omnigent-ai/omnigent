@@ -770,15 +770,19 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
     return session_busy
 
 
-def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[int | None]]:
+def build_busy_until(
+    deps: FireDeps,
+    *,
+    trigger_poll_seconds: Callable[[ScheduledTask], int] | None = None,
+) -> Callable[[ScheduledTask, int], Awaitable[int | None]]:
     """Build the persistent scheduler's check for when to poll a trigger automation.
 
     The check returns ``None`` to poll now, or the time to check again. A continue task
     with a recorded session waits while the session is busy: until
     :data:`BUSY_QUIET_SECONDS` after its last change if it is idle, or
-    :data:`BUSY_RECHECK_SECONDS` from now while it shows as running (a turn in progress,
-    or waiting on an approval or question), has an approval or question pending, or the
-    previous poll is still being delivered. It never waits past
+    the live trigger poll delay (default :data:`BUSY_RECHECK_SECONDS`) while it shows as
+    running (a turn in progress or waiting on an approval or question), has an approval
+    or question pending, or the previous poll is still being delivered. It never waits past
     :data:`BUSY_SKIP_MAX_SECONDS` after the latest poll went out.
     """
 
@@ -794,7 +798,12 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
         # The previous poll may still be on its way in, e.g. while a sandbox starts.
         delivering = latest is not None and latest.status in ("scheduled", "starting")
         if _session_is_busy(task.session_id or "", session) or delivering:
-            until = now + BUSY_RECHECK_SECONDS
+            delay = (
+                await asyncio.to_thread(trigger_poll_seconds, task)
+                if trigger_poll_seconds is not None
+                else BUSY_RECHECK_SECONDS
+            )
+            until = now + delay
         else:
             until = session.updated_at + BUSY_QUIET_SECONDS
         if until <= now:
