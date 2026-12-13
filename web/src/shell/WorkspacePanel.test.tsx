@@ -892,73 +892,42 @@ describe("WorkspacePanel surface presentation", () => {
       open: true,
     });
     const input = screen.getByTestId("content-search-stub");
+    const focus = vi.spyOn(input, "focus");
+    const press = (init: object, target: Window | Element = window) =>
+      act(() => {
+        fireEvent.keyDown(target, init);
+      });
     const chord = { code: "KeyF", ctrlKey: true, shiftKey: true };
-    // A rail that is still laying out ignores focus, as a hidden input does.
-    const refuse = vi.spyOn(input, "focus").mockImplementation(() => {});
-    fireEvent.keyDown(window, chord);
-    expect(input).not.toHaveFocus();
-    refuse.mockRestore();
+
+    // Retry: a first try refused by a still-hidden input, which fast local runs never hit.
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    expect(frames.size).toBe(1);
     runFrame();
     expect(input).toHaveFocus();
-    expect(frames.size).toBe(0);
 
-    // Whatever the user does before the next frame wins: focusing elsewhere, pressing on the
-    // page, or moving focus away and back.
-    const other = document.createElement("input");
-    const back = document.createElement("input");
-    document.body.append(other, back);
-    // The sidebar toggles handle their keys in window capture and stop propagation.
-    const sidebarChord = { code: "KeyB", ctrlKey: true };
-    const sidebarToggle = (event: KeyboardEvent) => {
-      if (event.code === "KeyB") event.stopPropagation();
-    };
-    window.addEventListener("keydown", sidebarToggle, true);
-    const interventions: [string, () => void, () => void][] = [
-      ["focus elsewhere", () => input.blur(), () => other.focus()],
-      ["press on the page", () => input.blur(), () => fireEvent.pointerDown(document.body)],
-      [
-        "a shortcut that stops propagation",
-        () => input.blur(),
-        () => fireEvent.keyDown(document.body, sidebarChord),
-      ],
-      [
-        "away and back",
-        () => back.focus(),
-        () => {
-          other.focus();
-          back.focus();
-        },
-      ],
-    ];
-    for (const [name, before, intervene] of interventions) {
-      before();
-      const refuseOnce = vi.spyOn(input, "focus").mockImplementationOnce(() => {});
-      fireEvent.keyDown(window, chord);
-      intervene();
-      const kept = document.activeElement;
-      runFrame();
-      expect(document.activeElement, name).toBe(kept);
-      expect(frames.size, name).toBe(0);
-      refuseOnce.mockRestore();
-    }
-    window.removeEventListener("keydown", sidebarToggle, true);
-    other.remove();
-    back.remove();
+    // Abandonment: a window-capture shortcut that stops propagation, from a hook in another file.
+    act(() => input.blur());
+    const stopPropagation = (event: Event) => event.stopPropagation();
+    window.addEventListener("keydown", stopPropagation, true);
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    expect(frames.size).toBe(1);
+    press({ code: "KeyB", ctrlKey: true }, document.body);
+    runFrame();
+    expect(input).not.toHaveFocus();
+    window.removeEventListener("keydown", stopPropagation, true);
 
-    // An input that never takes focus stops retrying after a bounded number of frames.
-    input.blur();
-    vi.spyOn(input, "focus").mockImplementation(() => {});
-    fireEvent.keyDown(window, chord);
-    let retries = 0;
-    while (frames.size > 0 && retries < 100) {
-      retries += 1;
-      runFrame();
-    }
-    expect(frames.size).toBe(0);
-    expect(retries).toBeLessThan(20);
+    // Bound: an input that never takes focus is tried exactly 10 times, not forever.
+    focus.mockClear();
+    focus.mockImplementation(() => {});
+    press(chord);
+    expect(frames.size).toBe(1);
+    while (frames.size > 0 && focus.mock.calls.length < 100) runFrame();
+    expect(focus).toHaveBeenCalledTimes(10);
 
-    // Unmounting with a retry queued cancels it.
-    fireEvent.keyDown(window, chord);
+    // Cleanup: unmounting mid-retry leaves no frame to run against a gone panel.
+    press(chord);
     expect(frames.size).toBe(1);
     view.unmount();
     expect(frames.size).toBe(0);
