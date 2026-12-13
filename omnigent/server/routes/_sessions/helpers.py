@@ -33,6 +33,7 @@ from datetime import UTC
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+import click
 import httpx
 from fastapi import (
     HTTPException,
@@ -7904,6 +7905,10 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+# The longest launcher refusal a session's sandbox status shows.
+_LAUNCH_REASON_LIMIT = 500
+
+
 async def _provision_managed_sandbox(
     *,
     session_id: str,
@@ -7995,6 +8000,21 @@ async def _provision_managed_sandbox(
         )
         tracker.fail(session_id, str(exc.detail))
         _publish_sandbox_status(session_id, "failed", str(exc.detail))
+        return None
+    except click.ClickException as exc:
+        # A launcher's own refusal outside the guarded provision step names its reason too.
+        # Only the first part is shown, so only that much is cleaned.
+        shown = exc.message[:_LAUNCH_REASON_LIMIT]
+        reason = " ".join("".join(c if c.isprintable() else " " for c in shown).split())
+        detail = f"managed sandbox launch failed: {reason}"[:_LAUNCH_REASON_LIMIT]
+        _logger.warning(
+            "Managed sandbox launch failed for session %s: %s",
+            session_id,
+            detail,
+            extra={"session_id": session_id},
+        )
+        tracker.fail(session_id, detail)
+        _publish_sandbox_status(session_id, "failed", detail)
         return None
     except Exception:  # noqa: BLE001
         # Broad on purpose: this is a fire-and-forget task — an
