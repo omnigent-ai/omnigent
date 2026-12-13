@@ -105,6 +105,7 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
         "sent": _ts(800),
         "failed": _ts(700),
         "rejected": _ts(750),
+        "unknown_then_refused": _ts(720),
         "pending": _ts(650),
         "unknown": _ts(300),
         "other_channel": _ts(6000),
@@ -136,6 +137,10 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
             *_send("call_sent", facts["sent"], json.dumps({"queued": True})),
             *_send("call_failed", facts["failed"], refused),
             *_send("call_rejected", facts["rejected"], json.dumps(rejected)),
+            # A later refusal never undoes a send or an uncertain outcome.
+            *_send("call_sent_then_refused", facts["sent"], refused),
+            *_send("call_maybe", facts["unknown_then_refused"], None),
+            *_send("call_maybe_then_refused", facts["unknown_then_refused"], refused),
             _message("assistant", reply),
             _message("user", "Poll Slack."),
             progress,
@@ -268,10 +273,13 @@ def _assert_full_record(
     unknown = next(line for line in lines if line.startswith("Outcome unknown"))
     assert f"Slack {CHANNEL} {facts['pending']}" in unknown
     assert f"Slack {CHANNEL} {facts['unknown']}" in unknown
+    assert f"Slack {CHANNEL} {facts['unknown_then_refused']}" in unknown
     if resent:
         # The replacement's later sends replace the earlier record's refusals.
         failed = next(line for line in lines if line.startswith("Refused"))
         assert facts["failed"] not in failed and facts["rejected"] not in failed
+        # The replacement's later refusals don't undo the record's send or uncertain outcome.
+        assert facts["sent"] not in failed and facts["unknown"] not in failed
         assert f"Slack {CHANNEL} {facts['failed']}" in sent
         assert f"Slack {CHANNEL} {facts['rejected']}" in unknown
     else:
@@ -280,6 +288,7 @@ def _assert_full_record(
         assert f"Slack {CHANNEL} {facts['failed']}" in failed
         assert f"Slack {CHANNEL} {facts['rejected']}" in failed
         assert facts["sent"] not in failed
+        assert facts["unknown_then_refused"] not in failed
     # Strict: the wrong channel, a bad timestamp, free text, sender facts and quotes are dropped.
     for dropped in ("C0X", "free text", "U0SENDER", "U0BOT", QUOTED_TS):
         assert dropped not in prompt
@@ -406,12 +415,16 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         tasks.update(first.id, state="paused")
     elif crash == "bound_never_replied":
         first, _prompt = await _deliver(app, first.id, fake, monkeypatch)
-        # It never replies, but resends the record's refusals: one is sent, one is unknown.
+        # It never replies, resends the record's refusals (one sent, one unknown), and has
+        # its own resends of the record's sent and unknown titles refused.
+        refused = json.dumps({"error": "Session message refused", "delivery": "refused"})
         app.state.factory.conversation_store.append(
             first.session_id,
             [
                 *_send("call_resent", facts["failed"], json.dumps({"queued": True})),
                 *_send("call_resent_unknown", facts["rejected"], None),
+                *_send("call_refused_after_sent", facts["sent"], refused),
+                *_send("call_refused_after_unknown", facts["unknown"], refused),
             ],
         )
         _finish_runs(app, first.id)

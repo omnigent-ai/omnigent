@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -177,15 +178,13 @@ def read_recovery_record(
         sends = _deliveries(items, "", channel_id, now)
         if not any(sends.values()):
             return None
-        # Sends from a turn that never wrote its record are still never resent; a title's
-        # newer outcome replaces the earlier record's.
-        newer = {ts for values in sends.values() for ts in values}
-        merged = {
-            name: list(
-                dict.fromkeys([*(ts for ts in fallback.get(name, []) if ts not in newer), *values])
-            )
-            for name, values in sends.items()
-        }
+        # Sends from a turn that never wrote its record are still never resent.
+        merged = _surest(
+            (ts, name)
+            for lists in (fallback, sends)
+            for name in _OUTCOME_RANK
+            for ts in lists.get(name, [])
+        )
         return _capped({**fallback, **merged})
     turn_start = next(
         (
@@ -222,6 +221,21 @@ def _capped(record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+_OUTCOME_RANK = {"failed": 0, "unknown": 1, "sent": 2}
+
+
+def _surest(outcomes: Iterable[tuple[str, str]]) -> dict[str, list[str]]:
+    """Each title once, under its surest outcome: sent beats unknown, and unknown beats refused."""
+    best: dict[str, str] = {}
+    for ts, outcome in outcomes:
+        if ts not in best or _OUTCOME_RANK[outcome] > _OUTCOME_RANK[best[ts]]:
+            best[ts] = outcome
+    lists: dict[str, list[str]] = {"sent": [], "unknown": [], "failed": []}
+    for ts, outcome in best.items():
+        lists[outcome].append(ts)
+    return lists
+
+
 def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) -> dict[str, Any]:
     """Forwarded, unknown-outcome and refused titles from the manager's own send calls."""
     outputs = {
@@ -229,15 +243,14 @@ def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) ->
         for item in window
         if isinstance(item.data, FunctionCallOutputData)
     }
-    # Oldest first, so a title's later outcome replaces an earlier one.
-    latest: dict[str, str] = {}
+    outcomes: list[tuple[str, str]] = []
     for item in reversed(window):
         data = item.data
         if text and _reply_text(data) == text:
             for line in text.splitlines():
                 ts = _first_title_ts(line, channel_id) if "DELIVERY_PENDING" in line else None
                 if ts is not None:
-                    latest[ts] = "unknown"
+                    outcomes.append((ts, "unknown"))
             continue
         if not isinstance(data, FunctionCallData) or not (
             data.name == "sys_session_message" or data.name.endswith("__sys_session_message")
@@ -255,10 +268,8 @@ def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) ->
             else None
         )
         if ts is not None:
-            latest[ts] = _send_outcome(outputs.get(data.call_id))
-    lists: dict[str, list[str]] = {"sent": [], "unknown": [], "failed": []}
-    for ts, outcome in latest.items():
-        lists[outcome].append(ts)
+            outcomes.append((ts, _send_outcome(outputs.get(data.call_id))))
+    lists = _surest(outcomes)
     cutoff = (now - REFUSAL_RETRY_WINDOW).timestamp()
     lists["failed"] = [ts for ts in lists["failed"] if float(ts) >= cutoff]
     return {name: list(dict.fromkeys(values)) for name, values in lists.items()}
