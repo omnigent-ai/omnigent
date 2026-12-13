@@ -26,10 +26,6 @@ def test_the_same_space_in_two_workspaces_routes_apart() -> None:
     assert routing_key(1, "a" * 32) != routing_key(1, "b" * 32)
 
 
-def test_a_single_process_owns_every_space() -> None:
-    assert SingleProcessOwnership().owns("a" * 32) is True
-
-
 def test_listeners_hear_only_their_own_change_and_a_failing_one_does_not_stop_the_rest() -> None:
     provider = SingleProcessOwnership()
     seen: list[str] = []

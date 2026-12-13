@@ -26,7 +26,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 from omnigent.stores.space_store import BatchResult, NotFound, SpaceFiles
 from omnigent.stores.space_store.group_commit import GroupCommit
@@ -104,6 +104,15 @@ def _covering_paths(directory: str, kind: str, name: str) -> list[str]:
     if kind == _FILE:
         paths.append(f"{directory}/{name}" if directory else name)
     return paths
+
+
+class _Fill(NamedTuple):
+    """Taken before a store read whose result may be cached: the space's epoch and when the read
+    started. A result is accepted only if the epoch is unchanged and it is still within the max
+    age, so a read that paused past the max age cannot seed the cache with an old value."""
+
+    epoch: int
+    started: float
 
 
 def _held_spaces(held: threading.local) -> dict[str, int]:
@@ -198,10 +207,10 @@ class SpaceCache:
         """Whether entries are cached for *space_id* or being filled. Lock-free membership."""
         return space_id in self._space_entries or space_id in self._filling
 
-    def epoch(self, space_id: str) -> int:
-        """The space's invalidation epoch. A fill is accepted only if it is unchanged."""
+    def begin_fill(self, space_id: str) -> _Fill:
+        """Take the fill token for a store read of *space_id*: call it before the read."""
         with self._lock:
-            return self._epochs.get(space_id, 0)
+            return _Fill(self._epochs.get(space_id, 0), self._now())
 
     @contextlib.contextmanager
     def filling(self, space_id: str) -> Iterator[None]:
@@ -277,12 +286,15 @@ class SpaceCache:
             self._space_entries[key[0]].move_to_end(key)
             return item[1]
 
-    def put(self, key: EntryKey, value: object, epoch: int) -> None:
-        """Cache *value*, unless the space was invalidated since *epoch* was read."""
+    def put(self, key: EntryKey, value: object, fill: _Fill) -> None:
+        """Cache *value* read under *fill*, unless the space was invalidated since, or the read
+        started more than the max age ago."""
         space = key[0]
         size = _weight(key, value)
         with self._lock:
-            if self._epochs.get(space, 0) != epoch:
+            if self._epochs.get(space, 0) != fill.epoch:
+                return
+            if self._now() - fill.started >= self._max_age:
                 return
             if size > self._per_space_bytes or size > self._max_bytes:
                 return
@@ -298,7 +310,7 @@ class SpaceCache:
             while self._bytes + size > self._max_bytes and self._entries:
                 self._evict(next(iter(self._entries)))
             space_order = self._space_entries.setdefault(space, OrderedDict())
-            self._entries[key] = (size, value, self._epoch_value, self._clock, self._now())
+            self._entries[key] = (size, value, self._epoch_value, self._clock, fill.started)
             space_order[key] = size
             self._bytes += size
             self._space_bytes[space] = self._space_bytes.get(space, 0) + size
@@ -373,8 +385,8 @@ class SpaceCache:
         hit = self.get(_record_key(space_id))
         return None if hit is _MISS else _private(hit)  # type: ignore[return-value]
 
-    def put_record(self, space_id: str, record: dict, epoch: int) -> None:
-        self.put(_record_key(space_id), _private(record), epoch)
+    def put_record(self, space_id: str, record: dict, fill: _Fill) -> None:
+        self.put(_record_key(space_id), _private(record), fill)
 
     def forget_record(self, space_id: str) -> None:
         """Drop the cached record after the space's metadata changed."""
@@ -439,16 +451,16 @@ class CachedSpaceFiles(SpaceFiles):
                 misses.append(index)
         if misses:
             with self._cache.filling(self._space_id):
-                epoch = self._cache.epoch(self._space_id)
+                fill = self._cache.begin_fill(self._space_id)
                 fetched = self._inner.read_json_batch([normalized[i] for i in misses])
                 for index, outcome in zip(misses, fetched, strict=True):
                     results[index] = outcome
                     directory, name = _split(normalized[index])
                     key = self._key(directory, _FILE, name)
                     if outcome.error is None:
-                        self._cache.put(key, _private(outcome.value), epoch)
+                        self._cache.put(key, _private(outcome.value), fill)
                     elif isinstance(outcome.error, NotFound):
-                        self._cache.put(key, _ABSENT, epoch)
+                        self._cache.put(key, _ABSENT, fill)
         return [result for result in results if result is not None]
 
     def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
@@ -466,7 +478,7 @@ class CachedSpaceFiles(SpaceFiles):
                 misses.append(index)
         if misses:
             with self._cache.filling(self._space_id):
-                epoch = self._cache.epoch(self._space_id)
+                fill = self._cache.begin_fill(self._space_id)
                 fetched = self._inner.list_paths_batch([normalized[i] for i in misses])
                 for index, outcome in zip(misses, fetched, strict=True):
                     results[index] = outcome
@@ -474,7 +486,7 @@ class CachedSpaceFiles(SpaceFiles):
                         self._cache.put(
                             self._key(normalized[index], _LISTING, ""),
                             tuple(outcome.value),
-                            epoch,
+                            fill,
                         )
         return [result for result in results if result is not None]
 
@@ -485,8 +497,11 @@ class CachedSpaceFiles(SpaceFiles):
 
     def delete_tree(self, path: str) -> None:
         path = _normalized(path)
-        self._inner.delete_tree(path)
-        self._cache.drop_subtree(self._space_id, self._scope, path)
+        try:
+            self._inner.delete_tree(path)
+        finally:
+            # The inner delete can move the tree away and then raise while it cleans up.
+            self._cache.drop_subtree(self._space_id, self._scope, path)
 
     def read_json(self, path: str) -> dict:
         path = _normalized(path)
@@ -500,24 +515,26 @@ class CachedSpaceFiles(SpaceFiles):
         if hit is not _MISS:
             return _private(hit)
         with self._cache.filling(self._space_id):
-            epoch = self._cache.epoch(self._space_id)
+            fill = self._cache.begin_fill(self._space_id)
             try:
                 value = self._inner.read_json(path)
             except NotFound:
-                self._cache.put(key, _ABSENT, epoch)
+                self._cache.put(key, _ABSENT, fill)
                 raise
-            self._cache.put(key, _private(value), epoch)
+            self._cache.put(key, _private(value), fill)
             return value
 
     def create_json(self, path: str, value: dict) -> None:
         path = _normalized(path)
         directory, name = _split(path)
-        self._cache.commit.run(lambda: self._inner.create_json(path, value))
-        # After the commit, drop what this path cached for the file (an absent answer, say) and for
-        # its listing. Nothing is filled: a fill would need an epoch read before the commit, and a
-        # delete in between would then be cached as present. The next read refills from the store.
-        self._cache.invalidate(self._space_id, self._scope, directory, name)
-        self._cache.invalidate(self._space_id, self._scope, directory, None)
+        try:
+            self._cache.commit.run(lambda: self._inner.create_json(path, value))
+        finally:
+            # Drop what this path cached for the file (an absent answer, say) and for its listing,
+            # even if the commit raised after it took effect. Nothing is filled: a fill would need
+            # an epoch read before the commit, and a delete in between would then be cached.
+            self._cache.invalidate(self._space_id, self._scope, directory, name)
+            self._cache.invalidate(self._space_id, self._scope, directory, None)
 
     def list_paths(self, path: str) -> list[str]:
         path = _normalized(path)
@@ -528,9 +545,9 @@ class CachedSpaceFiles(SpaceFiles):
         if hit is not _MISS:
             return list(hit)  # type: ignore[call-overload]
         with self._cache.filling(self._space_id):
-            epoch = self._cache.epoch(self._space_id)
+            fill = self._cache.begin_fill(self._space_id)
             names = self._inner.list_paths(path)
-            self._cache.put(key, tuple(names), epoch)
+            self._cache.put(key, tuple(names), fill)
             return names
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
@@ -547,6 +564,8 @@ class CachedSpaceFiles(SpaceFiles):
 
     def mkdirs(self, path: str) -> None:
         path = _normalized(path)
-        self._inner.mkdirs(path)
-        for directory in _ancestors(path):
-            self._cache.invalidate(self._space_id, self._scope, directory, None)
+        try:
+            self._inner.mkdirs(path)
+        finally:
+            for directory in _ancestors(path):
+                self._cache.invalidate(self._space_id, self._scope, directory, None)

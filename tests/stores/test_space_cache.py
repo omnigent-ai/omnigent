@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -87,11 +88,13 @@ def test_a_read_is_served_from_memory_after_the_first(scope: LocalSpaceFiles) ->
 
 
 def test_a_cached_value_cannot_be_changed_by_its_caller(scope: LocalSpaceFiles) -> None:
-    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    _write(scope, "data/cards/one.json", {"title": "Ship", "tags": {"color": "red"}})
     files = _cache().files(CountingFiles(scope), SPACE, SHARED)
     files.read_json("data/cards/one.json")["title"] = "changed by caller"
+    # A shallow copy would still share this nested dictionary with the cache.
+    files.read_json("data/cards/one.json")["tags"]["color"] = "changed by caller"
 
-    assert files.read_json("data/cards/one.json") == {"title": "Ship"}
+    assert files.read_json("data/cards/one.json") == {"title": "Ship", "tags": {"color": "red"}}
 
 
 def test_a_missing_file_is_answered_from_the_cache_until_the_owner_creates_it(
@@ -162,14 +165,34 @@ def test_a_create_is_not_cached_so_the_next_read_refills_from_the_store(
     assert counting.reads == 1
 
 
-def test_deleting_a_tree_drops_what_was_cached_under_it(scope: LocalSpaceFiles) -> None:
+def test_deleting_a_tree_drops_what_was_cached_under_it(
+    scope: LocalSpaceFiles, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
     files = _cache().files(CountingFiles(scope), SPACE, SHARED)
-    files.read_json("data/cards/one.json")
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm file
+    assert files.list_paths("data") == ["cards"]  # warm parent listing
 
-    files.delete_tree("data/cards")
+    # The move out of the space commits, then the trash scan that follows fails.
+    trash = str(tmp_path / ".trash")
+    real_scandir = os.scandir
+
+    def failing_scandir(path="."):  # type: ignore[no-untyped-def]
+        if str(path).startswith(trash):
+            raise PermissionError("synthetic failure scanning the trash")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", failing_scandir)
+    with pytest.raises(PermissionError):
+        files.delete_tree("data/cards")
+    monkeypatch.setattr(os, "scandir", real_scandir)
+
+    # Cached answers match what storage now holds.
     with pytest.raises(NotFound):
         files.read_json("data/cards/one.json")
+    with pytest.raises(NotFound):
+        scope.read_json("data/cards/one.json")
+    assert files.list_paths("data") == scope.list_paths("data") == []
 
 
 def test_a_directory_created_by_mkdirs_refreshes_its_parent_listing(
@@ -189,17 +212,23 @@ def test_scopes_and_spaces_never_share_cached_files(
     other_root = tmp_path / "other"
     other_root.mkdir()
     other = LocalSpaceFiles(other_root, tmp_path / "tmp")
+    second_space_root = tmp_path / "second-space"
+    second_space_root.mkdir()
+    second_space = LocalSpaceFiles(second_space_root, tmp_path / "tmp")
     _write(scope, "data/cards/one.json", {"owner": "shared"})
     _write(other, "data/cards/one.json", {"owner": "viewer"})
+    _write(second_space, "data/cards/one.json", {"owner": "second space"})
     cache = _cache()
 
     shared = cache.files(CountingFiles(scope), SPACE, SHARED)
     viewer = cache.files(CountingFiles(other), SPACE, "viewer:key-of-bob")
-    other_space = cache.files(CountingFiles(scope), "b" * 32, SHARED)
+    other_space = cache.files(CountingFiles(second_space), "b" * 32, SHARED)
 
     assert shared.read_json("data/cards/one.json") == {"owner": "shared"}
     assert viewer.read_json("data/cards/one.json") == {"owner": "viewer"}
-    assert other_space.read_json("data/cards/one.json") == {"owner": "shared"}
+    assert other_space.read_json("data/cards/one.json") == {"owner": "second space"}
+    # Each cached answer still matches its own store after the others are warm.
+    assert shared.read_json("data/cards/one.json") == {"owner": "shared"}
 
 
 def _one_entry_bytes(scope: LocalSpaceFiles, path: str) -> int:
@@ -565,7 +594,7 @@ def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_c
         cache.put(
             (SPACE, "shared", f"cards/{index}", "f", "record.json"),
             {"n": index},
-            cache.epoch(SPACE),
+            cache.begin_fill(SPACE),
         )
     evicted: list[tuple[str, ...]] = []
     original_evict = cache._evict
@@ -589,10 +618,10 @@ def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_c
 
 def test_an_entry_filled_after_a_subtree_drop_is_served() -> None:
     cache = SpaceCache()
-    cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 1}, cache.epoch(SPACE))
+    cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 1}, cache.begin_fill(SPACE))
     cache.drop_subtree(SPACE, "shared", "cards")
     assert cache.get((SPACE, "shared", "cards", "f", "a.json")) is _MISS
-    cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 2}, cache.epoch(SPACE))
+    cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 2}, cache.begin_fill(SPACE))
     assert cache.get((SPACE, "shared", "cards", "f", "a.json")) == {"v": 2}
 
 
@@ -667,13 +696,14 @@ def _replace_behind_the_owners_back(scope: LocalSpaceFiles, path: str, value: di
     scope.create_json(path, value)
 
 
+@pytest.mark.parametrize("scope_name", [SHARED, "viewer:key-of-bob"], ids=["shared", "viewer"])
 def test_a_file_written_behind_the_owners_back_is_served_from_cache_until_the_max_age(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, scope_name: str
 ) -> None:
     _write(scope, "data/cards/one.json", {"title": "v1"})
     clock = FakeClock()
     counting = CountingFiles(scope)
-    files = _cache(max_age_seconds=60, clock=clock).files(counting, SPACE, SHARED)
+    files = _cache(max_age_seconds=60, clock=clock).files(counting, SPACE, scope_name)
     assert files.read_json("data/cards/one.json") == {"title": "v1"}
     _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
 
@@ -814,7 +844,7 @@ def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cach
 
 def test_an_entry_is_weighed_with_its_key_as_well_as_its_value() -> None:
     cache = _cache()
-    epoch = cache.epoch(SPACE)
+    epoch = cache.begin_fill(SPACE)
     cache.put((SPACE, SHARED, "a", "f", "one.json"), {"title": "x"}, epoch)
     before = cache.cached_bytes()
 
@@ -823,3 +853,45 @@ def test_an_entry_is_weighed_with_its_key_as_well_as_its_value() -> None:
 
     # The key's strings count at the same factor as retained value bytes.
     assert cache.cached_bytes() - before >= len(long_directory) * 3
+
+
+class PauseAfterRead(CountingFiles):
+    """Holds the first read after the store has returned its value, before the cache inserts it."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        super().__init__(inner)
+        self.snapshot_taken = threading.Event()
+        self.resume = threading.Event()
+        self._armed = True
+
+    def read_json(self, path: str) -> dict:
+        value = self.inner.read_json(path)
+        if self._armed:
+            self._armed = False
+            self.snapshot_taken.set()
+            self.resume.wait(10)
+        return value
+
+
+def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afterwards(
+    scope: LocalSpaceFiles,
+) -> None:
+    _write(scope, "data/cards/one.json", {"title": "v1"})
+    clock = FakeClock()
+    pausing = PauseAfterRead(scope)
+    files = _cache(max_age_seconds=60, clock=clock).files(pausing, SPACE, SHARED)
+    returned: list[dict] = []
+    reader = threading.Thread(
+        target=lambda: returned.append(files.read_json("data/cards/one.json"))
+    )
+    reader.start()
+    assert pausing.snapshot_taken.wait(10)
+
+    # The store changes while the old snapshot is held; the snapshot then ages past the max age.
+    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
+    clock.advance(61)
+    pausing.resume.set()
+    reader.join(10)
+
+    assert returned == [{"title": "v1"}]  # the paused read itself returns what it read
+    assert files.read_json("data/cards/one.json") == {"title": "v2"}

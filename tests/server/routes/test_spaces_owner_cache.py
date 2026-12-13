@@ -786,7 +786,6 @@ async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
     offset = [0.0]
     monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
     gate = asyncio.Event()
-    _delay_bodies_marked(monkeypatch, gate)
     owner = _Ownership(True)
     owner_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
@@ -794,7 +793,8 @@ async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
     other_app = _app(stores, tmp_path / "other", features="spaces")
     async with (
         httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+            transport=httpx.ASGITransport(app=_held_bodies(owner_app, gate)),
+            base_url="http://test",
         ) as owned,
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=other_app), base_url="http://test"
@@ -1693,19 +1693,30 @@ async def test_an_ownership_loss_during_a_drain_refuses_the_accepted_write(
     assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
-def _delay_bodies_marked(monkeypatch: pytest.MonkeyPatch, gate: asyncio.Event) -> None:
-    """Hold the body of each request marked with ``X-Delay-Body`` until *gate* is set, as a slow
-    client would: the request is admitted before its body arrives."""
-    from omnigent.server import spaces as spaces_routes
+class _HeldBodies:
+    """An ASGI app whose marked requests (``X-Delay-Body``) deliver their body only after *gate*
+    is set, as a slow client's upload would: the request is admitted before its body arrives."""
 
-    real_body = spaces_routes._body
+    def __init__(self, app: Any, gate: asyncio.Event) -> None:
+        self.app = app
+        self.gate = gate
 
-    async def delayed_body(request, limit=spaces_routes.MAX_HTTP_BODY_BYTES):  # type: ignore[no-untyped-def]
-        if request.headers.get("x-delay-body"):
-            await gate.wait()
-        return await real_body(request, limit)
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and any(
+            name == b"x-delay-body" for name, _ in scope["headers"]
+        ):
 
-    monkeypatch.setattr(spaces_routes, "_body", delayed_body)
+            async def held_receive() -> dict:
+                await self.gate.wait()
+                return await receive()
+
+            await self.app(scope, held_receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def _held_bodies(app: Any, gate: asyncio.Event) -> _HeldBodies:
+    return _HeldBodies(app, gate)
 
 
 async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unknown(
@@ -1722,7 +1733,6 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
         spaces_routes, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + offset[0])
     )
     gate = asyncio.Event()
-    _delay_bodies_marked(monkeypatch, gate)
     former_owner = _Ownership(True)
     successor_owner = _Ownership(True)
     former_app = _app(
@@ -1737,7 +1747,8 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
     stored_app = _app(stores, tmp_path / "stored", features="spaces")
     async with (
         httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=former_app), base_url="http://test"
+            transport=httpx.ASGITransport(app=_held_bodies(former_app, gate)),
+            base_url="http://test",
         ) as former,
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=successor_app), base_url="http://test"
@@ -1808,11 +1819,10 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
 
     monkeypatch.setattr(spaces_routes, "SPACE_WRITE_DEADLINE_SECONDS", 0.5)
     gate = asyncio.Event()
-    _delay_bodies_marked(monkeypatch, gate)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
+        transport=httpx.ASGITransport(app=_held_bodies(app, gate)), base_url="http://test"
     ) as client:
         space = await _published(client)
         base = f"/v1/spaces/{space['id']}/rpc"
@@ -1854,11 +1864,10 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
     # Ownership is lost and taken back while the body is still to arrive: the write was admitted
     # under the earlier acquisition, so it is refused even though ownership is confirmed now.
     gate = asyncio.Event()
-    _delay_bodies_marked(monkeypatch, gate)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
+        transport=httpx.ASGITransport(app=_held_bodies(app, gate)), base_url="http://test"
     ) as client:
         space = await _published(client)
         base = f"/v1/spaces/{space['id']}/rpc"

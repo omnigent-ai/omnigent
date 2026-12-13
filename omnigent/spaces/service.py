@@ -921,10 +921,10 @@ class SpaceService:
         if cached is not None:
             return Space(**cached)
         with cache.filling(app_id):
-            epoch = cache.epoch(app_id)
+            fill = cache.begin_fill(app_id)
             space = self.store.get(app_id)
             if space is not None:
-                cache.put_record(app_id, asdict(space), epoch)
+                cache.put_record(app_id, asdict(space), fill)
         return space
 
     # -- what the viewer keeps for one space, in their own files ----------------------
