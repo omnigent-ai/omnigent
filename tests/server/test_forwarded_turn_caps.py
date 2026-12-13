@@ -291,8 +291,12 @@ async def test_input_and_cap_are_published_together_at_commit(capped_input, monk
         },
     )
 
+    def mark_input_insert(connection, cursor, statement, parameters, context, executemany):
+        if "INSERT INTO conversation_items" in statement:
+            connection.info["pause_input_commit"] = True
+
     def commit_input(connection):
-        if entered.is_set():
+        if not connection.info.pop("pause_input_commit", False):
             commit(connection)
             return
         entered.set()
@@ -307,6 +311,7 @@ async def test_input_and_cap_are_published_together_at_commit(capped_input, monk
         )
 
     monkeypatch.setattr(engine.dialect, "do_commit", commit_input)
+    db_event.listen(engine, "after_cursor_execute", mark_input_insert)
     enqueue = asyncio.create_task(
         ManagedStartupInputs(store, None).enqueue(
             sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
@@ -319,8 +324,13 @@ async def test_input_and_cap_are_published_together_at_commit(capped_input, monk
         if outcome == "late-commit":
             assert store.list_pending_inputs(sid) == []
             assert caps() == {"c" * 32: LEVEL_READ}
+    except BaseException:
+        resume.set()
+        await enqueue
+        raise
     finally:
         resume.set()
+        db_event.remove(engine, "after_cursor_execute", mark_input_insert)
     if outcome == "lost-commit":
         with pytest.raises(RuntimeError, match="acknowledgement lost"):
             await enqueue
