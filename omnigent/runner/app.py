@@ -192,9 +192,12 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.runner.session_instructions import (
     forget_session_instructions,
+    latest_session_instructions,
     latest_session_skills,
+    remember_given_instructions,
     remember_session_instructions,
     remember_session_skills,
+    session_instructions_update,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
@@ -242,6 +245,7 @@ from omnigent.runner.subagent_work import (
 )
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
+from omnigent.runtime.project_instructions_notice import deliver_claude_instructions_update
 from omnigent.runtime.prompt import (
     GATED_COMPOSED_INSTRUCTION_HARNESSES,
     build_instructions,
@@ -7703,6 +7707,24 @@ def create_runner_app(
             if not _owns_live_turn():
                 return
             event_body = _wrap_as_message_event(_instr_body)
+            instructions_update = None
+            given_instructions = None
+            if harness_name == "claude-native" and body.get("role", "user") == "user":
+                given_instructions = latest_session_instructions(conv_id)
+                instructions_update = session_instructions_update(conv_id)
+                if instructions_update:
+                    from omnigent.harnesses.claude_native.bridge import (
+                        BRIDGE_DIR_ENV_VAR,
+                        bridge_dir_for_bridge_id,
+                    )
+
+                    bridge_dir = Path(
+                        (spawn_env or {}).get(BRIDGE_DIR_ENV_VAR)
+                        or bridge_dir_for_bridge_id(conv_id)
+                    )
+                    await asyncio.to_thread(
+                        deliver_claude_instructions_update, bridge_dir, instructions_update
+                    )
             _inject_mcp_schemas(event_body, _mcp_schemas)
             _response_data: _JsonObject = {}
             _terminal_response_type: str | None = None
@@ -7771,6 +7793,14 @@ def create_runner_app(
                     _held_refusal = None
                 if lifecycle_event is not None:
                     _publish_event(conv_id, lifecycle_event)
+                if (
+                    instructions_update
+                    and _terminal_response_type == "response.completed"
+                    and not cancelled
+                    and lifecycle_error is None
+                    and _stream_failed_error is None
+                ):
+                    remember_given_instructions(conv_id, given_instructions)
                 _on_proxy_stream_end(
                     conv_id,
                     error=lifecycle_error

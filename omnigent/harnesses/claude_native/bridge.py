@@ -129,6 +129,19 @@ CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
+CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
+CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE = "startup_instructions_update.txt"
+
+
+def write_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Transport composed project guidance to the next prompt hook."""
+    _write_private_file(bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE, text)
+
+
+def write_startup_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Replace the persistent project update without changing other startup context."""
+    _write_private_file(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE, text)
+
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -2022,6 +2035,8 @@ def prepare_bridge_dir(
         # breaks approval routing on reattach/rebind. ``build_hook_settings``
         # rewrites it on cold launch.
         for filename in (
+            CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+            CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
             _SERVER_FILE,
             _STATE_FILE,
             _HOOKS_FILE,
@@ -2770,6 +2785,7 @@ def build_hook_settings(
     for subcommand, filename in (
         ("framework-context", CLAUDE_FRAMEWORK_CONTEXT_FILE),
         ("startup-context", CLAUDE_STARTUP_CONTEXT_FILE),
+        ("instructions-update", CLAUDE_INSTRUCTIONS_UPDATE_FILE),
     ):
         context_parts = [
             python,
@@ -2782,10 +2798,14 @@ def build_hook_settings(
         ]
         # Read context inside the terminal sandbox; absent files need no Python.
         context_file = shlex.quote(str(bridge_dir / filename))
+        missing_context = f"[ ! -e {context_file} ]"
+        if subcommand == "startup-context":
+            project_file = shlex.quote(str(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE))
+            missing_context += f" && [ ! -e {project_file} ]"
         context_hooks[subcommand] = {
             "type": "command",
             "command": (
-                f"if [ ! -e {context_file} ]; then cat >/dev/null; exit 0; fi; "
+                f"if {missing_context}; then cat >/dev/null; exit 0; fi; "
                 f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
             ),
         }
@@ -2817,7 +2837,15 @@ def build_hook_settings(
         # (web-UI message via tmux send-keys, or direct keystrokes
         # into the embedded terminal). The transcript forwarder
         # translates it into ``session.status: running``.
-        "UserPromptSubmit": [{"hooks": [hook, context_hooks["framework-context"]]}],
+        "UserPromptSubmit": [
+            {
+                "hooks": [
+                    hook,
+                    context_hooks["framework-context"],
+                    context_hooks["instructions-update"],
+                ]
+            }
+        ],
         # ``TaskCreated`` fires when Claude creates a new native task
         # (shown with ``□`` in the TUI). The payload carries ``task_id``
         # and ``task_subject``; the forwarder converts all current tasks
