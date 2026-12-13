@@ -671,6 +671,9 @@ class HostConnection:
     pending_import_local: dict[str, asyncio.Queue[tuple[str, Mapping[str, Any]]]] = field(
         default_factory=dict,
     )
+    # Imports on this host that asked for progress frames, so the receive path can stop
+    # them when import_progress turns off, whether or not a save slot is free.
+    pending_import_progress: set[str] = field(default_factory=set)
 
     def enqueue(self, data: str, *, app_ping_ts: int | None = None) -> None:
         """Queue a frame on the socket loop, retaining local timing metadata."""

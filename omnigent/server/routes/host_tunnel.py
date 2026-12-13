@@ -69,6 +69,7 @@ from omnigent.host.frames import (
     HostImportedLocalSession,
     HostImportLocalDoneFrame,
     HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostImportLocalSessionChunkFrame,
     HostImportLocalSessionFrame,
     HostInstallHarnessResultFrame,
@@ -106,7 +107,11 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import HarnessInstallGate, harness_install_enabled
+from omnigent.server.feature_flags import (
+    HarnessInstallGate,
+    harness_install_enabled,
+    import_progress_enabled,
+)
 from omnigent.server.host_registry import (
     HostConnection,
     HostRegistry,
@@ -991,6 +996,25 @@ async def _recover_sessions(
         _logger.exception("Session recovery request failed for host %s", connection.host_id)
 
 
+def _stop_import_progress_if_gated_off(
+    host_registry: HostRegistry, conn: HostConnection, request_id: str
+) -> None:
+    """Stop a host's heartbeats for an import once ``import_progress`` is off.
+
+    Called as each progress frame arrives, so the stop does not wait for the import's
+    saves to free a slot. Only an import that asked for progress is checked, and the
+    stop is sent once.
+    """
+    if request_id not in conn.pending_import_progress or import_progress_enabled():
+        return
+    conn.pending_import_progress.discard(request_id)
+    with contextlib.suppress(ConnectionError):
+        host_registry.send_text(
+            conn,
+            encode_host_frame(HostImportLocalProgressStopFrame(request_id=request_id)),
+        )
+
+
 async def _receive_loop(
     ws: WebSocket,
     conn: HostConnection,
@@ -1566,6 +1590,7 @@ async def _receive_loop(
                         {"done": frame.done, "total": frame.total, "skipped": frame.skipped},
                     )
                 )
+            _stop_import_progress_if_gated_off(host_registry, conn, frame.request_id)
             continue
         if isinstance(frame, HostImportLocalDoneFrame):
             queue = conn.pending_import_local.get(frame.request_id)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import unittest
 from typing import Any, cast
@@ -295,6 +296,7 @@ class HostLivenessTest(ImportPatchTestCase):
         # Progress is the gated path: with the import_progress flag on, a host that
         # understands it reports progress, and a legacy host sends nothing.
         self.setattr(imports_module, "import_progress_enabled", lambda: True)
+        self.setattr(host_tunnel, "import_progress_enabled", lambda: True)
         for legacy_host in (False, True):
             with self.subTest(legacy_host=legacy_host):
                 asyncio.run(self._progress_scenario(legacy_host))
@@ -327,41 +329,62 @@ class HostLivenessTest(ImportPatchTestCase):
         assert events[-1]["imported"] == 3
 
     def test_turning_progress_off_mid_import_stops_the_host_heartbeats(self) -> None:
-        # The gate is read per request and again on each frame the server gets back.
-        # Off from the first such frame, the host is asked to stop its heartbeats and
-        # per-session progress, and the import still finishes on the server's tally.
+        # The gate is read per request and again as each progress frame reaches the tunnel,
+        # so the stop does not wait for a save slot. Here the first save is held in storage
+        # while the host reads the next transcript: the host must stop its heartbeats during
+        # that read, before the save is released, and the import still finishes.
         self.setattr(host_connect, "_IMPORT_PROGRESS_INTERVAL_S", 0.02)
-        reads: list[bool] = []
-
-        def flag() -> bool:
-            reads.append(True)
-            return len(reads) == 1
-
-        self.setattr(imports_module, "import_progress_enabled", flag)
+        gate = {"on": True}
+        self.setattr(imports_module, "import_progress_enabled", lambda: gate["on"])
+        self.setattr(host_tunnel, "import_progress_enabled", lambda: gate["on"])
         sessions = {f"s{i}": local_session(f"s{i}") for i in range(3)}
+        store = FakeConversationStore()
+        held = threading.Event()
+        release = threading.Event()
+        # The host sends the oldest session first, so s2 is the first save.
+        first = imports_module._import_conversation_id("claude", "s2")
+
+        def hold_first_save(conversation_id: str, _items: list[Any]) -> None:
+            if conversation_id == first:
+                held.set()
+                release.wait(timeout=10)
+
+        store.on_append = hold_first_save
         pair = TunnelPair()
-        app = imports_app(FakeConversationStore(), host_registry=pair.registry, host=host_record())
+        app = imports_app(store, host_registry=pair.registry, host=host_record())
 
         def host_progress_frames() -> int:
             return sum(isinstance(f, HostImportLocalProgressFrame) for f in pair.host_frames())
 
+        def stops_sent() -> int:
+            return sum(
+                isinstance(f, host_frames.HostImportLocalProgressStopFrame) for f in pair.to_host
+            )
+
+        async def wait_for(predicate: Any) -> None:
+            deadline = time.monotonic() + 5.0
+            while not predicate():
+                assert time.monotonic() < deadline, "condition not reached"
+                await asyncio.sleep(0.01)
+
         async def scenario() -> tuple[int, int, list[dict[str, Any]]]:
-            with patch_local_sessions(sessions, load_delay_s=0.5):
+            with patch_local_sessions(sessions, load_delay_s=1.0):
                 async with pair:
                     running = asyncio.ensure_future(_stream(app))
-                    await asyncio.sleep(0.6)
+                    await wait_for(held.is_set)
+                    gate["on"] = False
+                    await wait_for(lambda: stops_sent() == 1)
+                    await asyncio.sleep(0.1)  # the host may still have frames in flight
                     stopped_by = host_progress_frames()
-                    await asyncio.sleep(0.3)  # the import is still reading its sessions
+                    await asyncio.sleep(0.2)  # the host is still reading the second transcript
+                    final = host_progress_frames()
+                    release.set()
                     events = await running
-                    return stopped_by, host_progress_frames(), events
+                    return stopped_by, final, events
 
         stopped_by, final, events = asyncio.run(scenario())
         assert final == stopped_by
-        assert len(reads) >= 2
-        stops = [
-            f for f in pair.to_host if isinstance(f, host_frames.HostImportLocalProgressStopFrame)
-        ]
-        assert len(stops) == 1
+        assert stops_sent() == 1
         assert events[-1]["imported"] == 3
 
     async def _progress_scenario(self, legacy_host: bool) -> None:

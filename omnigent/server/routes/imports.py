@@ -30,7 +30,6 @@ from omnigent.host.frames import (
     HostImportLocalByIdFrame,
     HostImportLocalCancelFrame,
     HostImportLocalFrame,
-    HostImportLocalProgressStopFrame,
     encode_host_frame,
 )
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -714,6 +713,8 @@ async def _stream_local_sessions_from_host(
     frame = encode_host_frame(request_frame)
     queue: asyncio.Queue[tuple[str, Mapping[str, Any]]] = asyncio.Queue()
     host_conn.pending_import_local[request_id] = queue
+    if progress:
+        host_conn.pending_import_progress.add(request_id)
     stream_deadline_s = deadline_s if deadline_s is not None else _LOCAL_IMPORT_STREAM_DEADLINE_S
     deadline = None if stream_deadline_s is None else time.monotonic() + stream_deadline_s
     frame_timeout = _HOST_IMPORT_TIMEOUT_S
@@ -751,15 +752,6 @@ async def _stream_local_sessions_from_host(
                     f"host '{host_conn.host_id}' disconnected mid-import",
                     import_code=ImportErrorCode.HOST_DISCONNECTED,
                 )
-            if progress and kind in ("progress", "session") and not import_progress_enabled():
-                # Checked as the host's frames arrive, so a flag turned off mid-import
-                # stops its heartbeats and per-session progress within one heartbeat.
-                progress = False
-                with contextlib.suppress(ConnectionError):
-                    host_registry.send_text(
-                        host_conn,
-                        encode_host_frame(HostImportLocalProgressStopFrame(request_id=request_id)),
-                    )
             if kind == "progress":
                 # A chunk slice ({}) only proves the host is alive; a heartbeat
                 # also carries the host's count.
@@ -813,6 +805,8 @@ async def _stream_local_sessions_from_host(
             return
     finally:
         host_conn.pending_import_local.pop(request_id, None)
+        if progress:
+            host_conn.pending_import_progress.discard(request_id)
         if not finished:
             # Stop the host reading transcripts nobody will persist (deadline,
             # client gone, or an error here). Older hosts ignore the frame.
