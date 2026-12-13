@@ -7839,7 +7839,12 @@ def import_session_command(
                 lambda: httpx.post(
                     f"{base_url}/v1/imports",
                     json=request_body,
-                    headers=_remote_headers(server_url=base_url, host_id=None),
+                    # Keyed by the host the import names, so this machine's imports reach
+                    # the replica its host-mediated imports use and are serialized there.
+                    headers=_remote_headers(
+                        server_url=base_url,
+                        host_id=host_identity.host_id if host_identity is not None else None,
+                    ),
                     timeout=_IMPORT_REQUEST_TIMEOUT_S,
                 ),
                 stop=stop,
