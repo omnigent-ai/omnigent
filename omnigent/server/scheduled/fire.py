@@ -204,7 +204,6 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_COMBINED_KEYS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_TOOLS,
-    TRIGGER_CHECK_PAGE_SIZE,
     TRIGGER_CHECK_RESPONSE_MAX_BYTES,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     CheckResult,
@@ -1047,6 +1046,31 @@ async def _runner_call(
     return None if called is None else called.get("output")
 
 
+async def _accepted_poll_at(deps: FireDeps, task: ScheduledTask) -> int | None:
+    """The start of the most recent run whose prompt the runner accepted.
+
+    Only such a run is trustworthy window progress: a failed or refused run also
+    stamps the task's run time, and anchoring there would drop items created
+    between the last accepted poll and that failure. A ``succeeded`` or still
+    ``running`` run delivered its prompt; a refusal is recorded ``failed`` while
+    checks are on. No such run means no trustworthy window.
+    """
+    list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
+    if list_runs is None:
+        return None
+    runs, _ = await asyncio.to_thread(
+        list_runs, scheduled_task_id=task.id, limit=_ACCEPTED_RUN_SCAN
+    )
+    for run in runs:
+        if run.status in ("succeeded", "running") and run.fired_at is not None:
+            return run.fired_at
+    return None
+
+
+#: How many of a task's recent runs one window-anchor read scans.
+_ACCEPTED_RUN_SCAN = 20
+
+
 async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
     """Count an accepted poll toward a seen state's outstanding debt, and only while it has one."""
     if not _checks_enabled_for(deps, task):
@@ -1140,20 +1164,21 @@ async def _record_unresolved(
 ) -> None:
     """Mark a search whose new result could not be recorded as unresolved.
 
-    The marker holds no key hashes — the answer could not be recorded — but it
-    carries the bound the search started at and the accepted polls covering what
-    the search saw needs, by the same per-poll rule as ordinary debt. While the
-    debt is outstanding the window keeps starting at that bound — never at the
-    task's run time, which a refused or failed fire also advances — and no
-    answer may skip. Once that many accepted polls are counted the state is
-    covered like ordinary debt and the window may move past the marker's check;
-    items seen again through the overlap cost at most one extra poll, because
-    the marker holds no hashes to mark them handled. An existing state is left
-    alone; only a stateless search needs the marker, and a recordable answer
-    replaces it.
+    An over-capacity answer owes ``ceil(items / 10)`` accepted polls, by the same
+    per-poll rule as ordinary debt, and resolves once they are counted. An
+    incomplete page owes zero: its unreturned remainder is unknown, and no
+    guessed poll count proves coverage, so only evidence about the window from
+    the bound resolves it — a complete recordable answer replaces the marker
+    with ordinary debt, and a complete empty answer over that window proves
+    nothing exists since the bound and may skip. While the marker stands the
+    window keeps starting at that bound — never at the task's run time, which a
+    refused or failed fire also advances — and no answer may skip. A state with
+    recorded hashes is left alone; only a stateless search or a standing marker
+    is written.
     """
     _since_key, seen_key = trigger_check_label_keys(task.id)
-    if parse_seen(labels.get(seen_key), fingerprint) is not None:
+    standing = parse_seen(labels.get(seen_key), fingerprint)
+    if standing is not None and standing[1]:
         return
     accepted = parse_accepted(labels.get(trigger_check_accepted_key(task.id)), fingerprint)
     try:
@@ -1165,7 +1190,7 @@ async def _record_unresolved(
                     now,
                     (),
                     fingerprint,
-                    polls_needed=max(1, polls_needed),
+                    polls_needed=polls_needed,
                     accepted_base=accepted[2] if accepted is not None else 0,
                     searched_from=int(since.timestamp()),
                 )
@@ -1257,13 +1282,14 @@ async def _run_trigger_check_once(
     # are counted: a refused or failed dispatch leaves them unhandled, and so does
     # a burst larger than one poll until the manager has been polled enough times.
     accepted_label = labels.get(trigger_check_accepted_key(task.id))
+    accepted_poll_at = await _accepted_poll_at(deps, task)
     since = query_since(
         labels.get(since_key),
         labels.get(seen_key),
         accepted_label,
         now,
         fingerprint,
-        task.last_run_at,
+        accepted_poll_at,
     )
     if since is None:
         # No trustworthy window and no last poll to reach back to: an empty
@@ -1345,13 +1371,28 @@ async def _run_trigger_check_once(
         and not prior[1]
         and valid_seen(labels.get(seen_key), accepted_label, fingerprint) is None
     ):
-        # An unresolved marker whose polls are still outstanding: no answer may
-        # skip, and only a recordable answer may replace it.
-        if not _result_recordable(result, handled, fingerprint, since):
-            return False
+        if prior[2] == 0:
+            # An incomplete marker: no guessed poll count covers it, so only
+            # evidence about the window from its bound resolves it. The clamp
+            # keeps this search at or before that bound, so a complete empty
+            # answer proves nothing exists since the bound and may skip, and a
+            # complete answer with items replaces the marker below.
+            if not result.complete:
+                return False
+        else:
+            # An over-capacity marker owes known polls: no answer may skip until
+            # they are counted, and only a recordable answer replaces it.
+            if not _result_recordable(result, handled, fingerprint, since):
+                return False
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
+        if prior is not None and not prior[1] and prior[2] == 0:
+            # The empty answer proved nothing exists since the marker's bound:
+            # the since anchor takes over, and the marker's job is done.
+            await asyncio.to_thread(
+                deps.conversation_store.delete_label, conversation.id, seen_key
+            )
         await asyncio.to_thread(
             deps.conversation_store.set_labels,
             conversation.id,
@@ -1366,19 +1407,10 @@ async def _run_trigger_check_once(
         # the page is what the search returned, and the extra poll covers a
         # remainder of up to ten more items — anything larger re-marks on the
         # next search, which still starts at the marker's bound.
-        page = max(
-            (call.page_size or TRIGGER_CHECK_PAGE_SIZE for call in calls),
-            default=TRIGGER_CHECK_PAGE_SIZE,
-        )
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
         await _record_unresolved(
-            deps,
-            conversation,
-            task,
-            labels,
-            since,
-            now,
-            fingerprint,
-            polls_needed=-(-page // TRIGGER_CHECK_MAX_HANDLED_PER_POLL) + 1,
+            deps, conversation, task, labels, since, now, fingerprint, polls_needed=0
         )
         return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
@@ -1393,6 +1425,8 @@ async def _run_trigger_check_once(
         # carries the same per-poll debt the recorded answer would, so the
         # unrecorded items cannot fall out of a later window and the marker
         # resolves once the manager has been polled often enough for them.
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
         await _record_unresolved(
             deps, conversation, task, labels, since, now, fingerprint, polls_needed=polls_needed
         )

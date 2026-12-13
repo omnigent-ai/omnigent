@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from omnigent.host.mcp_inventory import ClaudeLaunchSelection
 from omnigent.runner import harness_mcp
 from tests._helpers.live_server import reserve_port
 from tests._helpers.polling import poll_until, poll_until_async
@@ -242,6 +243,86 @@ async def test_a_claude_session_without_a_launch_env_declines(home, tmp_path, st
 
     assert schemas == []
     assert "launch environment" in failures["session"]
+
+
+async def test_a_claude_project_disable_excludes_its_server(home, tmp_path, stubs) -> None:
+    # Claude's own per-project disable list — what `/mcp disable` writes under
+    # projects[<cwd>].disabledMcpServers — excludes the server: the launch refuses
+    # to connect it, so the listing never starts it, exactly like a saved disable.
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
+    (home / ".claude.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {"github": github.stdio_entry()},
+                "projects": {
+                    str(tmp_path.resolve()): {"disabledMcpServers": ["github"]},
+                    os.path.realpath(tmp_path): {"disabledMcpServers": ["github"]},
+                },
+            }
+        )
+    )
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=tmp_path,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+
+    assert schemas == []
+    assert failures == {}
+    assert github.pid() is None
+
+
+async def test_an_unapproved_project_file_server_is_not_started(home, tmp_path, stubs) -> None:
+    # A project `.mcp.json` server the launch never approved — not in
+    # enabledMcpjsonServers and no enableAllProjectMcpServers — is one Claude
+    # would ask about at startup; the check cannot reproduce that answer, so it
+    # never starts the server. With the launch's enable-all setting the same
+    # server is approved and listed.
+    github = stubs.make("github")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"github": github.stdio_entry()}})
+    )
+    (home / ".claude.json").write_text(
+        json.dumps(
+            {
+                "projects": {
+                    str(project.resolve()): {},
+                    os.path.realpath(project): {},
+                }
+            }
+        )
+    )
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+    assert schemas == []
+    assert failures == {}
+    assert github.pid() is None
+
+    approved = ClaudeLaunchSelection(settings_layers=({"enableAllProjectMcpServers": True},))
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+        claude_selection=approved,
+    )
+    assert failures == {}
+    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
+    assert github.pid() is not None
+    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_duplicate_server_name_declines_the_listing(home, tmp_path, stubs) -> None:

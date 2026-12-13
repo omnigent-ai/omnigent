@@ -537,14 +537,18 @@ edited:
   first 10 hex characters of the SHA-256 of each key it reported. The hashes that fit the
   256-character cap decide how many keys one label can hold. A window with more than that
   — or an incomplete page, whose total is unknown — leaves an unresolved marker instead: no
-  hashes, the searched-from bound, and the same per-poll debt the recorded answer would carry
-  (for an incomplete page, the requested page plus one poll). While that debt is outstanding
-  the window is clamped to the searched-from bound — never to the task's run time, which a
-  refused or failed fire also advances — and no answer may skip; once enough accepted polls
-  are counted the state is covered like ordinary debt, the window moves past the marker's
-  check, and a quiet scope skips again. Items seen again through that overlap cost at most
-  one extra poll, because the marker holds no hashes. A state without a recorded bound holds
-  no trustworthy window: the check polls instead of searching.
+  hashes, and the searched-from bound. An over-capacity marker carries the same per-poll
+  debt a recorded answer would (one poll per ten items) and resolves once that many
+  accepted polls are counted. An incomplete marker carries no debt at all — no guessed poll
+  count proves coverage of an unknown remainder — and resolves only through evidence about
+  the window from its bound: a complete recordable answer replaces it with ordinary debt,
+  and a complete empty answer over that window proves nothing exists since the bound and may
+  skip. While either marker stands the window is clamped to the searched-from bound — never
+  to the task's run time, which a refused or failed fire also advances — and no answer may
+  skip. Without check labels the window reaches back to the start of the most recent run
+  whose prompt the runner accepted; a failed or refused run is not such evidence, and with
+  no accepted run there is no trustworthy window and the check polls. A state without a
+  recorded bound holds no trustworthy window: the check polls instead of searching.
 - `omnigent.trigger_check.accepted.<digest>`: `<fingerprint> <run id> <start> <count>`, the run
   whose prompt the runner last accepted for this configuration and how many accepted polls of it
   have been counted. It is written only while the task's checks run and a seen label is pending,
@@ -573,7 +577,9 @@ them needs. Until that many accepted polls are counted the keys stay unhandled, 
 still answers "new" — no answer, empty or not, may skip its poll — and the window is clamped to
 the bound the finding search covered. A poll that handles
 fewer items than it was sent (for example, after a refused call) is retried at the hourly safety
-net.
+net. A scope whose window from an incomplete marker's bound keeps returning an incomplete page
+polls every time until a complete answer arrives over that window or the trigger changes: the
+unknown remainder cannot be covered by a guessed poll count.
 
 The check loads the manager with the labels the continued-session rules read (a fixed set, listed
 beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),

@@ -12416,6 +12416,23 @@ def _reject_server_reserved_label_seed(
     from omnigent.session_recovery import reject_recovery_labels
 
     reject_recovery_labels(labels)
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX,
+        TRIGGER_CHECK_SEEN_LABEL_PREFIX,
+        TRIGGER_CHECK_SINCE_LABEL_PREFIX,
+    )
+
+    if any(
+        key.startswith(
+            (
+                TRIGGER_CHECK_SINCE_LABEL_PREFIX,
+                TRIGGER_CHECK_SEEN_LABEL_PREFIX,
+                TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX,
+            )
+        )
+        for key in labels
+    ):
+        raise OmnigentError("Trigger check labels are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 
     if any(key.startswith(MCP_SELECTION_PREFIX) for key in labels):

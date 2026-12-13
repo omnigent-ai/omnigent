@@ -158,6 +158,13 @@ def _resolve_source(
         identities.add(identity)
         if not inheritance.allows(identity):
             continue
+        if harness_key == "claude" and _claude_project_disabled(
+            server, cwd, claude_launch_env, claude_selection
+        ):
+            # Claude's own per-project disable list (`/mcp disable`) and the
+            # `.mcp.json` approval fields: the launch refuses to connect these,
+            # so the check never starts them either.
+            continue
         if any(entry.server == name and entry.plugin == plugin for entry in excluded):
             continue
         if any(_restriction_matches(entry, server) for entry in deny_entries):
@@ -361,6 +368,73 @@ def _read_json_if_parseable(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _claude_project_disabled(
+    server: ConfiguredMcpServer,
+    cwd: Path | None,
+    launch_env: Mapping[str, str] | None,
+    selection: ClaudeLaunchSelection | None,
+) -> bool:
+    """Whether Claude's own per-project selection excludes the server.
+
+    Reads the user config's ``projects[<cwd>]`` entry — the same physical-path keys
+    Claude uses — for the ``disabledMcpServers`` list ``/mcp disable`` writes and
+    the ``disabledMcpjsonServers`` approval declines. A project ``.mcp.json`` server
+    the launch did not approve (not in ``enabledMcpjsonServers``, and the launch
+    settings did not set ``enableAllProjectMcpServers``) is one Claude would ask
+    about at startup: the check cannot reproduce that answer, so it treats the
+    server as excluded rather than start it.
+    """
+    if cwd is None:
+        return False
+    from fnmatch import fnmatchcase
+
+    from omnigent.harnesses.claude_native.bridge import claude_global_config_path
+    from omnigent.host.mcp_inventory import _read_config
+    from omnigent.mcp_disabled_servers import claude_project_directories
+
+    try:
+        data = _read_config(claude_global_config_path(cwd, launch_env), "claude")
+    except Exception:  # noqa: BLE001 — an unreadable config cannot be reproduced
+        return True
+    if data is None:
+        return False
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        return False
+    project = None
+    for directory in claude_project_directories(cwd):
+        for key in (str(directory), os.path.realpath(directory)):
+            entry = projects.get(key)
+            if isinstance(entry, dict):
+                project = entry
+    if project is None:
+        return False
+    name = server.summary["name"]
+
+    def listed(field: str) -> list[str]:
+        value = project.get(field)
+        return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+    disabled = listed("disabledMcpServers") + listed("disabledMcpjsonServers")
+    if any(fnmatchcase(name, pattern) or name == pattern for pattern in disabled):
+        return True
+    # A project-file server the launch never approved: check where it came from.
+    for directory in claude_project_directories(cwd):
+        project_data = _read_config(directory / ".mcp.json", "claude project")
+        servers = project_data.get("mcpServers") if isinstance(project_data, dict) else None
+        if isinstance(servers, dict) and name in servers:
+            enabled = listed("enabledMcpjsonServers")
+            if any(fnmatchcase(name, pattern) or name == pattern for pattern in enabled):
+                return False
+            if selection is not None and any(
+                isinstance(layer, Mapping) and layer.get("enableAllProjectMcpServers") is True
+                for layer in selection.settings_layers
+            ):
+                return False
+            return True
+    return False
 
 
 def _needs_interactive_auth(

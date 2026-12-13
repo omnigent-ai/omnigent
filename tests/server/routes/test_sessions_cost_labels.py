@@ -457,3 +457,38 @@ def test_create_session_with_ordinary_labels_succeeds(
     conv = conversation_store.get_conversation(resp.json()["id"])
     assert conv is not None
     assert conv.labels["team"] == "ml"
+
+
+def test_trigger_check_labels_are_rejected_for_editors(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """A collaborator with EDIT access cannot forge the trigger check's proof.
+
+    The three server-owned namespaces (since/seen/accepted) are the evidence a
+    check suppresses a poll on; a labels-only PATCH needs only session EDIT
+    access, which must not reach them.
+    """
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX,
+        TRIGGER_CHECK_SEEN_LABEL_PREFIX,
+        TRIGGER_CHECK_SINCE_LABEL_PREFIX,
+    )
+
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores, editor=BOB)
+
+    for prefix in (
+        TRIGGER_CHECK_SINCE_LABEL_PREFIX,
+        TRIGGER_CHECK_SEEN_LABEL_PREFIX,
+        TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX,
+    ):
+        resp = TestClient(app).patch(
+            f"/v1/sessions/{conv_id}",
+            json={"labels": {f"{prefix}forged": "value"}},
+            headers={"X-Forwarded-Email": BOB},
+        )
+        assert resp.status_code == 400, prefix
+        conv = conversation_store.get_conversation(conv_id)
+        assert conv is not None
+        assert f"{prefix}forged" not in conv.labels
