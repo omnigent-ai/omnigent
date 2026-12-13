@@ -42,11 +42,15 @@ class RecoveryUnreadable(OmnigentError):
         )
 
 
-def validated_checkpoint(value: str, stored: str | None, now: datetime) -> str | None:
+def validated_checkpoint(
+    value: str, stored: str | None, now: datetime, *, strict: bool = False
+) -> str | None:
     """A strict CHECKED_THROUGH that is not in the future and not before *stored*."""
     try:
         parsed = datetime.strptime(value, CHECKPOINT_FORMAT).replace(tzinfo=UTC)
-    except ValueError:
+    except ValueError as error:
+        if strict:
+            raise RecoveryUnreadable("its CHECKED_THROUGH is not a real timestamp") from error
         return stored
     floor = datetime.strptime(stored, CHECKPOINT_FORMAT).replace(tzinfo=UTC) if stored else None
     if parsed > now or (floor and parsed < floor):
@@ -83,7 +87,7 @@ def _first_title_ts(text: str, channel_id: str, *, opening: bool = False) -> str
 def _threads(text: str, channel_id: str) -> list[dict[str, str]]:
     start = text.rfind(_THREADS_LABEL)
     if start < 0:
-        return []
+        raise RecoveryUnreadable("its tracked threads field is missing")
     rest = text[start + len(_THREADS_LABEL) :].lstrip()
     try:
         value, _end = json.JSONDecoder().raw_decode(rest)
@@ -99,13 +103,16 @@ def _threads(text: str, channel_id: str) -> list[dict[str, str]]:
     threads: list[dict[str, str]] = []
     for entry in value:
         if not isinstance(entry, dict):
-            continue
+            raise RecoveryUnreadable("a tracked thread is not an object")
         thread_ts = _strict_ts(next((entry[key] for key in _THREAD_KEYS if key in entry), None))
         through = _strict_ts(next((entry[key] for key in _THROUGH_KEYS if key in entry), None))
         channel = next((entry[key] for key in _CHANNEL_KEYS if key in entry), channel_id)
         # Only the two timestamps are kept; any other field is free text and is dropped.
-        if thread_ts is not None and through is not None and channel == channel_id:
-            threads.append({"thread_ts": thread_ts, "through": through})
+        if channel != channel_id:
+            continue
+        if thread_ts is None or through is None:
+            raise RecoveryUnreadable("a tracked thread has invalid timestamps")
+        threads.append({"thread_ts": thread_ts, "through": through})
     if len(threads) > MAX_TRACKED_THREADS:
         raise RecoveryUnreadable(f"it tracks more than {MAX_TRACKED_THREADS} threads")
     return threads
@@ -178,7 +185,7 @@ def read_recovery_record(
         raise RecoveryUnreadable("its last complete reply is too far back to read")
     text = texts[reply] or ""
     claimed = CHECKED_THROUGH_PATTERN.findall(text)[-1]
-    checked_through = validated_checkpoint(claimed, stored, now)
+    checked_through = validated_checkpoint(claimed, stored, now, strict=True)
     window = items[: len(items) if turn_start is None else turn_start]
     return _capped(
         {

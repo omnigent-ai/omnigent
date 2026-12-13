@@ -252,6 +252,8 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
 
     async def launch(**kwargs: Any) -> None:
         attempts.append(kwargs["session_id"])
+        sandbox_id = f"sb-attempt-{len(attempts)}"
+        kwargs["tracker"].get(kwargs["session_id"]).started_sandbox_id = sandbox_id
         app.state.host_store.register_managed_host(
             host_id=kwargs["host_id"] if kwargs.get("host_id") else uuid.uuid4().hex,
             name="failing",
@@ -259,7 +261,7 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
             token="t",
             token_expires_at=int(time.time()) + 3600,
             provider=fake.provider,
-            sandbox_id=f"sb-attempt-{len(attempts)}",
+            sandbox_id=sandbox_id,
         )
         raise RuntimeError("the sandbox image failed to start")
 
@@ -432,6 +434,7 @@ class _Launches:
     async def __call__(self, **kwargs: Any) -> None:
         sandbox_id = f"sb-{uuid.uuid4().hex[:8]}"
         self.provisioned.append(sandbox_id)
+        kwargs["tracker"].get(kwargs["session_id"]).started_sandbox_id = sandbox_id
         if self.before_register is not None:
             reached, release = self.before_register
             reached.set()
@@ -1148,7 +1151,9 @@ async def test_a_failed_attempts_late_cleanup_leaves_the_retrys_sandbox_running(
     await asyncio.wait_for(reached.wait(), 30)
     attempt_b = tasks.get(task.id)
     assert attempt_b.session_id != attempt_a.session_id
-    # A's delayed cleanup lands now, after B registered and before B binds.
+    # The retry is older than a full page of skipped polls when A finishes cleanup.
+    for offset in range(21):
+        tasks.create_run(uuid.uuid4().hex, task.id, "skipped", int(time.time()) + offset + 1)
     deps = _deps_for_app(app, fake=fake, startup=startup)
     await fire_module._end_failed_first_start(
         deps, attempt_a, attempt_a.session_id, "late cleanup", "launch_failed"

@@ -106,7 +106,6 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
     if threads is None:
         threads = [
             {"thread_ts": facts["thread"], "through": facts["through"], "note": "free text"},
-            {"thread_ts": "not-a-ts", "through": facts["through"]},
             {"thread_ts": facts["other_channel"], "through": facts["through"], "channel": "C0X"},
         ]
     reply = (
@@ -471,7 +470,10 @@ async def test_a_retried_repair_reads_the_old_watcher_again_not_its_saved_record
     newer = _iso(60)
     app.state.factory.conversation_store.append(
         watcher.session_id,
-        [_message("user", "Poll Slack."), _message("assistant", f"CHECKED_THROUGH: {newer}")],
+        [
+            _message("user", "Poll Slack."),
+            _message("assistant", f"CHECKED_THROUGH: {newer}\nSlack threads: []"),
+        ],
     )
     repaired = await _repair(client, project, binding)
     assert repaired.status_code == 200, repaired.text
@@ -557,7 +559,18 @@ async def test_a_pointer_changed_before_deletion_refuses_and_starts_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["malformed", "over_cap", "truncated"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "malformed",
+        "over_cap",
+        "truncated",
+        "missing_field",
+        "bad_entry",
+        "bad_timestamp",
+        "bad_date",
+    ],
+)
 async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
@@ -569,10 +582,18 @@ async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
     fake = _fake_launcher()
     app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
     tasks = app.state.scheduled_task_store
-    if damage == "malformed":
+    damaged_threads = {
+        "malformed": "Slack threads: [{oops",
+        "missing_field": "",
+        "bad_entry": "Slack threads: [1]",
+        "bad_timestamp": 'Slack threads: [{"thread_ts":"invalid","through":"1700000000.000001"}]',
+        "bad_date": "Slack threads: []",
+    }
+    if damage in damaged_threads:
+        checkpoint = "2026-02-31T00:00:00Z" if damage == "bad_date" else _iso(60)
         app.state.factory.conversation_store.append(
             watcher.session_id,
-            [_message("assistant", f"CHECKED_THROUGH: {_iso(60)}\nSlack threads: [{{oops")],
+            [_message("assistant", f"CHECKED_THROUGH: {checkpoint}\n{damaged_threads[damage]}")],
         )
     elif damage == "over_cap":
         threads = [{"thread_ts": _ts(5000 + n), "through": _ts(100)} for n in range(11)]
@@ -869,7 +890,7 @@ async def test_only_a_title_on_a_sends_first_line_names_it(
                 )
                 for call_id in ("call_real", "call_quoted", "call_prefixed")
             ],
-            _message("assistant", f"CHECKED_THROUGH: {_iso(60)}"),
+            _message("assistant", f"CHECKED_THROUGH: {_iso(60)}\nSlack threads: []"),
         ],
     )
     repaired = await _repair(client, project, binding)

@@ -3539,7 +3539,6 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
         )
 
         async def _launch() -> None:
-            existing = None
             try:
                 # A continue task's sandbox host outlives a session reset; a new
                 # sandbox generation replaces it rather than a second host row.
@@ -3577,7 +3576,7 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     conv.id,
                     f"managed sandbox failed to launch: {exc}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
-                    before=existing,
+                    launch=begun,
                 )
                 raise
             if begun is not None and begun.error is not None:
@@ -3587,7 +3586,7 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     conv.id,
                     f"managed sandbox launch failed: {begun.error}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
-                    before=existing,
+                    launch=begun,
                 )
             elif await _manager_removed(deps, task):
                 # Unlink removed the watcher before this sandbox registered; stop it here.
@@ -3628,33 +3627,20 @@ async def _end_failed_first_start(
     error: str,
     error_code: str,
     *,
-    before: Any = None,
+    launch: ManagedLaunch | None = None,
 ) -> None:
-    """Fail a launch's run; a marked first start stops a sandbox new since *before*."""
+    """Fail a launch's run; only stop the sandbox provisioned by this attempt."""
     marked = await initializing_first_start_retry(deps.app_state, task)
     host_id = continued_sandbox_host_id(task.id, task.workspace_id) if marked else None
     hosts = deps.host_store
     host = await asyncio.to_thread(hosts.get_host, host_id) if host_id and hosts else None
-    changed = host is not None and host.sandbox_id != getattr(before, "sandbox_id", None)
-    # The host id is the task's: a later attempt's sandbox under it is that attempt's to stop.
-    if changed and not await asyncio.to_thread(_another_attempt_in_flight, deps, task, session_id):
+    started = launch.started_sandbox_id if launch is not None else None
+    if host is not None and started is not None and host.sandbox_id == started:
         # Stopped only as read here: a host that registered again since is refused.
         await _terminate_run_sandbox(deps, host_id, session_id, host=host)
     await _fail_running_run(deps, session_id, error, error_code)
     if marked:
         await _give_up_first_start(deps, task, marked=True)
-
-
-def _another_attempt_in_flight(deps: FireDeps, task: ScheduledTask, session_id: str) -> bool:
-    """Whether a newer start of *task* is running; its run exists before its sandbox does."""
-    since = int(time.time()) - STALE_RUN_MAX_AGE_SECONDS
-    runs, _cursor = deps.scheduled_task_store.list_runs(task.id, limit=20)
-    return any(
-        run.status in ("starting", "running")
-        and run.conversation_id != session_id
-        and (run.fired_at or run.scheduled_at) > since
-        for run in runs
-    )
 
 
 async def _give_up_first_start(
