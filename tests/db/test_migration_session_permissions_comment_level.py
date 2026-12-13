@@ -19,6 +19,7 @@ _PREVIOUS = "oe1a2b3c4d5f"
 _REVISION = "mn1a2b3c4d5e"
 _MIGRATION = "omnigent.db.migrations.versions.mn1a2b3c4d5e_session_permissions_comment_level"
 _CONVERSATION = bytes([7]) * 16
+_OTHER_CONVERSATION = bytes([8]) * 16
 # A MySQL CHECK violation is an OperationalError (3819); other backends raise IntegrityError.
 _CHECK_VIOLATION = (sa.exc.IntegrityError, sa.exc.OperationalError)
 
@@ -33,7 +34,9 @@ def _migrate(engine: sa.Engine, revision: str, *, downgrade: bool = False) -> No
         connection.commit()
 
 
-def _insert(engine: sa.Engine, rows: list[tuple[int, str, int]]) -> None:
+def _insert(
+    engine: sa.Engine, rows: list[tuple[int, str, int]], conversation: bytes = _CONVERSATION
+) -> None:
     table = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
     with engine.begin() as connection:
         connection.execute(
@@ -42,7 +45,7 @@ def _insert(engine: sa.Engine, rows: list[tuple[int, str, int]]) -> None:
                 {
                     "workspace_id": workspace_id,
                     "user_id": user_id,
-                    "conversation_id": _CONVERSATION,
+                    "conversation_id": conversation,
                     "level": level,
                 }
                 for workspace_id, user_id, level in rows
@@ -50,10 +53,14 @@ def _insert(engine: sa.Engine, rows: list[tuple[int, str, int]]) -> None:
         )
 
 
-def _levels(engine: sa.Engine) -> dict[tuple[int, str], int]:
+def _levels(engine: sa.Engine) -> dict[tuple[int, str, bytes], int]:
     with engine.connect() as connection:
-        rows = connection.execute(sa.text(f"SELECT workspace_id, user_id, level FROM {_TABLE}"))
-        return {(row.workspace_id, row.user_id): row.level for row in rows}
+        rows = connection.execute(
+            sa.text(f"SELECT workspace_id, user_id, conversation_id, level FROM {_TABLE}")
+        )
+        return {
+            (row.workspace_id, row.user_id, bytes(row.conversation_id)): row.level for row in rows
+        }
 
 
 def test_comment_level_round_trips_through_migration(db_uri: str) -> None:
@@ -64,6 +71,10 @@ def test_comment_level_round_trips_through_migration(db_uri: str) -> None:
     seeded = [(0, "owner@example.com", 4), (17, "reader@example.com", 1)]
     seeded += [(i % 2 * 17, f"c{i:05d}@example.com", 5) for i in range(2 * batch_size + 3)]
     seeded += [(0, f"e{i:05d}@example.com", 2) for i in range(5)]
+    # One user holds a comment grant and an edit grant on two conversations of the
+    # same workspace: the downgrade demotes only the comment row.
+    comment_on_conversation = [(0, "dual@example.com", 5)]
+    edit_on_other_conversation = [(0, "dual@example.com", 2)]
     mysql_plans: list[str] = []
     postgres_plans: dict[str, str] = {}
 
@@ -93,6 +104,8 @@ def test_comment_level_round_trips_through_migration(db_uri: str) -> None:
 
     try:
         _insert(engine, seeded)
+        _insert(engine, comment_on_conversation)
+        _insert(engine, edit_on_other_conversation, conversation=_OTHER_CONVERSATION)
 
         sa.event.listen(engine, "before_cursor_execute", explain)
         try:
@@ -110,9 +123,11 @@ def test_comment_level_round_trips_through_migration(db_uri: str) -> None:
             assert "Index Cond" in select_plan and "Filter" not in select_plan, select_plan
             assert "Index Cond" in update_plan and "Seq Scan" not in update_plan, update_plan
         expected = {
-            (workspace_id, user_id): 1 if level == 5 else level
+            (workspace_id, user_id, _CONVERSATION): 1 if level == 5 else level
             for workspace_id, user_id, level in seeded
         }
+        expected[(0, "dual@example.com", _CONVERSATION)] = 1
+        expected[(0, "dual@example.com", _OTHER_CONVERSATION)] = 2
         # Downgrade keeps each commenter's access as read rather than deleting it.
         assert _levels(engine) == expected
         with pytest.raises(_CHECK_VIOLATION):
@@ -120,7 +135,7 @@ def test_comment_level_round_trips_through_migration(db_uri: str) -> None:
 
         _migrate(engine, _REVISION)
         _insert(engine, [(0, "second-commenter@example.com", 5)])
-        assert _levels(engine)[(0, "second-commenter@example.com")] == 5
+        assert _levels(engine)[(0, "second-commenter@example.com", _CONVERSATION)] == 5
         with pytest.raises(_CHECK_VIOLATION):
             _insert(engine, [(0, "unknown@example.com", 6)])
     finally:
@@ -185,16 +200,18 @@ def test_interrupted_downgrade_resumes_without_touching_other_grants(db_uri: str
         finally:
             sa.event.remove(engine, "before_cursor_execute", fail_second_batch)
         partial = _levels(engine)
-        assert partial[(0, "owner@example.com")] == 4
-        assert partial[(17, "editor@example.com")] == 2
+        assert partial[(0, "owner@example.com", _CONVERSATION)] == 4
+        assert partial[(17, "editor@example.com", _CONVERSATION)] == 2
         # The first batch committed before the interruption; the rest is untouched.
-        commenters = [level for (_, user), level in partial.items() if user.startswith("c")]
+        commenters = [level for (_, user, _), level in partial.items() if user.startswith("c")]
         assert commenters.count(1) == batch_size
         assert commenters.count(5) == len(commenters) - batch_size == batch_size + 3
 
         _migrate(engine, _PREVIOUS, downgrade=True)
 
-        expected = {(ws, user): 1 if level == 5 else level for ws, user, level in seeded}
+        expected = {
+            (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
+        }
         assert _levels(engine) == expected
         with pytest.raises(_CHECK_VIOLATION):
             _insert(engine, [(0, "rejected@example.com", 5)])

@@ -4,14 +4,20 @@ Widens ``ck_session_permissions_level`` to admit ``5``. Downgrade rewrites
 comment grants as read grants in bounded primary-key batches, which keeps the
 grantee's access but drops commenting, then restores the old constraint.
 
-Deploy this revision only with a build whose permission checks rank levels
-(``omnigent.server.auth.level_rank``): numerically, 5 exceeds owner (4), so a
-build that compares level integers directly would treat a comment grant as
-owner access. Builds without this revision refuse to start against it, so
-rolling the application back past it requires downgrading this revision first.
-Turn off the ``comment_sharing`` feature and pause identity migrations before
-downgrading: a comment grant written after the demotion pass makes restoring the
-old constraint fail.
+Apply this revision first. Until some code writes level 5 the widened constraint
+changes nothing a user can see, so the schema can land before any server runs
+the build that ranks levels (``omnigent.server.auth.level_rank``). Enable comment
+grants (the ``comment_sharing`` feature) only after every serving instance runs
+that build: numerically, 5 exceeds owner (4), so a build that compares level
+integers directly would treat a comment grant as owner access. Builds without
+this revision refuse to start against it, so rolling the application back past
+it requires downgrading this revision first.
+
+Rollback order: turn off ``comment_sharing``, pause identity migrations, run the
+downgrade, and only once it finishes, with no level-5 writer left, let an older
+application replica serve requests. A comment grant written after the demotion
+pass makes restoring the old constraint fail, and an older build reads any
+surviving level-5 grant as owner access.
 """
 
 from __future__ import annotations
