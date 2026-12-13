@@ -91,6 +91,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.native.native_dispatch import resolve_hook
+from omnigent.native.permission_modes import without_codex_permission_args
 from omnigent.pi_prompt import pi_prompt_args
 from omnigent.process_logging import process_log_reference
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
@@ -8775,7 +8776,9 @@ def _build_claude_native_base_args(
     :param terminal_launch_args: The user's pass-through CLI args,
         e.g. ``["--dangerously-skip-permissions"]``. ``None`` or an
         empty list contributes nothing. A legacy leading positional
-        prompt is omitted when ``skip_initial_prompt`` is set.
+        prompt is omitted when ``skip_initial_prompt`` is set. Codex
+        approval and sandbox selectors before any ``--`` are dropped:
+        Claude exits on them.
     :param resume_external_session_id: Claude-native session id to
         resume, e.g. ``"02857840-6362-408f-b41f-309e396ed7c6"``.
         Prepended as ``--resume <value>`` so Claude reopens the prior
@@ -8790,6 +8793,7 @@ def _build_claude_native_base_args(
     :returns: The assembled base args, e.g.
         ``("--resume", "<sid>", "--effort", "high")``.
     """
+    from omnigent.harnesses.claude_native.caller_settings import _CLAUDE_REQUIRED_VALUE_FLAGS
     from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
     args: list[str] = []
@@ -8807,7 +8811,17 @@ def _build_claude_native_base_args(
         passthrough = terminal_launch_args[1:] if skip_leading_prompt else terminal_launch_args
         if resume_external_session_id:
             passthrough = _without_claude_session_id_arg(passthrough)
-        args.extend(passthrough)
+        claude_options = without_codex_permission_args(
+            passthrough,
+            required_value_options=_CLAUDE_REQUIRED_VALUE_FLAGS | {"--settings"},
+            stop_at_separator=True,
+        )
+        if len(claude_options) < len(passthrough):
+            _logger.warning(
+                "Dropped %d Codex permission launch args that claude does not accept",
+                len(passthrough) - len(claude_options),
+            )
+        args.extend(claude_options)
     # model_override is a default: it applies only when the user did
     # not pass their own ``--model`` (in either the long ``--model X``
     # or the joined ``--model=X`` form).
