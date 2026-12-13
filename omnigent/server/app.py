@@ -6236,13 +6236,15 @@ def create_app(
         )
 
     def _runner_runs_no_turn(response: httpx.Response) -> bool:
-        """Whether a session-init reply says the runner has no turn running for it.
+        """Whether a session-init reply says a fresh runtime has no turn running for it.
 
         Only runners that report ``turn_running`` count; an older one's ``status``
-        misses a turn typed into the native terminal.
+        misses a turn typed into the native terminal. A runner that already had the
+        session (``runtime_restarted`` false) reports its own turn's outcome.
         """
         try:
-            return response.json().get("turn_running") is False
+            reply = response.json()
+            return reply.get("turn_running") is False and reply.get("runtime_restarted") is True
         except (ValueError, AttributeError):
             return False
 

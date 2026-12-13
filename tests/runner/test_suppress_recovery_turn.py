@@ -831,9 +831,12 @@ async def test_reinitialization_reports_a_live_terminal_typed_native_turn() -> N
         first = await client.post("/v1/sessions", json=payload)
         assert first.status_code == 201
         assert first.json()["turn_running"] is False
+        # The first init creates the runtime; a re-init in this process finds it.
+        assert first.json()["runtime_restarted"] is True
         app.state.session_resource_registry.note_session_turn_started(SESSION_ID)
         assert SESSION_ID not in app.state.active_turns
         again = await client.post("/v1/sessions", json=payload)
         assert again.status_code == 201
         assert again.json()["turn_running"] is True
+        assert again.json()["runtime_restarted"] is False
         assert (await client.get(f"/v1/sessions/{SESSION_ID}")).json()["status"] == "running"

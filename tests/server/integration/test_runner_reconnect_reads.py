@@ -78,10 +78,12 @@ class _AnswerSessionInit(httpx.AsyncBaseTransport):
         inner: httpx.AsyncBaseTransport,
         turn_running: bool | None,
         before_reply: Callable[[str], None] | None = None,
+        runtime_restarted: bool = True,
     ) -> None:
         self._inner = inner
         self._turn_running = turn_running
         self._before_reply = before_reply
+        self._runtime_restarted = runtime_restarted
         self.requests: list[httpx.Request] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -95,6 +97,7 @@ class _AnswerSessionInit(httpx.AsyncBaseTransport):
         reply = {"id": body["session_id"], "agent_id": body["agent_id"], "status": "idle"}
         if self._turn_running is not None:
             reply["turn_running"] = self._turn_running
+            reply["runtime_restarted"] = self._runtime_restarted
         return httpx.Response(201, json={**reply, "recovery_turn": False, "created_at": 0})
 
     def input_dispatches(self, session_id: str) -> list[httpx.Request]:
@@ -111,6 +114,7 @@ async def _reconnect(
     fake_init: bool = False,
     turn_running: bool | None = None,
     before_reply: Callable[[str], None] | None = None,
+    runtime_restarted: bool = True,
 ) -> AsyncIterator[httpx.AsyncClient]:
     caplog.set_level(logging.INFO, logger="omnigent.server.app")
     caplog.set_level(logging.INFO, logger="omnigent.server.runner_session_init")
@@ -121,7 +125,7 @@ async def _reconnect(
     runner_app = create_runner_app(server_client=server_client)
     transport: httpx.AsyncBaseTransport = httpx.ASGITransport(app=runner_app)
     if fake_init:
-        transport = _AnswerSessionInit(transport, turn_running, before_reply)
+        transport = _AnswerSessionInit(transport, turn_running, before_reply, runtime_restarted)
     runner_client = httpx.AsyncClient(transport=transport, base_url="http://runner")
     app.state.runner_router._clients[_RUNNER] = runner_client
     communicator = None
@@ -350,26 +354,38 @@ def _running_root(app: FastAPI, *, host_id: str | None = None) -> Conversation:
 
 
 @pytest.mark.parametrize(
-    "turn_running", [False, True, None], ids=["no_turn", "runs_turn", "older_runner"]
+    ("turn_running", "runtime_restarted"),
+    [(False, True), (True, True), (None, True), (False, False)],
+    ids=["no_turn", "runs_turn", "older_runner", "same_runner_turn_ended"],
 )
 async def test_fresh_runner_under_the_same_id_settles_only_a_turn_it_does_not_run(
-    budget_app: FastAPI, caplog: pytest.LogCaptureFixture, turn_running: bool | None
+    budget_app: FastAPI,
+    caplog: pytest.LogCaptureFixture,
+    turn_running: bool | None,
+    runtime_restarted: bool,
 ) -> None:
     # The runner died mid-turn and one registers under its id: it runs the turn, or it doesn't.
+    # The same runner, whose turn ended while its tunnel was down, reports that end itself.
     root = _running_root(budget_app)
     store = budget_app.state.runner_router._conversation_store
     [submitted] = store.list_pending_inputs(root.id)
     async with _reconnect(
-        budget_app, caplog, fake_init=True, turn_running=turn_running
+        budget_app,
+        caplog,
+        fake_init=True,
+        turn_running=turn_running,
+        runtime_restarted=runtime_restarted,
     ) as runner_client:
         assert budget_app.state.runner_session_initializer.is_initialized(root, runner_client)
-        if turn_running is False:
+        if turn_running is False and runtime_restarted:
             await poll_until_async(
                 lambda: store.get_conversation(root.id).live_status == "idle", timeout_s=10
             )
         else:
-            # A runner running the turn, or one too old to say, leaves it as it was.
+            # A runner running the turn, one too old to say, or one that already had the
+            # session leaves it as it was, with no failure shown in between.
             assert store.get_conversation(root.id).live_status == "running"
+            assert sessions._session_status_cache.get(root.id) != "failed"
         # The submitted input is neither lost nor sent again.
         assert runner_client._transport.input_dispatches(root.id) == []
     assert [(item.id, item.status) for item in store.list_pending_inputs(root.id)] == [

@@ -3278,6 +3278,7 @@ class _GatedInitTransport(httpx.AsyncBaseTransport):
         reply = {"id": body["session_id"], "agent_id": body["agent_id"], "status": "idle"}
         if self.turn_running is not None:
             reply["turn_running"] = self.turn_running
+            reply["runtime_restarted"] = True
         return httpx.Response(201, json=reply)
 
 

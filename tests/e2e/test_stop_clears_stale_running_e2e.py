@@ -6,13 +6,9 @@ the session list trust that row, so the UI shows "Working…" until Stop clears 
 reaches the runner with no turn to cancel. ``test_orphaned_running_session_stop`` covers the
 same symptom when the runner is gone; this covers it with the runner still connected.
 
-Journey: run one in-process turn to completion, persist ``running`` on the row, and restart
-the server so its status cache is cold. With this build's server and runner, the runner's
-reconnect reports no turn running, so the server settles the row to ``idle`` itself; the test
-then restarts again on the idle row and persists ``running`` once that reconnect's recovery is
-done. A released server or runner doesn't settle it, so the row stays ``running`` across the
-restart. Either way, send ``interrupt`` or ``stop_session`` and expect the snapshot, session
-list, and stored row to report ``idle``.
+Journey: run one in-process turn to completion, persist ``running`` on the row, restart the
+server so its status cache is cold, then send ``interrupt`` or ``stop_session`` and expect the
+snapshot, session list, and stored row to report ``idle``.
 
 Excluded from default ``pytest`` runs via ``--ignore=tests/e2e``. Invoke with::
 
@@ -30,7 +26,6 @@ import pytest
 import yaml
 
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from tests._helpers.compat import compat_runner_python, compat_server_python
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import (
@@ -54,26 +49,6 @@ def _snapshot_status(client: httpx.Client, session_id: str) -> str | None:
     except httpx.HTTPError:
         return None
     return response.json().get("status")
-
-
-def _reconnect_settles_stale_running() -> bool:
-    """Whether the server and runner are both this build, so a reconnect settles the row.
-
-    A released server doesn't settle it, and a released runner doesn't report
-    ``turn_running``, so the compatibility runs keep the original Stop journey.
-    """
-    return compat_server_python() is None and compat_runner_python() is None
-
-
-def _server_logs(server_home: Path) -> set[Path]:
-    """The server's rolling log files, one per server process."""
-    return set((server_home / ".omnigent" / "logs").rglob("*.log"))
-
-
-def _recovery_completed(server_logs: set[Path], runner_id: str) -> bool:
-    """Whether one of these server logs records a completed recovery pass for the runner."""
-    marker = f"Runner recovery completed for {runner_id}"
-    return any(marker in path.read_text(errors="replace") for path in server_logs)
 
 
 def _listed_status(client: httpx.Client, session_id: str) -> str | None:
@@ -137,31 +112,9 @@ def test_stop_clears_a_stale_running_session(
             # A lost idle edge: running on the row, then a restart so no cache contradicts it.
             store = SqlAlchemyConversationStore(stack.database_uri)
             store.set_session_live_status(session_id, "running")
-            if _reconnect_settles_stale_running():
-                # The runner's reconnect re-initializes the session and reports no turn
-                # running, so the server settles the stale row itself.
-                stack.restart_server()
-                poll_until(
-                    lambda: (
-                        (stored := store.get_conversation(session_id)) is not None
-                        and stored.live_status == "idle"
-                    ),
-                    timeout_s=60,
-                )
-                # Restart on the idle row, which the reconnect leaves alone. Once the
-                # replacement server's recovery pass is done, a row that goes stale has
-                # nothing to settle it but Stop.
-                earlier_logs = _server_logs(stack.server_home)
-                stack.restart_server()
-                poll_until(
-                    lambda: _recovery_completed(
-                        _server_logs(stack.server_home) - earlier_logs, stack.runner_id
-                    ),
-                    timeout_s=60,
-                )
-                store.set_session_live_status(session_id, "running")
-            else:
-                stack.restart_server()
+            stored = store.get_conversation(session_id)
+            assert stored is not None and stored.live_status == "running", "precondition"
+            stack.restart_server()
             assert _snapshot_status(client, session_id) == "running", "precondition"
             assert _listed_status(client, session_id) == "running", "precondition"
 
