@@ -884,7 +884,7 @@ def test_a_store_opened_without_maintenance_touches_nothing_until_written(
 
 
 def test_batch_reads_answer_each_path_as_reading_it_alone_does(
-    store: SpaceStore,
+    case: SpaceStoreCase, store: SpaceStore
 ) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     files.mkdirs("data/cards")
@@ -909,6 +909,23 @@ def test_batch_reads_answer_each_path_as_reading_it_alone_does(
         (None, NotFound),
         (None, InvalidInput),
     ]
+
+    # A deleted directory answers the same both ways, before the deferred
+    # cleanup removes it and after.
+    files.delete_tree("data/cards")
+    alone_error: Exception | None = None
+    try:
+        files.read_json("data/cards")
+    except Exception as error:  # compared with the batch's below
+        alone_error = error
+    batched = files.read_json_batch(["data/cards"])[0]
+    assert alone_error is not None
+    assert type(batched.error) is type(alone_error)
+    case.drain_to_completion()
+    batched = files.read_json_batch(["data/cards"])[0]
+    assert isinstance(batched.error, NotFound)
+    with pytest.raises(NotFound):
+        files.read_json("data/cards")
 
 
 class _Noting(SpaceFiles):

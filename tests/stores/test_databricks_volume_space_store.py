@@ -9,6 +9,7 @@ import pytest
 
 import omnigent.stores.space_store.databricks_volume as volume_module
 from omnigent.stores.space_store import (
+    Busy,
     Conflict,
     CorruptData,
     InvalidInput,
@@ -180,7 +181,7 @@ def test_a_file_and_a_directory_cannot_be_created_at_one_path_together(
         thread = threading.Thread(target=creator)
         thread.start()
         assert arrived.wait(10)
-        with pytest.raises(Conflict, match="busy"):
+        with pytest.raises(Busy, match="busy"):
             handle.mkdirs("docs/item")
         resume.set()
         thread.join(10)
@@ -269,7 +270,7 @@ def test_a_rename_racing_a_delete_cannot_resurrect_the_space(
     thread = threading.Thread(target=renamer)
     thread.start()
     assert arrived.wait(10)
-    with pytest.raises(Conflict, match="busy"):
+    with pytest.raises(Busy, match="busy"):
         store.delete(space.id)
     resume.set()
     thread.join(10)
@@ -600,9 +601,9 @@ def test_a_writer_locked_out_of_a_deleting_directory_answers_busy(
         handle.create_json("data/x.json", {"n": 1})
         release, thread = _holder(store, handle._scope, ("data",))
 
-        with pytest.raises(Conflict, match="busy"):
+        with pytest.raises(Busy, match="busy"):
             handle.create_json("data/y.json", {"n": 2})
-        with pytest.raises(Conflict, match="busy"):
+        with pytest.raises(Busy, match="busy"):
             handle.delete_tree("data")
         assert handle.read_json("data/x.json") == {"n": 1}
         assert handle.list_paths("data") == ["x.json"]
@@ -626,14 +627,14 @@ def test_busy_deletions_answer_conflict_not_silence(
         handle = store.space_files(space_id)
         # The scope root's key is what a space deletion takes.
         release, thread = _holder(store, handle._scope, ())
-        with pytest.raises(Conflict, match="busy"):
+        with pytest.raises(Busy, match="busy"):
             store.delete(space_id)
         assert store.get(space_id) is not None
         release.set()
         thread.join(10)
         # A directory deletion takes that directory's key alone.
         release, thread = _holder(store, handle._scope, ("data",))
-        with pytest.raises(Conflict, match="busy"):
+        with pytest.raises(Busy, match="busy"):
             handle.delete_tree("data")
         release.set()
         thread.join(10)
@@ -642,7 +643,7 @@ def test_busy_deletions_answer_conflict_not_silence(
         user.mkdirs("shelf")
         user.create_json("shelf/pins.json", {"items": []})
         release, thread = _holder(store, user._scope, ())
-        with pytest.raises(Conflict, match="busy"):
+        with pytest.raises(Busy, match="busy"):
             store.delete_user_files(ALICE)
         release.set()
         thread.join(10)
@@ -1437,7 +1438,7 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
     with handle.exclusive("records/other") as got:
         assert got
         handle.create_json("docs/mine.json", {"n": 6})
-        with pytest.raises(Conflict, match="busy"):
+        with pytest.raises(Busy, match="busy"):
             handle.delete_tree("docs")
     release.set()
     writer_thread.join(10)
@@ -1515,6 +1516,26 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
     created = store.create(ALICE, "Board")
     assert [space.name for space in store.list_owned_page(ALICE, limit=10)[0]] == ["Board"]
     assert store.get(created.id) is not None
+
+    # The SDK persisted the metadata and only then failed reporting it: the
+    # uncertain retry is idempotent, so the create still lands and lists —
+    # not an unlisted space whose marker a rollback removed.
+    persisted_then_unreported = {"fired": False}
+
+    def unreporting_metadata_upload(path, contents, *, overwrite=False):  # type: ignore[no-untyped-def]
+        fails = not persisted_then_unreported["fired"]
+        if path.endswith("/space.json") and "/owners/" not in path and fails:
+            persisted_then_unreported["fired"] = True
+            real_upload(path, contents, overwrite=overwrite)
+            raise TypeError("the request logger failed after the store saved the file")
+        return real_upload(path, contents, overwrite=overwrite)
+
+    files.upload = unreporting_metadata_upload
+    recovered = store.create(ALICE, "Backlog")
+    files.upload = real_upload
+    listed = [space.name for space in store.list_owned_page(ALICE, limit=10)[0]]
+    assert sorted(listed) == ["Backlog", "Board"]
+    assert store.get(recovered.id) is not None
 
 
 def test_a_backlog_of_notes_never_stalls_the_piggyback() -> None:

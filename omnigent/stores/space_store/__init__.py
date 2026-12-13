@@ -37,6 +37,7 @@ __all__ = [
     "OWNS_ANY_PAGES",
     "SPACE_ID_PATTERN",
     "BatchResult",
+    "Busy",
     "CapacityExceeded",
     "Conflict",
     "CorruptData",
@@ -92,6 +93,20 @@ class Conflict(StoreError):
         super().__init__(message)
         self.reason = reason
         self.current_version = current_version
+
+
+class Busy(StoreError):
+    """A coordination lock was held by another writer; retry the request.
+
+    Distinct from :class:`Conflict`: a busy answer means the write neither
+    happened nor collided, so no caller may read it as an existing file.
+    """
+
+    code = "BUSY"
+
+    def __init__(self, message: str = "The space files are busy; try again") -> None:
+        super().__init__(message)
+        self.reason = "busy"
 
 
 class InvalidInput(StoreError):

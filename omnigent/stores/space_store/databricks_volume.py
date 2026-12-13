@@ -132,6 +132,7 @@ from omnigent.stores.space_store import (
     MAX_OWNED_PAGE_SIZE,
     SPACE_ID_PATTERN,
     BatchResult,
+    Busy,
     Conflict,
     CorruptData,
     InvalidInput,
@@ -509,7 +510,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         except Exception as error:
             self._release_covered(keys, covered)
             self._close_owned_lease(state, lease, owns_lease)
-            raise Conflict("The space locks are busy; try again", reason="busy") from error
+            raise Busy("The space locks are busy; try again") from error
         if not got:
             self._release_covered(keys, covered)
             self._close_owned_lease(state, lease, owns_lease)
@@ -583,8 +584,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             yield held
 
     @staticmethod
-    def _busy() -> Conflict:
-        return Conflict("The space files are busy; try again", reason="busy")
+    def _busy() -> Busy:
+        return Busy()
 
     # ── Files API plumbing ──────────────────────────────────
 
@@ -611,10 +612,19 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         try:
             self._client.files.upload(path, payload, overwrite=overwrite)
         except TypeError:
-            # Some SDK versions fail reporting an upload with a TypeError from
-            # their request logger; the upload itself is worth one retry.
+            # Some SDK versions fail reporting an upload with a TypeError
+            # from their request logger; the upload itself is worth one
+            # retry. The store may have persisted the file before the
+            # logger raised, so a colliding retry of these same bytes is
+            # that upload's success, not a collision.
+            errors = _errors()
             payload.seek(0)
-            self._client.files.upload(path, payload, overwrite=overwrite)
+            try:
+                self._client.files.upload(path, payload, overwrite=overwrite)
+            except (errors.AlreadyExists, errors.ResourceConflict):
+                if self._try_download(path) != data:
+                    raise
+                return
 
     def _upload_create_only(self, path: str, data: bytes) -> bool:
         """Upload create-only; ``False`` when the path already holds anything."""
@@ -627,6 +637,10 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             # ResourceConflict is a directory at the path; the server rejects it.
             return False
         except TypeError:
+            # The store may have persisted the file before the logger raised:
+            # bytes that match are this upload's success, not a collision.
+            if self._try_download(path) == data:
+                return True
             if self._file_exists(path) or self._directory_exists(path):
                 return False
             payload.seek(0)
@@ -634,7 +648,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 self._client.files.upload(path, payload, overwrite=False)
                 return True
             except (errors.AlreadyExists, errors.ResourceConflict):
-                return False
+                return self._try_download(path) == data
 
     def _delete_file(self, path: str) -> None:
         """Remove one file, tolerating its absence."""
@@ -1603,6 +1617,31 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     # ── reads ───────────────────────────────────────────────
 
+    def _read_outcome(
+        self,
+        parts: Sequence[str],
+        target: str,
+        raw: bytes | None,
+        is_directory: bool,
+        snapshot: dict,
+    ) -> dict:
+        """One read's answer from its bytes, shared by the single and batch
+        paths: a directory's kind decides NotFound from corrupt data."""
+        if raw is not None:
+            return _decode_stored_json(raw)
+        if is_directory:
+            # A directory at the path: a deleted one (its pointer advanced,
+            # the named generation not materialized) answers NotFound like
+            # its listing; a live or re-created one is corrupt data.
+            generation = snapshot.get("/".join(parts))
+            materialized = generation is not None and self._store._directory_exists(
+                f"{target}.g{generation}"
+            )
+            if generation is not None and not materialized:
+                raise NotFound("Space directory not found") from None
+            raise CorruptData("Expected a space file, found a directory") from None
+        raise NotFound("Space file not found") from None
+
     def read_json(self, path: str) -> dict:
         parts = _validate_segments(path)
         # No locks: a single-file read is linearizable through the pointer
@@ -1641,20 +1680,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         # answer and its pointer probes, so returned bytes re-check liveness.
         if reused and raw is not None and not self._scope_alive_now(snapshot):
             raise NotFound("Space not found") from None
-        if raw is None and is_directory:
-            # A directory at the path: a deleted one (its pointer advanced,
-            # the named generation not materialized) answers NotFound like
-            # its listing; a live or re-created one is corrupt data.
-            generation = snapshot.get("/".join(parts))
-            materialized = generation is not None and self._store._directory_exists(
-                f"{target}.g{generation}"
-            )
-            if generation is not None and not materialized:
-                raise NotFound("Space directory not found") from None
-            raise CorruptData("Expected a space file, found a directory") from None
-        if raw is None:
-            raise NotFound("Space file not found") from None
-        return _decode_stored_json(raw)
+        return self._read_outcome(parts, target, raw, is_directory, snapshot)
 
     def list_paths(self, path: str) -> list[str]:
         return self._listed(_validate_segments(path))
@@ -2088,17 +2114,20 @@ class _VolumeSpaceFiles(SpaceFiles):
         return [outcome or BatchResult() for outcome in outcomes]
 
     def _read_one(self, parts: Sequence[str], *, snapshot: dict | None = None) -> dict:
-        """One path's read: resolution, download, and the directory probe on a miss."""
+        """One path's read: resolution, download, and the shared outcome."""
+        if snapshot is None:
+            snapshot, alive, _, _ = self._probe_scope(
+                self._covering(parts, include_self=True), liveness=self._alive_path()
+            )
+            if not alive:
+                raise NotFound("Space not found")
         resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
         if resolved is None:
             raise NotFound("Space not found")
         target = f"{resolved[0]}/{parts[-1]}"
         raw = self._store._try_download(target)
-        if raw is None and self._store._directory_exists(target):
-            raise CorruptData("Expected a space file, found a directory") from None
-        if raw is None:
-            raise NotFound("Space file not found") from None
-        return _decode_stored_json(raw)
+        is_directory = raw is None and self._store._directory_exists(target)
+        return self._read_outcome(parts, target, raw, is_directory, snapshot)
 
     def _list_one(self, parts: Sequence[str], *, snapshot: dict | None = None) -> list[str]:
         """One path's listing inside a batch: the same re-checked read."""
