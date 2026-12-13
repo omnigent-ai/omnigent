@@ -1394,11 +1394,12 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         saved frontier — and returns what remains, so a step that runs out of
         budget inside a wide tree leaves the next one positioned there: a
         root whose children alone exceed the read budget still makes progress.
-        The budget counts *removed entries*; each listing consumes from the
-        step's *reads_left* budget and is cut to it, so a step never reads or
-        walks without bound however wide the tree; directory visits are
-        capped as well. Emptied directories are removed, so the frontier
-        shrinks every step. Doomed directories are fenced by their
+        The budget counts *removed entries* — files and emptied directories
+        alike; each listing consumes at least one of the step's
+        *reads_left* reads, so a step never reads or walks without bound
+        however wide the tree; directory visits are capped as well. Emptied
+        directories are removed, so the frontier shrinks every step. Doomed
+        directories are fenced by their
         generation: no live path can ever be under one, so no lock guards
         this walk.
         """
@@ -1415,7 +1416,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             except NotFound:
                 stack.pop()
                 continue
-            reads_left[0] -= len(entries)
+            reads_left[0] -= max(1, len(entries))
             directories = [name for name, is_dir, _ in entries if is_dir]
             files = [name for name, is_dir, _ in entries if not is_dir]
             batch = files[:budget]
@@ -1436,6 +1437,11 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 continue  # The budget stopped mid-directory; it resumes next step.
             if not self._delete_directory(top):
                 continue  # Entries appeared again; revisit them next step.
+            # A removed directory is a removed entry, budgeted like a file;
+            # the frontier keeps the parent for the next step when this
+            # spends the last of the budget.
+            removed += 1
+            budget -= 1
             stack.pop()
         return removed, not stack, stack
 

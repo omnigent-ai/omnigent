@@ -420,11 +420,7 @@ def test_a_step_never_materializes_a_wide_directory(
     assert store.delete(space.id) is True
 
     def held() -> list[str]:
-        content = [
-            path
-            for path, entry in files.tree().items()
-            if not entry.is_directory and f"/spaces/{space.id}/" in path
-        ]
+        content = [path for path, entry in files.tree().items() if f"/spaces/{space.id}/" in path]
         notes = [
             path
             for path, entry in files.tree().items()
@@ -449,13 +445,11 @@ def test_a_step_never_materializes_a_wide_directory(
         if not held():
             break
         assert steps < 200, "the drain made no progress"
-    assert max(removed) <= 16
-    # The notes went with the last of their files.
-    assert not [
-        path
-        for path, entry in files.tree().items()
-        if not entry.is_directory and f"/spaces/{space.id}/" in path
-    ]
+    # Every removed entry is budgeted — files and emptied directories
+    # alike — so a step never removes more than the budget, however many
+    # directories the tree holds.
+    assert 0 < max(removed) <= 16
+    assert not [path for path in files.tree() if f"/spaces/{space.id}/" in path]
 
 
 def test_drain_notes_are_held_one_instance_at_a_time(db_uri: str) -> None:
@@ -510,14 +504,16 @@ def test_incomplete_notes_do_not_starve_a_later_small_one() -> None:
         assert store.delete(space_id) is True
     assert store.delete(small.id) is True
 
-    # Bounded progress for the small note: the first step drains the notes
-    # it claimed, and the second reaches the small one and finishes it —
-    # its own share is larger than its tree.
+    # Bounded progress for the small note: each wide tree now costs one
+    # more removal than its files alone (its directories are budgeted too),
+    # so the wide notes take two steps and the third reaches the small
+    # one and finishes it — its own share is larger than its tree.
     assert store._drain_step()
     assert [path for path in files.tree() if f"/spaces/{small.id}/" in path]
     assert store._drain_step()
+    assert store._drain_step()
     assert not [path for path in files.tree() if f"/spaces/{small.id}/" in path]
-    steps = 2
+    steps = 3
     while store._drain_step():
         steps += 1
         assert steps < 100
@@ -1481,6 +1477,34 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
         handle.read_json("docs/mine.json")
 
 
+def test_a_directory_only_frontier_drains_one_entry_at_a_time() -> None:
+    # A tree of empty directories only: every removal is a directory, so
+    # each must be budgeted like a file — a one-removal step takes at most
+    # one entry, the frontier resumes between a child and its parent, and
+    # the drain still completes.
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Empty Tree")
+    handle = store.space_files(space.id)
+    handle.mkdirs("parent")
+    for number in range(12):
+        handle.mkdirs(f"parent/c{number:02d}")
+    assert store.delete(space.id) is True
+
+    def held() -> list[str]:
+        return [path for path in files.tree() if f"/spaces/{space.id}/" in path]
+
+    steps = 0
+    while held():
+        before = len(held())
+        removed = store._drain_step(budget=1, reads=128, notes=8)
+        assert removed <= 1, "a directory removal must cost the budget"
+        assert len(held()) >= before - 1
+        steps += 1
+        assert steps < 100, "the drain made no progress"
+    assert steps >= 13  # the root and its twelve children, one per step
+    assert not [path for path in files.tree() if f"/spaces/{space.id}/" in path]
+
+
 def test_a_wide_directory_frontier_drains_across_bounded_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1498,11 +1522,7 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
     assert store.delete(space.id) is True
 
     def held() -> list[str]:
-        content = [
-            path
-            for path, entry in files.tree().items()
-            if not entry.is_directory and f"/spaces/{space.id}/" in path
-        ]
+        content = [path for path, entry in files.tree().items() if f"/spaces/{space.id}/" in path]
         notes = [
             path
             for path, entry in files.tree().items()
