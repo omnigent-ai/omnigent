@@ -858,10 +858,10 @@ def _start_subagent_router_for_native_session(
     :param harness: Harness the router is being installed for; logged on
         failure.
     :param server_client: Runner→server client the relay forwards on.
-    :param routing_enabled: Whether the session launched with Smart Routing
-        on. The gate on both families. Stamped at create, so a plain
-        session stays plain even if the gear's subagent-routing toggle is
-        flipped mid-session.
+    :param routing_enabled: Whether the session's native spawns are routed,
+        by Smart Routing or by its subagent-routing switch. The gate on both
+        families. Read at launch, so flipping the switch mid-session takes
+        effect the next time the terminal launches.
     :param auto_harness: Whether Smart Routing also owns this session's
         harness, so its spawns may cross families. Not required for the
         endpoint; it decides what the router may offer.
@@ -1532,6 +1532,7 @@ async def _codex_native_launch_config(
     bridge_id: str | None = None
     _harness_override = snapshot.get("harness_override")
     _cost_control = snapshot.get("cost_control_mode_override")
+    _subagent_routing = snapshot.get("subagent_routing_override")
     # DANGEROUS opt-in: full approval/sandbox bypass, stored as a plain
     # conversation label ("1" to enable). Read here so the runner applies
     # it at launch; any other value (incl. absent) leaves the normal stance.
@@ -1558,6 +1559,9 @@ async def _codex_native_launch_config(
         cost_control_mode=_cost_control if isinstance(_cost_control, str) else None,
         harness_override=_harness_override if isinstance(_harness_override, str) else None,
         labels=labels if isinstance(labels, dict) else None,
+        subagent_routing_override=_subagent_routing
+        if isinstance(_subagent_routing, str)
+        else None,
     )
     return _CodexNativeLaunchConfig(
         workspace=_codex_session_workspace(session_workspace),
@@ -9071,6 +9075,10 @@ class _ClaudeSessionLaunchMetadata:
     #: with the routed-spawn note and tool pre-approvals but no router, no
     #: pinned arms and no launch-model pin.
     routing_enabled: bool = False
+    #: Smart Routing owns this session's model, so the launch pins the family
+    #: aliases to the router's arms and records the launch model in the picker.
+    #: False for a session that only routes its spawns: it keeps its own model.
+    own_turn_routing: bool = False
     #: Session started in Smart Routing's auto-harness mode, so the router may
     #: place its subagents on the counterpart harness family. Only these
     #: sessions get the routed-spawn system-prompt note and tool pre-approval;
@@ -9098,9 +9106,11 @@ def _claude_launch_metadata_from_envelope(
         cost_control_mode=snapshot.cost_control_mode_override,
         harness_override=snapshot.harness_override,
         labels=snapshot.labels,
+        subagent_routing_override=snapshot.subagent_routing_override,
     )
     return _ClaudeSessionLaunchMetadata(
         routing_enabled=routing_class.routing_enabled,
+        own_turn_routing=routing_class.own_turn_routing,
         auto_harness=routing_class.auto_harness,
         turn_routing=routing_class.turn_routing,
         reasoning_effort=snapshot.reasoning_effort,
@@ -9150,13 +9160,16 @@ async def _load_legacy_claude_launch_metadata(
     fork_source = labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY)
     cost_control_mode = snapshot.get("cost_control_mode_override")
     harness_override = snapshot.get("harness_override")
+    subagent_routing = snapshot.get("subagent_routing_override")
     routing_class = routing_class_from_snapshot(
         cost_control_mode=cost_control_mode if isinstance(cost_control_mode, str) else None,
         harness_override=harness_override if isinstance(harness_override, str) else None,
         labels={str(key): str(value) for key, value in labels.items()},
+        subagent_routing_override=subagent_routing if isinstance(subagent_routing, str) else None,
     )
     metadata = _ClaudeSessionLaunchMetadata(
         routing_enabled=routing_class.routing_enabled,
+        own_turn_routing=routing_class.own_turn_routing,
         auto_harness=routing_class.auto_harness,
         turn_routing=routing_class.turn_routing,
         reasoning_effort=effort if isinstance(effort, str) and effort else None,
@@ -9733,7 +9746,7 @@ async def _auto_create_claude_terminal(
     # A routed session's turn-1 ``/model`` can only reach ids this launch env
     # spells, so point the family aliases at the router's frozen arms before the
     # launch model is derived from them.
-    if launch_metadata.routing_enabled:
+    if launch_metadata.own_turn_routing:
         from omnigent.server.smart_routing import task_v1_claude_arms
 
         claude_config = claude_config_with_routed_arms_pinned(claude_config, task_v1_claude_arms())
@@ -9907,7 +9920,7 @@ async def _auto_create_claude_terminal(
     # Routed launches only: the pin writes ``ANTHROPIC_CUSTOM_MODEL_OPTION``,
     # and on a plain session that displaces the workspace's own picker row for
     # no gain — nothing later re-picks the launch model there.
-    if launch_metadata.routing_enabled:
+    if launch_metadata.own_turn_routing:
         claude_config = claude_config_with_launch_model_pinned(claude_config, launch_model)
     timings.mark("catalog")
     if record_launch_config is not None and not _launch_config_resolution_failed:

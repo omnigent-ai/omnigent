@@ -1144,31 +1144,51 @@ def test_subagent_routing_enabled_is_two_state(override: str | None, expected: b
 
 
 @pytest.mark.parametrize(
-    ("cost_control_mode", "harness_override", "labels", "expected"),
+    ("cost_control_mode", "harness_override", "labels", "subagent_routing", "expected"),
     [
         # Plain: no Smart Routing anywhere.
-        (None, None, {}, SessionRoutingClass()),
-        ("off", "codex-native", {}, SessionRoutingClass()),
+        (None, None, {}, None, SessionRoutingClass()),
+        ("off", "codex-native", {}, None, SessionRoutingClass()),
+        ("off", "claude-native", {}, "off", SessionRoutingClass()),
+        # Spawn-routed: the subagent-routing switch alone routes the spawns,
+        # and the session keeps its own model.
+        (None, "claude-native", {}, "on", SessionRoutingClass(routing_enabled=True)),
+        ("off", "codex-native", {}, "on", SessionRoutingClass(routing_enabled=True)),
         # Pinned: Smart Routing as the model, codex chosen as the harness.
         (
             "on",
             "codex-native",
             {},
-            SessionRoutingClass(routing_enabled=True, turn_routing=True),
+            None,
+            SessionRoutingClass(routing_enabled=True, own_turn_routing=True, turn_routing=True),
+        ),
+        # The switch a Smart Routing create stamps changes nothing more.
+        (
+            "on",
+            "claude-native",
+            {},
+            "on",
+            SessionRoutingClass(routing_enabled=True, own_turn_routing=True, turn_routing=True),
         ),
         # Auto-harness, before first-message routing replaces the sentinel.
         (
             "on",
             "auto",
             {},
-            SessionRoutingClass(routing_enabled=True, auto_harness=True, turn_routing=True),
+            None,
+            SessionRoutingClass(
+                routing_enabled=True, own_turn_routing=True, auto_harness=True, turn_routing=True
+            ),
         ),
         # …and after: the sentinel is gone, the durable label is not.
         (
             "on",
             "codex-native",
             {AUTO_HARNESS_LABEL_KEY: "1"},
-            SessionRoutingClass(routing_enabled=True, auto_harness=True, turn_routing=True),
+            None,
+            SessionRoutingClass(
+                routing_enabled=True, own_turn_routing=True, auto_harness=True, turn_routing=True
+            ),
         ),
         # An auto-harness session is a Smart Routing session by construction,
         # so the label alone implies routing is on.
@@ -1176,7 +1196,10 @@ def test_subagent_routing_enabled_is_two_state(override: str | None, expected: b
             None,
             None,
             {AUTO_HARNESS_LABEL_KEY: "1"},
-            SessionRoutingClass(routing_enabled=True, auto_harness=True, turn_routing=True),
+            None,
+            SessionRoutingClass(
+                routing_enabled=True, own_turn_routing=True, auto_harness=True, turn_routing=True
+            ),
         ),
         # Already routed — a web create pinned the model before the pane
         # launched. The session keeps every other routing affordance; only the
@@ -1186,17 +1209,27 @@ def test_subagent_routing_enabled_is_two_state(override: str | None, expected: b
             "on",
             "claude-native",
             {ROUTING_DECISION_LABEL_KEY: "rd_1"},
-            SessionRoutingClass(routing_enabled=True),
+            None,
+            SessionRoutingClass(routing_enabled=True, own_turn_routing=True),
         ),
         # Routing off plus a stale decision label is still plain.
-        ("off", "claude-native", {ROUTING_DECISION_LABEL_KEY: "rd_1"}, SessionRoutingClass()),
+        (
+            "off",
+            "claude-native",
+            {ROUTING_DECISION_LABEL_KEY: "rd_1"},
+            None,
+            SessionRoutingClass(),
+        ),
         # An auto session the create could not route keeps its hook: the first
         # message is its retry.
         (
             "on",
             "auto",
             {AUTO_HARNESS_LABEL_KEY: "1"},
-            SessionRoutingClass(routing_enabled=True, auto_harness=True, turn_routing=True),
+            None,
+            SessionRoutingClass(
+                routing_enabled=True, own_turn_routing=True, auto_harness=True, turn_routing=True
+            ),
         ),
     ],
 )
@@ -1204,6 +1237,7 @@ def test_routing_class_from_snapshot(
     cost_control_mode: str | None,
     harness_override: str | None,
     labels: dict[str, str],
+    subagent_routing: str | None,
     expected: SessionRoutingClass,
 ) -> None:
     assert (
@@ -1211,6 +1245,7 @@ def test_routing_class_from_snapshot(
             cost_control_mode=cost_control_mode,
             harness_override=harness_override,
             labels=labels,
+            subagent_routing_override=subagent_routing,
         )
         == expected
     )

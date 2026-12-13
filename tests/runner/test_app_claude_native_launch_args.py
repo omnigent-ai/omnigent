@@ -898,6 +898,47 @@ def test_envelope_metadata_reads_the_auto_harness_flag(
 
 
 @pytest.mark.parametrize(
+    ("cost_control_mode", "subagent_routing", "routing_enabled", "own_turn_routing"),
+    [
+        (None, None, False, False),
+        # The switch alone routes spawns but leaves the session's own model alone.
+        (None, "on", True, False),
+        ("on", None, True, True),
+        ("on", "on", True, True),
+    ],
+    ids=["plain", "spawn-routed", "smart-routing", "smart-routing-stamped"],
+)
+def test_envelope_metadata_separates_spawn_routing_from_own_turn_routing(
+    cost_control_mode: str | None,
+    subagent_routing: str | None,
+    routing_enabled: bool,
+    own_turn_routing: bool,
+) -> None:
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitEnvelope,
+    )
+
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="test",
+        session_id="conv_abc",
+        agent_id="agent",
+        snapshot={
+            "created_at": 0,
+            "updated_at": 0,
+            "harness_override": "claude-native",
+            "cost_control_mode_override": cost_control_mode,
+            "subagent_routing_override": subagent_routing,
+        },
+    )
+
+    metadata = _claude_launch_metadata_from_envelope(envelope)
+    assert metadata.routing_enabled is routing_enabled
+    assert metadata.own_turn_routing is own_turn_routing
+
+
+@pytest.mark.parametrize(
     ("labels", "harness_override", "expected"),
     [
         ({AUTO_HARNESS_LABEL_KEY: "1"}, None, True),
@@ -931,6 +972,22 @@ async def test_legacy_metadata_loader_reads_the_auto_harness_flag(
         metadata = await _load_legacy_claude_launch_metadata(client, "conv_abc")
 
     assert metadata.auto_harness is expected
+
+
+async def test_legacy_metadata_loader_reads_the_spawn_routing_switch() -> None:
+    """A spawn-routed session launched through the legacy path keeps its own model."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"labels": {}, "subagent_routing_override": "on"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://runner"
+    ) as client:
+        metadata = await _load_legacy_claude_launch_metadata(client, "conv_abc")
+
+    assert metadata.routing_enabled is True
+    assert metadata.own_turn_routing is False
 
 
 async def test_runner_launch_error_is_logged_before_cancellable_diagnostic_drain(

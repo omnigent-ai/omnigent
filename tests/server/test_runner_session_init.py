@@ -295,6 +295,31 @@ def test_reconnect_init_envelope_carries_fork_history_directives(db_uri: str) ->
     assert metadata.fork_source_external_id == "src-claude-sid"
 
 
+def test_init_envelope_carries_the_spawn_routing_switch(db_uri: str) -> None:
+    """A session whose spawns alone are routed reaches the runner as spawn-routed.
+
+    The runner installs the spawn gate only from this envelope, so the switch must
+    survive the store and the payload, and must not read as own-turn routing.
+    """
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    agent = agent_store.create(generate_agent_id(), "claude-native-ui", "bundle/loc")
+    conversation = conversation_store.create_conversation(
+        agent_id=agent.id, workspace="/tmp/ws", subagent_routing_override="on"
+    )
+
+    payload = build_runner_session_init_payload(conversation, server_version="0.6.0.dev0")
+    envelope = parse_runner_session_init_envelope(payload)
+    assert envelope is not None
+    assert envelope.snapshot.subagent_routing_override == "on"
+
+    from omnigent.runner.app import _claude_launch_metadata_from_envelope
+
+    metadata = _claude_launch_metadata_from_envelope(envelope)
+    assert metadata.routing_enabled is True
+    assert metadata.own_turn_routing is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trigger", ["child_recovery", "host_recovery"])
 async def test_recovery_has_own_readiness_and_stable_identity_across_failed_posts(

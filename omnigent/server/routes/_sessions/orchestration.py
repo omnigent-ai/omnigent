@@ -13542,12 +13542,20 @@ async def _create_session_from_existing_agent(
     # family. What a pinned session does *not* get is cross-family picks — the
     # router is offered its own family only. A plain create is still left unset:
     # nothing routes there, so nothing reads the switch.
+    #
+    # An independent worker another session starts routes its spawns when that
+    # session does, the way a child inherits from its parent: a Lead whose spawns
+    # are routed would otherwise start every worker unrouted.
     if subagent_routing_override is None and (
         cost_control_mode_override == "on"
         or _native_smart_routing
         or (
             _parent_for_routing is not None
             and subagent_routing_enabled(_parent_for_routing.subagent_routing_override)
+        )
+        or (
+            created_by is not None
+            and subagent_routing_enabled(created_by.subagent_routing_override)
         )
     ):
         subagent_routing_override = "on"

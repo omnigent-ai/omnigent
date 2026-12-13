@@ -213,20 +213,27 @@ def routing_enabled(
 class SessionRoutingClass:
     """Which Smart Routing additions one session is entitled to.
 
-    Three classes, and the codex paths treat them differently (the product
-    ruling): a **plain** session (both flags false) must be
+    Four classes, and the codex paths treat them differently (the product
+    ruling): a **plain** session (every flag false) must be
     byte-for-byte a plain codex session — no catalog replacement, no
-    spawn-routing hooks, no extra tool pre-approvals. A **pinned**
-    Smart Routing session (``routing_enabled`` only) adds the extended
-    model catalog, because a routed turn can land on an arm codex's
-    bundled catalog has no entry for, plus — on a native terminal — the
-    spawn-routing gate and the tool pre-approvals its routed spawns need
-    to run at all. An **auto-harness** session (both) additionally lets
-    those spawns cross into the counterpart harness family; a pinned one
-    routes within its own.
+    spawn-routing hooks, no extra tool pre-approvals. A **spawn-routed**
+    session (``routing_enabled`` only) turned on the subagent-routing
+    switch without Smart Routing as its model: it gets the spawn-routing
+    gate and, on codex, the extended catalog its routed spawns can land
+    on, while its own model configuration stays exactly as launched. A
+    **pinned** Smart Routing session (``routing_enabled`` and
+    ``own_turn_routing``) also lets the router own its model. An
+    **auto-harness** session additionally lets its spawns cross into the
+    counterpart harness family; the others route within their own.
 
-    :param routing_enabled: The session launched with Smart Routing as its
-        model.
+    :param routing_enabled: The session's native spawns are routed, so its
+        launch installs the spawn-routing gate and, on codex, the extended
+        model catalog a routed turn or spawn can land on. Set by Smart
+        Routing or by the subagent-routing switch alone.
+    :param own_turn_routing: The session launched with Smart Routing as its
+        model, so the router owns its model selection. A Claude launch reads
+        this, not ``routing_enabled``, before pinning its model aliases to
+        the router's arms; a spawn-routed session keeps its own model.
     :param auto_harness: The session also let Smart Routing pick the
         harness, so the router may move its spawns across families.
     :param turn_routing: The session still needs the ``UserPromptSubmit``
@@ -239,6 +246,7 @@ class SessionRoutingClass:
     """
 
     routing_enabled: bool = False
+    own_turn_routing: bool = False
     auto_harness: bool = False
     turn_routing: bool = False
 
@@ -253,11 +261,12 @@ def routing_class_from_snapshot(
     cost_control_mode: str | None,
     harness_override: str | None,
     labels: Mapping[str, str] | None,
+    subagent_routing_override: str | None = None,
 ) -> SessionRoutingClass:
     """Derive a session's routing class from its persisted state.
 
-    The one reader of the three fields that carry it, so the runner-side
-    launch paths agree on what "pinned" and "auto-harness" mean.
+    The one reader of the fields that carry it, so the runner-side launch
+    paths agree on what "spawn-routed", "pinned" and "auto-harness" mean.
 
     :param cost_control_mode: ``cost_control_mode_override``, e.g. ``"on"``.
     :param harness_override: ``harness_override``; the ``"auto"`` sentinel
@@ -265,6 +274,9 @@ def routing_class_from_snapshot(
     :param labels: Conversation labels, which carry the durable
         :data:`AUTO_HARNESS_LABEL_KEY` record and the
         :data:`ROUTING_DECISION_LABEL_KEY` a completed route stamps.
+    :param subagent_routing_override: ``subagent_routing_override``, the
+        session's independent spawn-routing switch. ``"on"`` routes its
+        native spawns without routing its own turns.
     :returns: The session's class.
     """
     auto = harness_override == "auto" or (
@@ -280,7 +292,8 @@ def routing_class_from_snapshot(
     # whose routing failed stamps nothing, and keeps the hook as its retry.
     already_routed = bool(labels is not None and labels.get(ROUTING_DECISION_LABEL_KEY))
     return SessionRoutingClass(
-        routing_enabled=routes,
+        routing_enabled=routes or subagent_routing_enabled(subagent_routing_override),
+        own_turn_routing=routes,
         auto_harness=auto,
         turn_routing=routes and not already_routed,
     )
@@ -1425,15 +1438,15 @@ def ensure_session_router_quietly(
         on either family: the loopback server, its bearer token on disk and
         the per-spawn hook round trip are Smart Routing's costs to pay, not
         a plain session's. Every **routed** session on a native terminal
-        gets one, pinned or auto-harness — on codex the advertisement is
+        gets one, spawn-routed, pinned or auto-harness — on codex the advertisement is
         also what turns the generated ``spawn_agent`` hook, the extra tool
         pre-approvals and the merged ``hooks.json`` on, and without those a
         pinned Smart Routing session could not spawn at all. The codex
         *SDK* arm still needs :attr:`~SessionRoutingClass.auto_harness`:
         its spawns go through the session-create path, which routes off the
-        stamped switch without any in-harness gate. Stamped at create, so
+        stamped switch without any in-harness gate. Read at launch, so
         flipping the gear's subagent-routing toggle on for a plain session
-        stays inert until it is recreated.
+        takes effect the next time its terminal launches.
     :returns: The running router handle, or ``None`` when it could not
         start.
     """

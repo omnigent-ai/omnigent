@@ -13141,6 +13141,7 @@ def prefetch_session_routing_catalogs(
         cost_control_mode=conv.cost_control_mode_override,
         harness_override=conv.harness_override,
         labels=conv.labels,
+        subagent_routing_override=conv.subagent_routing_override,
     )
     if not routing_class.routing_enabled:
         return

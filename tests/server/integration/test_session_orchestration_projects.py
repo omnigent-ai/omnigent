@@ -847,3 +847,18 @@ async def test_a_session_archives_itself_and_stops_once_its_turn_ends(
         sessions_common._session_status_cache[source["id"]] = "idle"
     await asyncio.wait_for(asyncio.gather(*list(orchestration._detached_stop_tasks)), 5)
     assert torn_down == ([] if undone else [source["id"]])
+
+
+@pytest.mark.parametrize("source_switch", ["on", None], ids=["source-routed", "source-plain"])
+async def test_worker_inherits_the_spawn_routing_switch_of_the_session_that_started_it(
+    auth_client, auth_app, db_uri, monkeypatch, source_switch, orchestration_environment
+):
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    source = await _create_session_as(auth_client, "", "alice")
+    store = SqlAlchemyConversationStore(db_uri)
+    if source_switch is not None:
+        store.update_conversation(source["id"], subagent_routing_override=source_switch)
+
+    worker_id = await _start_worker(auth_client, auth_app, db_uri, monkeypatch, source)
+
+    assert store.get_conversation(worker_id).subagent_routing_override == source_switch

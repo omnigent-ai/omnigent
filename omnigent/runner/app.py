@@ -780,6 +780,7 @@ class _SessionInitContext:
             cost_control_mode=snapshot.cost_control_mode_override,
             harness_override=snapshot.harness_override,
             labels=snapshot.labels,
+            subagent_routing_override=snapshot.subagent_routing_override,
         )
 
 
