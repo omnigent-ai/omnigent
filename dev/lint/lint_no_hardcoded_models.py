@@ -30,7 +30,7 @@ MODEL_ID_RE = re.compile(
       | qwen\d[a-z0-9][a-z0-9._:/-]*
       | llama-\d[a-z0-9][a-z0-9._:/-]*
       | mistral-[a-z0-9][a-z0-9._:/-]*
-      | (?<!@)deepseek-(?!ai/|harness\b|official\b)[a-z0-9][a-z0-9._:/-]*
+      | (?<!@)deepseek-(?!ai/|harness\b|official\b|sdk\b)[a-z0-9][a-z0-9._:/-]*
     )\b(?![a-z0-9._:/-])
     """,
     re.VERBOSE,

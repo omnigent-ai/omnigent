@@ -6,7 +6,7 @@ first-party SDK profile: `dsh --profile sdk`, a newline-delimited JSON-RPC 2.0
 server on stdio whose `serverInfo.name` is `deepseek-harness-sdk-runtime`. No
 third-party adapter is involved.
 
-Aliases: `dsh`, `deepseek-harness`.
+Aliases: `dsh`, `deepseek-harness`, `deepseek-sdk`.
 
 ```yaml
 executor:

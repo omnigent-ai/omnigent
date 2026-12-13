@@ -400,6 +400,7 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     DEEPSEEK_KEY: DEEPSEEK_KEY,
     "dsh": DEEPSEEK_KEY,
     "deepseek-harness": DEEPSEEK_KEY,
+    "deepseek-sdk": DEEPSEEK_KEY,
     "cursor-native": CURSOR_KEY,
     "native-cursor": CURSOR_KEY,
     "kiro-native": KIRO_KEY,
@@ -599,10 +600,10 @@ _UI_AUTH_STEP_BY_KEY: dict[str, SetupStep] = {
     ),
     DEEPSEEK_KEY: SetupStep(
         kind="auth",
-        title="Set up authentication",
-        detail="Add a gateway or a DeepSeek API key, or sign in with ``dsh login`` on the host.",
-        action="auth",
-        command=None,
+        title="Sign in to DeepSeek",
+        detail="Sign in on the host, or run omni setup to add an API key or gateway.",
+        action="command",
+        command="dsh login",
         status_key="authed",
     ),
     PI_KEY: SetupStep(

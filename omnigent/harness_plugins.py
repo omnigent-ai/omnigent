@@ -861,8 +861,9 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "agy": "antigravity",
         "agy-native": "antigravity-native",
         "claude": "claude-sdk",
-        # The vendor spells the CLI "dsh"; both spellings resolve to the id.
+        # The vendor spells the CLI "dsh"; these spellings resolve to the id.
         "deepseek-harness": "deepseek",
+        "deepseek-sdk": "deepseek",
         "dsh": "deepseek",
         # Both vendor spellings resolve to the native wrap, mirroring
         # ``opencode`` -> ``opencode-native``. ``devin-acp`` was the built-in ACP

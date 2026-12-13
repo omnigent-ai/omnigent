@@ -71,6 +71,7 @@ def test_scan_flags_deepseek_model_ids(tmp_path: Path, model: str) -> None:
         "@deepseek-ai/dsh-mcp-manager/server",
         "deepseek-harness",
         "deepseek-official",
+        "deepseek-sdk",
     ],
 )
 def test_scan_ignores_deepseek_package_harness_and_provider_names(

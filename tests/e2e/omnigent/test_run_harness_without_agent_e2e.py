@@ -247,6 +247,14 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     through its own provider config, not the shared gateway/profile probe
     wiring this matrix drives.
 
+    ``deepseek`` is excluded for the same reason: it requires the
+    ``@deepseek-ai/dsh`` CLI binary and routes through
+    ``HARNESS_DEEPSEEK_BASE_URL`` / ``HARNESS_DEEPSEEK_API_KEY`` (or
+    ``DEEPSEEK_API_KEY`` / ``dsh login``) rather than the shared
+    ``HARNESS_<H>_GATEWAY`` / ``DATABRICKS_PROFILE`` probe wiring this matrix
+    drives. Its live subprocess round-trip is covered by the dedicated
+    ``tests/e2e/test_deepseek_live_smoke.py`` suite.
+
     ``hermes-native`` is excluded for the union of both reasons: it is a
     terminal-first TUI launched via ``omni hermes`` (tmux pane + bridge dir), not
     ``omnigent run --harness hermes-native``, AND it wraps the ``hermes`` CLI
@@ -287,6 +295,7 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
         "kimi-native",
         "hermes",
         "hermes-native",
+        "deepseek",
         "devin-native",
         *ACP_CLI_HARNESSES,
     }

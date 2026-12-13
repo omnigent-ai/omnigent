@@ -4838,6 +4838,17 @@ def test_materialize_harness_launcher_file_kimi_gets_os_env() -> None:
         assert raw["os_env"] == {"type": "caller_process", "sandbox": {"type": "none"}}
 
 
+def test_materialize_harness_launcher_file_deepseek_gets_os_env() -> None:
+    """``run --harness deepseek`` bakes a caller-process ``os_env`` across all aliases."""
+    for alias in ("deepseek", "deepseek-harness", "deepseek-sdk", "dsh"):
+        generated = _materialize_harness_launcher_file(
+            harness=alias, model=None, system_prompt=None
+        )
+        raw = yaml.safe_load(generated.read_text())
+        assert raw["executor"]["harness"] == "deepseek"
+        assert raw["os_env"] == {"type": "caller_process", "sandbox": {"type": "none"}}
+
+
 def test_run_without_agent_drops_into_configure_when_unconfigured(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

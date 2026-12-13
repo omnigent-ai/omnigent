@@ -55,6 +55,7 @@ from omnigent.runtime.workflow import (
     _bind_codex_gateway_credential,
     _build_claude_sdk_spawn_env,
     _build_codex_spawn_env,
+    _build_deepseek_spawn_env,
     _build_goose_spawn_env,
     _build_hermes_spawn_env,
     _build_kimi_spawn_env,
@@ -2669,6 +2670,7 @@ def _call_builder(builder: object, spec: AgentSpec) -> dict[str, str]:  # type: 
         ("goose", _build_goose_spawn_env, "OMNIGENT_GOOSE_PATH"),
         ("qwen", _build_qwen_spawn_env, "OMNIGENT_QWEN_PATH"),
         ("hermes", _build_hermes_spawn_env, "OMNIGENT_HERMES_PATH"),
+        ("deepseek", _build_deepseek_spawn_env, "OMNIGENT_DSH_PATH"),
     ],
 )
 def test_spawn_env_threads_config_command_to_path(
@@ -2697,6 +2699,7 @@ def test_spawn_env_threads_config_command_to_path(
         ("goose", _build_goose_spawn_env, "OMNIGENT_GOOSE_PATH"),
         ("qwen", _build_qwen_spawn_env, "OMNIGENT_QWEN_PATH"),
         ("hermes", _build_hermes_spawn_env, "OMNIGENT_HERMES_PATH"),
+        ("deepseek", _build_deepseek_spawn_env, "OMNIGENT_DSH_PATH"),
     ],
 )
 def test_spawn_env_ambient_env_wins_over_config_command(
@@ -2744,6 +2747,15 @@ def test_spawn_env_no_command_emits_no_path(
     # Neither the canonical OMNIGENT_* nor the legacy HARNESS_* is emitted.
     assert f"OMNIGENT_{suffix}_PATH" not in env
     assert f"HARNESS_{suffix}_PATH" not in env
+
+
+def test_deepseek_spawn_env_no_command_emits_no_dsh_path(config_home: Path) -> None:
+    """With no config ``command`` or ambient env var, DeepSeek emits no ``*_DSH_PATH``."""
+    _write_config(config_home, _openai_default_config())
+    env = _call_builder(_build_deepseek_spawn_env, _make_spec(harness="deepseek"))
+
+    assert "OMNIGENT_DSH_PATH" not in env
+    assert "HARNESS_DSH_PATH" not in env
 
 
 @pytest.mark.parametrize(

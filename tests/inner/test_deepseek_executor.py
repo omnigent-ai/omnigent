@@ -8,8 +8,8 @@ never spawns a process, so the whole protocol surface is exercised in-process.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -331,11 +331,14 @@ def _patch_spawn(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     _BUILT.clear()
     monkeypatch.setattr(deepseek_executor, "_create_subprocess_exec", fake_exec)
     yield
-    # A session owns a scratch directory and its DSH_HOME; closing the executor
-    # is what removes them, so a test that never closed one does it here.
+    # A live session owns a scratch directory holding its overlay and DSH_HOME.
+    # The teardown removes those directly: the executor's own close() reaps a
+    # process tree, which costs a second per fake peer and proves nothing here.
     for executor in _BUILT:
-        with contextlib.suppress(Exception):
-            asyncio.run(executor.close())
+        for state in executor._session_states.values():
+            scratch = getattr(state.rpc, "_tmp_dir", None)
+            if scratch:
+                shutil.rmtree(scratch, ignore_errors=True)
     _BUILT.clear()
 
 
@@ -957,6 +960,24 @@ def test_policy_ask_without_elicitation_handler_rejects_immediately() -> None:
 
     assert peer.answers[0]["result"] == {"outcome": "rejected"}
     assert executor._observed_tool_args == {}
+
+
+def test_an_event_observer_error_does_not_drop_the_transport() -> None:
+    peer = _ScriptedPeer(events=[_assistant(text="still here"), _TURN_END])
+    session = deepseek_executor._DeepSeekRpcSession()
+    executor = _executor(peer, session_factory=lambda: session)
+    original = executor._observe_rpc_event
+
+    def broken_observer(frame: dict[str, Any]) -> None:
+        original(frame)
+        raise RuntimeError("observer boom")
+
+    monkeypatch_observer = broken_observer
+    executor._observe_rpc_event = monkeypatch_observer  # type: ignore[method-assign]
+    events = _run(_collect(executor))
+
+    assert any(isinstance(event, TextChunk) and event.text == "still here" for event in events)
+    assert isinstance(events[-1], TurnComplete)
 
 
 def test_approval_fails_closed_without_a_way_to_ask() -> None:

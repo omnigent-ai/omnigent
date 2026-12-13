@@ -801,7 +801,10 @@ class _DeepSeekRpcSession:
                     continue
                 self._progress_seen = True
                 if self.event_observer is not None:
-                    self.event_observer(message)
+                    try:
+                        self.event_observer(message)
+                    except Exception as exc:  # noqa: BLE001 — observer must not drop transport
+                        logger.debug("DeepSeekExecutor: event observer failed: %s", exc)
                 await self._events.put(message)
         except asyncio.CancelledError:
             raise
@@ -941,7 +944,7 @@ class DeepSeekExecutor(Executor):
     :param route: Pre-resolved model route; derived from the environment when
         absent.
     :param omnigent_mcp: Whether to bridge Omnigent's own tools over MCP.
-    :param subprocess_factory: Test seam replacing the RPC session.
+    :param session_factory: Test seam replacing the RPC session.
     """
 
     def __init__(
@@ -1338,13 +1341,19 @@ class DeepSeekExecutor(Executor):
             mcp_servers=mcp_server_rows(self._mcp_servers(tools)),
         )
         overlay_path = _write_overlay(tmp_dir, overlay)
-        await session.start(
-            dsh_path=dsh_path,
-            overlay_path=overlay_path,
-            env=env,
-            cwd=self._cwd,
-            tmp_dir=tmp_dir,
-        )
+        try:
+            await session.start(
+                dsh_path=dsh_path,
+                overlay_path=overlay_path,
+                env=env,
+                cwd=self._cwd,
+                tmp_dir=tmp_dir,
+            )
+        except BaseException:
+            # The session owns the scratch directory only once it started; a
+            # failed spawn would otherwise leave the overlay and DSH_HOME behind.
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
 
         params: _JsonObject = {
             "cwd": self._cwd or os.getcwd(),

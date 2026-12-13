@@ -8488,7 +8488,7 @@ def session_create(
 # into a materialized copy of the spec before the server starts.
 _HARNESS_CHOICES_HELP = (
     "'claude' (alias for 'claude-sdk'), 'claude-sdk', 'codex', "
-    "'cursor', 'kimi', "
+    "'cursor', 'kimi', 'deepseek', "
     "'openai-agents', 'open-responses', 'pi', 'antigravity', 'qwen', 'goose', or 'copilot'"
 )
 _HARNESS_HELP = f"Harness to use for a local agent: {_HARNESS_CHOICES_HELP}."
@@ -8551,6 +8551,10 @@ _DEFAULT_HARNESS_PROMPTS = {
     "goose": (
         "You are Goose, running through Omnigent. Help the user with software engineering tasks."
     ),
+    "deepseek": (
+        "You are DeepSeek, running through Omnigent. "
+        "Help the user with software engineering tasks."
+    ),
 }
 _DEFAULT_HARNESS_PROMPT = "You are a helpful coding agent running through Omnigent."
 
@@ -8564,7 +8568,7 @@ _DEFAULT_HARNESS_PROMPT = "You are a helpful coding agent running through Omnige
 # acp:<slug> launcher: without os_env the runner 404s the session's
 # environment resource and the web UI unmounts the Files panel.
 _OS_ENV_HARNESSES: frozenset[str] = frozenset(
-    {"claude-sdk", "codex", "pi", "qwen", "goose", "kimi", "acp"}
+    {"claude-sdk", "codex", "pi", "qwen", "goose", "kimi", "deepseek", "acp"}
 )
 
 
