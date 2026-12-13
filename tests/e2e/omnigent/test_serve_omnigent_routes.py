@@ -113,7 +113,7 @@ def _gather_omnigent_observations(port: int) -> dict[str, Any]:
         timeout=_HTTP_TIMEOUT,
     ) as client:
         health_resp = client.get("/health")
-        agents_resp = client.get("/v1/agents")
+        agents_resp = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
         agents_body = agents_resp.json()
         agents_data = agents_body["data"]
         agent_names = [item["name"] for item in agents_data]

@@ -230,7 +230,7 @@ def test_native_message_survives_host_restart(
         host_id = online_hosts[0]["host_id"]
         agent = next(
             row
-            for row in _get(client, "/v1/agents")["data"]
+            for row in _get(client, "/v1/agents?limit=100&order=asc")["data"]
             if row["name"] == CODEX_NATIVE_AGENT_NAME
         )
         response = client.post(

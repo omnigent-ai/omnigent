@@ -684,10 +684,11 @@ def test_run_launches_a_runner_on_this_machines_host(
             with httpx.Client(base_url=url, timeout=10.0) as client:
                 host.wait_online(client, timeout=90.0)
                 assert client.get("/v1/runners").json()["data"] == []
+                listed = client.get("/v1/agents", params={"limit": 100, "order": "asc"}).json()[
+                    "data"
+                ]
                 registered_id = next(
-                    agent["id"]
-                    for agent in client.get("/v1/agents").json()["data"]
-                    if agent["name"] == agent_name
+                    agent["id"] for agent in listed if agent["name"] == agent_name
                 )
 
                 if interactive:
