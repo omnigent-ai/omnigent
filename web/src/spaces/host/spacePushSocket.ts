@@ -56,7 +56,10 @@ export interface SpacePushSubscription {
 
 export const HEARTBEAT_DEAD_MS = 75_000;
 export const PARK_AFTER_HIDDEN_MS = 5 * 60_000;
-/** The server closes a socket with 4409 when the space moved to another server process. */
+/**
+ * The server closes a socket with 4409 when the space moved to another server process, or
+ * when the socket reached its lifetime bound and must reconnect to be re-checked.
+ */
 export const SPACE_MOVED_CLOSE_CODE = 4409;
 /** A connection that stays up this long counts as healthy for the reconnect backoff. */
 const HEALTHY_CONNECTION_MS = 5_000;

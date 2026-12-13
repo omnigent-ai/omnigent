@@ -1526,6 +1526,28 @@ def test_admin_can_delete_former_admin_when_others_exist(
     assert resp.status_code == 204, resp.text
 
 
+def test_deleting_a_user_closes_their_space_sockets(accounts_app: TestClient) -> None:
+    """Deleting an account runs the space-socket invalidations the spaces router registered.
+
+    The socket itself is authenticated once, so the process that handles the deletion must
+    close the user's push sockets here; other processes are bounded by the socket lifetime.
+    """
+    admin = _login(accounts_app, "admin", "admin-pw-12345")
+    invite = admin.post("/auth/invite", json={"is_admin": False}).json()["token"]
+    from fastapi.testclient import TestClient as _TC
+
+    _TC(accounts_app.app).post(
+        "/auth/register", json={"invite": invite, "username": "alice", "password": "alice-pw-1"}
+    )
+    invalidated: list[str] = []
+    accounts_app.app.state.space_socket_invalidations.append(invalidated.append)
+
+    resp = admin.delete("/auth/users/alice")
+
+    assert resp.status_code == 204, resp.text
+    assert invalidated == ["alice"]
+
+
 def test_admin_cannot_delete_last_admin(accounts_app: TestClient) -> None:
     """If only one admin exists, deleting them returns 400.
 

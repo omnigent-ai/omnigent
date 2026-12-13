@@ -23,6 +23,7 @@ touches every socket of a popular space at once.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import secrets
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -147,6 +148,44 @@ class SpaceUpdateHub:
     def revoke_user(self, space_id: str, user_id: str) -> None:
         """Tell a user's sockets on *space_id* that their access ended. Any thread."""
         self._to_loop(self._revoke, space_id, user_id)
+
+    def revoke_user_sockets(self, user_id: str) -> None:
+        """Tell a user's sockets on every space that their access ended. Any thread."""
+        self._to_loop(self._revoke_user_sockets, user_id)
+
+    def watching_users(self, space_id: str) -> list[str]:
+        """The distinct users with a live socket on *space_id*. Any thread, off the loop.
+
+        The hub's state lives on the event loop, so this round-trips to it; a space with
+        no socket answers empty, so callers add no work when nothing watches it.
+        """
+        loop = self._loop
+        if loop is None:
+            return []
+        try:
+            if asyncio.get_running_loop() is loop:
+                return self._users_of(space_id)
+        except RuntimeError:
+            pass
+        answer: concurrent.futures.Future[list[str]] = concurrent.futures.Future()
+
+        def copy_back() -> None:
+            try:
+                answer.set_result(self._users_of(space_id))
+            except BaseException as error:  # reported to the waiting caller
+                answer.set_exception(error)
+
+        loop.call_soon_threadsafe(copy_back)
+        return answer.result()
+
+    def _users_of(self, space_id: str) -> list[str]:
+        """The distinct users with a live socket on *space_id*. Loop only."""
+        return sorted({subscriber.user_id for subscriber in self._by_space.get(space_id, ())})
+
+    def _revoke_user_sockets(self, user_id: str) -> None:
+        """Revoke the user's sockets on every space. Loop only."""
+        for space_id in {key[0] for key in self._by_user if key[1] == user_id}:
+            self._revoke(space_id, user_id)
 
     def reconnect_space(self, space_id: str) -> None:
         """Close every socket on *space_id* with 4409 so each re-subscribes and is re-checked.

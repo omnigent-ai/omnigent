@@ -19,6 +19,7 @@ import contextlib
 import itertools
 import json
 import os
+import random
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -280,6 +281,13 @@ SPACE_UPDATES_FLAG_CHECK_SECONDS = 1.0
 # How often a socket waiting on readiness re-checks it. A waiting socket costs one such in-memory
 # check per interval, plus the flag watcher above: no store I/O, no timer while the feature is off.
 SPACE_UPDATES_READY_CHECK_SECONDS = 0.25
+# How long a socket may stay open before it is closed with 4409 and re-authenticated as a new
+# subscriber, so an access change this process never sees is bounded in time. Each socket's
+# lifetime is spread by up to the jitter below, so sockets do not all reconnect at once.
+SPACE_UPDATES_MAX_LIFETIME_SECONDS = 600.0
+SPACE_UPDATES_LIFETIME_JITTER_SECONDS = 60.0
+SPACE_MAX_LIFETIME_ENV = "OMNIGENT_SPACES_SOCKET_LIFETIME_SECONDS"
+
 # Bounds on what a client may ask for in one subscribe.
 SPACE_UPDATES_MAX_MESSAGE_BYTES = 4096
 SPACE_UPDATES_MAX_COLLECTIONS = 64
@@ -614,6 +622,23 @@ SPACE_MAX_SOCKETS_PER_SPACE_ENV = "OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE"
 SPACE_MAX_SOCKETS_PER_SPACE_DEFAULT = 1024
 
 
+def _socket_lifetime_seconds(configured: float | None) -> float:
+    """The longest a push socket may stay open: the given value, else the environment's."""
+    if configured is not None:
+        value: object = configured
+    else:
+        raw = os.environ.get(SPACE_MAX_LIFETIME_ENV, "").strip()
+        if not raw:
+            return SPACE_UPDATES_MAX_LIFETIME_SECONDS
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(f"{SPACE_MAX_LIFETIME_ENV} must be a number of seconds") from None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError("the socket lifetime must be a positive number of seconds")
+    return float(value)
+
+
 def _max_subscribers_per_space(configured: int | None) -> int:
     """The per-space socket bound: the given value, else the environment's, else the default."""
     if configured is not None:
@@ -644,6 +669,8 @@ def create_spaces_router(
     write_deadline_seconds: float | None = None,
     drain_seconds: float = SPACE_OWNER_DRAIN_SECONDS,
     max_subscribers_per_space: int | None = None,
+    socket_lifetime_seconds: float | None = None,
+    user_invalidations: list[Callable[[str], None]] | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -676,6 +703,7 @@ def create_spaces_router(
     hub = SpaceUpdateHub(
         max_subscribers_per_space=_max_subscribers_per_space(max_subscribers_per_space)
     )
+    max_socket_lifetime = _socket_lifetime_seconds(socket_lifetime_seconds)
     inflight_snapshots: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 
     def _space_gone(space_id: str) -> None:
@@ -911,6 +939,46 @@ def create_spaces_router(
             )
         registration = workspace_registration(raw)
         return SpaceViewer(user_id, registration)
+
+    def _still_reads(space_id: str, user_id: str) -> bool:
+        """Whether *user_id* may still read *space_id*; False when their account cannot be told
+        to, so a check that cannot succeed reads as lost access."""
+        try:
+            viewer = _viewer(user_id)
+            space = space_store.get(space_id)
+            if space is None:
+                return False
+            permissions = space_access.permissions(viewer.user_id, space)
+        except OmnigentError:
+            return False
+        return permissions is not None and permissions.read
+
+    def _revoke_lost_access(space_id: str) -> None:
+        """Re-check the space's watching viewers, and revoke those who can no longer read it.
+
+        Only that space's own live subscribers are checked, bounded by its socket cap, so no
+        other space is touched and an unwatched one costs nothing. Each viewer's access is a
+        store read, so this runs off the event loop.
+        """
+        for user_id in hub.watching_users(space_id):
+            if not _still_reads(space_id, user_id):
+                hub.revoke_user(space_id, user_id)
+
+    access_checks: set[asyncio.Task[None]] = set()
+
+    def _access_revoked(space_id: str) -> None:
+        # A revoke or a share-mode change: the affected viewers are found off the loop.
+        check = asyncio.ensure_future(asyncio.to_thread(_revoke_lost_access, space_id))
+        access_checks.add(check)
+        check.add_done_callback(access_checks.discard)
+
+    def _user_gone(user_id: str) -> None:
+        # A deleted account or a revoked session on this process: the user's sockets are
+        # closed with revocation semantics, so none outlives its authentication.
+        hub.revoke_user_sockets(user_id)
+
+    if user_invalidations is not None:
+        user_invalidations.append(_user_gone)
 
     def _sessions(user_id: str) -> SessionStateReader:
         def can_read(session_id: str) -> bool:
@@ -1230,7 +1298,8 @@ def create_spaces_router(
         another mode is refused (409 ``mode_fixed``). Needs manage. Answers the space."""
         body = await _body(request)
         answer = await run(request, lambda service: service.set_share_mode(app_id, body))
-        hub.reconnect_space(app_id)
+        # A share-mode change can remove a grant's reach: the space's watchers are re-checked.
+        _access_revoked(app_id)
         return _json(answer)
 
     @router.get("/spaces/{app_id}/session/status")
@@ -1529,7 +1598,11 @@ def create_spaces_router(
         Close codes: 4404 when the feature is off, or the space is unknown or unreadable to a
         new subscriber, 4403 when an established subscription's read access ends, 4409 when this
         process loses the space (reconnect with the routing key), and 4429 past the per-viewer
-        socket cap.
+        socket cap. Revoking a grant or changing the share mode revokes only the viewers who
+        can no longer read the space; other sockets stay connected. Every socket is also closed
+        with 4409 after a bounded lifetime (ten minutes by default, spread by up to a minute),
+        so its viewer is re-checked as a new subscriber: an access change this process never
+        sees is bounded by that lifetime.
         """
         await websocket.accept()
         state = websocket.app.state
@@ -1894,7 +1967,17 @@ def create_spaces_router(
                 ):
                     raise _Close(4404)
 
-        tasks = [asyncio.create_task(run()) for run in (reader, sender, keepalive, flag_watch)]
+        async def expire() -> None:
+            # No process sees every access change; the bound makes the client reconnect and
+            # be checked as a new subscriber, so a change this process missed is bounded.
+            await asyncio.sleep(
+                max_socket_lifetime + random.uniform(0.0, SPACE_UPDATES_LIFETIME_JITTER_SECONDS)
+            )
+            raise _Close(CLOSE_MOVED)
+
+        tasks = [
+            asyncio.create_task(run()) for run in (reader, sender, keepalive, flag_watch, expire)
+        ]
         try:
             done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -1920,7 +2003,7 @@ def create_spaces_router(
         space_access=space_access,
         auth_provider=auth_provider,
         permission_store=permission_store,
-        # Every socket on the space re-subscribes, and its subscribe-time check decides.
-        on_access_changed=lambda space_id, _grantee: hub.reconnect_space(space_id),
+        # A revoke re-checks the space's watchers and revokes those who lost read access.
+        on_access_revoked=_access_revoked,
     )
     return router

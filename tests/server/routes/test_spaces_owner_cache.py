@@ -389,6 +389,19 @@ def _client_for(stores: SimpleNamespace, tmp_path: Path, **overrides: Any) -> It
     yield TestClient(_app(stores, tmp_path, **overrides))
 
 
+@contextlib.contextmanager
+def _one_loop_client(
+    stores: SimpleNamespace, tmp_path: Path, **overrides: Any
+) -> Iterator[TestClient]:
+    """A test client whose requests and websockets share one loop, as one server serves them."""
+    import anyio
+
+    with anyio.from_thread.start_blocking_portal() as portal:
+        client = TestClient(_app(stores, tmp_path, **overrides))
+        client.portal = portal
+        yield client
+
+
 def _create(
     client: TestClient, space: dict, title: str, operation: str, collection: str = "cards"
 ) -> dict:
@@ -796,15 +809,11 @@ def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
         return original_list(self, collection, limit, cursor, bulk=bulk)
 
     monkeypatch.setattr(ImmutableDocumentStore, "list", shared_list)
-    import anyio
-
-    # One portal for both sockets, as one server loop serves them: the shared load is a task
-    # on it, which separate test portals would not be able to await.
-    with anyio.from_thread.start_blocking_portal() as portal:
-        client = TestClient(
-            _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True))
-        )
-        client.portal = portal
+    # One loop serves both sockets: the shared load is a task on it, which separate test
+    # portals would not be able to await.
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
         space = _published_sync(client)
         record = _create(client, space, "Ship", "c1")
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as one:
@@ -1518,29 +1527,46 @@ class _GroupGrantStore(SpaceGrantStore):
         return [user_id, "team"] if user_id == BOB else [user_id]
 
 
-def test_removing_a_group_grant_reconnects_its_member_who_then_loses_access(
+def _grant_read(client: TestClient, space: dict, user: str) -> None:
+    from omnigent.server.auth import LEVEL_READ
+
+    granted = client.put(
+        f"/v1/spaces/{space['id']}/permissions",
+        json={"user_id": user, "level": LEVEL_READ},
+        headers=_as(ALICE),
+    )
+    assert granted.status_code == 200, granted.text
+
+
+def test_removing_a_group_grant_revokes_its_member_who_then_loses_access(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     from omnigent.server.auth import LEVEL_READ
 
     grants = _GroupGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
-    with _client_for(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         grants.grant_for_space("team", space["id"], LEVEL_READ)
 
         with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
             member.send_json(_subscribe(space))
             assert member.receive_json()["type"] == "snapshot"
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
+                owner.send_json(_subscribe(space))
+                assert owner.receive_json()["type"] == "snapshot"
 
-            removed = client.delete(
-                f"/v1/spaces/{space['id']}/permissions/team", headers=_as(ALICE)
-            )
-            assert removed.status_code == 204, removed.text
-            # Every socket on the space reconnects; the member's own check then refuses.
-            with pytest.raises(WebSocketDisconnect) as closed:
-                member.receive_json()
-            assert closed.value.code == 4409
+                removed = client.delete(
+                    f"/v1/spaces/{space['id']}/permissions/team", headers=_as(ALICE)
+                )
+                assert removed.status_code == 204, removed.text
+                # The member lost read access: told and closed, while the owner stays on.
+                assert member.receive_json()["type"] == "revoked"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    member.receive_json()
+                assert closed.value.code == 4403
+                _create(client, space, "Still shared", "c9")
+                assert owner.receive_json()["type"] == "changed"
 
         with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
             member.send_json(_subscribe(space))
@@ -1550,9 +1576,98 @@ def test_removing_a_group_grant_reconnects_its_member_who_then_loses_access(
             # initial subscribe cannot probe whether the space exists.
             assert refused.value.code == 4404
 
+
+def test_a_grant_leaves_existing_sockets_open(stores: SimpleNamespace, tmp_path: Path) -> None:
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
             owner.send_json(_subscribe(space))
             assert owner.receive_json()["type"] == "snapshot"
+
+            _grant_read(client, space, BOB)
+            with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+                member.send_json(_subscribe(space))
+                assert member.receive_json()["type"] == "snapshot"
+
+            _create(client, space, "After the grant", "c9")
+            # The grant closed nothing: the owner's socket carries on, and the member's works.
+            assert owner.receive_json()["type"] == "changed"
+
+
+def test_a_direct_revoke_reaches_only_the_affected_principal(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    carol = "carol@example.com"
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        for user in (BOB, carol):
+            _grant_read(client, space, user)
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as bob:
+            bob.send_json(_subscribe(space))
+            assert bob.receive_json()["type"] == "snapshot"
+            with client.websocket_connect(_socket_path(space), headers=_as(carol)) as other:
+                other.send_json(_subscribe(space))
+                assert other.receive_json()["type"] == "snapshot"
+
+                removed = client.delete(
+                    f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+                )
+                assert removed.status_code == 204, removed.text
+                assert bob.receive_json()["type"] == "revoked"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    bob.receive_json()
+                assert closed.value.code == 4403
+                _create(client, space, "Still shared", "c9")
+                # Another grantee's socket is untouched by the direct revoke.
+                assert other.receive_json()["type"] == "changed"
+
+
+def test_a_deleted_account_s_sockets_close_with_revoked_and_4403(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        _grant_read(client, space, BOB)
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+            member.send_json(_subscribe(space))
+            assert member.receive_json()["type"] == "snapshot"
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
+                owner.send_json(_subscribe(space))
+                assert owner.receive_json()["type"] == "snapshot"
+
+                # What the account routes run on this process when the account is deleted.
+                for invalidate in client.app.state.space_socket_invalidations:
+                    invalidate(BOB)
+                assert member.receive_json()["type"] == "revoked"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    member.receive_json()
+                assert closed.value.code == 4403
+                _create(client, space, "Owner still connected", "c9")
+                assert owner.receive_json()["type"] == "changed"
+
+
+def test_a_socket_closes_with_4409_at_its_lifetime_bound(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import spaces as spaces_routes
+
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_LIFETIME_SECONDS", 0.05)
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_LIFETIME_JITTER_SECONDS", 0.0)
+    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(space))
+                assert socket.receive_json()["type"] == "snapshot"
+                socket.receive_json()
+
+    assert closed.value.code == 4409
 
 
 async def test_a_list_repairs_settings_left_behind_by_a_failed_rename(
