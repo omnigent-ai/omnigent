@@ -460,6 +460,60 @@ async def test_a_full_set_drops_the_entries_of_inputs_never_saved(capped_input):
 
 
 @pytest.mark.asyncio
+async def test_claim_preserves_concurrent_legacy_postgres_reservation(capped_input):
+    from sqlalchemy import event, insert
+
+    from omnigent.db.db_models import SqlConversationLabel
+
+    store, sid = capped_input
+    engine = store._conv_engine
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL does not lock an absent label with SELECT FOR UPDATE")
+    message = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Investigate."}]},
+    )
+    saved = await ManagedStartupInputs(store, None).enqueue(
+        sid, message, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
+    )
+    finish_input(store, sid, saved.id)
+    legacy = {"+" + "c" * 32: LEVEL_READ}
+    reads = 0
+
+    def insert_after_read(connection, cursor, statement, parameters, context, executemany):
+        nonlocal reads
+        if "conversation_labels" not in statement or "FOR UPDATE" not in statement:
+            return
+        reads += 1
+        if reads == 1:
+            # The older writer inserts directly without taking the conversation lock.
+            with engine.begin() as other:
+                other.execute(
+                    insert(SqlConversationLabel).values(
+                        workspace_id=current_workspace_id(),
+                        conversation_id=sid,
+                        key=FORWARDED_INPUT_CAP_LABEL,
+                        value=json.dumps(legacy),
+                        updated_at=1,
+                    )
+                )
+
+    context = StartupInputContext(
+        _forwarded_caps_app(), Headers(), None, saved.id, factory_level_cap=LEVEL_EDIT
+    )
+    event.listen(engine, "after_cursor_execute", insert_after_read)
+    try:
+        assert await context.claim(store, sid)
+    finally:
+        event.remove(engine, "after_cursor_execute", insert_after_read)
+    assert reads == 2
+    assert store.get_item(sid, saved.id).status == "incomplete"
+    assert entries(
+        store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    ) == {**legacy, saved.id: LEVEL_EDIT}
+
+
+@pytest.mark.asyncio
 async def test_full_cap_rolls_back_claim_and_leaves_input_retryable(capped_input):
     store, sid = capped_input
     inputs = ManagedStartupInputs(store, None)

@@ -20,6 +20,7 @@ from omnigent.session_level_cap import (
 )
 from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
+    ConcurrentLabelInsert,
     ConversationStore,
     LabelChange,
 )
@@ -154,10 +155,22 @@ async def write_with_input_cap[T](
     def perform() -> T:
         try:
             return write(label_change=label_change)
+        except ConcurrentLabelInsert:
+            pass  # The entire input transaction rolled back. Retry against the winning value.
         except OmnigentError as error:
             if error.code != ErrorCode.FACTORY_ROUTER_UNAVAILABLE:
                 raise
+            reclaim_legacy_slots()
 
+        try:
+            return write(label_change=label_change)
+        except ConcurrentLabelInsert as error:
+            raise OmnigentError(
+                "Another writer reserved a forwarded input concurrently; retry on a later poll.",
+                code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
+            ) from error
+
+    def reclaim_legacy_slots() -> None:
         # Older servers can leave pre-save reservations behind. Reclaim only those
         # without a queued capped input, and retry the rolled-back write once.
         def reclaim(current: dict[str, int]) -> None:
@@ -166,7 +179,6 @@ async def write_with_input_cap[T](
                     del current[key]
 
         _update_entries(store, session_id, reclaim)
-        return write(label_change=label_change)
 
     return await to_thread_joined(perform)
 

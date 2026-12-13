@@ -41,6 +41,10 @@ class DailyCostDelta:
     delta_usd: float
 
 
+class ConcurrentLabelInsert(Exception):
+    """A concurrent writer created the label after the input transaction read its absence."""
+
+
 @dataclass(frozen=True)
 class LabelChange:
     """Transform a label in the same transaction as an input save or claim."""

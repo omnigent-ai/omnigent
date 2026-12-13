@@ -147,6 +147,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -3922,7 +3923,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         previous = row.value if row is not None else None
         value = change.apply(previous)
-        if value != previous:
+        if row is None and value is not None and session.get_bind().dialect.name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            # A legacy writer can insert the missing key without locking the conversation.
+            statement = (
+                pg_insert(SqlConversationLabel)
+                .values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=conversation_id,
+                    key=change.key,
+                    value=value,
+                    updated_at=now_epoch(),
+                )
+                .on_conflict_do_nothing(index_elements=["workspace_id", "conversation_id", "key"])
+                .returning(SqlConversationLabel.key)
+            )
+            if session.scalar(statement) is None:
+                raise ConcurrentLabelInsert
+        elif value != previous:
             self._write_locked_label(session, conversation_id, change.key, row, value)
 
     def _write_automatic_expiry(
