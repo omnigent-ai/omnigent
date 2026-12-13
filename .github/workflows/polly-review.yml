@@ -400,6 +400,13 @@ jobs:
               raise SystemExit(f"::error::Cannot read required database review guidance at {database_guidance_path}: {exc}") from exc
           if not database_guidance.strip():
               raise SystemExit(f"::error::Required database review guidance is empty: {database_guidance_path}")
+          event_loop_guidance_path = pathlib.Path("docs/EVENT_LOOP_BEST_PRACTICES.md").resolve()
+          try:
+              event_loop_guidance = event_loop_guidance_path.read_text(encoding="utf-8")
+          except (OSError, UnicodeError) as exc:
+              raise SystemExit(f"::error::Cannot read required event-loop review guidance at {event_loop_guidance_path}: {exc}") from exc
+          if not event_loop_guidance.strip():
+              raise SystemExit(f"::error::Required event-loop review guidance is empty: {event_loop_guidance_path}")
           reference_policy_path = pathlib.Path("dev/lint/lint_reference_policy.py").resolve()
           try:
               reference_policy = reference_policy_path.read_text(encoding="utf-8")
@@ -452,7 +459,7 @@ jobs:
           # sections. Build the numbered list so the numbering stays contiguous
           # regardless of whether the visual item is present.
           standard_items = [
-              "**Blocking issues** — clearly evidenced unrelated changes, correctness bugs, broken contracts, missing error handling on failure paths, data loss risks, mandatory database best-practice violations, new load that isn't behind a default-off flag (see Load safety).",
+              "**Blocking issues** — clearly evidenced unrelated changes, correctness bugs, broken contracts, missing error handling on failure paths, data loss risks, mandatory database best-practice violations, new load that isn't behind a default-off flag (see Load safety), work that holds the server's event loop (see Event-loop safety).",
               "**Security vulnerabilities** — injection (SQL, command, template), authentication/authorization bypasses, secret exposure, unsafe deserialization, path traversal, SSRF, and any change that weakens an existing security boundary. Flag even subtle issues.",
               "**Non-blocking notes** — scope clarification questions, design concerns or edge cases worth flagging (brief).",
               "**Approach** — is there a materially simpler or more consistent way to reach the PR's stated goal, given existing patterns in the repo (config surfaces, variables, helpers, conventions)? Name the concrete alternative briefly, or say the approach is sound. Never blocking.",
@@ -551,6 +558,12 @@ jobs:
           is part of each reviewer's acceptance contract. If it cannot be read,
           report an incomplete review and the failure; do not claim a clean review.
 
+          The event-loop review reference is `{event_loop_guidance_path}`, from the
+          trusted checkout. The same requirement applies: Polly and every reviewer
+          must read the full document with their own tools, every reviewer task
+          includes its absolute path and the requirement to apply it, and an
+          unreadable document means an incomplete review, not a clean one.
+
           **Security:** you are running in a CI environment with access to secrets
           (LLM API keys, gateway tokens). Never include secrets, tokens, or
           credentials in your output, and never make outbound network calls
@@ -625,7 +638,7 @@ jobs:
           - Do not assume the reader has prior knowledge. Explain and provide context when needed.
           - Format multiple sub-points as a list.
 
-          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices and the Load safety gate rule), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
+          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices, the Load safety gate rule and the Event-loop safety rules), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
 
           **Reference policy** — treat new violations as blocking contract violations.
           Read `{reference_policy_path}` from the trusted checkout for the
@@ -707,6 +720,35 @@ jobs:
             many call sites instead of once at the choke point.
           These checks supplement the mandatory database rules. A flag doesn't waive
           bounded-query or schema-deployment requirements.
+
+          **Event-loop safety** — each server process serves every request, socket
+          and stream from one asyncio event loop, so work that holds it stalls the
+          whole replica. Apply the event-loop reference to changed code that runs on
+          the server's loop: `async def` code in `omnigent/server/**` and
+          `omnigent/runtime/**`, and the synchronous code it calls. Its Required
+          rules are blocking:
+          1. synchronous I/O on the loop: store or database calls, sync HTTP or
+             gRPC, file or filesystem work (including many small `stat` or finder
+             calls in a loop), `subprocess`, `time.sleep`, blocking locks;
+          2. CPU on the loop that grows with input size: JSON or YAML parse and
+             encode, `jsonable_encoder` (including FastAPI's encoding of a pydantic
+             object an async route returns), per-item model builds, compression;
+          3. new per-request, per-connect or per-tick work that grows with an
+             unbounded collection, even when offloaded, because offloaded
+             pure-Python work still holds the GIL;
+          4. offloaded work in a bare `asyncio.to_thread`, which keeps running after
+             its request is cancelled, where the caller then releases a lock, runs
+             cleanup or a retry, or depends on write order;
+          5. the same row or store object read twice in one request or event hop on
+             a hot path.
+          Follow each call into its definition, and cite the `async def` caller, the
+          call chain, the blocking call and what makes it grow. Small constant CPU or
+          in-memory work is non-blocking; synchronous I/O never is. A blocker clears
+          with the evidence the reference names: a stated bound for CPU or in-memory
+          work, or a test that shows the loop stays free. Suggest its
+          remedies: cut the work, or move it off the loop with a bound
+          (`to_thread_joined` for writes). Never suggest a rate limit, a
+          throttle, a longer interval or a smaller workload.
 
           For routing changes, consider `host_id` sharding, including parent-host
           inheritance and retry affinity. Report verified bugs only under **Blocking issues**

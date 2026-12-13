@@ -88,6 +88,22 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
 
     runtime.slack_manager_create_session = create_manager_session
 
+    def teardown_manager_sandbox(task: ScheduledTask) -> None:
+        """Terminate a watcher's sandbox from a worker thread, on the server loop."""
+        from omnigent.server.scheduled.fire import terminate_watcher_sandbox
+
+        deps = manager_session_deps()
+        loop = runtime.slack_manager_loop
+        try:
+            caller_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            caller_loop = None
+        if loop is None or not loop.is_running() or loop is caller_loop:
+            raise RuntimeError("Manager cleanup requires a worker and the server loop")
+        asyncio.run_coroutine_threadsafe(terminate_watcher_sandbox(deps, task), loop).result()
+
+    runtime.slack_manager_teardown = teardown_manager_sandbox
+
 
 async def check_private_manager_host(
     deps: FireDeps,
@@ -120,10 +136,8 @@ async def check_private_manager_host(
     # Check the Lead even when keeping a valid pin: preparation cannot safely
     # attach a sandbox continuation, and must not disturb the working manager.
     if lead_host is not None and lead_host.sandbox_provider is not None:
-        raise OmnigentError(
-            "The Slack manager can't run yet when the Lead runs in a managed sandbox",
-            code=ErrorCode.CONFLICT,
-        )
+        # The marked watcher's first fire provisions a sandbox for this Lead.
+        return ManagerPlacement(execution_target="managed_sandbox")
     if execution_target == "managed_sandbox":
         raise OmnigentError(
             "The Slack manager can't run in a managed sandbox yet", code=ErrorCode.CONFLICT

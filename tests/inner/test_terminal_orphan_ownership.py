@@ -97,10 +97,10 @@ def test_sweep_preserves_unresolvable_owner(
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is not installed")
 @pytest.mark.parametrize("ownership", ["legacy", "foreign", "dead_local"])
 def test_sweep_only_kills_real_tmux_with_proven_dead_owner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ownership: str
+    short_tmp_parent: Path, monkeypatch: pytest.MonkeyPatch, ownership: str
 ) -> None:
     """A live server survives even when its owner's PID is not locally visible."""
-    directory = tmp_path / "omnigent-terminal-live"
+    directory = short_tmp_parent / "omnigent-terminal-live"
     directory.mkdir()
     record = "123456789\n"
     if ownership != "legacy":
@@ -114,7 +114,7 @@ def test_sweep_only_kills_real_tmux_with_proven_dead_owner(
         capture_output=True,
         timeout=10,
     )
-    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: short_tmp_parent)
     monkeypatch.setattr(terminal_mod, "_process_alive", lambda pid: False)
     monkeypatch.setattr(owner_claim, "current_pid_namespace", lambda: "local-ns")
     monkeypatch.setattr(owner_claim, "current_boot_id", lambda: "local-boot")

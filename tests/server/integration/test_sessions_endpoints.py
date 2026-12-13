@@ -61,6 +61,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
+from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent, register_test_runner
 
@@ -492,6 +493,33 @@ async def test_a_user_message_keeps_the_origin_its_client_set(
     assert message["content"] == [{"type": "input_text", "text": "check CI"}]
     assert (message["origin"], message["user_authored"]) == ("loop", True)
     assert not message.get("is_meta")
+
+
+async def test_a_posted_message_reads_its_agent_row_once(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every check that needs the bound agent shares one read of its row."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"], title="already titled")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={"queued": True})),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        with recorded_statements(db_uri) as statements:
+            response = await client.post(
+                f"/v1/sessions/{session['id']}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    },
+                },
+            )
+    assert response.status_code == 202, response.text
+    agent_row_reads = [statement for statement in statements if "FROM agents" in statement]
+    assert len(agent_row_reads) == 1
 
 
 async def test_sidebar_rename_wins_in_flight_background_title(
@@ -5397,6 +5425,50 @@ async def test_list_session_items_404_for_nonexistent(
     """Items endpoint returns 404 for a session that doesn't exist."""
     resp = await client.get("/v1/sessions/ad563e906854634c49e1a6fd2fbb31d4/items")
     assert resp.status_code == 404
+
+
+async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_aliases(
+    client: httpx.AsyncClient,
+) -> None:
+    """The items page returns item values as stored, with aliased fields under their alias."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    content = [
+        {"type": "output_text", "text": 'héllo ☃ 🚀   "quoted" \\ tab\t'},
+        {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "Probe",
+            "input": {
+                "nested": {"ünï": "ç", "values": [1, 2.5, 1e-07, -0.0, True, None, 2**40]},
+                # Stored user JSON keeps keys jsonable_encoder's sqlalchemy_safe used to drop.
+                "_sa_note": "kept",
+            },
+        },
+    ]
+    posted = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {"role": "assistant", "agent": "worker", "content": content},
+                "source_id": "serialization-probe",
+            },
+        },
+    )
+    assert posted.status_code in (200, 201, 202), posted.text
+
+    resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/json"
+    page = resp.json()
+    item = next(i for i in page["data"] if i.get("content") == content)
+    assert item["model"] == "worker"
+    assert "agent" not in item
+    assert page["object"] == "list"
+    assert page["first_id"] == page["data"][0]["id"]
 
 
 async def test_list_session_items_big_page_survives_bounded_read_backend(

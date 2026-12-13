@@ -102,6 +102,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
     created_session_launch_args,
     inherited_permission_mode,
+    without_codex_permission_args,
 )
 from omnigent.native.session_todos import validate_session_todos
 from omnigent.policies.types import EvaluationContext
@@ -298,6 +299,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -3043,6 +3045,7 @@ async def _persist_external_session_title(
         session_id,
         title=title,
     )
+    session_triggers.notify("session.renamed", session_id)
     event = SessionTitleEvent(
         type="session.title",
         conversation_id=session_id,
@@ -3463,43 +3466,7 @@ def _merge_codex_permission_launch_args(
     permission_args: Sequence[str],
 ) -> list[str]:
     """Replace Codex permission arguments while preserving other launch args."""
-    config_keys = {
-        "approval_policy",
-        "approvals_reviewer",
-        "default_permissions",
-        "sandbox_mode",
-    }
-    value_options = {"--ask-for-approval", "-a", "--sandbox", "-s"}
-    merged: list[str] = []
-    args = list(existing_args or ())
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--dangerously-bypass-approvals-and-sandbox":
-            index += 1
-            continue
-        if arg in value_options:
-            index += 2
-            continue
-        if arg.startswith(("--ask-for-approval=", "-a=", "--sandbox=", "-s=")):
-            index += 1
-            continue
-        if arg in {"--config", "-c"} and index + 1 < len(args):
-            key = args[index + 1].partition("=")[0].strip()
-            if key in config_keys:
-                index += 2
-                continue
-            merged.extend(args[index : index + 2])
-            index += 2
-            continue
-        if arg.startswith(("--config=", "-c=")):
-            key = arg.split("=", 1)[1].partition("=")[0].strip()
-            if key in config_keys:
-                index += 1
-                continue
-        merged.append(arg)
-        index += 1
-    return [*merged, *permission_args]
+    return [*without_codex_permission_args(existing_args), *permission_args]
 
 
 def _strip_claude_permission_launch_arg(args: list[str]) -> tuple[list[str], bool]:
@@ -5687,6 +5654,7 @@ def _publish_status(
     disconnect_evidence: Mapping[str, str] | None = None,
     turn_completed: bool = False,
     background_agents: list[BackgroundTaskInfo] | None = None,
+    reports_turn_end: bool = False,
     status_intake: int | None = None,
     status_at_intake: str | None = None,
 ) -> None:
@@ -5737,6 +5705,10 @@ def _publish_status(
     :param background_agents: Background agents a finished claude-native turn
         left running, on its ``"waiting"`` edge. Kept for snapshots until the
         next non-``waiting`` edge; ignored on every other status.
+    :param reports_turn_end: Whether an ``"idle"`` edge is the caller's proof that
+        a turn finished, which session triggers report as ``turn.completed``. Idle
+        also marks transcript lulls, PTY quiet, stops and undelivered input, so
+        only a caller holding a terminal signal sets it.
     """
     if status_intake is None:
         status_intake = _next_status_intake()
@@ -5781,6 +5753,12 @@ def _publish_status(
                     else None
                 ),
             )
+        # A newer status already won, but the ended turn's own end still reaches
+        # session triggers, keyed by its response so a replay records nothing new.
+        if persist_live_status and status == "idle" and reports_turn_end and response_id:
+            session_triggers.notify("turn.completed", session_id, occurrence=response_id)
+        elif persist_live_status and status == "failed":
+            session_triggers.notify("turn.failed", session_id, occurrence=response_id)
         return
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a
@@ -5839,6 +5817,27 @@ def _publish_status(
             response_id=response_id if turn_completed else None,
             status_intake=status_intake,
         )
+    if (
+        status == "idle"
+        and reports_turn_end
+        and persist_live_status
+        and (
+            previous_status in ("running", "waiting")
+            # A reported end counts when its running edge was never seen (a short
+            # turn, or a forwarder's end after the relay's PTY idle): its response
+            # ID keys it, so a replay records nothing new.
+            or response_id is not None
+            # A confirmed completion also clears a previous turn's late failure.
+            or (turn_completed and previous_status == "failed")
+        )
+    ):
+        # Native harnesses settle turns only through these edges, never response events.
+        turn_id = response_id or _session_active_response_cache.get(session_id)
+        session_triggers.notify("turn.completed", session_id, occurrence=turn_id)
+    elif status == "failed" and previous_status != "failed" and persist_live_status:
+        # A failure without a response may belong to an earlier turn, so it gets an
+        # identity of its own rather than the active response's.
+        session_triggers.notify("turn.failed", session_id, occurrence=response_id)
     # Mirror the transition onto the conversation row (best-effort,
     # deduplicated, off-loop) so replicas that don't hold this session's
     # runner tunnel serve the same sidebar status.
@@ -12349,8 +12348,15 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.server.startup_inputs import SENT_AT_LABEL
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
+    if SENT_AT_LABEL in labels:
+        if not at_creation:
+            # The drain holds later saved inputs behind this time, so a client may not set it.
+            raise OmnigentError("Startup send time is server-owned", code=ErrorCode.INVALID_INPUT)
+        # A /clear snapshot taken from an older server still carries the key.
+        del labels[SENT_AT_LABEL]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT

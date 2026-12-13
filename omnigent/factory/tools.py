@@ -311,7 +311,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     """The project's mandate and stages, and the identity this session works as."""
     project = call.caller.project
     tickets.require_level(call.caller, LEVEL_READ)
-    settings = factory_settings(project.config)
+    settings = await asyncio.to_thread(factory_settings, project.config)
     mandate = settings.get("mandate")
     identity_id = (call.conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
     identity = (

@@ -127,7 +127,7 @@ async def resolve_project_session_create(
         getattr(body, "host_type", None) == "managed"
         and getattr(body, "parent_session_id", None) is None
     )
-    repository = _saved_managed_repository(config) if managed else None
+    repository = saved_managed_repository(config) if managed else None
     identity_id = getattr(body, "project_identity_id", None)
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
@@ -305,7 +305,7 @@ async def authorize_role_continuation(
     return source
 
 
-def _saved_managed_repository(config: dict[str, Any]) -> str | None:
+def saved_managed_repository(config: dict[str, Any]) -> str | None:
     """The project's saved repository as a managed workspace, or ``None``.
 
     A malformed saved value is ignored rather than failing the create, since
