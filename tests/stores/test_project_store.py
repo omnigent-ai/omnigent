@@ -127,6 +127,9 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
         f"AND preferences.{preference_key} = ?",
         "DELETE FROM project_ticket_counters WHERE project_ticket_counters.workspace_id = ? "
         "AND project_ticket_counters.project_id = ?",
+        "UPDATE omnigent_conversation_metadata SET project_id=? "
+        "WHERE omnigent_conversation_metadata.workspace_id = ? "
+        "AND omnigent_conversation_metadata.project_id = ?",
         "DELETE FROM projects WHERE projects.workspace_id = ? AND projects.id = ?",
     ]
     # Normalize driver bind syntax and casts; preserve the SQL, hints and order.

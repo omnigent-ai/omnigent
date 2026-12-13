@@ -1130,6 +1130,8 @@ and their activity. Both confirmations precede any session changes. After sessio
 are archived, ticket cleanup reports progress in bounded batches; an error keeps
 the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
 closing after a partial failure keeps the changes already completed.
+The server keeps a deleted project's sessions and unfiles them, so a delete that
+skips the archive step (the API) leaves them under Unfiled.
 With `quick_pick_palette` on, open a session filed in a project, press
 Cmd/Ctrl+K and type "rename project" to open the same dialog for its project.
 Type "move project" there for the folder menu's Move choices (greyed at the
