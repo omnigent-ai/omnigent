@@ -124,6 +124,7 @@ _OMNIGENT_CODES = {
 }
 _SPACE_ERRORS = (
     SpaceError,
+    Busy,
     NotFound,
     Conflict,
     InvalidInput,

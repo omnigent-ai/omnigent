@@ -65,7 +65,7 @@ lease already holds is covered without asking again, so a block that writes
 into a directory and then removes it — the document layer's record pattern —
 rides on its own earlier hold (the record lock is what excludes that
 directory's other writers there). A wait past five seconds answers
-``Conflict(reason="busy")``, which the routes map to a retryable 503; a
+``Busy``, which the routes map to a retryable 503; a
 zero-timeout acquisition tries without waiting — Postgres's
 ``lock_timeout=0`` means no timeout, so that case uses the ``pg_try_``
 variants — and is what the drain uses to skip a note another instance holds.
@@ -627,8 +627,16 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 return
 
     def _upload_create_only(self, path: str, data: bytes) -> bool:
-        """Upload create-only; ``False`` when the path already holds anything."""
+        """Upload create-only; ``False`` when the path already holds anything.
+
+        Existence is established before the upload: a file that was there
+        before this attempt is never this attempt's, whatever its bytes, so
+        only an initially absent path can be reconciled as this upload's
+        own success after the SDK fails reporting it.
+        """
         errors = _errors()
+        if self._file_exists(path):
+            return False
         payload = io.BytesIO(data)
         try:
             self._client.files.upload(path, payload, overwrite=False)
@@ -638,7 +646,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             return False
         except TypeError:
             # The store may have persisted the file before the logger raised:
-            # bytes that match are this upload's success, not a collision.
+            # absent before, present now with these bytes, is this attempt's
+            # own success; anything else is a collision or a real absence.
             if self._try_download(path) == data:
                 return True
             if self._file_exists(path) or self._directory_exists(path):
@@ -1085,7 +1094,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 if self._read_record(space_id) is not None:
                     return  # A live space: the marker stays.
                 self._delete_file(self._join(owner_dir, segment, space_id))
-        except Conflict:
+        except Busy:
             # A create is publishing under the lock; its marker is not stale.
             return
 
@@ -1131,7 +1140,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         with self._name_lock(owner_dir, "index", query_name=query_name) as held:
             if not held:
                 # Another process holds it: the caller's retryable busy answer.
-                raise Conflict("The space owner index is busy; try again", reason="busy")
+                raise Busy("The space owner index is busy; try again")
             yield
 
     def _segment_with_room(self, owner_dir: str) -> str:

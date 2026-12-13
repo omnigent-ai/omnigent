@@ -131,6 +131,33 @@ def test_a_collision_the_sdk_reports_as_a_logger_failure_still_conflicts() -> No
     with pytest.raises(Conflict):
         files.create_json("data/x.json", {"n": 2})
     assert files.read_json("data/x.json") == {"n": 1}
+    # A pre-existing file with the very same bytes is still a collision: equal
+    # bytes cannot claim a create the earlier writer made, so the bytes stand.
+    with pytest.raises(Conflict):
+        files.create_json("data/x.json", {"n": 1})
+    assert files.read_json("data/x.json") == {"n": 1}
+
+
+def test_an_absent_file_the_sdk_persisted_before_failing_its_report_is_ours() -> None:
+    # The other half of the logger failure: an initially absent file the SDK
+    # stored before its logger raised is this upload's own success.
+    store, files_api, _ = make_volume_space_store()
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("data")
+    real_upload = files_api.upload
+    reported = {"failed": False}
+
+    def unreported_upload(path: str, contents: object, *, overwrite: bool = False) -> None:
+        if not reported["failed"] and path.endswith("x.json") and not overwrite:
+            reported["failed"] = True
+            real_upload(path, contents, overwrite=overwrite)
+            raise TypeError("the request logger failed after the store saved the file")
+        return real_upload(path, contents, overwrite=overwrite)
+
+    files_api.upload = unreported_upload
+    handle.create_json("data/x.json", {"n": 1})
+    files_api.upload = real_upload
+    assert handle.read_json("data/x.json") == {"n": 1}
 
 
 def test_a_logger_failure_that_left_no_file_is_retried() -> None:

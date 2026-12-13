@@ -917,6 +917,53 @@ async def test_a_create_waiting_too_long_for_the_owner_index_is_busy_and_retryab
     assert again.status_code == 201
 
 
+async def test_a_volume_store_lock_failure_answers_busy_through_the_route(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real volume-store coordination failure crosses the request boundary as
+    the structured retryable busy answer, not an unhandled 500."""
+    import omnigent.stores.space_store.databricks_volume as volume_module
+    from tests.stores.fake_databricks_files import (
+        VOLUME_URI,
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
+    files = FakeDatabricksFiles()
+    locks = InProcessLocks()
+    store = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI,
+        lock_coordinator=locks,
+        workspace_client=FakeWorkspaceClient(files),
+    )
+    volume_stores = SimpleNamespace(
+        db_uri=stores.db_uri,
+        conversations=stores.conversations,
+        permissions=stores.permissions,
+        spaces=store,
+    )
+    async for client in _client(_app(volume_stores, tmp_path)):
+        first = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+        assert first.status_code == 201
+        # Hold Alice's owner index from this thread: the create's lock
+        # acquisition times out and the store answers Busy at the boundary.
+        owner_dir = store._owner_dir(ALICE, first.json().get("owner_registration"))
+        with store._name_lock(owner_dir, "index", query_name="hold_index", timeout_s=10):
+            busy = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
+        assert busy.status_code == 503
+        assert busy.headers["retry-after"] == "1"
+        error = busy.json()["error"]
+        assert error["code"] == "UNAVAILABLE"
+        assert error["details"] == {"reason": "busy", "retryable": True}
+        again = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
+        assert again.status_code == 201
+        return
+
+
 async def test_store_conflicts_carry_their_reason_and_busy_ones_are_retryable() -> None:
     from omnigent.server.spaces import space_failure
     from omnigent.stores.space_store import Conflict
