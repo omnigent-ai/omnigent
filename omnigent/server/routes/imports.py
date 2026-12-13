@@ -704,14 +704,19 @@ async def _stream_local_sessions_from_host(
                     # An older host imports sqlite3 eagerly, so a Python built
                     # without it fails the whole read; say how to fix it.
                     raise missing_sqlite_error()
-                # The host's own words (it keeps paths out of them), classified
-                # so the client shows them instead of "stopped unexpectedly":
-                # re-running reads the same files, so it isn't retryable.
+                # Re-running reads the same files, so it isn't retryable. Only a
+                # classified host failure carries its own fixed message; any other
+                # text can name local paths, so it is logged and not shown.
                 host_error = data.get("error")
+                if data.get("import_code") == ImportErrorCode.HOST_READ_FAILED and isinstance(
+                    host_error, str
+                ):
+                    message = host_error
+                else:
+                    _logger.warning("The host could not read its local sessions: %s", host_error)
+                    message = "The machine couldn't read its local sessions."
                 raise LocalImportError(
-                    host_error
-                    if isinstance(host_error, str) and host_error.strip()
-                    else "The machine couldn't read its local sessions.",
+                    message,
                     import_code=ImportErrorCode.HOST_READ_FAILED,
                     code=ErrorCode.INTERNAL_ERROR,
                 )

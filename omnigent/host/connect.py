@@ -3554,7 +3554,10 @@ class HostProcess:
                     ws,
                     self._encode_frame(
                         HostImportLocalDoneFrame(
-                            request_id=frame.request_id, status="failed", error=enum_error
+                            request_id=frame.request_id,
+                            status="failed",
+                            error=enum_error,
+                            import_code=ImportErrorCode.HOST_READ_FAILED,
                         )
                     ),
                 )

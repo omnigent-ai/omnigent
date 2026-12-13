@@ -818,16 +818,37 @@ async def test_stream_local_sessions_surfaces_host_failed_count() -> None:
     assert conn.pending_import_local == {}
 
 
-async def test_stream_local_sessions_raises_on_failed_done() -> None:
-    """A ``done`` frame with status='failed' surfaces the host's error, not a hang."""
+@pytest.mark.parametrize(
+    "done, expected_message",
+    [
+        # Unclassified text (a legacy host's str(exc)) can name local paths: not shown.
+        (
+            {"status": "failed", "error": "host blew up at /home/x/.codex"},
+            "The machine couldn't read its local sessions.",
+        ),
+        # A classified host failure carries its own fixed message, which is shown.
+        (
+            {
+                "status": "failed",
+                "error": "Codex sessions could not be listed on this machine.",
+                "import_code": "host_read_failed",
+            },
+            "Codex sessions could not be listed on this machine.",
+        ),
+    ],
+)
+async def test_stream_local_sessions_raises_on_failed_done(
+    done: dict[str, object], expected_message: str
+) -> None:
+    """A ``done`` frame with status='failed' ends the import instead of hanging."""
     conn = SimpleNamespace(host_id="h1", pending_import_local={})
 
     class _Reg:
         def send_text(self, host_conn: object, frame: str) -> None:
             (queue,) = conn.pending_import_local.values()
-            queue.put_nowait(("done", {"status": "failed", "error": "host blew up"}))
+            queue.put_nowait(("done", done))
 
-    with pytest.raises(OmnigentError, match="host blew up"):
+    with pytest.raises(LocalImportError) as raised:
         _ = [
             session
             async for session in _stream_local_sessions_from_host(
@@ -837,6 +858,8 @@ async def test_stream_local_sessions_raises_on_failed_done() -> None:
                 limit=5,
             )
         ]
+    assert raised.value.message == expected_message
+    assert raised.value.import_code == ImportErrorCode.HOST_READ_FAILED
     assert conn.pending_import_local == {}
 
 

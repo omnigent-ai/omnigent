@@ -1794,7 +1794,8 @@ class HostImportLocalDoneFrame:
 
     :param request_id: Correlates to the :class:`HostImportLocalFrame`.
     :param status: ``"ok"`` or ``"failed"``.
-    :param error: Failure detail when ``status`` is ``"failed"``.
+    :param error: Failure detail when ``status`` is ``"failed"``. Free text from an
+        unclassified failure, which the server does not show its client.
     :param failed: Count of enumerated sessions the host could not read/parse
         (skipped, no session frame sent). The server folds these into its own
         failed tally so the reported counts account for every target.
@@ -1811,6 +1812,8 @@ class HostImportLocalDoneFrame:
     failed: int = 0
     failures: list[_JsonObject] = field(default_factory=list)
     skipped: int = 0
+    # Set when ``error`` is a fixed message for a classified failure (an import code).
+    import_code: str | None = None
 
 
 @dataclass
@@ -3007,6 +3010,8 @@ def encode_host_frame(frame: HostFrame) -> str:
         # Only a server that sent a skip list gets skips back.
         if frame.skipped:
             done_payload["skipped"] = frame.skipped
+        if frame.import_code is not None:
+            done_payload["import_code"] = frame.import_code
         return _encode_payload(done_payload)
     if isinstance(frame, HostImportLocalProgressFrame):
         progress_payload: _JsonObject = {
@@ -4792,6 +4797,7 @@ def _decode_import_local_done(msg: _JsonObject) -> HostImportLocalDoneFrame:
         failed=raw_failed if isinstance(raw_failed := msg.get("failed"), int) else 0,
         failures=failures,
         skipped=_optional_count(msg, "skipped"),
+        import_code=_optional_nullable_str(msg, "import_code"),
     )
 
 
