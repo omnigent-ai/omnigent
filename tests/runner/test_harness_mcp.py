@@ -175,9 +175,7 @@ async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs
         harness="claude-native",
         cwd=project,
         codex_home=None,
-        claude_launch_env=_complete_launch_env(
-            HOME=str(home), CLAUDE_CONFIG_DIR=str(session_dir)
-        ),
+        claude_launch_env=_complete_launch_env(HOME=str(home), CLAUDE_CONFIG_DIR=str(session_dir)),
     )
 
     assert failures == {}
@@ -189,9 +187,7 @@ async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs
         harness="claude-native",
         cwd=project,
         codex_home=None,
-        claude_launch_env=_complete_launch_env(
-            HOME=str(home), CLAUDE_CONFIG_DIR=str(session_dir)
-        ),
+        claude_launch_env=_complete_launch_env(HOME=str(home), CLAUDE_CONFIG_DIR=str(session_dir)),
     )
     assert output == "session-answer"
     # The session's server answered; the ambient one never started (no startup
@@ -263,7 +259,6 @@ async def test_a_session_token_differs_from_the_runner_environment(
     assert failures == {"github": "has an unsupported configuration"}
     assert github2.pid() is None
     await harness_mcp.shutdown_harness_mcp()
-
 
 
 async def test_a_claude_session_without_a_launch_env_declines(home, tmp_path, stubs) -> None:
