@@ -175,6 +175,20 @@ for (const goneEvent of ["destroyed", "render-process-gone", "did-navigate"]) {
     notes.addTaker(queued, SERVER);
     assert.deepEqual(queued.sent, [], "the queued note went with its panel");
   });
+
+  test(`a settled queued note still reaches its page after its panel goes away (${goneEvent})`, (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const notes = createFloatingLaunchNotes({ log: () => {} });
+    const panel = page();
+    const queued = page();
+    notes.deliver(queued, note, SERVER, panel);
+    notes.settle("conv_1", note.stableId, panel);
+
+    panel.emit(goneEvent);
+    notes.addTaker(queued, SERVER);
+
+    assert.deepEqual(queued.sent, [[FLOATING_LAUNCH_NOTE_CHANNEL, show]]);
+  });
 }
 
 test("a document that is replaced takes its shown notes, but a queued note waits for its page", (t) => {

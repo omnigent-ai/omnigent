@@ -58,11 +58,14 @@ function createFloatingLaunchNotes(options = {}) {
     }
   }
 
-  /** The panel that delivers notes: when it goes away or reloads, its notes are withdrawn with it. */
+  /**
+   * The panel that delivers notes: when it goes away or reloads, the notes it hasn't settled are
+   * withdrawn with it. A settled note's message is posted, so it still waits for its page.
+   */
   function watchOwner(owner) {
     if (watchedOwners.has(owner)) return;
     watchedOwners.add(owner);
-    const gone = () => withdrawWhere((entry) => entry.owner === owner);
+    const gone = () => withdrawWhere((entry) => entry.owner === owner && !entry.settled);
     owner.on?.("destroyed", gone);
     owner.on?.("render-process-gone", gone);
     owner.on?.("did-navigate", gone);
