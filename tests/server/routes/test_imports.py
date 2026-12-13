@@ -26,6 +26,7 @@ from omnigent.server.routes.imports import (
     create_imports_router,
 )
 from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
+from omnigent.session_import.errors import LocalImportError
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -1555,3 +1556,113 @@ async def test_import_anchors_compactions_to_the_item_before_them(
     loaded = _load_initial_history(store, session_id)
     assert loaded.last_compaction_created_at is not None
     assert [item.id for item in loaded.items[-2:]] == [item.id for item in stored[-2:]]
+
+
+def _stream_test_app(
+    db_uri: str,
+    fake_stream: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[object, SqlAlchemyConversationStore]:
+    """A buffered/stream import app whose host stream is replaced by *fake_stream*."""
+    from fastapi import FastAPI
+
+    from omnigent.server.routes import imports as imports_module
+
+    _seed_claude_agent(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(imports_module, "_stream_local_sessions_from_host", fake_stream)
+    host_conn = SimpleNamespace(
+        host_id="host_0123456789abcdef0123456789abcdef", pending_import_local={}
+    )
+    host_registry = SimpleNamespace(get=lambda host_id: host_conn)
+    host_store = SimpleNamespace(get_host=lambda host_id: SimpleNamespace(user_id=None))
+    app = FastAPI()
+    app.include_router(
+        imports_module.create_imports_router(
+            conversation_store,
+            SqlAlchemyAgentStore(db_uri),
+            host_registry=host_registry,  # type: ignore[arg-type]
+            host_store=host_store,  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    return app, conversation_store
+
+
+def _streamed_claude_session(external_id: str, text: str) -> dict[str, object]:
+    return {
+        "external_session_id": external_id,
+        "workspace": "/repo/on/host",
+        "items": [
+            {
+                "type": "message",
+                "response_id": "claude:turn-1",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+            }
+        ],
+        "title": external_id,
+        "source": "claude",
+    }
+
+
+async def test_local_import_storage_error_fails_only_its_session(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A storage error while saving one session fails that session; the batch continues."""
+    import httpx
+
+    original_append = SqlAlchemyConversationStore.append
+
+    def _failing_append(self: SqlAlchemyConversationStore, conversation_id: str, items: object):
+        if any("explode" in str(item) for item in items):  # type: ignore[attr-defined]
+            raise RuntimeError("storage backend went away")
+        return original_append(self, conversation_id, items)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "append", _failing_append)
+
+    async def _fake_stream(**_kwargs: object):
+        yield _streamed_claude_session("claude-explode", "explode")
+        yield _streamed_claude_session("claude-fine", "a fine prompt")
+
+    app, _store = _stream_test_app(db_uri, _fake_stream, monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        resp = await c.post(
+            "/v1/imports/local/stream",
+            json={"host_id": "host_0123456789abcdef0123456789abcdef", "source": "claude"},
+        )
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    assert [e["external_session_id"] for e in events if e["event"] == "failed"] == [
+        "claude-explode"
+    ]
+    done = events[-1]
+    assert done["event"] == "done"
+    assert done["imported"] == 1
+    assert done["failed"] == 1
+
+
+async def test_host_disconnect_marker_ends_the_import_as_host_disconnected() -> None:
+    """A tunnel that drops mid-import ends the stream with the retryable disconnect code."""
+    from omnigent.server.routes import imports as imports_module
+    from omnigent.session_import.errors import ImportErrorCode
+
+    host_conn = SimpleNamespace(host_id="host_disc", pending_import_local={})
+    host_registry = SimpleNamespace(send_text=lambda conn, text: None)
+    stream = imports_module._stream_local_sessions_from_host(
+        host_registry=host_registry,  # type: ignore[arg-type]
+        host_conn=host_conn,  # type: ignore[arg-type]
+        source="claude",
+        limit=5,
+    )
+    first = asyncio.ensure_future(stream.__anext__())
+    while not host_conn.pending_import_local:
+        await asyncio.sleep(0)
+    (queue,) = host_conn.pending_import_local.values()
+    queue.put_nowait(("disconnected", {}))
+    with pytest.raises(LocalImportError) as raised:
+        await first
+    assert raised.value.import_code == ImportErrorCode.HOST_DISCONNECTED
+    assert raised.value.retryable is True

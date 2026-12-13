@@ -37,6 +37,10 @@ from omnigent.session_import import (
     ImportSource,
     title_from_items,
 )
+from omnigent.session_import.errors import (
+    ImportErrorCode,
+    LocalImportError,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import ConversationAlreadyExistsError
 from omnigent.stores.host_store import HostStore
@@ -301,11 +305,17 @@ async def _stream_local_sessions_from_host(
             try:
                 kind, data = await asyncio.wait_for(queue.get(), timeout=_HOST_IMPORT_TIMEOUT_S)
             except TimeoutError as exc:
-                raise OmnigentError(
+                raise LocalImportError(
                     f"host '{host_conn.host_id}' stalled mid-import "
                     f"(no session within {_HOST_IMPORT_TIMEOUT_S:.0f}s)",
-                    code=ErrorCode.CONFLICT,
+                    import_code=ImportErrorCode.HOST_UNRESPONSIVE,
+                    details={"silent_seconds": int(_HOST_IMPORT_TIMEOUT_S)},
                 ) from exc
+            if kind == "disconnected":
+                raise LocalImportError(
+                    f"host '{host_conn.host_id}' disconnected mid-import",
+                    import_code=ImportErrorCode.HOST_DISCONNECTED,
+                )
             if kind == "progress":
                 continue
             if kind == "session":
@@ -352,6 +362,16 @@ def _anchor_compactions(items: list[NewConversationItem]) -> list[NewConversatio
             update={"data": item.data.model_copy(update={"last_item_id": boundary_id})}
         )
     return anchored
+
+
+def _already_imported_error(message: str, session_id: str) -> LocalImportError:
+    """The 409 for a duplicate import, naming the session that already exists."""
+    return LocalImportError(
+        message,
+        import_code=ImportErrorCode.ALREADY_IMPORTED,
+        code=ErrorCode.CONFLICT,
+        details={"session_id": session_id},
+    )
 
 
 def create_imports_router(
@@ -475,9 +495,13 @@ def create_imports_router(
                 project_id=resolved_create.project_id,
             )
         except ConversationAlreadyExistsError as exc:
-            raise OmnigentError(
+            # Name the row that holds the import: a store may assign its own id.
+            existing = await asyncio.to_thread(
+                conversation_store.find_conversation_by_external_session_id, external_session_id
+            )
+            raise _already_imported_error(
                 "This source session has already been imported",
-                code=ErrorCode.CONFLICT,
+                existing.id if existing is not None else conversation_id,
             ) from exc
         try:
             await asyncio.to_thread(
@@ -730,6 +754,16 @@ def create_imports_router(
                     external_session_id,
                     source,
                     "This session's host is no longer available to you.",
+                )
+                continue
+            except Exception:
+                # One session's storage failure must not end the batch; the
+                # details stay in the server log, not in the user's message.
+                _logger.exception("import_local: saving a session failed source=%r", source)
+                _fail(
+                    external_session_id,
+                    source,
+                    "This session could not be saved. Import again to retry it.",
                 )
                 continue
             counts["imported"] += 1
