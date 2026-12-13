@@ -1532,8 +1532,11 @@ async def archive_idle_launched_sessions(
     this automation's launch label are archived, never the run or polling
     sessions themselves, members other automations or the owner started, or a
     person's fork (a fork drops the launch label). Pinned or busy members are
-    kept, and each archive is one conditional write, so a member that resumed
-    after the read stays open. Failures are logged and never fail the run.
+    kept, and so is any member with children — running or finished — so
+    retention never stops work beneath a session and its teardown never walks
+    a descendant tree; each archive is one conditional write, so a member
+    that resumed, gained a child or was pinned after the read stays open.
+    Failures are logged and never fail the run.
     Off entirely — no statements — unless the live automation_idle_archive
     flag is on, the idle window is set, and the automation opted in with
     its ``idle_archive`` task option.
@@ -1599,6 +1602,11 @@ async def archive_idle_launched_sessions(
                     or _idle_archive_protected(member)
                 ):
                     continue
+                # A session with children is never archived, even idle finished
+                # ones: teardown would otherwise stop work beneath it, and the
+                # archive re-checks this under its locks.
+                if await asyncio.to_thread(store.has_child_conversation, member.id):
+                    continue
                 # Only the replica holding the session's host tunnel can stop its runner.
                 if await asyncio.to_thread(
                     archive_teardown_is_elsewhere,
@@ -1621,9 +1629,21 @@ async def archive_idle_launched_sessions(
                     sessions, and stale entries are harmless — archived
                     sessions never surface in a list — and age out of the
                     per-user caches' LRU eviction.
+
+                    The archive refused any session with children, so the
+                    teardown collects no descendants; this re-check guards the
+                    vanishing window where one lands anyway, keeping the
+                    retention path off the descendant walk.
                     """
 
                     if not await asyncio.to_thread(store.archive_if_idle, member_id, cutoff):
+                        return
+                    if await asyncio.to_thread(store.has_child_conversation, member_id):
+                        _logger.warning(
+                            "scheduled fire: archived session %s gained a child; skipping its "
+                            "runner teardown",
+                            member_id,
+                        )
                         return
                     _spawn_archive_stop(
                         member_id,

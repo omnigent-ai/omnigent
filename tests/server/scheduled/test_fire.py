@@ -6744,3 +6744,79 @@ async def test_an_ordinary_continued_automation_firing_archives_its_idle_workers
     # Retention leaves read state alone: archived sessions never surface, and
     # the entry ages out of the per-user cache's LRU instead of a viewer walk.
     assert _read_state_entry("alice@example.com", worker.id) == (123, True)
+
+
+@pytest.mark.asyncio
+async def test_a_firing_keeps_idle_workers_with_sub_agents(tmp_path, monkeypatch) -> None:
+    """A session with any child is never archived — before or after the snapshot.
+
+    The conservative rule covers running and finished children alike, and the
+    conditional write re-checks it under the archive's locks, so a child that
+    lands after the caller's read refuses the archive too.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    window = 60
+    uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    store = SqlAlchemyConversationStore(uri)
+    monitor = store.create_conversation(title="Slack trigger")
+    names = ("childless", "running_child", "finished_child", "raced_child")
+    workers = {name: store.create_conversation(title=name) for name in names}
+    for worker in workers.values():
+        store.add_new_sibling(monitor.id, worker.id, user_id="alice")
+        store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+        _age_session(store, worker.id, int(time.time()) - window - 60)
+    # A running sub-agent, and a finished one: both keep their parent.
+    running_child = store.create_conversation(
+        parent_conversation_id=workers["running_child"].id, title="busy child"
+    )
+    store.create_conversation(
+        parent_conversation_id=workers["finished_child"].id, title="finished child"
+    )
+    # A child that lands after the snapshot: the write's locked recheck refuses.
+    raced_child = store.create_conversation(
+        parent_conversation_id=workers["raced_child"].id, title="late child"
+    )
+    for child in (running_child, raced_child):
+        _age_session(store, child.id, int(time.time()) - window - 60, live_status="running")
+    del running_child, raced_child
+
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    # The snapshot's child check misses the raced child; the write must not.
+    real_has_child = store.has_child_conversation
+
+    def misses_the_raced_child(conversation_id):
+        if conversation_id == workers["raced_child"].id:
+            return False
+        return real_has_child(conversation_id)
+
+    monkeypatch.setattr(store, "has_child_conversation", misses_the_raced_child)
+    deps = _idle_archive_deps(store, window=window)
+
+    with recorded_statements(db_uri=uri) as statements:
+        await fire_mod.archive_idle_launched_sessions(
+            deps,
+            SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+            store.get_conversation(monitor.id),
+        )
+
+    assert stopped == [workers["childless"].id]
+    archived = {
+        name for name, worker in workers.items() if store.get_conversation(worker.id).archived
+    }
+    assert archived == {"childless"}
+    # The child check is one bounded existence read: an indexed parent lookup
+    # capped at one row, not a descendant walk.
+    child_reads = [
+        statement
+        for statement in statements
+        if "conversations.parent_conversation_id = ?" in statement
+    ]
+    assert child_reads, statements
+    assert all("LIMIT" in statement for statement in child_reads)

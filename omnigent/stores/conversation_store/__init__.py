@@ -1562,6 +1562,15 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def has_child_conversation(self, conversation_id: str) -> bool:
+        """
+        Whether any conversation names *conversation_id* as its parent.
+
+        One bounded existence read over the child-listing index; never
+        hydrates the children.
+        """
+        raise NotImplementedError
+
     def archive_if_idle(self, conversation_id: str, idle_before: int) -> bool:
         """
         Archive a session only if nothing has kept it alive since ``idle_before``.

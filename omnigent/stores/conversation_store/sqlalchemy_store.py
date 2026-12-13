@@ -6303,6 +6303,15 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
+    def has_child_conversation(self, conversation_id: str) -> bool:
+        """Whether any conversation names *conversation_id* as its parent.
+
+        One row over the child-listing index (``idx_conversations_parent``);
+        never hydrates the children.
+        """
+        with self._conv_session("has_child_conversation") as session:
+            return self._has_child(session, conversation_id)
+
     def _idle_archive_active(self) -> bool:
         """Whether idle-archive coordination should run right now.
 
@@ -6313,12 +6322,28 @@ class SqlAlchemyConversationStore(ConversationStore):
         gate = self.idle_archive_gate
         return gate is not None and gate()
 
+    @staticmethod
+    def _has_child(session: Session, conversation_id: str) -> bool:
+        """One bounded, indexed read: does this session have any child?"""
+        return (
+            session.scalars(
+                select(SqlConversation.id)
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.parent_conversation_id == conversation_id,
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
+
     def archive_if_idle(self, conversation_id: str, idle_before: int) -> bool:
         """
         Archive a session only if nothing has kept it alive since ``idle_before``.
 
         The idle check and the archive share one write: a session that gained
-        activity, a pin or in-flight work after the caller read it stays open.
+        activity, a pin, a child or in-flight work after the caller read it
+        stays open.
         Busy state is re-read under the metadata row lock, and — while
         retention runs — the conversation row lock that pin writers also take,
         so a pin committing beside the protection read refuses the archive
@@ -6360,6 +6385,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     # Serializes with pin writers, which take the same lock while
                     # retention runs.
                     self._lock_conversation(session, conversation_id)
+                # Retention never archives a session with children, even finished
+                # ones: the check runs under the archive's locks too, so a child
+                # created after the caller's snapshot refuses the archive.
+                if self._has_child(session, conversation_id):
+                    raise _IdleArchiveRefused(conversation_id)
                 keys = session.scalars(
                     select(SqlConversationLabel.key)
                     .where(
