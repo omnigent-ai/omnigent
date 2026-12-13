@@ -20,7 +20,6 @@ import pytest_asyncio
 from omnigent.db.utils import generate_agent_id
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import FactoryInstructionsProvider
-from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runtime import get_artifact_store
 from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
@@ -254,9 +253,6 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     assert _init_bodies(requests) == []
 
     # Accepting a mandate proposal is the other way to edit it.
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id, actor_user_id=ALICE, changes={"enabled": True}
-    )
     proposals = f"/v1/projects/{project_id}/factory/mandate-proposals"
     proposal = await client.post(proposals, json={"text": "Ship hourly."}, headers=AS_ALICE)
     assert proposal.status_code == 200, proposal.text
@@ -500,3 +496,49 @@ async def test_disabling_factory_during_a_pass_starts_no_further_session_work(
     first_push.set()
     await _settle()
     assert len(_pushed(requests)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_persona_edit_through_the_factory_tool_pushes_that_roles_sessions(
+    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.tools import FactoryTools
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    client, app = factory_app
+    requests: list[httpx.Request] = []
+    _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
+    project_id = await _project(client, db_uri)
+    # A Factory tool needs the project's Lead; reading it as the owner creates it.
+    await asyncio.to_thread(app.state.factory.identities.get_lead, project_id, actor_user_id=ALICE)
+    store = SqlAlchemyConversationStore(db_uri)
+    # The calling session belongs to the project's owner, so its tools act for them.
+    caller_id = _live_session(db_uri, project_id)
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, caller_id, LEVEL_OWNER)
+    caller_session = store.get_conversation(caller_id)
+    assert caller_session is not None
+    tools = FactoryTools(app.state.factory)
+    created = await tools.call(
+        caller_session, "identity_create", {"name": "Writer", "instructions": "Write notes."}, None
+    )
+    assert not created.get("isError"), created
+    role_id = json.loads(created["result"]["output"])["id"]
+    role_session = _live_session(db_uri, project_id, identity_id=role_id)
+    await _initialize(app, db_uri, role_session)
+    requests.clear()
+
+    updated = await tools.call(
+        caller_session,
+        "identity_update",
+        {"identity_id": role_id, "instructions": "Write the changelog."},
+        None,
+        request=SimpleNamespace(app=app, state=SimpleNamespace()),
+    )
+    assert not updated.get("isError"), updated
+    await _settle()
+    pushed = _pushed(requests)
+    assert [session_id for session_id, _ in pushed] == [role_session]
+    assert "Write the changelog." in pushed[0][1]
