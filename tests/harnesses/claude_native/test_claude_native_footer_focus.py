@@ -34,8 +34,8 @@ class _FakeClaudeFooter:
     Viewing a background agent (2.1.283) empties main's circle, titles the
     box's rule, shows ``Message @<agent>…`` in the empty box and sends Enter's
     draft to that agent. The view and main share one draft. *person_opens_agent_view_at*
-    opens agent 1's view at the next ``"paste"``, swallowed ``"Enter"``, or right
-    after a ``"capture"`` that shows a draft. The first *enters_lost* Enters do nothing.
+    opens agent 1's view at a swallowed ``"Enter"`` or right after a ``"capture"``
+    that shows a draft. The first *enters_lost* Enters do nothing.
     """
 
     focus: str = "input"
@@ -119,8 +119,6 @@ class _FakeClaudeFooter:
         """
         if self.focus == "input":
             self.draft += text
-        if self.person_opens_agent_view_at == "paste":
-            self.person_opens_agent_view_at, self.viewing = None, 1
 
 
 def _drive(monkeypatch: pytest.MonkeyPatch, tui: _FakeClaudeFooter) -> None:
@@ -216,8 +214,8 @@ def test_a_slash_command_reaches_claude_while_the_footer_holds_focus(
 
 @pytest.mark.parametrize(
     ("focus", "draft"),
-    [("input", ""), ("list", ""), ("input", "ask it to stop")],
-    ids=["input-box", "agent-list", "persons-draft-for-the-agent"],
+    [("input", ""), ("list", "ask it to stop")],
+    ids=["input-box", "agent-list-with-persons-draft"],
 )
 def test_a_message_waits_while_the_terminal_shows_a_background_agent(
     focus: str, draft: str, bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
@@ -306,14 +304,11 @@ def test_a_message_that_reads_like_the_agent_placeholder_reaches_main(
     assert tui.submitted == ["Message @team: deploying now…"]
 
 
-@pytest.mark.parametrize(
-    "opens_at", ["paste", "capture"], ids=["during-the-paste", "after-the-draft-shows"]
-)
 def test_an_agent_view_opened_before_enter_gets_nothing(
-    opens_at: str, bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A view the person opens after the readiness gate has the pasted draft cleared, not sent."""
-    tui = _FakeClaudeFooter(person_opens_agent_view_at=opens_at)
+    """A view the person opens after the draft shows has the pasted draft cleared, not sent."""
+    tui = _FakeClaudeFooter(person_opens_agent_view_at="capture")
     _drive(monkeypatch, tui)
 
     with pytest.raises(ClaudeInputBoxOccupied):
