@@ -128,6 +128,17 @@ def test_files_are_create_only_and_read_back(store: SpaceStore) -> None:
     assert files.read_json("data/x.json") == {"n": 1}
     files.mkdirs("data/sub")
     assert files.list_paths("data") == ["sub", "x.json"]
+    # A pre-existing file with the very same bytes is still a collision:
+    # equal bytes cannot claim a create an earlier writer made.
+    with pytest.raises(Conflict):
+        files.create_json("data/x.json", {"n": 1})
+    assert files.read_json("data/x.json") == {"n": 1}
+    # A live directory at a path refuses a file there and reads back as
+    # corrupt data, matching a file read of a directory on both stores.
+    with pytest.raises(Conflict):
+        files.create_json("data/sub", {"n": 1})
+    with pytest.raises(CorruptData, match="found a directory"):
+        files.read_json("data/sub")
     with pytest.raises(NotFound):
         files.list_paths("missing")
     with pytest.raises(NotFound):

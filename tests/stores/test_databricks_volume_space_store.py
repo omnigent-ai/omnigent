@@ -11,7 +11,6 @@ import omnigent.stores.space_store.databricks_volume as volume_module
 from omnigent.stores.space_store import (
     Busy,
     Conflict,
-    CorruptData,
     InvalidInput,
     NotFound,
     SpaceStore,
@@ -57,6 +56,17 @@ def _holder(
 
 
 # ── Construction ───────────────────────────────────────────
+
+
+def make_volume_space_store_with_flag(maintain):  # type: ignore[no-untyped-def]
+    """A volume store whose maintenance reads a live flag."""
+    files = FakeDatabricksFiles()
+    locks = InProcessLocks()
+    store = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
+    )
+    store._maintain_flag = maintain  # type: ignore[method-assign]
+    return store, files, locks
 
 
 def _real_lock_stores(db_uri: str, *, count: int = 1, maintain: bool = True):  # type: ignore[no-untyped-def]
@@ -130,11 +140,6 @@ def test_a_collision_the_sdk_reports_as_a_logger_failure_still_conflicts() -> No
     files.create_json("data/x.json", {"n": 1})
     with pytest.raises(Conflict):
         files.create_json("data/x.json", {"n": 2})
-    assert files.read_json("data/x.json") == {"n": 1}
-    # A pre-existing file with the very same bytes is still a collision: equal
-    # bytes cannot claim a create the earlier writer made, so the bytes stand.
-    with pytest.raises(Conflict):
-        files.create_json("data/x.json", {"n": 1})
     assert files.read_json("data/x.json") == {"n": 1}
 
 
@@ -220,16 +225,6 @@ def test_a_file_and_a_directory_cannot_be_created_at_one_path_together(
         engine.dispose()
 
 
-def test_a_directory_in_the_way_matches_the_local_store() -> None:
-    store, _, _ = make_volume_space_store()
-    handle = store.space_files(store.create(ALICE, "Board").id)
-    handle.mkdirs("data/sub")
-    with pytest.raises(Conflict, match="already exists"):
-        handle.create_json("data/sub", {"n": 1})
-    with pytest.raises(CorruptData, match="found a directory"):
-        handle.read_json("data/sub")
-
-
 def test_listings_come_back_name_sorted() -> None:
     # The Files API lists files before directories, neither group by name.
     # The entries consumed per call equal the directory's physical entries:
@@ -270,46 +265,51 @@ def test_listings_come_back_name_sorted() -> None:
 
 
 def test_a_rename_racing_a_delete_cannot_resurrect_the_space(
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The rename holds the scope's shared lock from before its read to after
     # its write, so a delete in between answers busy instead of sliding in.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
-    store, files_api, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    arrived, resume = files_api.gate_calls(f"spaces/{space.id}/space.json")
-    gated_once = {"seen": False}
+    store, files_api, engine = _real_lock_stores(db_uri, maintain=False)
+    try:
+        space = store.create(ALICE, "Board")
+        arrived, resume = files_api.gate_calls(f"spaces/{space.id}/space.json")
+        gated_once = {"seen": False}
 
-    def first_reader_only(path: str) -> None:
-        for substring, gate_arrived, gate_resume in list(files_api._gates):
-            if substring in path and not gated_once["seen"]:
-                gated_once["seen"] = True
-                files_api._gates.remove((substring, gate_arrived, gate_resume))
-                gate_arrived.set()
-                gate_resume.wait(10)
+        def first_reader_only(path: str) -> None:
+            for substring, gate_arrived, gate_resume in list(files_api._gates):
+                if substring in path and not gated_once["seen"]:
+                    gated_once["seen"] = True
+                    files_api._gates.remove((substring, gate_arrived, gate_resume))
+                    gate_arrived.set()
+                    gate_resume.wait(10)
 
-    files_api._gated = first_reader_only  # type: ignore[method-assign]
-    renamed: dict[str, object] = {}
+        files_api._gated = first_reader_only  # type: ignore[method-assign]
+        renamed: dict[str, object] = {}
 
-    def renamer() -> None:
-        renamed["result"] = store.rename(space.id, "Back")
+        def renamer() -> None:
+            renamed["result"] = store.rename(space.id, "Back")
 
-    thread = threading.Thread(target=renamer)
-    thread.start()
-    assert arrived.wait(10)
-    with pytest.raises(Busy, match="busy"):
-        store.delete(space.id)
-    resume.set()
-    thread.join(10)
-    assert renamed["result"] is not None
-    # The delete that waited out goes on to remove the renamed space.
-    assert store.delete(space.id) is True
-    while store._drain_step():
-        pass
-    assert store.get(space.id) is None
+        thread = threading.Thread(target=renamer)
+        thread.start()
+        assert arrived.wait(10)
+        with pytest.raises(Busy, match="busy"):
+            store.delete(space.id)
+        resume.set()
+        thread.join(10)
+        assert renamed["result"] is not None
+        # The delete that waited out goes on to remove the renamed space.
+        assert store.delete(space.id) is True
+        while store._drain_step():
+            pass
+        assert store.get(space.id) is None
+    finally:
+        engine.dispose()
 
 
 def test_a_page_racing_a_create_keeps_the_new_spaces_marker(
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A create between its marker and its metadata must not have its marker
@@ -318,36 +318,71 @@ def test_a_page_racing_a_create_keeps_the_new_spaces_marker(
     # the owner lock across its whole publication, and a page's repair takes
     # that lock and rechecks the metadata first. Age is only the trigger.
     monkeypatch.setattr(volume_module, "_MARKER_GRACE_MS", 0)
-    store, files_api, _ = make_volume_space_store(maintain=False)
-    store.create(ALICE, "Existing")
-    arrived, resume = files_api.gate_calls("files")
-    gated_once = {"seen": False}
+    store, files_api, engine = _real_lock_stores(db_uri, maintain=False)
+    try:
+        store.create(ALICE, "Existing")
+        arrived, resume = files_api.gate_calls("files")
+        gated_once = {"seen": False}
 
-    def first_creator_only(path: str) -> None:
-        for substring, gate_arrived, gate_resume in list(files_api._gates):
-            if substring in path and not gated_once["seen"] and path.endswith("/files"):
-                gated_once["seen"] = True
-                files_api._gates.remove((substring, gate_arrived, gate_resume))
-                gate_arrived.set()
-                gate_resume.wait(10)
+        def first_creator_only(path: str) -> None:
+            for substring, gate_arrived, gate_resume in list(files_api._gates):
+                if substring in path and not gated_once["seen"] and path.endswith("/files"):
+                    gated_once["seen"] = True
+                    files_api._gates.remove((substring, gate_arrived, gate_resume))
+                    gate_arrived.set()
+                    gate_resume.wait(10)
 
-    files_api._gated = first_creator_only  # type: ignore[method-assign]
-    created: dict[str, object] = {}
+        files_api._gated = first_creator_only  # type: ignore[method-assign]
+        created: dict[str, object] = {}
 
-    def creator() -> None:
-        created["space"] = store.create(ALICE, "New")
+        def creator() -> None:
+            created["space"] = store.create(ALICE, "New")
 
-    thread = threading.Thread(target=creator)
+        thread = threading.Thread(target=creator)
+        thread.start()
+        assert arrived.wait(10)
+        assert [space.name for space in store.list_owned_page(ALICE, limit=10)[0]] == ["Existing"]
+        resume.set()
+        thread.join(10)
+        space = created["space"]
+        assert store.get(space.id) is not None
+        # Owner pages order by marker name, not creation.
+        names = sorted(entry.name for entry in store.list_owned_page(ALICE, limit=10)[0])
+        assert names == ["Existing", "New"]
+    finally:
+        engine.dispose()
+
+
+def test_an_empty_owner_listing_never_waits_behind_the_owner_index() -> None:
+    # The newest segment is never retired — nothing can follow it — so an
+    # empty owner page must not take the owner index at all: a GET answers
+    # at once while a create holds the lock, not with a busy error.
+    store, _, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    assert store.delete(space.id) is True
+    while store._drain_step():
+        pass
+    assert store.list_owned_page(ALICE, limit=10) == ([], None)
+
+    owner_dir = store._owner_dir(ALICE, None)
+    held, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with store._name_lock(owner_dir, "index", query_name="hold", timeout_s=10):
+            held.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=holder)
     thread.start()
-    assert arrived.wait(10)
-    assert [space.name for space in store.list_owned_page(ALICE, limit=10)[0]] == ["Existing"]
-    resume.set()
-    thread.join(10)
-    space = created["space"]
-    assert store.get(space.id) is not None
-    # Owner pages order by marker name, not creation.
-    names = sorted(entry.name for entry in store.list_owned_page(ALICE, limit=10)[0])
-    assert names == ["Existing", "New"]
+    assert held.wait(10)
+    try:
+        # The emptied segment is the newest one: the page skips its
+        # retirement instead of waiting for the lock.
+        assert store.list_owned_page(ALICE, limit=10) == ([], None)
+    finally:
+        release.set()
+        thread.join(10)
+    assert store.owns_any(ALICE) is False
 
 
 def test_a_stale_marker_older_than_the_grace_is_repaired() -> None:
@@ -434,12 +469,16 @@ def test_a_step_never_materializes_a_wide_directory(
         before = len(held())
         store._drain_step()
         removed.append(before - len(held()))
-        # The subtree's listings stay within the read budget; enumerating the
-        # pending notes is budget-free, bounded only by the candidate cap.
-        assert (
-            files.listed_entries
-            <= volume_module._DRAIN_READS_PER_STEP + volume_module._DRAIN_NOTE_CANDIDATES
-        )
+        # The step's sequential calls — listings, delete waves, directory
+        # removals — stay within the call budget; enumerating the pending
+        # notes is budget-free, bounded only by the candidate cap.
+        step_calls = [
+            call
+            for call in files.calls
+            if call.split(":", 1)[0] in {"list", "delete", "delete_directory"}
+            and "/.trash/" not in call
+        ]
+        assert len(step_calls) <= volume_module._DRAIN_READS_PER_STEP
         files.reset_calls()
         steps += 1
         if not held():
@@ -556,57 +595,33 @@ def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> Non
 
 
 def test_exclusive_yields_false_after_its_wait_and_comes_back_after_release(
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
-    store, _, _ = make_volume_space_store()
-    handle = store.space_files(store.create(ALICE, "Board").id)
-    held = threading.Event()
-    release = threading.Event()
+    store, _, engine = _real_lock_stores(db_uri)
+    try:
+        handle = store.space_files(store.create(ALICE, "Board").id)
+        held = threading.Event()
+        release = threading.Event()
 
-    def holder() -> None:
+        def holder() -> None:
+            with handle.exclusive("lifecycle") as got:
+                assert got
+                held.set()
+                release.wait(10)
+
+        thread = threading.Thread(target=holder)
+        thread.start()
+        assert held.wait(10)
         with handle.exclusive("lifecycle") as got:
-            assert got
-            held.set()
-            release.wait(10)
-
-    thread = threading.Thread(target=holder)
-    thread.start()
-    assert held.wait(10)
-    with handle.exclusive("lifecycle") as got:
-        assert got is False
-    release.set()
-    thread.join(10)
-    with handle.exclusive("lifecycle") as got:
-        assert got is True
-
-
-def test_nested_holds_take_one_session_per_thread(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A record lock with a write inside it, as a document write does: the
-    # nested hold and its writes run in the thread's open session, never
-    # another connection, and never wait on themselves.
-    store, _, locks = make_volume_space_store(maintain=False)
-    opened = []
-    real_open = locks.open_lease
-
-    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
-        opened.append(query_name)
-        return real_open(query_name)
-
-    locks.open_lease = counting_open  # type: ignore[method-assign]
-    handle = store.space_files(store.create(ALICE, "Board").id)
-    handle.mkdirs("data")
-    opened.clear()
-    with handle.exclusive("records/r1") as got:
-        assert got
-        with handle.exclusive("records/r1") as nested:
-            assert nested is True
-        handle.create_json("data/r1.json", {"n": 1})
-        handle.create_json("data/r2.json", {"n": 2})
-    assert opened == ["lock_space_scope"]
-    assert handle.read_json("data/r1.json") == {"n": 1}
+            assert got is False
+        release.set()
+        thread.join(10)
+        with handle.exclusive("lifecycle") as got:
+            assert got is True
+    finally:
+        engine.dispose()
 
 
 def test_a_writer_locked_out_of_a_deleting_directory_answers_busy(
@@ -676,46 +691,49 @@ def test_busy_deletions_answer_conflict_not_silence(
         engine.dispose()
 
 
-def test_delete_tree_holds_its_lock_session_for_its_commit_only() -> None:
+def test_delete_tree_holds_its_lock_session_for_its_commit_only(db_uri: str) -> None:
     # A deletion is O(1): the session it opens closes when the pointer commit
     # lands, and no drain ever runs under it — the note drains later, fenced
-    # by its generation.
-    store, files, locks = make_volume_space_store(maintain=False)
-    handle = store.space_files(store.create(ALICE, "Board").id)
-    handle.mkdirs("data/big")
-    for number in range(20):
-        handle.create_json(f"data/big/{number:03d}.json", {"n": number})
-    opened: list[str] = []
-    real_open = locks.open_lease
+    # by its generation. Real pool connections count the sessions.
+    store, files, engine = _real_lock_stores(db_uri, maintain=False)
+    try:
+        handle = store.space_files(store.create(ALICE, "Board").id)
+        handle.mkdirs("data/big")
+        for number in range(20):
+            handle.create_json(f"data/big/{number:03d}.json", {"n": number})
 
-    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
-        opened.append(query_name)
-        return real_open(query_name)
+        # Count the pool's open connections: the deletion's session closes
+        # when its commit lands, and the drain's own sessions open after.
+        from sqlalchemy import event
 
-    locks.open_lease = counting_open  # type: ignore[method-assign]
-    handle.delete_tree("data/big")
-    assert opened == ["delete_space_tree"]  # the commit's session, closed
-    with pytest.raises(NotFound):
-        handle.read_json("data/big/000.json")
-    while store._drain_step():
-        pass
-    # The drain claims the note in its own short session, validates the plan
-    # in another, and never runs under the deletion's — the deletion's lease
-    # closed when its pointer commit landed.
-    assert opened[0] == "delete_space_tree"
-    assert opened.count("delete_space_tree") == 1
-    assert all(name in ("drain_trash_note", "check_dir_note") for name in opened[1:])
-    # The doomed generation is gone; the pointer tree survives by design, as
-    # the fence that keeps a re-created directory in its own tree.
-    content_left = [
-        path
-        for path, entry in files.tree().items()
-        if "/files/data/big" in path and not entry.is_directory
-    ]
-    assert not content_left
+        open_count = {"n": 0, "max": 0}
 
+        @event.listens_for(engine, "checkout")
+        def _out(conn, record, proxy):  # type: ignore[no-untyped-def]
+            open_count["n"] += 1
+            open_count["max"] = max(open_count["max"], open_count["n"])
 
-# ── Real Postgres advisory locks ────────────────────────────
+        @event.listens_for(engine, "checkin")
+        def _back(conn, record):  # type: ignore[no-untyped-def]
+            open_count["n"] -= 1
+
+        handle.delete_tree("data/big")
+        assert open_count["n"] == 0, "the deletion's session closed with its commit"
+        with pytest.raises(NotFound):
+            handle.read_json("data/big/000.json")
+        while store._drain_step():
+            pass
+        assert open_count["n"] == 0
+        # The doomed generation's files are gone; the pointer record
+        # survives by design, as the fence that keeps a re-created
+        # directory in its own tree.
+        assert not [
+            path
+            for path, entry in files.tree().items()
+            if "/data/big" in path and not entry.is_directory and "/.p/" not in path
+        ]
+    finally:
+        engine.dispose()
 
 
 def _postgres_engine(db_uri: str):  # type: ignore[no-untyped-def]
@@ -935,6 +953,7 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(
             pool.shutdown()
         assert list(mapped) == [None] * volume_module._LOCK_POOL_SIZE
         assert len(files.list_paths("data")) == volume_module._LOCK_POOL_SIZE + 1
+
         # The backlog finishes: a step may legitimately remove nothing while
         # it completes already-empty trees, so the loop runs on the notes.
         while [p for p, e in files_api.tree().items() if "/.trash/" in p and not e.is_directory]:
@@ -942,6 +961,27 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(
         assert not [
             p for p, e in files_api.tree().items() if "/.trash/" in p and not e.is_directory
         ]
+
+        # Nested record-lock-plus-writes work rides one connection per
+        # thread, however deep the nesting inside it: the lease the outer
+        # lock opened serves every hold and write inside.
+        from sqlalchemy import event
+
+        by_thread: dict[int, int] = {}
+
+        @event.listens_for(engine, "checkout")
+        def _count(conn, record, proxy):  # type: ignore[no-untyped-def]
+            key = threading.get_ident()
+            by_thread[key] = by_thread.get(key, 0) + 1
+
+        with files.exclusive("records/nested") as outer:
+            assert outer
+            with files.exclusive("records/nested") as inner:
+                assert inner
+                files.create_json("data/inside.json", {"n": 1})
+        event.remove(engine, "checkout", _count)
+        assert sum(by_thread.values()) == 1, "nested holds share the thread's lease"
+        assert files.read_json("data/inside.json") == {"n": 1}
     finally:
         engine.dispose()
 
@@ -1491,18 +1531,47 @@ def test_a_directory_only_frontier_drains_one_entry_at_a_time() -> None:
     assert store.delete(space.id) is True
 
     def held() -> list[str]:
-        return [path for path in files.tree() if f"/spaces/{space.id}/" in path]
+        # The tree's directories and its note: the note leaves with the
+        # root's removal, so the flat case below starts with a clean trash.
+        content = [path for path in files.tree() if f"/spaces/{space.id}" in path]
+        notes = [
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        ]
+        return content + notes
 
     steps = 0
     while held():
         before = len(held())
         removed = store._drain_step(budget=1, reads=128, notes=8)
         assert removed <= 1, "a directory removal must cost the budget"
-        assert len(held()) >= before - 1
+        # The completed note leaves for free beside its last removal.
+        assert len(held()) >= before - 2
         steps += 1
         assert steps < 100, "the drain made no progress"
-    assert steps >= 13  # the root and its twelve children, one per step
-    assert not [path for path in files.tree() if f"/spaces/{space.id}/" in path]
+    assert steps >= 14  # the root, its twelve children and the space root
+    assert not [path for path in files.tree() if f"/spaces/{space.id}" in path]
+
+    # A flat directory holding exactly the file allowance: the step removes
+    # exactly that many files — never one more for the directory — and the
+    # emptied directory itself waits on the frontier for the next step.
+    space = store.create(ALICE, "Flat")
+    handle = store.space_files(space.id)
+    handle.mkdirs("flat")
+    for number in range(5):
+        handle.create_json(f"flat/{number}.json", {"n": number})
+    handle.delete_tree("flat")
+    removed = store._drain_step(budget=5, reads=128, notes=8)
+    assert removed == 5, "the file allowance is exact, the directory waits"
+    doomed = f"{VOLUME_ROOT}/spaces/{space.id}/files/flat"
+    assert doomed in files.tree()  # the emptied directory still stands
+    assert not [
+        path for path, entry in files.tree().items() if doomed in path and not entry.is_directory
+    ]
+    removed = store._drain_step(budget=5, reads=128, notes=8)
+    assert removed >= 1
+    assert not [path for path in files.tree() if doomed in path]
 
 
 def test_a_wide_directory_frontier_drains_across_bounded_steps(
@@ -1536,12 +1605,20 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
         before = len(held())
         store._drain_step()
         removed.append(before - len(held()))
+        step_calls = [
+            call
+            for call in files.calls
+            if call.split(":", 1)[0] in {"list", "delete", "delete_directory"}
+            and "/.trash/" not in call
+        ]
+        assert len(step_calls) <= volume_module._DRAIN_READS_PER_STEP
+        files.reset_calls()
         steps += 1
         if not held():
             break
         assert steps < 300, "the drain made no progress"
-    assert steps > 1  # the read budget really bounded each step
-    assert max(removed) <= 64  # the removal budget bounded it too
+    assert steps > 1  # the call budget really bounded each step
+    assert max(removed) <= 64  # the removal allowance bounded it too
 
 
 def test_a_file_over_a_retired_directory_too_big_for_one_step_is_busy() -> None:
@@ -1611,6 +1688,109 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
     listed = [space.name for space in store.list_owned_page(ALICE, limit=10)[0]]
     assert sorted(listed) == ["Backlog", "Board"]
     assert store.get(recovered.id) is not None
+
+
+def test_maintenance_follows_the_off_and_on_of_its_live_flag() -> None:
+    """Maintenance is the store's own live gate, separate from serving.
+
+    While the flag is off, a committed operation runs no cleanup step — no
+    Files API call on the trash, no lock session — and a live transition to
+    on resumes the cleanup through the natural committed-write trigger (the
+    outermost record lock's exit), not only an explicit drain.
+    """
+    serving = {"on": False}
+    store, files, _ = make_volume_space_store_with_flag(lambda: serving["on"])
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("data/old")
+    handle.create_json("data/old/x.json", {"n": 1})
+    handle.delete_tree("data/old")  # a pending note, the space stays live
+    # With the flag off, a committed record write runs no cleanup step.
+    files.reset_calls()
+    serving["on"] = False
+    with handle.exclusive("records/r1") as got:
+        assert got
+        handle.create_json("data/y.json", {"n": 2})
+    assert not any("/.trash/" in call for call in files.calls)
+    # The live transition: the same committed write resumes the cleanup
+    # through its natural trigger, the outermost lock's exit.
+    serving["on"] = True
+    with handle.exclusive("records/r2") as got:
+        assert got
+        handle.create_json("data/z.json", {"n": 3})
+    assert any("/.trash/" in call for call in files.calls)
+    assert handle.read_json("data/y.json") == {"n": 2}
+    # Off again: the deletion of a whole space still commits, only its
+    # cleanup waits for the flag.
+    serving["on"] = False
+    doomed = store.create(ALICE, "Doomed")
+    doomed_files = store.space_files(doomed.id)
+    doomed_files.mkdirs("data")
+    doomed_files.create_json("data/w.json", {"n": 1})
+    assert store.delete(doomed.id) is True
+    assert store.get(doomed.id) is None
+    assert [
+        path
+        for path, entry in files.tree().items()
+        if not entry.is_directory and f"/spaces/{doomed.id}/" in path
+    ]
+    while store._drain_step():
+        pass
+    assert not [
+        path
+        for path, entry in files.tree().items()
+        if not entry.is_directory and f"/spaces/{doomed.id}/" in path
+    ]
+
+
+def test_cleanup_runs_once_per_request_after_its_outermost_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The piggybacked cleanup is a per-request cost: the outermost
+    # successful write runs exactly one bounded step — a nested lock's exit
+    # and a failed acquisition run none.
+    store, _, _ = make_volume_space_store(maintain=True)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("data/old")
+    handle.create_json("data/old/x.json", {"n": 1})
+    handle.delete_tree("data/old")  # one pending note, the space stays live
+    steps: list[int] = []
+    real_step = store._drain_step
+
+    def counting(budget=None, *, reads=None, notes=None):  # type: ignore[no-untyped-def]
+        steps.append(1)
+        return real_step(budget, reads=reads, notes=notes)
+
+    store._drain_step = counting
+    steps.clear()
+    with handle.exclusive("records/r1") as outer:
+        assert outer
+        with handle.exclusive("records/r1") as inner:
+            assert inner
+            handle.create_json("data/y.json", {"n": 2})
+        assert steps == [], "the inner exit must not run cleanup"
+    assert steps == [1], "the outermost successful exit runs one step"
+
+    # A failed acquisition runs nothing, even at the outermost exit.
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
+    held, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with store._name_lock(handle._scope, "records/r1", query_name="hold", timeout_s=10):
+            held.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert held.wait(10)
+    steps.clear()
+    with handle.exclusive("records/r1") as got:
+        assert got is False
+    assert steps == [], "a failed acquisition runs no cleanup"
+    release.set()
+    thread.join(10)
+    store._drain_step = real_step
 
 
 def test_a_backlog_of_notes_never_stalls_the_piggyback() -> None:

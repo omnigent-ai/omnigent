@@ -333,88 +333,6 @@ def test_databricks_boot_fails_loud_on_invalid_memory_config(
     sys.modules.pop(_APP_MODULE, None)
 
 
-def test_the_space_store_serving_predicate_counts_no_io_while_spaces_are_off(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One live predicate, bound to the serving app's own flag, off first.
-
-    The store is built for real, against counting fakes at its external
-    boundaries: while the serving flag is off, its maintenance does no Files
-    API call and opens no lock session, and a live transition to on resumes
-    the cleanup — the same predicate the routes consult.
-    """
-    import omnigent.stores.space_store.databricks_volume as volume_module
-    from tests.stores.fake_databricks_files import (
-        VOLUME_URI,
-        FakeDatabricksFiles,
-        FakeWorkspaceClient,
-        InProcessLocks,
-    )
-
-    serving = {"on": False}
-    files = FakeDatabricksFiles()
-    locks = InProcessLocks()
-    opened = []
-    real_open = locks.open_lease
-
-    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
-        opened.append(query_name)
-        return real_open(query_name)
-
-    locks.open_lease = counting_open  # type: ignore[method-assign]
-    store = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI,
-        lock_coordinator=locks,
-        workspace_client=FakeWorkspaceClient(files),
-        maintain=lambda: serving["on"],
-    )
-    space = store.create("alice@example.com", "Board")
-    handle = store.space_files(space.id)
-    handle.mkdirs("data")
-    handle.create_json("data/x.json", {"n": 1})
-    handle.delete_tree("data")
-    assert any("/.trash/" in call for call in files.calls)  # a note is pending
-    # With the flag off, a committed operation runs no cleanup step: the
-    # store's own writes happen, but the trash is never listed.
-    files.reset_calls()
-    opened.clear()
-    serving["on"] = False
-    store.create("alice@example.com", "Again")
-    assert not any("/.trash/" in call for call in files.calls)
-    assert opened == ["create_space"]  # only the create's owner lock
-    # The live transition: the same operation now runs one bounded step.
-    serving["on"] = True
-    store.create("alice@example.com", "Third")
-    assert any("/.trash/" in call for call in files.calls)
-    assert "drain_trash_note" in opened
-    # On: a whole-space delete's cleanup completes with the flag; off: the
-    # deletion still commits, only its cleanup waits.
-    doomed = store.create("alice@example.com", "Doomed")
-    doomed_files = store.space_files(doomed.id)
-    doomed_files.mkdirs("data")
-    doomed_files.create_json("data/y.json", {"n": 1})
-    assert store.delete(doomed.id) is True
-    while store._drain_step():
-        pass
-    assert not [
-        path
-        for path, entry in files.tree().items()
-        if not entry.is_directory and f"/spaces/{doomed.id}/" in path
-    ]
-    serving["on"] = False
-    waiting = store.create("alice@example.com", "Waiting")
-    waiting_files = store.space_files(waiting.id)
-    waiting_files.mkdirs("data")
-    waiting_files.create_json("data/z.json", {"n": 1})
-    assert store.delete(waiting.id) is True
-    assert store.get(waiting.id) is None
-    assert [
-        path
-        for path, entry in files.tree().items()
-        if not entry.is_directory and f"/spaces/{waiting.id}/" in path
-    ]
-
-
 def test_the_deploy_app_binds_one_serving_predicate(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -428,19 +346,18 @@ def test_the_deploy_app_binds_one_serving_predicate(
     monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
     from types import SimpleNamespace
 
+    import omnigent.server.app as server_app
     import omnigent.stores.space_store.databricks_volume as volume_module
 
     # The real store class, so the boot's own wiring constructs it; the
     # other stores stay stubbed, and the boot harness's SDK stub keeps the
     # client off the network.
     real_store = volume_module.DatabricksVolumeSpaceStore
+    real_create_app = server_app.create_app  # before the harness stubs it
     _patch_migrations(monkeypatch, lambda _attempt: None)
     _stub_downstream_boot(monkeypatch)
     monkeypatch.setattr(volume_module, "DatabricksVolumeSpaceStore", real_store)
-    flag = {"on": False}
-    fake_app = SimpleNamespace(state=SimpleNamespace(spaces_available=lambda: flag["on"]))
-
-    import omnigent.server.app as server_app
+    fake_app = SimpleNamespace(state=SimpleNamespace(spaces_available=lambda: False))
 
     create_app_calls: list = []
 
@@ -456,11 +373,51 @@ def test_the_deploy_app_binds_one_serving_predicate(
     assert exit_codes == []
     assert create_app_calls and isinstance(create_app_calls[0]["space_store"], real_store)
     store = create_app_calls[0]["space_store"]
-    # The store's maintenance is the serving app's own predicate, read live:
-    # one answer for the routes and the cleanup, flipping with the flag.
-    assert store._maintain_flag() is False
-    flag["on"] = True
-    assert store._maintain_flag() is True
-    flag["on"] = False
-    assert store._maintain_flag() is False
+    assert store._maintain_flag() is False  # the fake app's predicate, bound
+
+    # Exercise the real App itself, its external I/O faked: sqlite stores
+    # and the fake Files API behind the real volume store. Its own
+    # ``spaces_available`` predicate reads that store's presence against
+    # the feature flag — the predicate the boot binds to maintenance.
+    # The boot's SDK stub in sys.modules must go first: the real store
+    # imports the real SDK.
+    sys.modules.pop("databricks", None)
+    sys.modules.pop("databricks.sdk", None)
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.stores.fake_databricks_files import (
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    boot_db_uri = request.getfixturevalue("db_uri")
+    sqlite = f"sqlite:///{tmp_path / 'app-store.db'}"
+    volume_store = volume_module.DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        lock_coordinator=InProcessLocks(),
+        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
+    )
+    for features, expected in (("", False), ("spaces", True)):
+        real_app = real_create_app(
+            agent_store=SqlAlchemyAgentStore(sqlite),
+            file_store=SqlAlchemyFileStore(sqlite),
+            conversation_store=SqlAlchemyConversationStore(sqlite),
+            artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+            agent_cache=None,
+            comment_store=SqlAlchemyCommentStore(sqlite),
+            permission_store=SqlAlchemyPermissionStore(boot_db_uri),
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+            space_store=volume_store,
+        )
+        assert real_app.state.spaces_available() is expected
     sys.modules.pop(_APP_MODULE, None)

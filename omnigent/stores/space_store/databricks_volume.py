@@ -115,6 +115,7 @@ import io
 import json
 import logging
 import re
+import sys
 import threading
 import time
 import uuid
@@ -178,6 +179,8 @@ _HEAD_PROBES_PER_CALL = 8
 # the check under the owner lock, it never proves a create stopped.
 _MARKER_GRACE_MS = 10_000
 # Entries a deferred drain removes per bounded step, and notes it drains.
+# An entry is a file or an emptied directory; the allowance is exact, a step
+# never removes one more.
 _DRAIN_REMOVALS_PER_STEP = 64
 _DRAIN_NOTES_PER_STEP = 8
 # Notes one step may consider, past the busy ones other instances hold.
@@ -186,15 +189,19 @@ _DRAIN_NOTE_CANDIDATES = 32
 # second short session to validate the note, so this many keep at most
 # 2 x this many pool connections tied up in cleanup, never the whole pool.
 _DRAIN_CONCURRENCY = 4
-# Directories one drain step may visit, and listing entries it may read: a
-# step never walks or reads without bound, whatever the tree's width.
-_DRAIN_DIR_VISITS_PER_STEP = 64
+# Sequential Files API calls a drain step may spend — listings, delete
+# waves, directory removals — and entries one listing may return: a step
+# never walks, reads or removes without bound, whatever the tree's width.
 _DRAIN_READS_PER_STEP = 128
-# The piggybacked step's smaller budget, so a committed request pays a
-# bounded cleanup cost; note enumeration is free of the read budget, so a
-# backlog never spends the whole step discovering itself.
-_DRAIN_PIGGYBACK_REMOVALS = 8
-_DRAIN_PIGGYBACK_READS = 16
+_DRAIN_LISTING_PAGE = 128
+# The piggybacked step's per-request budget: one cleanup runs per request,
+# after its outermost committed write, paying at most these sequential
+# calls (roughly a second and a half of added latency at a fifth of a
+# second per call) while removing at most these entries; note enumeration
+# is free of the call budget, so a backlog never spends the whole step
+# discovering itself.
+_DRAIN_PIGGYBACK_REMOVALS = 10
+_DRAIN_PIGGYBACK_READS = 8
 _DRAIN_PIGGYBACK_NOTES = 2
 # Concurrent Files API calls inside one read or drain wave.
 _WAVE_CONCURRENCY = 8
@@ -412,6 +419,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         self._drain_admission = threading.Semaphore(_DRAIN_CONCURRENCY)
         # This thread's open lease and the lock keys it holds, with how deeply.
         self._held = threading.local()
+        # This thread's nesting of record-lock scopes: the piggybacked
+        # cleanup runs once per request, after the outermost successful one.
+        self._cleanup_depth = threading.local()
 
     def _lock_source(self) -> AdvisoryLocks:
         if self._coordinator is not None:
@@ -1040,7 +1050,10 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             last_read = start_id if number == start_number else ""
             if last_read:
                 markers = [marker for marker in markers if marker[0] > last_read]
-            elif not markers:
+            elif not markers and number < last:
+                # Only an older segment can retire; the newest one holds the
+                # next create, and rechecking it under the owner lock would
+                # make an empty page wait behind creates for nothing.
                 self._drop_empty_segment(owner_dir, segment)
             candidates = markers[:reads_left]
             while candidates and len(owned) < limit and reads_left > 0:
@@ -1210,17 +1223,23 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         )
 
     def _drain_piggyback(self) -> None:
-        """One small bounded drain step after a committed operation.
+        """The request's one bounded drain step, after its committed write.
 
-        The request pays at most :data:`_DRAIN_PIGGYBACK_REMOVALS` removals
-        and :data:`_DRAIN_PIGGYBACK_READS` reads, so a deletion's own request
-        stays fast while pending cleanups still make progress on every later
-        committed write — the frontier saved in each note resumes exactly
-        where the previous step stopped. Never fails the operation it follows:
-        the step's work is cleanup, and the next one goes on from wherever
-        this stopped. Read live, so turning the spaces feature off stops the
-        cleanup.
+        The request pays at most :data:`_DRAIN_PIGGYBACK_READS` sequential
+        Files API calls (roughly a second and a half at a fifth of a second
+        per call) and at most :data:`_DRAIN_PIGGYBACK_REMOVALS` removed
+        entries, so a
+        deletion's own request stays fast while pending cleanups still make
+        progress on every later committed write — the frontier saved in each
+        note resumes exactly where the previous step stopped. Never fails the
+        operation it follows: the step's work is cleanup, and the next one
+        goes on from wherever this stopped. Read live, so turning the spaces
+        feature off stops the cleanup. Skipped inside an open record-lock
+        scope: the outermost exit runs the request's single step.
         """
+        state = getattr(self._cleanup_depth, "state", None)
+        if state is not None and state["depth"] > 0:
+            return  # A record-lock scope is still open; its exit runs it.
         if not self._maintain_flag():
             return
         try:
@@ -1247,7 +1266,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """
         remaining = _DRAIN_REMOVALS_PER_STEP if budget is None else budget
         note_cap = _DRAIN_NOTES_PER_STEP if notes is None else notes
-        reads_left = [_DRAIN_READS_PER_STEP if reads is None else reads]
+        calls_left = [_DRAIN_READS_PER_STEP if reads is None else reads]
         removed = drained = 0
         try:
             # Enumerating candidates does not consume the step's read budget:
@@ -1258,7 +1277,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             return 0
         pending = sum(1 for _, is_dir, _ in candidates if not is_dir)
         for note, is_dir, _ in candidates:
-            if remaining <= 0 or reads_left[0] <= 0 or drained >= note_cap:
+            if remaining <= 0 or calls_left[0] <= 0 or drained >= note_cap:
                 break
             if is_dir:
                 continue
@@ -1274,7 +1293,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                     if not held:
                         continue  # Another instance is draining this note.
                     share = max(1, remaining // max(1, pending - drained))
-                    step, complete = self._drain_note(note, share, reads_left)
+                    step, complete = self._drain_note(note, share, calls_left)
                     drained += 1
                     removed += step
                     remaining -= step
@@ -1284,7 +1303,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 self._drain_admission.release()
         return removed
 
-    def _drain_note(self, note: str, budget: int, reads_left: list[int]) -> tuple[int, bool]:
+    def _drain_note(self, note: str, budget: int, calls_left: list[int]) -> tuple[int, bool]:
         """Drain one note's doomed directory within *budget*; (removed, complete).
 
         The plan is validated before anything is removed: the drain takes the
@@ -1322,7 +1341,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if not stack:
             stack = [doomed] if isinstance(doomed, str) else []
         started = list(stack)
-        removed, complete, remaining = self._drain_subtree(stack, budget, reads_left)
+        removed, complete, remaining = self._drain_subtree(stack, budget, calls_left)
         if complete:
             self._delete_file(note_path)
         elif remaining != started:
@@ -1386,62 +1405,63 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         return generation > (doomed_generation if isinstance(doomed_generation, int) else 0)
 
     def _drain_subtree(
-        self, stack: list[str], budget: int, reads_left: list[int]
+        self, stack: list[str], allowance: int, calls_left: list[int]
     ) -> tuple[int, bool, list[str]]:
-        """Remove a doomed tree's entries, bottom-up, within *budget*.
+        """Remove a doomed tree's entries, bottom-up, within *allowance*.
 
         The traversal starts from *stack* — a fresh walk's root, or a note's
         saved frontier — and returns what remains, so a step that runs out of
-        budget inside a wide tree leaves the next one positioned there: a
-        root whose children alone exceed the read budget still makes progress.
-        The budget counts *removed entries* — files and emptied directories
-        alike; each listing consumes at least one of the step's
-        *reads_left* reads, so a step never reads or walks without bound
-        however wide the tree; directory visits are capped as well. Emptied
-        directories are removed, so the frontier shrinks every step. Doomed
-        directories are fenced by their
+        budget inside a wide tree leaves the next one positioned there. The
+        allowance counts *removed entries* — files and emptied directories
+        alike — exactly, never one more. Each sequential Files API call — a
+        listing, a parallel delete wave, a directory removal — spends one of
+        the step's *calls_left*, and one listing returns at most a page of
+        entries, so a step never walks, reads or removes without bound
+        however wide the tree. Doomed directories are fenced by their
         generation: no live path can ever be under one, so no lock guards
         this walk.
         """
-        visited = 0
         removed = 0
-        while stack and budget > 0 and visited < _DRAIN_DIR_VISITS_PER_STEP:
-            if reads_left[0] <= 0 and visited > 0:
-                break  # The step's reads are spent; the frontier resumes it.
+        while stack and allowance > 0 and calls_left[0] > 0:
             top = stack[-1]
-            visited += 1
-            bound = reads_left[0] if reads_left[0] > 0 else 1
+            calls_left[0] -= 1
             try:
-                entries = self._list_directory(top, bound=bound)
+                entries = self._list_directory(top, bound=_DRAIN_LISTING_PAGE)
             except NotFound:
                 stack.pop()
                 continue
-            reads_left[0] -= max(1, len(entries))
             directories = [name for name, is_dir, _ in entries if is_dir]
             files = [name for name, is_dir, _ in entries if not is_dir]
-            batch = files[:budget]
-            base = top
-            self._run(
-                [
-                    lambda name=name, base=base: self._delete_file(f"{base}/{name}")
-                    for name in batch
-                ]
-            )
-            removed += len(batch)
-            budget -= len(batch)
+            batch = files[:allowance]
+            if batch and calls_left[0] <= 0:
+                # No call left for the wave; the leftover files hold the
+                # parent for the next step.
+                batch = []
+            if batch:
+                calls_left[0] -= 1
+                base = top
+                self._run(
+                    [
+                        lambda name=name, base=base: self._delete_file(f"{base}/{name}")
+                        for name in batch
+                    ]
+                )
+                removed += len(batch)
+                allowance -= len(batch)
             if directories:
                 # Deeper first; this directory is revisited once they are gone.
                 stack.extend(f"{top}/{name}" for name in directories)
                 continue
             if files[len(batch) :]:
-                continue  # The budget stopped mid-directory; it resumes next step.
+                continue  # The allowance stopped mid-directory; it resumes next step.
+            if allowance <= 0 or calls_left[0] <= 0:
+                continue  # The parent stays: the next step removes it.
             if not self._delete_directory(top):
                 continue  # Entries appeared again; revisit them next step.
-            # A removed directory is a removed entry, budgeted like a file;
-            # the frontier keeps the parent for the next step when this
-            # spends the last of the budget.
+            # A removed directory is a removed entry, budgeted like a file.
+            calls_left[0] -= 1
             removed += 1
-            budget -= 1
+            allowance -= 1
             stack.pop()
         return removed, not stack, stack
 
@@ -1634,11 +1654,27 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
-        # A record lock's release ends a committed write; one small bounded
-        # cleanup step follows it, after the lock's lease closes.
-        with self._store._name_lock(self._scope, name, query_name="lock_space_scope") as held:
-            yield held
-        self._store._drain_piggyback()
+        # A record lock's release ends a committed write; the request's one
+        # bounded cleanup step follows its outermost successful one, after
+        # that lock's lease closes — never a failed acquisition, and never
+        # once per nested lock.
+        state = getattr(self._store._cleanup_depth, "state", None)
+        if state is None:
+            state = {"depth": 0}
+            self._store._cleanup_depth.state = state
+        state["depth"] += 1
+        outermost = state["depth"] == 1
+        held = False
+        try:
+            with self._store._name_lock(
+                self._scope, name, query_name="lock_space_scope"
+            ) as acquired:
+                held = acquired
+                yield acquired
+        finally:
+            state["depth"] -= 1
+            if outermost and held and sys.exc_info()[0] is None:
+                self._store._drain_piggyback()
 
     # ── reads ───────────────────────────────────────────────
 
