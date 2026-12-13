@@ -575,11 +575,11 @@ export function withMoveTombstone<
 // A rename refused with 429 waits out the limit for up to a minute. A list fetch
 // or streamed row meanwhile still carries the server's old title; show the newest
 // pending one over it until the rename settles.
-const pendingTitles = new Map<string, string>();
+const pendingTitles = new Map<string, { title: string; seq: number }>();
 
 /** Give a fetched or streamed row the title of its newest rename still pending. */
 export function withPendingTitle<T extends { id: string; title?: string | null }>(row: T): T {
-  const title = pendingTitles.get(row.id);
+  const title = pendingTitles.get(row.id)?.title;
   return title === undefined || row.title === title ? row : { ...row, title };
 }
 
@@ -1216,9 +1216,9 @@ export function useRenameConversation() {
         landedSeq: chain?.landedSeq ?? 0,
       });
       overlayTitle(id, title);
-      // A list fetch while this waits out a 429 would bring the old title back.
-      pendingTitles.set(id, title);
       renameSeq += 1;
+      // A list fetch while this waits out a 429 would bring the old title back.
+      pendingTitles.set(id, { title, seq: renameSeq });
       return { snapshot: previous, seq: renameSeq };
     },
     onError: (err, { id, title }, context) => {
@@ -1247,6 +1247,8 @@ export function useRenameConversation() {
             ? previous.session
             : previous?.backfill;
       if (restored !== undefined) overlayTitle(id, restored);
+      // Rolled back: a refresh before an older rename settles mustn't paint this title again.
+      if (context && pendingTitles.get(id)?.seq === context.seq) pendingTitles.delete(id);
       // The inline editor has unmounted by the time the PATCH settles, so
       // (like a failed delete) the toast is the only failure signal — without
       // it the row just flickers back to the old name. Keep it until dismiss
