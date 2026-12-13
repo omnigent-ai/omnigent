@@ -55,6 +55,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     ConversationStore,
     DeliveryClaim,
+    LabelChange,
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
@@ -115,9 +116,15 @@ def _unlinked_manager_input(app: Any, conv: Any) -> bool:
     return task is None or task.state == "deleted" or manager_factory(app.state, task) is None
 
 
-def _stopped(store: ConversationStore, session_id: str) -> bool:
-    """Whether a stop has cancelled the session's startup."""
-    return store.get_labels(session_id, (STARTUP_LABEL,)).get(STARTUP_LABEL) == "cancelled"
+class _StartupStopped(Exception):
+    """A stop cancelled the session's startup, so it settles the claimed input itself."""
+
+
+def _unless_stopped(startup: str | None) -> str | None:
+    """Keep the startup label as it is; refuse, rolling back the requeue, once a stop wrote it."""
+    if startup == "cancelled":
+        raise _StartupStopped
+    return startup
 
 
 class PendingInputRetryResult(NamedTuple):
@@ -362,8 +369,10 @@ class StartupInputContext:
             # unless a stop cancelled the session's startup, which settles that input itself.
             won_claim = bool(claimed) and claimed[-1]
             try:
-                if won_claim and not await asyncio.to_thread(_stopped, store, session_id):
-                    await self._unclaim(store, session_id)
+                if won_claim:
+                    await self._requeue_unless_stopped(store, session_id)
+            except _StartupStopped:
+                pass  # The stop that cancelled startup settles this input.
             except Exception:
                 # The original cancel or error still propagates; this input expires as before.
                 _logger.warning(
@@ -402,6 +411,18 @@ class StartupInputContext:
         if self.submitted:
             start_fire_stage("prompt_send", session_id=session_id)
         return self.submitted
+
+    async def _requeue_unless_stopped(self, store: ConversationStore, session_id: str) -> None:
+        """Put the input back unless a stop cancelled startup, in one conversation-locked write."""
+        await to_thread_joined(
+            store.transition_pending_input,
+            session_id,
+            self.input_id,
+            expected="incomplete",
+            status="in_progress",
+            created_at=self.input_created_at,
+            label_change=LabelChange(STARTUP_LABEL, _unless_stopped),
+        )
 
     async def _unclaim(self, store: ConversationStore, session_id: str) -> None:
         """Put the unsent input back in the queue, so it fails or waits as if never claimed."""

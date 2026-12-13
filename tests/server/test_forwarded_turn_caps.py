@@ -27,6 +27,7 @@ from omnigent.server.factory_turn_cap import (
 )
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
+    STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
 )
@@ -576,18 +577,25 @@ async def test_full_cap_rolls_back_claim_and_leaves_input_retryable(capped_input
     )
 
 
-# Guards that a claim cancelled after its transaction commits puts its input back in the queue;
-# a reviewer would miss it because the thread finishes the claim before the cancel is raised.
+# Guards that a claim cancelled after its transaction commits puts its input back in the queue,
+# unless a stop won first; a reviewer would miss it because the thread finishes the claim before
+# the cancel is raised, and the stop can commit between the decision and the requeue.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("cap", "requeue_fails"),
-    [(LEVEL_EDIT, False), (None, False), (LEVEL_EDIT, True)],
-    ids=["capped", "uncapped", "requeue-fails"],
+    ("cap", "race"),
+    [
+        (LEVEL_EDIT, None),
+        (None, None),
+        (LEVEL_EDIT, "requeue-fails"),
+        (LEVEL_EDIT, "stop-wins-the-race"),
+    ],
+    ids=["capped", "uncapped", "requeue-fails", "stop-wins-the-race"],
 )
 async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
-    capped_input, monkeypatch, cap, requeue_fails
+    capped_input, monkeypatch, cap, race
 ):
     import sqlalchemy as sa
+    from sqlalchemy.exc import OperationalError
 
     store, sid = capped_input
     inputs = ManagedStartupInputs(store, None)
@@ -601,21 +609,30 @@ async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
     context = StartupInputContext(
         _forwarded_caps_app(), Headers(), None, saved.id, factory_level_cap=cap
     )
-    if requeue_fails:
+    if race == "stop-wins-the-race":
+        transition = store.transition_pending_input
 
-        async def broken_unclaim(*_args: object) -> None:
-            raise RuntimeError("the requeue write failed")
+        def stop_first(*args: object, **kwargs: object) -> bool:
+            if kwargs.get("expected") == "incomplete" and kwargs.get("status") == "in_progress":
+                # Another replica's Stop commits between the cleanup's decision and its requeue.
+                store.settle_pending_inputs(sid, cancel=True)
+            return transition(*args, **kwargs)
 
-        monkeypatch.setattr(context, "_unclaim", broken_unclaim)
+        monkeypatch.setattr(store, "transition_pending_input", stop_first)
     reached, release = threading.Event(), threading.Event()
+    updates: list[str] = []
 
     def hold_claim(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
         # Pause the claim's own transition, so the cancel lands while its thread still runs.
         if statement.lstrip().upper().startswith("UPDATE") and "conversation_items" in statement:
-            reached.set()
-            release.wait(30)
+            updates.append(statement)
+            if len(updates) == 1:
+                reached.set()
+                release.wait(30)
+            elif race == "requeue-fails":
+                raise OperationalError(statement, {}, Exception("the requeue write failed"))
 
-    db_event.listen(sa.Engine, "after_cursor_execute", hold_claim)
+    db_event.listen(sa.Engine, "before_cursor_execute", hold_claim)
     try:
         claim = asyncio.create_task(context.claim(store, sid))
         assert await asyncio.to_thread(reached.wait, 30)
@@ -624,12 +641,17 @@ async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
         with pytest.raises(asyncio.CancelledError):
             await claim
     finally:
-        db_event.remove(sa.Engine, "after_cursor_execute", hold_claim)
-    # A failed requeue is logged; the cancel still propagates and the claim stays as it was.
-    expected = "incomplete" if requeue_fails else "in_progress"
-    assert store.get_item(sid, saved.id).status == expected
-    if not requeue_fails:
+        db_event.remove(sa.Engine, "before_cursor_execute", hold_claim)
+    if race is None:
+        assert store.get_item(sid, saved.id).status == "in_progress"
         assert await context.claim(store, sid)
+        return
+    # A failed requeue is logged, and a stop that won keeps the input: either way the cancel
+    # propagates, the input stays claimed, and no later claim can deliver it.
+    assert store.get_item(sid, saved.id).status == "incomplete"
+    assert not await context.claim(store, sid)
+    if race == "stop-wins-the-race":
+        assert store.get_labels(sid, (STARTUP_LABEL,))[STARTUP_LABEL] == "cancelled"
 
 
 @pytest.mark.asyncio
