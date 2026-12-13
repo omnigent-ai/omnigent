@@ -43,10 +43,14 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { RunningDot } from "@/components/RunningDot";
 import { shortModelName } from "@/components/CostRoutingControl";
-import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  MAX_TREE_DEPTH,
+  treePollArgs,
+  useChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
-import { getOmnigentPollIntervals } from "@/lib/host";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import type { SessionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -448,14 +452,6 @@ function MainRow({
       </Link>
     </li>
   );
-}
-
-// Optional staleness-floor poll for every child list in the tree, behind the
-// watch-set push. An embedding host can set it via OmnigentHostConfig; absent
-// that (standalone, or the value unset) no interval is passed and pushes alone apply.
-function treePollArgs(): [] | [number] {
-  const seconds = getOmnigentPollIntervals()?.childSessions;
-  return seconds && seconds > 0 ? [seconds * 1000] : [];
 }
 
 const ROOT_GUIDE_CENTER_PX = 26;
