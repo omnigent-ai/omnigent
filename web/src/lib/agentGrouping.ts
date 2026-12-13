@@ -5,7 +5,11 @@
  * two surfaces group and order agents identically.
  */
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
-import { isNativeCodingAgent, nativeAgentSortRank } from "@/lib/nativeCodingAgents";
+import {
+  isNativeCodingAgent,
+  nativeAgentSortRank,
+  nativeCodingAgentForAvailableAgent,
+} from "@/lib/nativeCodingAgents";
 
 // Built-in agents (by name slug) — the long-lived agents the server ships
 // out of the box. Pickers group these first, then a divider, then custom
@@ -61,11 +65,12 @@ export function isAcpHarnessAgent(
 // desc), so pin the order users expect; any agent not listed here falls
 // after, in server order.
 export const AGENT_DISPLAY_ORDER = [
+  "OMP",
+  "Pi",
   "Claude Code",
   "Codex",
   "OpenCode",
   "Cursor",
-  "Pi",
   "Kiro",
   "Antigravity",
   "Qwen Code",
@@ -156,6 +161,14 @@ export function partitionAgentsByKind<T extends AvailableAgent>(
  * native harness. Settings' per-entry visibility list shares this so an ACP
  * harness can't sit under a different heading there than in the picker.
  *
+ * The one exception to "the user's own agents stay under Agents": an omp-native
+ * agent (e.g. ``my-omp``, the user-installed OMP agent that execs omp
+ * directly) groups with the Harnesses. omp is not seeded as a built-in catalog
+ * row — its materializer raises on purpose — so omp reaches the picker only as
+ * a user agent; without this carve-out the harness the product leads with would
+ * never appear under Harnesses. Other native-harness user agents (a personal
+ * ``my-claude`` clone, …) still fold into Agents.
+ *
  * @param agents - Agents to split (e.g. the picker's candidate list).
  * @returns ``{ harnesses, agents }`` in the given order.
  */
@@ -163,7 +176,8 @@ export function partitionPickerEntries<T extends AvailableAgent>(
   agents: readonly T[],
 ): { harnesses: T[]; agents: T[] } {
   const harnessBacked = (a: T): boolean =>
-    !a.mine && (isNativeCodingAgent(a) || isAcpHarnessAgent(a));
+    nativeCodingAgentForAvailableAgent(a)?.iconKind === "omp" ||
+    (!a.mine && (isNativeCodingAgent(a) || isAcpHarnessAgent(a)));
   return {
     harnesses: agents.filter(harnessBacked),
     agents: agents.filter((a) => !harnessBacked(a)),

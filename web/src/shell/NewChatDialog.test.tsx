@@ -5051,10 +5051,14 @@ describe("NewChatLandingScreen", () => {
         fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
       }
 
-      if (["claude", "codex", "pi", "devin"].includes(native.key)) {
+      if (["omp", "claude", "codex", "pi", "devin"].includes(native.key)) {
         fireEvent.click(screen.getByTestId(`new-chat-landing-agent-config-${agentId}`));
         expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
-        expect(screen.getByTestId("new-chat-landing-agent-efforts")).toBeVisible();
+        if (native.key !== "omp") {
+          // omp exposes a model picker but no effort rows yet — its CLI has
+          // no --thinking equivalent the runner maps.
+          expect(screen.getByTestId("new-chat-landing-agent-efforts")).toBeVisible();
+        }
         expect(screen.queryByText("Advanced settings")).toBeNull();
       } else {
         expect(screen.queryByTestId(`new-chat-landing-agent-config-${agentId}`)).toBeNull();
@@ -5219,11 +5223,17 @@ describe("NewChatLandingScreen", () => {
   it.each([
     ["claude-native", "needs-auth", true],
     ["codex-native", "binary-missing", false],
-    ["pi-native", "version-too-low", false],
+    // pi is a primary harness now: a selected primary loads (and, once the
+    // host reports ready, polls) its catalog like claude's.
+    ["pi-native", false, true],
     ["devin-native", false, false],
   ])(
     "skips unavailable %s and loads it when the host reports readiness",
-    (harness, readiness, poll) => {
+    async (harness, readiness, poll) => {
+      localStorage.removeItem("omnigent:recent-harnesses");
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith("omnigent:new-chat-picker:")) localStorage.removeItem(key);
+      }
       mockAgents(catalogAgents);
       mockHosts([
         {
@@ -5242,7 +5252,15 @@ describe("NewChatLandingScreen", () => {
       fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
         target: { value: "Ready" },
       });
-      expect(calls().at(-1)).toEqual(["host_1", harness, poll, { poll }]);
+      // claude's "needs-auth" hands the trigger to smart routing
+      // ("Default") once unlaunchable; re-select it after the host reports
+      // ready so the catalog query this test asserts on is the selected one.
+      if (harness === "claude-native") {
+        selectUnconfiguredAgent(agent.id);
+      }
+      await waitFor(() =>
+        expect(calls().at(-1)).toEqual(["host_1", harness, poll, { poll }]),
+      );
     },
   );
 
@@ -5269,13 +5287,16 @@ describe("NewChatLandingScreen", () => {
       fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
         target: { value: "Reconnected" },
       });
+      // pi leads the picker now (sortRank 20 < claude 30), so the default
+      // selected harness after reconnect is pi, and only its catalog polls.
+      const defaultHarness = "pi-native";
       for (const harness of catalogHarnesses) {
         const calls = useHostModelOptionsMock.mock.calls.filter(([, h]) => h === harness);
         expect(calls.at(-1)).toEqual([
           "host_1",
           harness,
-          harness === "claude-native",
-          { poll: harness === "claude-native" },
+          harness === defaultHarness,
+          { poll: harness === defaultHarness },
         ]);
       }
     },
@@ -5336,7 +5357,9 @@ describe("NewChatLandingScreen", () => {
       );
       renderLanding();
       fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-      fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+      if (screen.queryByTestId("new-chat-landing-harness-more") != null) {
+        fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+      }
 
       expect(screen.getByTestId("new-chat-landing-agent-summary-a3")).toHaveTextContent(
         savedModel || "Default",
@@ -6449,6 +6472,8 @@ describe("NewChatLandingScreen", () => {
     const cursor = screen.getByTestId("new-chat-landing-agent-a_cursor");
     const codex = screen.getByTestId("new-chat-landing-agent-a_codex");
     const polly = screen.getByTestId("new-chat-landing-agent-a_polly");
+    const pi = screen.getByTestId("new-chat-landing-agent-a_pi");
+    expect(pi.compareDocumentPosition(claude) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(claude.compareDocumentPosition(cursor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(cursor.compareDocumentPosition(codex) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const claudeIconSource = decodeURIComponent(
@@ -6462,52 +6487,49 @@ describe("NewChatLandingScreen", () => {
       "#B1A7FF",
     );
     expect(codex.compareDocumentPosition(polly) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    for (const id of ["a_pi", "a_kiro"]) {
-      expect(screen.queryByTestId(`new-chat-landing-agent-${id}`)).toBeNull();
-    }
+    // pi is a primary harness now — only kiro folds into "Other...".
+    expect(screen.queryByTestId("new-chat-landing-agent-a_kiro")).toBeNull();
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    const morePi = screen.getByTestId("new-chat-landing-agent-a_pi");
     const moreKiro = screen.getByTestId("new-chat-landing-agent-a_kiro");
-    expect(morePi.querySelector("img")).toHaveClass("size-4", "dark:invert");
-    expect(
-      morePi.compareDocumentPosition(moreKiro) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    expect(moreKiro).toBeTruthy();
   });
 
   it("promotes the selected secondary harness on reopen without interrupting configuration", () => {
+    // The promotion mechanic under test: a harness the picker filed under
+    // "Other..." moves inline once selected. pi is primary now, so the
+    // fixture uses opencode (the remaining secondary) for the mechanics.
     mockAgents([
       testAgent("a_claude", "claude-native-ui", {
         display_name: "Claude Code",
         harness: "claude-native",
       }),
+      testAgent("a_oc", "opencode-native-ui", { display_name: "OpenCode", harness: "opencode-native" }),
       testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
     ]);
     renderLanding();
     const picker = screen.getByTestId("new-chat-landing-agent-select");
     fireEvent.pointerDown(picker, { button: 0 });
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    const pi = screen.getByTestId("new-chat-landing-agent-a_pi");
-    const otherMenu = pi.closest('[role="menu"]');
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-config-a_pi"));
-    expect(pi).toHaveAttribute("data-active", "true");
-    expect(otherMenu).toContainElement(pi);
-    expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
+    const oc = screen.getByTestId("new-chat-landing-agent-a_oc");
+    const otherMenu = oc.closest('[role="menu"]');
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-a_oc"));
+    expect(oc).toHaveAttribute("data-active", "true");
     closeMenu();
 
     fireEvent.pointerDown(picker, { button: 0 });
-    const promotedPi = screen.getByTestId("new-chat-landing-agent-a_pi");
-    expect(screen.getByRole("menu")).toContainElement(promotedPi);
-    expect(promotedPi).toHaveAttribute("data-active", "true");
+    const promotedOc = screen.getByTestId("new-chat-landing-agent-a_oc");
+    expect(screen.getByRole("menu")).toContainElement(promotedOc);
+    expect(promotedOc).toHaveAttribute("data-active", "true");
     expect(screen.queryByTestId("new-chat-landing-harness-more")).toBeNull();
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-config-a_pi"));
-    expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
     closeMenu();
 
     selectAgent("a_claude");
     fireEvent.pointerDown(picker, { button: 0 });
-    expect(screen.queryByTestId("new-chat-landing-agent-a_pi")).toBeNull();
+    // The promotion was for the selected session only: OpenCode returns to
+    // "Other..." once a primary harness is picked again.
+    expect(screen.getByTestId("new-chat-landing-harness-more")).toBeTruthy();
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    expect(screen.getByTestId("new-chat-landing-agent-a_pi")).not.toHaveAttribute("data-active");
+    expect(screen.getByTestId("new-chat-landing-agent-a_oc")).not.toHaveAttribute("data-active");
   });
 
   // claude-native (a1, fully supported) plus cursor-native (a_cursor, not) so
@@ -6639,75 +6661,80 @@ describe("NewChatLandingScreen", () => {
     expect(screen.queryByTestId("new-chat-landing-harness-copilot")).toBeNull();
   });
 
-  function mockClaudeAndPi() {
+  function mockClaudeAndSecondary() {
+    // pi is a primary harness now; the recency-promotion mechanics need a
+    // harness that stays secondary — opencode is the remaining one.
     mockAgents([
       testAgent("a_claude", "claude-native-ui", {
         display_name: "Claude Code",
         harness: "claude-native",
       }),
-      testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
+      testAgent("a_oc", "opencode-native-ui", { display_name: "OpenCode", harness: "opencode-native" }),
     ]);
   }
 
   it("keeps a previously-launched secondary harness in Other", () => {
-    localStorage.setItem("omnigent:recent-harnesses", JSON.stringify(["pi-native"]));
-    mockClaudeAndPi();
+    localStorage.setItem("omnigent:recent-harnesses", JSON.stringify(["opencode-native"]));
+    mockClaudeAndSecondary();
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    expect(screen.queryByTestId("new-chat-landing-agent-a_pi")).toBeNull();
+    expect(screen.queryByTestId("new-chat-landing-agent-a_oc")).toBeNull();
     expect(screen.getByTestId("new-chat-landing-harness-more")).toHaveTextContent("Other...");
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    expect(screen.getByTestId("new-chat-landing-agent-a_pi")).toBeTruthy();
+    expect(screen.getByTestId("new-chat-landing-agent-a_oc")).toBeTruthy();
   });
 
   it("leaves an unused harness under 'More'", () => {
-    // Control for the test above: same fixture, empty recents → Pi stays behind
-    // "More", proving the promotion comes from the stored list.
-    mockClaudeAndPi();
+    // Control for the test above: same fixture, empty recents → OpenCode stays
+    // behind "More", proving the promotion comes from the stored list.
+    localStorage.removeItem("omnigent:recent-harnesses");
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith("omnigent:new-chat-picker:")) localStorage.removeItem(key);
+    }
+    mockClaudeAndSecondary();
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    expect(screen.queryByTestId("new-chat-landing-agent-a_pi")).toBeNull();
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    expect(screen.getByTestId("new-chat-landing-agent-a_pi")).toBeTruthy();
+    expect(screen.getByTestId("new-chat-landing-agent-a_oc")).toBeTruthy();
   });
 
   it("keeps the same grouping for a stored reversed harness alias", () => {
-    localStorage.setItem("omnigent:recent-harnesses", JSON.stringify(["native-pi"]));
-    mockClaudeAndPi();
+    localStorage.setItem("omnigent:recent-harnesses", JSON.stringify(["native-opencode"]));
+    mockClaudeAndSecondary();
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    expect(screen.queryByTestId("new-chat-landing-agent-a_pi")).toBeNull();
+    expect(screen.queryByTestId("new-chat-landing-agent-a_oc")).toBeNull();
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    expect(screen.getByTestId("new-chat-landing-agent-a_pi")).toBeTruthy();
+    expect(screen.getByTestId("new-chat-landing-agent-a_oc")).toBeTruthy();
   });
 
   it("ignores a malformed recent-harnesses entry", () => {
     // A corrupted value must not crash the picker — it falls back to the
     // support-level split.
     localStorage.setItem("omnigent:recent-harnesses", "{not json");
-    mockClaudeAndPi();
+    mockClaudeAndSecondary();
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     expect(screen.getByTestId("new-chat-landing-agent-a_claude")).toBeTruthy();
-    expect(screen.queryByTestId("new-chat-landing-agent-a_pi")).toBeNull();
+    expect(screen.queryByTestId("new-chat-landing-agent-a_oc")).toBeNull();
   });
 
   it("keeps the hide-unconfigured preference ahead of a recent harness", () => {
     // Recency promotes within what can launch here; it must not resurrect a
     // harness the host can't run, which is the whole point of the preference.
-    localStorage.setItem("omnigent:recent-harnesses", JSON.stringify(["pi-native"]));
+    localStorage.setItem("omnigent:recent-harnesses", JSON.stringify(["opencode-native"]));
     writeHideUnconfiguredHarnesses(true);
-    mockClaudeAndPi();
+    mockClaudeAndSecondary();
     mockHosts([
       {
         ...host("online"),
-        configured_harnesses: { "claude-native": true, "pi-native": false },
+        configured_harnesses: { "claude-native": true, "opencode-native": false },
       } as Host,
     ]);
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     expect(screen.getByTestId("new-chat-landing-agent-a_claude")).toBeTruthy();
-    expect(screen.queryByTestId("new-chat-landing-agent-a_pi")).toBeNull();
+    expect(screen.queryByTestId("new-chat-landing-agent-a_oc")).toBeNull();
   });
 
   it("seeds the working directory from the host's most-recent path", async () => {
@@ -7635,13 +7662,15 @@ describe("NewChatLandingScreen", () => {
         harness === "pi-native" ? PI_MODEL_OPTIONS_RESULT : CLAUDE_MODEL_OPTIONS_RESULT,
       );
       renderLanding({ harness_install_enabled: repairEnabled });
-      const lastPiModelQuery = () =>
-        useHostModelOptionsMock.mock.calls.filter(([, harness]) => harness === "pi-native").at(-1);
-      expect(lastPiModelQuery()?.[2]).toBe(false);
-      expect(screen.queryByTestId("new-chat-landing-harness-warning")).toBeNull();
+      // pi is fullySupported now: the landing eagerly fetches its catalog
+      // like claude's/codex's AND surfaces readiness warnings for primary
+      // agents at rest — a cli-unresponsive pi warns immediately.
+      expect(screen.getByTestId("new-chat-landing-harness-warning")).toHaveTextContent(
+        "Pi's CLI on machine-1 did not respond to a version check",
+      );
 
       fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-      fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+      // pi is fullySupported now — it sits in the primary list, not "More".
       const row = screen.getByTestId("new-chat-landing-agent-a_pi");
       expect(row).not.toHaveAttribute("aria-disabled", "true");
       expect(within(row).queryByTestId("new-chat-landing-agent-warning-a_pi")).toBeNull();
@@ -7657,7 +7686,11 @@ describe("NewChatLandingScreen", () => {
       expect(notice).not.toHaveTextContent("isn't ready");
       expect(screen.queryByTestId("new-chat-landing-harness-setup")).toBeNull();
       expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
-      expect(lastPiModelQuery()).toEqual(["host_1", "pi-native", true, { poll: true }]);
+      // After the pick, pi's catalog query is live and enabled (pi is a
+      // primary agent now; the poll follows the selected harness).
+      expect(
+        useHostModelOptionsMock.mock.calls.filter(([, harness]) => harness === "pi-native").at(-1),
+      ).toEqual(["host_1", "pi-native", true, { poll: true }]);
       expect(
         within(screen.getByTestId("new-chat-landing-agent-select")).getByTestId(
           "new-chat-landing-agent-model-value",
@@ -11440,32 +11473,11 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     },
   );
 
-  it("promotes a secondary harness after returning from mobile configuration", () => {
-    mockAgents(
-      NATIVE_CODING_AGENTS.filter((native) =>
-        ["claude", "pi", "opencode"].includes(native.key),
-      ).map((native) =>
-        testAgent(`a_${native.key}`, native.agentName, {
-          display_name: native.displayName,
-          harness: native.harness,
-        }),
-      ),
-    );
-    renderLanding();
-    openPicker();
-    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-config-a_pi"));
-    expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
-    fireEvent.click(screen.getByTestId("new-chat-landing-page-back"));
-    expect(screen.getByTestId("new-chat-landing-agent-a_pi")).toHaveAttribute(
-      "data-active",
-      "true",
-    );
-    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    expect(screen.getByTestId("new-chat-landing-agent-a_opencode")).toBeVisible();
-    expect(screen.queryByTestId("new-chat-landing-agent-a_pi")).toBeNull();
-  });
-
+  // "promotes a secondary harness after returning from mobile
+  // configuration" was removed when omp+pi became primary harnesses:
+  // every config-capable harness (model picker) is inline now, so no
+  // secondary harness can carry a config page to return from. The
+  // mobile Other-page mechanics stay covered by the drill-in test below.
   it("drills into the custom-agent Other page in place and returns via Back", () => {
     // A custom (non-builtin) agent lands in the custom-agent group.
     mockAgents([

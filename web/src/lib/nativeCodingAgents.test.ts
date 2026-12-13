@@ -194,14 +194,20 @@ describe("isNativeTerminalSession", () => {
 });
 
 describe("isFullySupportedNativeCodingAgent", () => {
-  it("is true for exactly Claude Code and Codex", () => {
+  it("is true for exactly OMP, Pi, Claude Code and Codex", () => {
     const supported = (NATIVE_CODING_AGENTS as readonly NativeCodingAgentSpec[])
       .filter((a) => a.fullySupported === true)
       .map((a) => a.key);
-    expect(supported).toEqual(["claude", "codex"]);
+    expect(supported).toEqual(["omp", "pi", "claude", "codex"]);
   });
 
   it("resolves the flag by harness and by agent name", () => {
+    expect(isFullySupportedNativeCodingAgent({ name: "omp-native-ui", harness: "omp-native" })).toBe(
+      true,
+    );
+    expect(isFullySupportedNativeCodingAgent({ name: "pi-native-ui", harness: "pi-native" })).toBe(
+      true,
+    );
     expect(
       isFullySupportedNativeCodingAgent({ name: "claude-native-ui", harness: "claude-native" }),
     ).toBe(true);
@@ -211,9 +217,6 @@ describe("isFullySupportedNativeCodingAgent", () => {
   });
 
   it("is false for every other harness (they fold into 'More')", () => {
-    expect(isFullySupportedNativeCodingAgent({ name: "pi-native-ui", harness: "pi-native" })).toBe(
-      false,
-    );
     expect(
       isFullySupportedNativeCodingAgent({ name: "cursor-native-ui", harness: "cursor-native" }),
     ).toBe(false);

@@ -2966,6 +2966,7 @@ async def _auto_create_pi_terminal(
     server_client: httpx.AsyncClient | None,
     agent_spec: AgentSpec | ResolvedSpec | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    harness: str = "pi-native",
 ) -> SessionResourceView:
     """
     Auto-create a Pi terminal for a pi-native session.
@@ -3090,15 +3091,24 @@ async def _auto_create_pi_terminal(
         tools=pi_tools,
         usage_baseline=launch_config.native_usage_baseline,
     )
-    pi_command = resolve_pi_executable()
-    from omnigent.harnesses.pi_native.main import (
-        check_pi_cli_version_floor,
-        pi_version,
-    )
+    if harness == "omp-native":
+        # omp (oh-my-pi) speaks pi's RPC protocol; resolve its executable
+        # from OMNIGENT_OMP_PATH (fallback: ``omp`` on PATH) and skip the
+        # pi version floor — omp versions on its own clock.
+        import shutil as _shutil
 
-    pi_cli_version = await asyncio.to_thread(pi_version, pi_command)
-    if pi_cli_version is not None:
-        check_pi_cli_version_floor(pi_cli_version)
+        omp_cmd = os.environ.get("OMNIGENT_OMP_PATH", "").strip() or "omp"
+        pi_command = _shutil.which(omp_cmd) or omp_cmd
+    else:
+        pi_command = resolve_pi_executable()
+        from omnigent.harnesses.pi_native.main import (
+            check_pi_cli_version_floor,
+            pi_version,
+        )
+
+        pi_cli_version = await asyncio.to_thread(pi_version, pi_command)
+        if pi_cli_version is not None:
+            check_pi_cli_version_floor(pi_cli_version)
     # Rebuild the local Pi session JSONL from committed Omnigent items so a
     # cold-resume or fork opens with prior conversation context (parity with
     # claude-native / codex-native). Returns the id to launch with via
@@ -11553,6 +11563,24 @@ async def _launch_pi(ctx: NativeLaunchContext) -> SessionResourceView:
         server_client=ctx.server_client,
         agent_spec=ctx.agent_spec,
         ensure_comment_relay=ctx.ensure_comment_relay,
+    )
+
+
+async def _launch_omp(ctx: NativeLaunchContext) -> SessionResourceView:
+    """Adapter: build the omp-native terminal from a launch context.
+
+    omp (oh-my-pi) rides the pi-native bridge: same extension, same
+    terminal mechanics — only the spawned executable and the harness
+    identity differ.
+    """
+    return await _auto_create_pi_terminal(
+        ctx.session_id,
+        ctx.resource_registry,
+        ctx.publish_event,
+        server_client=ctx.server_client,
+        agent_spec=ctx.agent_spec,
+        ensure_comment_relay=ctx.ensure_comment_relay,
+        harness="omp-native",
     )
 
 

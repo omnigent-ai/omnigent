@@ -74,6 +74,7 @@ export type NativeCodingAgentIconKind =
   | "antigravity"
   | "kimi"
   | "hermes"
+  | "omp"
   | "devin";
 export type NativeCodingAgentCapability =
   | "permissionMode"
@@ -110,6 +111,28 @@ export interface NativeCodingAgentSpec {
 
 export const NATIVE_CODING_AGENTS = [
   {
+    key: "omp",
+    agentName: "omp-native-ui",
+    harness: "omp-native",
+    wrapperLabel: "omp-native-ui",
+    displayName: "OMP",
+    iconKind: "omp",
+    sortRank: 10,
+    capabilities: ["modelPicker"],
+    fullySupported: true,
+  },
+  {
+    key: "pi",
+    agentName: "pi-native-ui",
+    harness: "pi-native",
+    wrapperLabel: "pi-native-ui",
+    displayName: "Pi",
+    iconKind: "pi",
+    sortRank: 20,
+    capabilities: ["modelPicker"],
+    fullySupported: true,
+  },
+  {
     key: "claude",
     agentName: "claude-native-ui",
     harness: "claude-native",
@@ -117,7 +140,7 @@ export const NATIVE_CODING_AGENTS = [
     subagentWrapperLabel: "claude-code-native-ui-subagent",
     displayName: "Claude Code",
     iconKind: "claude",
-    sortRank: 10,
+    sortRank: 30,
     capabilities: ["permissionMode", "modelPicker"],
     fullySupported: true,
   },
@@ -129,7 +152,7 @@ export const NATIVE_CODING_AGENTS = [
     subagentWrapperLabel: "codex-native-ui-subagent",
     displayName: "Codex",
     iconKind: "codex",
-    sortRank: 20,
+    sortRank: 40,
     capabilities: ["approvalMode"],
     fullySupported: true,
   },
@@ -141,7 +164,7 @@ export const NATIVE_CODING_AGENTS = [
     subagentWrapperLabel: "opencode-native-ui-subagent",
     displayName: "OpenCode",
     iconKind: "opencode",
-    sortRank: 25,
+    sortRank: 45,
     // No capabilities → no permission picker. OpenCode's native modes are the
     // `build` and `plan` primary agents, switched via Tab inside the TUI, and
     // `opencode --server <url>` (how the runner launches it) has no `--agent`
@@ -186,18 +209,8 @@ export const NATIVE_CODING_AGENTS = [
     wrapperLabel: "cursor-native-ui",
     displayName: "Cursor",
     iconKind: "cursor",
-    sortRank: 30,
+    sortRank: 42,
     capabilities: ["cursorMode"],
-  },
-  {
-    key: "pi",
-    agentName: "pi-native-ui",
-    harness: "pi-native",
-    wrapperLabel: "pi-native-ui",
-    displayName: "Pi",
-    iconKind: "pi",
-    sortRank: 40,
-    capabilities: ["modelPicker"],
   },
   {
     key: "kiro",
