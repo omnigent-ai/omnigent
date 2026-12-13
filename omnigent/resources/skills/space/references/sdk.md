@@ -519,6 +519,7 @@ function newKey() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 async function addIdea(title, key = newKey(), idempotencyKey = undefined) {
+  if (pending.has(key)) return; // a write for this id is already under way (a second click on Retry)
   pending.set(key, { value: { title }, saved: false, seen: false });
   render();
   try {

@@ -334,6 +334,14 @@ const expect = (ok, message) => {
   expect(retried.id === kd && retried.value.title === "D" && retried.idempotencyKey === "op-d",
     "d: the retry reuses the id, the value and the operation id");
   expect(rows(kd).length === 1 && rows(kd)[0].saving === true, "d: the retry shows a saving row");
+  const started = creates.length;
+  errors[0].retry(); // a second click while the first retry runs starts nothing
+  expect(creates.length === started, "d: a second retry starts no second write");
+  retried.resolve({ id: kd, version: "v1" });
+  await flush();
+  push([item(ka), item(kd)]);
+  expect(rows(kd).length === 1 && !("saving" in rows(kd)[0]), "d: the retried record shows once");
+  expect(errors.length === 1, "d: no error after the retry succeeds");
   const ids = last().map((row) => row.id);
   expect(new Set(ids).size === ids.length, "no duplicate rows in the last draw");
   console.log("ok");
