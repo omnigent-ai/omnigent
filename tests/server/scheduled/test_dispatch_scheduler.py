@@ -3488,6 +3488,14 @@ async def test_events_wait_while_the_continued_session_is_busy_then_go_out_toget
         store, fire, AsyncMock(), session_busy=session_busy, now=clock.now
     )
     _record_events(store, task, ["s1", "s2", "s3"], int(clock.now()))
+    claim = store.claim_pending_event_runs
+    claims: list[str] = []
+
+    def counting_claim(run, **kwargs):
+        claims.append(run.id)
+        return claim(run, **kwargs)
+
+    store.claim_pending_event_runs = counting_claim
 
     await scheduler.poll_once()
     await _drain(scheduler)
@@ -3503,6 +3511,8 @@ async def test_events_wait_while_the_continued_session_is_busy_then_go_out_toget
     [(_, lease)] = [call.args for call in fire.await_args_list]
     assert len([lease.run, *lease.followers]) == 3
     assert store.list_pending_runs() == []
+    # The runs that joined it in this poll were not claimed again on their own.
+    assert len(claims) == 1
 
     # Held no longer than the limit, even while the session stays busy.
     busy = True

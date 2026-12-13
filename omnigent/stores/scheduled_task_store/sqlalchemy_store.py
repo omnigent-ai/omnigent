@@ -155,9 +155,9 @@ _EVENT_RATE_WINDOW_SECONDS = 60
 EVENT_RUN_HISTORY_KEEP = 500
 # The most older event runs one recording deletes, so a long history is trimmed in steps.
 _EVENT_RUN_PRUNE_LIMIT = 100
-# Trigger keys of the runs an event trigger records: its events, their retries, and the
-# per-minute skip markers.
-_EVENT_RUN_KEY_PREFIXES = ("event:", "retry:", "rate_limited:")
+# The key of an event trigger's per-minute skip marker; pruning deletes these with the
+# event runs and their retries.
+_RATE_LIMIT_KEY_PREFIX = "rate_limited:"
 # How many of a task's waiting retries a claim reads to find one for its host.
 _EVENT_RETRY_READ_LIMIT = 20
 # Event tasks whose pruning position a store remembers; a forgotten one starts over.
@@ -214,7 +214,6 @@ _NOT_DISPATCHED, _DISPATCHED = (
     encode_scheduled_task_run_prompt_dispatch(state) for state in ("not_started", "started")
 )
 _SKIP_MODE, _QUEUE_MODE = (encode_scheduled_task_overlap_mode(mode) for mode in ("skip", "queue"))
-_MANAGED_SANDBOX_TARGET = encode_scheduled_task_execution_target("managed_sandbox")
 # How many of a task's ``running`` runs the overlap check reads for one that is not stale.
 _RUNNING_RUN_READ_LIMIT = 20
 
@@ -556,7 +555,10 @@ def _prune_event_runs(
         for row in rows
         if row.status in _FINISHED_RUN_STATUSES
         and row.trigger_key is not None
-        and row.trigger_key.startswith(_EVENT_RUN_KEY_PREFIXES)
+        and (
+            is_event_trigger_key(row.trigger_key)
+            or row.trigger_key.startswith(_RATE_LIMIT_KEY_PREFIX)
+        )
     ]
     if stale:
         session.execute(
@@ -650,7 +652,7 @@ def _claim_pending_in(
         behind_event_retry
         and attempt == 0
         and is_event_trigger_key(row.trigger_key)
-        and _events_share_hosts(task)
+        and _events_share_hosts(snapshot)
         and _waiting_event_retry(session, task, host_id) is not None
     ):
         return None
@@ -674,12 +676,9 @@ def _claim_pending_in(
     return snapshot, _run_to_entity(row)
 
 
-def _events_share_hosts(task: SqlScheduledTask) -> bool:
+def _events_share_hosts(task: ScheduledTask) -> bool:
     """Whether the task's events can run on one host: all but a fresh sandbox per event."""
-    return not (
-        task.execution_target == _MANAGED_SANDBOX_TARGET
-        and task.session_mode != encode_scheduled_task_session_mode("continue")
-    )
+    return not (task.execution_target == "managed_sandbox" and task.session_mode != "continue")
 
 
 def _waiting_event_retry(
@@ -3325,10 +3324,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if claimed is None:
                 return None
             task, leader = claimed
-            stored = session.get(SqlScheduledTask, (run.workspace_id, run.scheduled_task_id))
             followers = (
                 _claim_event_followers(session, leader, now=now, limit=limit - 1)
-                if stored is not None and _events_share_hosts(stored)
+                if _events_share_hosts(task)
                 else []
             )
             return task, leader, followers

@@ -8,6 +8,7 @@ IDs-only prompt a run sends.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -1061,7 +1062,13 @@ def test_a_continued_session_going_idle_wakes_the_scheduler(stores: _Stores) -> 
     other = stores.session()
     task = stores.task(session_mode="continue", session_id=watched.id)
     wakes: list[None] = []
-    session_triggers.install_scheduler_wake(lambda: wakes.append(None))
+    woken = threading.Event()
+
+    def wake() -> None:
+        wakes.append(None)
+        woken.set()
+
+    session_triggers.install_scheduler_wake(wake)
     try:
         # Nothing is known before the worker has listed the tasks.
         session_triggers.notify_session_idle(watched.id)
@@ -1069,6 +1076,8 @@ def test_a_continued_session_going_idle_wakes_the_scheduler(stores: _Stores) -> 
         # Recording the event's run wakes it too, so the run goes out without a wait.
         _notify("turn.completed", other.id, occurrence="r1")
         assert [e["session_id"] for e in stores.events(task)] == [other.id]
+        # The worker wakes it after it finishes the event's future.
+        assert woken.wait(10)
         assert wakes == [None]
         wakes.clear()
         # Now the task list is cached: only the session the task continues wakes it.

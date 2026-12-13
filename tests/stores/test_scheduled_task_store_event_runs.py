@@ -7,6 +7,7 @@ per-minute cap, and claims.
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
@@ -419,11 +420,10 @@ def test_recording_deletes_finished_event_runs_past_the_newest_ones(
     monkeypatch.setattr(sqlalchemy_store, "EVENT_RUN_HISTORY_KEEP", 3)
     monkeypatch.setattr(sqlalchemy_store, "_EVENT_RUN_PRUNE_LIMIT", 2)
     task = _event_task(store)
-    # Older history that isn't event runs, as a task that ran on a schedule first has.
-    for index in range(2):
-        store.request_manual_run(
-            task, now=900 + index, trigger_key=f"manual:{index}", host_id=None
-        )
+    # Older history that isn't event runs, as a task that ran on a schedule first has:
+    # a Run now request, and a retry of another.
+    for index, key in enumerate(("manual:0", "retry:1:manual:1")):
+        store.request_manual_run(task, now=900 + index, trigger_key=key, host_id=None)
     assert _record_batch(store, task, [f"old{i}" for i in range(4)]) == {
         f"old{i}": "recorded" for i in range(4)
     }
@@ -441,15 +441,15 @@ def test_recording_deletes_finished_event_runs_past_the_newest_ones(
     # the last one stopped. Recording old0..old3 read the older history, which stays;
     # the next write deletes the finished event runs after it.
     assert _record_batch(store, task, ["new1"], now=1_100) == {"new1": "recorded"}
-    assert kept() == {"manual:0", "manual:1", "old2", "old3", "new1"}
+    assert kept() == {"manual:0", "retry:1:manual:1", "old2", "old3", "new1"}
     assert _record_batch(store, task, ["new2"], now=1_200) == {"new2": "recorded"}
-    assert kept() == {"manual:0", "manual:1", "old3", "new1", "new2"}
+    assert kept() == {"manual:0", "retry:1:manual:1", "old3", "new1", "new2"}
     # That page reached the end, so the next starts over at the oldest run.
     assert _record_batch(store, task, ["new3"], now=1_300) == {"new3": "recorded"}
-    assert kept() == {"manual:0", "manual:1", "old3", "new1", "new2", "new3"}
+    assert kept() == {"manual:0", "retry:1:manual:1", "old3", "new1", "new2", "new3"}
     assert _record_batch(store, task, ["new4"], now=1_400) == {"new4": "recorded"}
     # new1 is still pending, so it stays.
-    assert kept() == {"manual:0", "manual:1", "new1", "new2", "new3", "new4"}
+    assert kept() == {"manual:0", "retry:1:manual:1", "new1", "new2", "new3", "new4"}
     # A deleted run frees its key: that event could be recorded again.
     assert _record_batch(store, task, ["old0"], now=1_500) == {"old0": "recorded"}
 
@@ -650,5 +650,12 @@ def test_events_that_each_get_a_fresh_sandbox_are_claimed_alone(
             pending["s1"], now=1_001, lease_seconds=120, limit=50
         )
     assert claimed is not None and claimed[2] == []
-    # Neither the task's waiting retries nor its other pending runs were read.
+    # Neither the task's waiting retries nor its other pending runs were read, and the
+    # task was read once, as the claim locked it.
     assert not [sql for sql in statements if "trigger_kind" in sql.split("WHERE", 1)[-1]]
+    task_reads = [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and re.search(r"FROM scheduled_tasks\b", sql)
+    ]
+    assert len(task_reads) == 1, task_reads

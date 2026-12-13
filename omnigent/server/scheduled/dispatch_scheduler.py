@@ -778,6 +778,8 @@ class PersistentTaskScheduler:
         )
         # Whether each task's continued session is busy, read once per poll.
         busy: dict[tuple[int, str], bool] = {}
+        # Runs this poll already claimed with another, which need no claim of their own.
+        grouped: set[tuple[int, str]] = set()
         for run in runs:
             if self._stopped or len(self._startups) >= self._max_startups:
                 # Resume here next poll, so no request is skipped.
@@ -791,8 +793,13 @@ class PersistentTaskScheduler:
                 if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
                     continue
                 if is_event_trigger_key(run.trigger_key) and session_triggers.enabled():
+                    if (run.workspace_id, run.id) in grouped:
+                        continue
                     if not await self._event_run_held(run, busy):
-                        await self._start_events(run)
+                        grouped.update(
+                            (follower.workspace_id, follower.id)
+                            for follower in await self._start_events(run)
+                        )
                     continue
                 # With triggers off, an event run left pending is claimed alone, as
                 # before, and its fire skips it (session_triggers_off).
@@ -852,8 +859,11 @@ class PersistentTaskScheduler:
                 busy[key] = task is not None and await self._session_busy(task)
         return busy[key]
 
-    async def _start_events(self, run: ScheduledTaskRun) -> None:
-        """Claim an event run with its task's other pending events, and start them as one."""
+    async def _start_events(self, run: ScheduledTaskRun) -> list[ScheduledTaskRun]:
+        """Claim an event run with its task's other pending events, and start them as one.
+
+        :returns: The runs claimed with it.
+        """
         now = int(self._now())
         with workspace_scope(run.workspace_id):
             claimed = await asyncio.to_thread(
@@ -864,7 +874,7 @@ class PersistentTaskScheduler:
                 limit=EVENT_GROUP_LIMIT,
             )
         if claimed is None:
-            return
+            return []
         task, run, followers = claimed
         self._start(task, run, followers)
         _log_event(
@@ -875,6 +885,7 @@ class PersistentTaskScheduler:
             task.id,
             extra=_claimed_event(task, run, claimed_at=now),
         )
+        return followers
 
     async def _initialize(self) -> None:
         tasks = await asyncio.to_thread(
