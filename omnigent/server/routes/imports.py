@@ -997,7 +997,7 @@ def _already_imported_error(message: str, session_id: str) -> LocalImportError:
 _PENDING_ROLLBACKS: set[asyncio.Task[None]] = set()
 
 
-async def _to_thread_settled(func: Callable[..., Any], *args: Any) -> Any:
+async def _to_thread_settled(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Run ``func`` in a worker thread; a cancelled caller waits for the thread before raising.
 
     ``asyncio.to_thread`` reports cancellation as soon as its caller is cancelled, while
@@ -1016,7 +1016,7 @@ async def _to_thread_settled(func: Callable[..., Any], *args: Any) -> Any:
                 return None
             phase[0] = "running"
         try:
-            return context.run(func, *args)
+            return context.run(func, *args, **kwargs)
         finally:
             finished.set()
 
