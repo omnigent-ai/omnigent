@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import threading
@@ -4669,10 +4670,8 @@ async def test_a_check_write_held_on_the_store_bounds_the_scheduler_join(
     )
     assert not release.is_set(), "the join returned before the write finished"
     release.set()
-    try:
+    with contextlib.suppress(asyncio.CancelledError, Exception):
         await check_task
-    except (asyncio.CancelledError, Exception):
-        pass
 
 
 async def test_a_raising_feature_provider_means_off_for_that_call(
