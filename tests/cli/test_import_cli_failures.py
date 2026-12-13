@@ -208,6 +208,42 @@ class ImportCliFailureReportingTest(ImportCliTestCase):
         # Unknown failures count as retryable.
         assert "Run the same command again to retry" in result.output
 
+    def test_rejected_requests_get_no_retry_hint(self) -> None:
+        # Bodies for a request the server rejects as sent, from a current and an older server.
+        cases: list[tuple[str, int, Any]] = [
+            (
+                "classified invalid_input",
+                400,
+                {
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "Invalid imported 'no_such_item_type' item: unknown type",
+                        "import_code": ImportErrorCode.INVALID_REQUEST,
+                        "retryable": False,
+                    }
+                },
+            ),
+            (
+                "older invalid_input",
+                400,
+                {
+                    "error": {
+                        "code": "invalid_input",
+                        "message": "Invalid imported 'no_such_item_type' item: unknown type",
+                    }
+                },
+            ),
+            ("older forbidden", 403, {"error": {"code": "forbidden", "message": "Forbidden."}}),
+            ("older not found", 404, {"detail": "project not found"}),
+        ]
+        for name, status, body in cases:
+            with self.subTest(name):
+                self.replies[_IDS[2]] = _response(status, body)
+                result = self.run_cli("--last", "1")
+                assert result.exit_code == 1, result.output
+                assert f"Import failed ({status})" in result.output
+                assert "Run the same command again" not in result.output
+
     def test_clean_batch_exits_zero(self) -> None:
         result = self.run_cli("--last", "3")
         assert result.exit_code == 0, result.output

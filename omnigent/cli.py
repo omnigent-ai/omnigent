@@ -7517,6 +7517,10 @@ def _is_host_related_import_failure(code: str | None, status: int | None) -> boo
 # Older servers name the existing session only in the 409 message.
 _EXISTING_SESSION_RE = re.compile(r"already exists as (\S+?)\.?$")
 
+# Statuses for an import a server rejects as sent, so re-running the same
+# command fails again; anything else (a 5xx, a gateway page) may be transient.
+_IMPORT_REJECTED_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422})
+
 
 def _parse_import_error(response: Any) -> _ImportErrorBody:  # type: ignore[explicit-any]
     """Extract a readable failure from an import error response.
@@ -7531,6 +7535,8 @@ def _parse_import_error(response: Any) -> _ImportErrorBody:  # type: ignore[expl
         body = response.json()
     except ValueError:
         body = None
+    # Without an import code (an older server), the status says whether a retry can help.
+    transient = response.status_code not in _IMPORT_REJECTED_STATUSES
     error = body.get("error") if isinstance(body, dict) else None
     if isinstance(error, dict):
         message = error.get("message")
@@ -7550,14 +7556,14 @@ def _parse_import_error(response: Any) -> _ImportErrorBody:  # type: ignore[expl
             retryable=(
                 retryable
                 if isinstance(retryable, bool)
-                else (import_code_is_retryable(code) if code else True)
+                else (import_code_is_retryable(code) if code else transient)
             ),
             fix_commands=_fix_command_lines(fixes),
             error_id=error_id if isinstance(error_id, str) and error_id else None,
         )
     detail = body.get("detail") if isinstance(body, dict) else None
     if isinstance(detail, str) and detail:
-        return _ImportErrorBody(message=detail)
+        return _ImportErrorBody(message=detail, retryable=transient)
     if isinstance(detail, list):
         readable = _first_validation_message(detail)
         if readable is not None:
@@ -7566,7 +7572,9 @@ def _parse_import_error(response: Any) -> _ImportErrorBody:  # type: ignore[expl
                 import_code=ImportErrorCode.INVALID_REQUEST,
                 retryable=False,
             )
-    return _ImportErrorBody(message=response.text or f"HTTP {response.status_code}")
+    return _ImportErrorBody(
+        message=response.text or f"HTTP {response.status_code}", retryable=transient
+    )
 
 
 # A field path longer than this reads worse than the bare message.

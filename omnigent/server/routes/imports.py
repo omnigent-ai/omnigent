@@ -743,6 +743,24 @@ def _anchor_compactions(items: list[NewConversationItem]) -> list[NewConversatio
     return anchored
 
 
+def _rejected_as_sent(exc: OmnigentError) -> LocalImportError | None:
+    """Classify a request the server rejects as it stands, which fails the same way re-sent.
+
+    A 4xx other than authentication, a timeout or a rate limit; its global code,
+    status and message are kept. ``None`` for anything else.
+    """
+    status = exc.http_status
+    if isinstance(exc, LocalImportError) or not 400 <= status < 500 or status in (401, 408, 429):
+        return None
+    return LocalImportError(
+        exc.message,
+        import_code=ImportErrorCode.INVALID_REQUEST,
+        code=exc.code,
+        http_status=status,
+        details=exc.details,
+    )
+
+
 def _already_imported_error(message: str, session_id: str) -> LocalImportError:
     """The 409 for a duplicate import, naming the session that already exists."""
     return LocalImportError(
@@ -940,6 +958,21 @@ def create_imports_router(
         response: Response,
     ) -> ImportSessionResponse:
         """Import one normalized transcript, optionally replacing its prior import."""
+        try:
+            return await _import_session(body, request, response)
+        except OmnigentError as exc:
+            # An item type, project or session the caller can't use is rejected the
+            # same way every time, so clients must not offer a retry.
+            rejected = _rejected_as_sent(exc)
+            if rejected is None:
+                raise
+            raise rejected from exc
+
+    async def _import_session(
+        body: ImportSessionRequest,
+        request: Request,
+        response: Response,
+    ) -> ImportSessionResponse:
         user_id = require_user(request, auth_provider)
         items = [item.to_item() for item in body.items]
         existing = await asyncio.to_thread(
@@ -1205,6 +1238,8 @@ def create_imports_router(
                     code = exc.import_code
                 elif exc.code == ErrorCode.INVALID_INPUT:
                     code = ImportErrorCode.SESSION_UNREADABLE
+                elif _rejected_as_sent(exc) is not None:
+                    code = ImportErrorCode.INVALID_REQUEST
                 else:
                     code = ImportErrorCode.INTERNAL
                 _fail(external_session_id, source, exc.message, code)
