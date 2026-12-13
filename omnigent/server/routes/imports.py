@@ -977,11 +977,6 @@ def create_imports_router(
             ) from exc
         try:
             await asyncio.to_thread(
-                conversation_store.set_external_session_id,
-                conversation.id,
-                external_session_id,
-            )
-            await asyncio.to_thread(
                 conversation_store.append, conversation.id, _anchor_compactions(items)
             )
             labels = {
@@ -1005,6 +1000,13 @@ def create_imports_router(
                     conversation.id,
                     LEVEL_OWNER,
                 )
+            # Last: the external id is the dedupe key, so the source session only
+            # counts as imported once everything above has landed.
+            await asyncio.to_thread(
+                conversation_store.set_external_session_id,
+                conversation.id,
+                external_session_id,
+            )
         except Exception:
             await conversation_store.delete_conversation(conversation.id)
             raise

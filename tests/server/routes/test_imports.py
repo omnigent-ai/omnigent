@@ -1789,6 +1789,48 @@ def test_host_recovery_hints_spell_the_configured_cli(
         assert not [message for message in messages if "`omnigent host`" in message]
 
 
+async def test_local_import_writes_external_session_id_last(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The external id is the dedupe key, so it is written only after the items and owner grant."""
+    import httpx
+
+    order: list[str] = []
+    original_append = SqlAlchemyConversationStore.append
+    original_set_external = SqlAlchemyConversationStore.set_external_session_id
+
+    def _recording_append(self: SqlAlchemyConversationStore, conversation_id: str, items: object):
+        order.append("append")
+        return original_append(self, conversation_id, items)  # type: ignore[arg-type]
+
+    def _recording_set_external(
+        self: SqlAlchemyConversationStore, conversation_id: str, external_session_id: str
+    ):
+        order.append("external_session_id")
+        return original_set_external(self, conversation_id, external_session_id)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "append", _recording_append)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "set_external_session_id", _recording_set_external
+    )
+
+    async def _fake_stream(**_kwargs: object):
+        yield _streamed_claude_session("claude-order", "a prompt")
+
+    app, _store = _stream_test_app(db_uri, _fake_stream, monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        resp = await c.post(
+            "/v1/imports/local",
+            json={"host_id": "host_0123456789abcdef0123456789abcdef", "source": "claude"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert order[-1] == "external_session_id"
+    assert order.index("append") < order.index("external_session_id")
+
+
 async def test_host_disconnect_marker_ends_the_import_as_host_disconnected() -> None:
     """A tunnel that drops mid-import ends the stream with the retryable disconnect code."""
     from omnigent.server.routes import imports as imports_module
