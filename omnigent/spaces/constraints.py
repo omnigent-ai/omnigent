@@ -1245,22 +1245,9 @@ class ConstraintGuard:
                 self._retire_index_generations(generation)
 
     def _retire_index_generations(self, current: int) -> None:
-        """Remove a fixed window of the index generations below *current*, the one the
-        rebuild committed.
+        """Delete at most four prior index generations by number; older
+        leftovers remain unread until space deletion."""
 
-        Generations only grow: a rebuild writes ``ref_generation + 1`` of the state it
-        started from, so every rebuild begun after this one committed, or still running,
-        writes a higher generation, whatever rules it is for. Removing only lower numbers
-        therefore never removes entries a later rebuild wrote, however late this runs. The
-        work per retirement is fixed by ``_RETIRED_GENERATIONS_PER_REBUILD`` deletes by
-        number, whatever the index holds: no listing reads the index root, whose pending
-        generations a store's deferred cleanup can leave behind without bound.
-
-        Generations more than the window below *current* — ones an earlier stopped
-        retirement left — and pre-generation index folders with non-numeric names are
-        not cleaned up by this; lookups never read them. Space deletion removes the
-        whole index with the space, so they do not outlive it.
-        """
         if not self.files.supports_delete:
             return
         root = self._index_root()

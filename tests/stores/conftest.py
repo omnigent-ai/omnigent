@@ -67,6 +67,15 @@ _SPACE_STORE_LOCAL_ONLY = frozenset(
         "test_metadata_with_the_wrong_shape_is_corrupt",
         "test_a_user_id_holding_a_separator_never_names_another_registrations_files",
         "test_batch_reads_forward_through_a_prefix",
+        # The shared codec matrix, unchanged by the backend.
+        "test_corrupt_and_oversized_files_fail_closed",
+    }
+)
+# Cases whose local variant repeats existing local coverage; only the
+# volume side carries new evidence.
+_SPACE_STORE_VOLUME_ONLY = frozenset(
+    {
+        "test_owned_spaces_page_through_with_no_stale_markers",
     }
 )
 
@@ -78,9 +87,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if Path(item.fspath).name != "test_space_store.py":
             continue
         callspec = getattr(item, "callspec", None)
-        if callspec is None or callspec.params.get("case") != "volume":
+        if callspec is None:
             continue
-        if getattr(item, "originalname", item.name) in _SPACE_STORE_LOCAL_ONLY:
+        backend = callspec.params.get("case")
+        name = getattr(item, "originalname", item.name)
+        if backend == "volume" and name in _SPACE_STORE_LOCAL_ONLY:
+            deselected.append(item)
+        if backend == "local" and name in _SPACE_STORE_VOLUME_ONLY:
             deselected.append(item)
     if deselected:
         kept = [item for item in items if item not in deselected]

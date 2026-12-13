@@ -11,6 +11,7 @@ import omnigent.stores.space_store.databricks_volume as volume_module
 from omnigent.stores.space_store import (
     Busy,
     Conflict,
+    CorruptData,
     InvalidInput,
     NotFound,
     SpaceStore,
@@ -465,20 +466,16 @@ def test_a_step_never_materializes_a_wide_directory(
 
     removed: list[int] = []
     steps = 0
+    files.reset_calls()
     while True:
         before = len(held())
         store._drain_step()
         removed.append(before - len(held()))
-        # The step's sequential calls — listings, delete waves, directory
-        # removals — stay within the call budget; enumerating the pending
-        # notes is budget-free, bounded only by the candidate cap.
-        step_calls = [
-            call
-            for call in files.calls
-            if call.split(":", 1)[0] in {"list", "delete", "delete_directory"}
-            and "/.trash/" not in call
-        ]
-        assert len(step_calls) <= volume_module._DRAIN_READS_PER_STEP
+        # The whole SDK trace stays within the step's total-call budget:
+        # the trash listing, a note's download and validation, the walk's
+        # listings, delete waves and directory removals, and the note's
+        # frontier write or deletion — every call the step makes.
+        assert len(files.calls) <= volume_module._DRAIN_READS_PER_STEP
         files.reset_calls()
         steps += 1
         if not held():
@@ -630,11 +627,14 @@ def test_a_writer_locked_out_of_a_deleting_directory_answers_busy(
 ) -> None:
     # Writers and deletions take the directory's key and answer busy when
     # another deletion holds it; reads hold no locks, so they answer from the
-    # tree while the deletion is in flight.
+    # tree while the deletion is in flight. A lock left untaken fails the
+    # caller's answer for every deletion scope — directory, whole space and
+    # user scope — never reporting done work.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
     store, _, engine = _real_lock_stores(db_uri, maintain=False)
     try:
-        handle = store.space_files(store.create(ALICE, "Board").id)
+        space = store.create(ALICE, "Board")
+        handle = store.space_files(space.id)
         handle.mkdirs("data")
         handle.create_json("data/x.json", {"n": 1})
         release, thread = _holder(store, handle._scope, ("data",))
@@ -649,34 +649,14 @@ def test_a_writer_locked_out_of_a_deleting_directory_answers_busy(
         thread.join(10)
         handle.create_json("data/y.json", {"n": 2})
         assert handle.read_json("data/y.json") == {"n": 2}
-    finally:
-        engine.dispose()
 
-
-def test_busy_deletions_answer_conflict_not_silence(
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A lock left untaken must fail the caller's answer, not report done work.
-    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
-    store, _, engine = _real_lock_stores(db_uri, maintain=False)
-    try:
-        space_id = _space_with_files(store, 2)
-        handle = store.space_files(space_id)
         # The scope root's key is what a space deletion takes.
         release, thread = _holder(store, handle._scope, ())
         with pytest.raises(Busy, match="busy"):
-            store.delete(space_id)
-        assert store.get(space_id) is not None
+            store.delete(space.id)
+        assert store.get(space.id) is not None
         release.set()
         thread.join(10)
-        # A directory deletion takes that directory's key alone.
-        release, thread = _holder(store, handle._scope, ("data",))
-        with pytest.raises(Busy, match="busy"):
-            handle.delete_tree("data")
-        release.set()
-        thread.join(10)
-        assert store.get(space_id) is not None
         user = store.user_files(ALICE)
         user.mkdirs("shelf")
         user.create_json("shelf/pins.json", {"items": []})
@@ -1367,15 +1347,33 @@ def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone(db_
 
 
 def test_an_accepted_pointer_leaf_path_never_poisons_an_ancestor() -> None:
-    # The pointer leaf's own name is reserved, so no accepted path can take an
-    # ancestor's pointer slot; a lookalike name still deletes cleanly.
+    # The pointer leaf's own name, the mirror tree's segment and a
+    # generation suffix are all reserved: an accepted path using one could
+    # alias the pointer or generation storage, so each is refused; a
+    # lookalike name still deletes cleanly.
     store, _, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
-    for reserved in ("a/.ptr", "a/.ptr/x.json", ".ptr"):
+    for reserved in (
+        "a/.ptr",
+        "a/.ptr/x.json",
+        ".ptr",
+        "a/.p",
+        "a/.p/x.json",
+        ".p",
+        "a/item.g1",
+        "a/item.g1/x.json",
+        "item.g12",
+    ):
         with pytest.raises(InvalidInput):
             handle.mkdirs(reserved)
+        with pytest.raises(InvalidInput):
+            handle.create_json(f"{reserved}/x.json", {"n": 1})
+        with pytest.raises(InvalidInput):
+            handle.read_json(f"{reserved}/x.json")
     with pytest.raises(InvalidInput):
         store.user_files("other@example.com").mkdirs(".ptr")
+    with pytest.raises(InvalidInput):
+        store.user_files("other@example.com").mkdirs(".p")
     handle.mkdirs("a/@ptr")
     handle.create_json("a/@ptr/x.json", {"n": 1})
     handle.delete_tree("a/@ptr")
@@ -1517,6 +1515,35 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
         handle.read_json("docs/mine.json")
 
 
+def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
+    # A present pointer that names no generation is corruption, not
+    # absence: reads answer CorruptData instead of the retired content, the
+    # live sibling still reads, and the drain keeps its note — it never
+    # removes an unproven generation and never crashes the step.
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/a.json", {"n": 1})
+    handle.create_json("top.json", {"n": 2})
+    handle.delete_tree("docs")
+    pointer = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
+    files.write_raw(pointer, b"not a number")
+    with pytest.raises(CorruptData, match="not a number"):
+        handle.read_json("docs/a.json")
+    # A sibling outside the corrupted pointer's directory still reads.
+    assert handle.read_json("top.json") == {"n": 2}
+    with pytest.raises(CorruptData):
+        handle.list_paths("docs")
+    # The drain neither crashes nor finishes the note: the malformed
+    # pointer proves nothing, so the doomed tree stays.
+    removed = store._drain_step()
+    assert removed == 0
+    notes = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+    assert notes, "the note stays pending"
+    assert [p for p in files.tree() if "docs/a.json" in p and "/.p/" not in p]
+
+
 def test_a_directory_only_frontier_drains_one_entry_at_a_time() -> None:
     # A tree of empty directories only: every removal is a directory, so
     # each must be budgeted like a file — a one-removal step takes at most
@@ -1601,17 +1628,12 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
 
     removed: list[int] = []
     steps = 0
+    files.reset_calls()
     while True:
         before = len(held())
         store._drain_step()
         removed.append(before - len(held()))
-        step_calls = [
-            call
-            for call in files.calls
-            if call.split(":", 1)[0] in {"list", "delete", "delete_directory"}
-            and "/.trash/" not in call
-        ]
-        assert len(step_calls) <= volume_module._DRAIN_READS_PER_STEP
+        assert len(files.calls) <= volume_module._DRAIN_READS_PER_STEP
         files.reset_calls()
         steps += 1
         if not held():
@@ -1619,6 +1641,12 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
         assert steps < 300, "the drain made no progress"
     assert steps > 1  # the call budget really bounded each step
     assert max(removed) <= 64  # the removal allowance bounded it too
+    # A completed note is deleted exactly once: the duplicate deletion the
+    # step once made beside the drain's own is gone.
+    note_deletes = [
+        call for call in files.calls if call.startswith("delete:") and "/.trash/" in call
+    ]
+    assert len(set(note_deletes)) == len(note_deletes) or not note_deletes
 
 
 def test_a_file_over_a_retired_directory_too_big_for_one_step_is_busy() -> None:
@@ -1688,6 +1716,33 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
     listed = [space.name for space in store.list_owned_page(ALICE, limit=10)[0]]
     assert sorted(listed) == ["Backlog", "Board"]
     assert store.get(recovered.id) is not None
+
+
+def test_a_drain_steps_whole_sdk_trace_stays_under_its_call_budget() -> None:
+    # Every Files API call a step makes — the trash listing, the note's
+    # download and validation, the subtree's walk, and the note's
+    # write-back — spends one of the step's call budget, so the trace a
+    # step leaves never exceeds it, however the budget is sized.
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/a.json", {"n": 1})
+    handle.delete_tree("docs")
+    for total in (5, 6, 12):
+        pending = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+        if not pending:
+            handle.mkdirs("docs")
+            handle.create_json("docs/a.json", {"n": 1})
+            handle.delete_tree("docs")
+        files.reset_calls()
+        store._drain_step(budget=10, reads=total, notes=1)
+        assert len(files.calls) <= total, (total, files.calls)
+    while store._drain_step():
+        pass
+    assert not [
+        p for p in files.tree() if f"/spaces/{space.id}/files/docs" in p and "/.p/" not in p
+    ]
 
 
 def test_maintenance_follows_the_off_and_on_of_its_live_flag() -> None:
@@ -1956,3 +2011,76 @@ def test_a_listing_racing_a_space_delete_never_answers_a_partial_tree() -> None:
     # The batch re-check carries the same liveness probe.
     results = handle.list_paths_batch(["docs"])
     assert all(isinstance(result.error, NotFound) for result in results)
+
+
+def test_a_publish_whose_lock_copy_fails_raises_and_a_retry_publishes(
+    db_uri: str,
+) -> None:
+    """A recoverable database error during the copy's lock acquisition is busy,
+    not a collision: the publish must fail instead of acknowledging a copy that
+    never happened, leaving template users unchanged, and a retry publishes."""
+    import sqlalchemy
+    from sqlalchemy import event
+
+    import tests.spaces.conftest as spaces_conftest
+    from omnigent.stores.space_store.databricks_volume import (
+        _PATH_NS,
+        AdvisoryLocks,
+        DatabricksVolumeSpaceStore,
+        _lock_material,
+    )
+    from tests.spaces.test_space_opened import UnlistedAccess
+    from tests.spaces.test_space_templates import publish_template, revision
+    from tests.stores.fake_databricks_files import FakeDatabricksFiles, FakeWorkspaceClient
+
+    if sqlalchemy.engine.make_url(db_uri).get_backend_name() != "postgresql":
+        pytest.skip("the busy answer needs real advisory locks")
+
+    engine = sqlalchemy.create_engine(db_uri, pool_size=8, max_overflow=0, pool_timeout=15)
+    try:
+        files = FakeDatabricksFiles()
+        store = DatabricksVolumeSpaceStore(
+            VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
+        )
+        fixture = spaces_conftest.Fixture(store, spaces_conftest.StoreLayout(fake=files))
+        access = UnlistedAccess(store)
+        access.grants = fixture.access.grants
+        fixture.access = access
+        owner = fixture.service(1)
+        app = publish_template(fixture)
+        user = fixture.service(2)
+        user.template(app["template_id"])
+        newer = revision(owner, app, html="<main>v2</main>")
+
+        # Fail the copy's lock acquisition once, at the SQL boundary: the
+        # shared-chain lock on the revision file's parent directory.
+        scope = f"spaces/{app['id']}/files"
+        number = AdvisoryLocks.lock_number(
+            _lock_material(store._root, _PATH_NS, scope, "code/revisions")
+        )
+        failed = {"once": False}
+
+        def fail_once(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
+            # The copy runs inside the publish's collision guard, so its
+            # own lock's call is the one to fail; others pass.
+            if failed["once"] or "pg_advisory_xact_lock" not in statement:
+                return
+            if number in list(parameters.values()):
+                failed["once"] = True
+                raise sqlalchemy.exc.DBAPIError(
+                    statement, parameters, Exception("simulated connection hiccup")
+                )
+
+        event.listen(engine, "before_cursor_execute", fail_once)
+        with pytest.raises(Busy):
+            owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
+        event.remove(engine, "before_cursor_execute", fail_once)
+
+        # Nothing changed: the template user still reads the previous revision.
+        assert owner.get(app["id"])["published_revision"] == app["published_revision"]
+        assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
+        # The retry publishes and the copied revision is readable.
+        owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
+        assert user.template(app["template_id"])["revision"]["id"] == newer["id"]
+    finally:
+        engine.dispose()

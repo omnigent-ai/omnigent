@@ -253,9 +253,8 @@ try:
 
     # Spaces live in a dedicated folder of the artifact volume, coordinated by
     # Lakebase advisory locks; construction is lazy, connecting and calling
-    # nothing while the feature is off. The store's cleanup reads the serving
-    # app's own flag predicate — bound after create_app builds it below — so
-    # the store and the routes see one live answer.
+    # nothing while the feature is off. Use the serving app's live Spaces
+    # predicate for deferred cleanup.
     spaces_serving: list[Callable[[], bool]] = []
     space_store = DatabricksVolumeSpaceStore(
         SPACES_URI,

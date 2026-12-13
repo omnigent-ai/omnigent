@@ -357,7 +357,11 @@ def test_the_deploy_app_binds_one_serving_predicate(
     _patch_migrations(monkeypatch, lambda _attempt: None)
     _stub_downstream_boot(monkeypatch)
     monkeypatch.setattr(volume_module, "DatabricksVolumeSpaceStore", real_store)
-    fake_app = SimpleNamespace(state=SimpleNamespace(spaces_available=lambda: False))
+    # The fake app's predicate is mutable: the bound maintenance follows
+    # a live false-true-false transition through it, so the test cannot
+    # pass with cleanup permanently disabled.
+    serving = {"on": False}
+    fake_app = SimpleNamespace(state=SimpleNamespace(spaces_available=lambda: serving["on"]))
 
     create_app_calls: list = []
 
@@ -373,7 +377,12 @@ def test_the_deploy_app_binds_one_serving_predicate(
     assert exit_codes == []
     assert create_app_calls and isinstance(create_app_calls[0]["space_store"], real_store)
     store = create_app_calls[0]["space_store"]
-    assert store._maintain_flag() is False  # the fake app's predicate, bound
+    # The predicate actually bound to this store drives its maintenance.
+    assert store._maintain_flag() is False
+    serving["on"] = True
+    assert store._maintain_flag() is True
+    serving["on"] = False
+    assert store._maintain_flag() is False
 
     # Exercise the real App itself, its external I/O faked: sqlite stores
     # and the fake Files API behind the real volume store. Its own

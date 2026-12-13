@@ -921,53 +921,48 @@ async def test_a_volume_store_lock_failure_answers_busy_through_the_route(
     stores: SimpleNamespace,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    db_uri: str,
 ) -> None:
     """A real volume-store coordination failure crosses the request boundary as
-    the structured retryable busy answer, not an unhandled 500. The lock
-    coordination is real PostgreSQL: the route boundary, not a lock double,
-    decides the answer."""
-    import sqlalchemy
-
+    the structured retryable busy answer, not an unhandled 500."""
     import omnigent.stores.space_store.databricks_volume as volume_module
-    from tests.stores.fake_databricks_files import FakeDatabricksFiles, FakeWorkspaceClient
+    from tests.stores.fake_databricks_files import (
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
 
-    if sqlalchemy.engine.make_url(db_uri).get_backend_name() != "postgresql":
-        pytest.skip("the lock answer needs real advisory locks")
-
+    # In-process contention, so the route's Busy-to-503 translation runs in
+    # ordinary CI; the route boundary, not the lock dialect, is the claim.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
-    engine = sqlalchemy.create_engine(db_uri, pool_size=8, max_overflow=0, pool_timeout=15)
-    try:
-        files = FakeDatabricksFiles()
-        store = volume_module.DatabricksVolumeSpaceStore(
-            "dbfs:/Volumes/test/catalog/vol/spaces",
-            engine=engine,
-            workspace_client=FakeWorkspaceClient(files),
-        )
-        volume_stores = SimpleNamespace(
-            db_uri=stores.db_uri,
-            conversations=stores.conversations,
-            permissions=stores.permissions,
-            spaces=store,
-        )
-        async for client in _client(_app(volume_stores, tmp_path)):
-            first = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
-            assert first.status_code == 201
-            # Hold Alice's owner index from this thread: the create's lock
-            # acquisition times out and the store answers Busy at the boundary.
-            owner_dir = store._owner_dir(ALICE, first.json().get("owner_registration"))
-            with store._name_lock(owner_dir, "index", query_name="hold_index", timeout_s=10):
-                busy = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
-            assert busy.status_code == 503
-            assert busy.headers["retry-after"] == "1"
-            error = busy.json()["error"]
-            assert error["code"] == "UNAVAILABLE"
-            assert error["details"] == {"reason": "busy", "retryable": True}
-            again = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
-            assert again.status_code == 201
-            return
-    finally:
-        engine.dispose()
+    files = FakeDatabricksFiles()
+    locks = InProcessLocks()
+    store = volume_module.DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        lock_coordinator=locks,
+        workspace_client=FakeWorkspaceClient(files),
+    )
+    volume_stores = SimpleNamespace(
+        db_uri=stores.db_uri,
+        conversations=stores.conversations,
+        permissions=stores.permissions,
+        spaces=store,
+    )
+    async for client in _client(_app(volume_stores, tmp_path)):
+        first = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+        assert first.status_code == 201
+        # Hold Alice's owner index from this thread: the create's lock
+        # acquisition times out and the store answers Busy at the boundary.
+        owner_dir = store._owner_dir(ALICE, first.json().get("owner_registration"))
+        with store._name_lock(owner_dir, "index", query_name="hold_index", timeout_s=10):
+            busy = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
+        assert busy.status_code == 503
+        assert busy.headers["retry-after"] == "1"
+        error = busy.json()["error"]
+        assert error["code"] == "UNAVAILABLE"
+        assert error["details"] == {"reason": "busy", "retryable": True}
+        again = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
+        assert again.status_code == 201
+        return
 
 
 async def test_store_conflicts_carry_their_reason_and_busy_ones_are_retryable() -> None:

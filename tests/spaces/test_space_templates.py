@@ -7,7 +7,6 @@ import pytest
 from omnigent.spaces.access import TEMPLATE_ONLY
 from omnigent.spaces.service import SpaceError, SpaceService
 from omnigent.stores.space_store import (
-    Busy,
     CapacityExceeded,
     Conflict,
     InvalidInput,
@@ -637,79 +636,6 @@ def test_a_publish_whose_copy_fails_changes_nothing_for_template_users(
     assert owner.get(app["id"])["published_revision"] == app["published_revision"]
     assert [item["template_id"] for item in user.templates()["items"]] == [app["template_id"]]
     assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
-
-
-def test_a_publish_whose_lock_copy_fails_raises_and_a_retry_publishes(
-    db_uri: str,
-) -> None:
-    """A recoverable database error during the copy's lock acquisition is busy,
-    not a collision: the publish must fail instead of acknowledging a copy that
-    never happened, leaving template users unchanged, and a retry publishes."""
-    import sqlalchemy
-    from sqlalchemy import event
-
-    import tests.spaces.conftest as spaces_conftest
-    from omnigent.stores.space_store.databricks_volume import (
-        _PATH_NS,
-        AdvisoryLocks,
-        DatabricksVolumeSpaceStore,
-        _lock_material,
-    )
-    from tests.spaces.test_space_opened import UnlistedAccess
-    from tests.stores.fake_databricks_files import (
-        VOLUME_URI,
-        FakeDatabricksFiles,
-        FakeWorkspaceClient,
-    )
-
-    if sqlalchemy.engine.make_url(db_uri).get_backend_name() != "postgresql":
-        pytest.skip("the busy answer needs real advisory locks")
-
-    engine = sqlalchemy.create_engine(db_uri, pool_size=8, max_overflow=0, pool_timeout=15)
-    try:
-        files = FakeDatabricksFiles()
-        store = DatabricksVolumeSpaceStore(
-            VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
-        )
-        fixture = spaces_conftest.Fixture(store, spaces_conftest.StoreLayout(fake=files))
-        access = UnlistedAccess(store)
-        access.grants = fixture.access.grants
-        fixture.access = access
-        owner = fixture.service(1)
-        app = publish_template(fixture)
-        user = fixture.service(2)
-        user.template(app["template_id"])
-        newer = revision(owner, app, html="<main>v2</main>")
-
-        # Fail the copy's own lock acquisition once, at the SQL boundary: the
-        # revision file's key, taken inside the publish's collision guard.
-        scope = f"spaces/{app['id']}/files"
-        name = f"code/revisions/{newer['id']}.json"
-        number = AdvisoryLocks.lock_number(_lock_material(store._root, _PATH_NS, scope, name))
-        failed = {"once": False}
-
-        def fail_once(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
-            if failed["once"] or "pg_advisory" not in statement:
-                return
-            if number in list(parameters.values()):
-                failed["once"] = True
-                raise sqlalchemy.exc.DBAPIError(
-                    statement, parameters, Exception("simulated connection hiccup")
-                )
-
-        event.listen(engine, "before_cursor_execute", fail_once)
-        with pytest.raises(Busy):
-            owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
-        event.remove(engine, "before_cursor_execute", fail_once)
-
-        # Nothing changed: the template user still reads the previous revision.
-        assert owner.get(app["id"])["published_revision"] == app["published_revision"]
-        assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
-        # The retry publishes and the copied revision is readable.
-        owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
-        assert user.template(app["template_id"])["revision"]["id"] == newer["id"]
-    finally:
-        engine.dispose()
 
 
 def test_a_publish_that_fails_after_its_copy_keeps_the_draft_pending(

@@ -55,9 +55,11 @@ partly removed tree.
 Postgres transaction-scoped advisory locks, one lazy small-pool engine.
 Writers take a shared lock on their scope root and each ancestor directory,
 excluding a deletion of any of them; a directory deletion takes the exclusive
-lock on that directory alone (readers hold nothing, so they are not
-excluded — the pointer consult keeps them correct); a space or user-scope
-deletion takes the exclusive lock on the scope root. ``exclusive(name)``
+lock on that directory alone — an upgrade of the writer's own shared hold is
+refused as busy, so a delete inside a write must take the lock before the
+write's chain does (readers hold nothing, so they are not excluded — the
+pointer consult keeps them correct); a space or user-scope deletion takes
+the exclusive lock on the scope root. ``exclusive(name)``
 locks in its own namespace, so a held record or queue lock never blocks
 unrelated file reads. Nested holds run in the thread's one open session, so
 a record lock with a write inside it takes a single connection; a key the
@@ -98,12 +100,9 @@ exclusive scope lock — the whole scope refuses at once — after recording the
 cleanup note, so a failed deletion leaves the space standing and the drain
 drops notes whose deletion never committed.
 
-Known limitations: uncached deep reads pay one probe wave (~95 ms) before
-their call, and a listing one more concurrent probe of its children's
-pointers; ``data.v1.list`` on an owner's cold scope costs about one call per
-entry. The document layer's capacity probes make a write request cost 15–40 s
-end to end on this store (measured on a deployed App) — addressed separately
-by the owner cache and by batching the probes, not here.
+Known limitations: uncached deep reads pay one probe wave before their call,
+and a listing one more concurrent probe of its children's pointers; the
+deployment README carries the measured per-operation costs.
 """
 
 from __future__ import annotations
@@ -189,19 +188,23 @@ _DRAIN_NOTE_CANDIDATES = 32
 # second short session to validate the note, so this many keep at most
 # 2 x this many pool connections tied up in cleanup, never the whole pool.
 _DRAIN_CONCURRENCY = 4
-# Sequential Files API calls a drain step may spend — listings, delete
-# waves, directory removals — and entries one listing may return: a step
-# never walks, reads or removes without bound, whatever the tree's width.
-_DRAIN_READS_PER_STEP = 128
+# The total Files API invocations one drain step may make — every call it
+# makes, each member of a parallel delete wave included: the trash listing,
+# a note's download and validation, the subtree's listings, waves and
+# directory removals, and the frontier write or note deletion — and entries
+# one listing may return: a step never walks, reads or removes without
+# bound, whatever the tree's width. The per-note housekeeping (about four
+# calls: listing, download, validation, write-back) comes out of the same
+# total. The waves stay parallel, so the wall-clock cost is the sequential
+# share of these calls.
+_DRAIN_READS_PER_STEP = 160
 _DRAIN_LISTING_PAGE = 128
 # The piggybacked step's per-request budget: one cleanup runs per request,
-# after its outermost committed write, paying at most these sequential
-# calls (roughly a second and a half of added latency at a fifth of a
-# second per call) while removing at most these entries; note enumeration
-# is free of the call budget, so a backlog never spends the whole step
-# discovering itself.
+# after its outermost committed write, making at most this many Files API
+# invocations of every kind — housekeeping and wave members included — and
+# removing at most these entries.
 _DRAIN_PIGGYBACK_REMOVALS = 10
-_DRAIN_PIGGYBACK_READS = 8
+_DRAIN_PIGGYBACK_READS = 22
 _DRAIN_PIGGYBACK_NOTES = 2
 # Concurrent Files API calls inside one read or drain wave.
 _WAVE_CONCURRENCY = 8
@@ -826,10 +829,15 @@ class DatabricksVolumeSpaceStore(SpaceStore):
 
         def read(logical: str) -> None:
             raw = self._try_download(paths[logical])
-            try:
-                generations[logical] = int(raw or b"") if raw is not None else None
-            except ValueError:
+            if raw is None:
                 generations[logical] = None
+                return
+            try:
+                generations[logical] = int(raw)
+            except ValueError:
+                # A present pointer that names no generation is
+                # corruption, not absence: fail closed for every reader.
+                raise CorruptData("A generation pointer is not a number") from None
 
         calls.extend(lambda logical=logical: read(logical) for logical in paths)
         if liveness is not None:
@@ -1225,17 +1233,19 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     def _drain_piggyback(self) -> None:
         """The request's one bounded drain step, after its committed write.
 
-        The request pays at most :data:`_DRAIN_PIGGYBACK_READS` sequential
-        Files API calls (roughly a second and a half at a fifth of a second
-        per call) and at most :data:`_DRAIN_PIGGYBACK_REMOVALS` removed
-        entries, so a
-        deletion's own request stays fast while pending cleanups still make
-        progress on every later committed write — the frontier saved in each
-        note resumes exactly where the previous step stopped. Never fails the
+        The request makes at most :data:`_DRAIN_PIGGYBACK_READS` Files
+        API invocations of every kind — the trash listing, a note's
+        download, its validation, the subtree's listings, each member of
+        its parallel delete waves, its directory removals, and the
+        frontier write or note deletion — and removes at most
+        :data:`_DRAIN_PIGGYBACK_REMOVALS` entries, so
+        a deletion's own request stays fast while pending cleanups still
+        make progress on every later committed write. Never fails the
         operation it follows: the step's work is cleanup, and the next one
-        goes on from wherever this stopped. Read live, so turning the spaces
-        feature off stops the cleanup. Skipped inside an open record-lock
-        scope: the outermost exit runs the request's single step.
+        goes on from wherever this stopped. Read live, so turning the
+        spaces feature off stops the cleanup. Skipped inside an open
+        record-lock scope: the outermost exit runs the request's single
+        step.
         """
         state = getattr(self._cleanup_depth, "state", None)
         if state is not None and state["depth"] > 0:
@@ -1263,15 +1273,17 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         Each note is claimed without waiting (a zero-timeout try), so a note
         another instance holds is skipped, and the step's budget is shared
         across the notes it drains, so a wide note cannot starve the rest.
+        Every Files API call the step makes spends one of its *calls_left*
+        — the trash listing, a note's download, its validation, the subtree
+        walk, and the frontier write or note deletion — so the advertised
+        ceiling is the whole step's sequential cost.
         """
         remaining = _DRAIN_REMOVALS_PER_STEP if budget is None else budget
         note_cap = _DRAIN_NOTES_PER_STEP if notes is None else notes
         calls_left = [_DRAIN_READS_PER_STEP if reads is None else reads]
         removed = drained = 0
+        calls_left[0] -= 1  # The candidate listing is part of the cost.
         try:
-            # Enumerating candidates does not consume the step's read budget:
-            # a backlog larger than the budget must never spend the whole step
-            # discovering itself and process nothing.
             candidates = self._list_directory(self._join(_TRASH_DIR), bound=_DRAIN_NOTE_CANDIDATES)
         except NotFound:
             return 0
@@ -1293,12 +1305,10 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                     if not held:
                         continue  # Another instance is draining this note.
                     share = max(1, remaining // max(1, pending - drained))
-                    step, complete = self._drain_note(note, share, calls_left)
+                    step, _ = self._drain_note(note, share, calls_left)
                     drained += 1
                     removed += step
                     remaining -= step
-                    if complete:
-                        self._delete_file(self._join(_TRASH_DIR, note))
             finally:
                 self._drain_admission.release()
         return removed
@@ -1320,17 +1330,20 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         children alone exceed the read budget still makes progress.
         """
         note_path = self._join(_TRASH_DIR, note)
+        calls_left[0] -= 1  # The plan's download is part of the cost.
         try:
             plan = _decode_stored_json(self._download(note_path))
         except NotFound:
             return 0, True
         except CorruptData:
+            calls_left[0] -= 1
             self._delete_file(note_path)
             return 0, True
-        committed = self._note_committed(plan)
+        committed = self._note_committed(plan, calls_left)
         if committed is None:
             return 0, False  # The deletion is in flight; the note stays.
         if not committed:
+            calls_left[0] -= 1
             self._delete_file(note_path)
             return 0, True
         doomed = plan.get("doomed")
@@ -1341,22 +1354,30 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if not stack:
             stack = [doomed] if isinstance(doomed, str) else []
         started = list(stack)
+        # One call of the budget is reserved for the step's last write: the
+        # frontier's or the completed note's deletion, so the traversal
+        # stops before it would spend it.
+        calls_left[0] -= 1
         removed, complete, remaining = self._drain_subtree(stack, budget, calls_left)
+        calls_left[0] += 1
         if complete:
+            calls_left[0] -= 1
             self._delete_file(note_path)
         elif remaining != started:
-            plan["frontier"] = remaining
+            calls_left[0] -= 1
             with contextlib.suppress(Exception):  # the next step retries
                 self._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
         return removed, complete
 
-    def _note_committed(self, plan: dict) -> bool | None:
-        """Whether a note's deletion committed; ``None`` when it is in flight.
+    def _note_committed(self, plan: dict, calls_left: list[int]) -> bool | None:
+        """Whether a note's deletion committed; ``None`` when it is in flight
+        or its commit record is unreadable.
 
         The check runs under the deletion's own lock, taken without waiting
         in a separate short session, so it never races the deletion it
         describes: an in-flight deletion holds the lock, a failed one has
-        released it with its commit record unmoved.
+        released it with its commit record unmoved. Each Files API call the
+        check makes spends one of the step's *calls_left*.
         """
         kind = plan.get("kind")
         if kind == "space":
@@ -1369,6 +1390,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             with self._hold_fresh(requests, query_name="check_space_note", timeout_s=0) as held:
                 if not held:
                     return None
+                calls_left[0] -= 1
                 return not self._file_exists(self._join(_SPACES_DIR, space_id, _METADATA_FILE))
         if kind == "dir":
             scope = plan.get("scope")
@@ -1382,7 +1404,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             with self._hold_fresh(requests, query_name="check_dir_note", timeout_s=0) as held:
                 if not held:
                     return None
-                return self._pointer_advanced(pointer, plan.get("generation"))
+                return self._pointer_advanced(pointer, plan.get("generation"), calls_left)
         if kind == "user":
             user_key = plan.get("key")
             if not isinstance(user_key, str):
@@ -1393,15 +1415,28 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             with self._hold_fresh(requests, query_name="check_user_note", timeout_s=0) as held:
                 if not held:
                     return None
-                return self._pointer_advanced(pointer, plan.get("generation"))
+                return self._pointer_advanced(pointer, plan.get("generation"), calls_left)
         return False  # An unknown plan never removes anything.
 
-    def _pointer_advanced(self, pointer_path: str, doomed_generation: object) -> bool:
-        """Whether the pointer moved past the generation a note dooms."""
+    def _pointer_advanced(
+        self, pointer_path: str, doomed_generation: object, calls_left: list[int]
+    ) -> bool | None:
+        """Whether the pointer moved past the generation a note dooms.
+
+        ``None`` when the pointer exists but does not name a generation: a
+        malformed record proves nothing either way, so the note stays and
+        the next step retries — nothing is removed on an unproven record.
+        """
+        calls_left[0] -= 1
         try:
-            generation = int(self._download(pointer_path))
-        except (NotFound, CorruptData):
+            raw = self._download(pointer_path)
+        except NotFound:
             return False
+        try:
+            generation = int(raw or b"")
+        except ValueError:
+            _LOG.warning("A generation pointer is not a number; its note stays", exc_info=True)
+            return None
         return generation > (doomed_generation if isinstance(doomed_generation, int) else 0)
 
     def _drain_subtree(
@@ -1438,7 +1473,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 # parent for the next step.
                 batch = []
             if batch:
-                calls_left[0] -= 1
+                # A wave's members are parallel, but each is an SDK
+                # invocation: the budget counts every call made.
+                calls_left[0] -= len(batch)
                 base = top
                 self._run(
                     [

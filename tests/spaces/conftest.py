@@ -520,6 +520,14 @@ _LOCAL_ONLY_CASES = frozenset(
         "test_malformed_numeric_cursor_parts_are_answered_with_resync",
         "test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync",
         "test_a_backlog_larger_than_one_read_is_answered_with_resync",
+        # Higher-layer decisions the volume backend repeats unchanged.
+        "test_a_replace_moves_its_collection",
+        "test_a_delete_moves_its_collection",
+        "test_scopes_do_not_leak_between_shared_and_viewer_collections",
+        "test_each_editor_sees_and_builds_on_only_their_own_drafts",
+        "test_an_editor_publishes_their_own_draft_and_no_one_elses",
+        "test_a_viewer_reaches_no_ones_drafts_or_space_session",
+        "test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping",
     }
 )
 
