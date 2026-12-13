@@ -7713,18 +7713,23 @@ def create_runner_app(
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":
+                from omnigent.harnesses.claude_native.bridge import (
+                    BRIDGE_DIR_ENV_VAR,
+                    bridge_dir_for_bridge_id,
+                    consume_instructions_redeliver,
+                )
+
+                bridge_dir = Path(
+                    (spawn_env or {}).get(BRIDGE_DIR_ENV_VAR) or bridge_dir_for_bridge_id(conv_id)
+                )
                 given_instructions = latest_session_instructions(conv_id)
+                # A prompt hook blocked an earlier prompt and dropped any guidance it carried.
+                if given_instructions and await asyncio.to_thread(
+                    consume_instructions_redeliver, bridge_dir
+                ):
+                    mark_delivery_unresolved(conv_id)
                 instructions_update = session_instructions_update(conv_id)
                 if instructions_update:
-                    from omnigent.harnesses.claude_native.bridge import (
-                        BRIDGE_DIR_ENV_VAR,
-                        bridge_dir_for_bridge_id,
-                    )
-
-                    bridge_dir = Path(
-                        (spawn_env or {}).get(BRIDGE_DIR_ENV_VAR)
-                        or bridge_dir_for_bridge_id(conv_id)
-                    )
                     remember_pending_instructions(conv_id, given_instructions)
                     try:
                         # Joined, so a cancelled turn keeps its slot until the write lands.

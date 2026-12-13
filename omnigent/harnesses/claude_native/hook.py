@@ -28,6 +28,7 @@ from omnigent.harnesses.claude_native.bridge import (
     _offset_after_last_main_reply,
     approval_wait_marker_path,
     hold_approval_wait_marker,
+    mark_instructions_redeliver,
     read_active_session_id,
     read_bridge_id,
     read_claude_session_id,
@@ -1279,6 +1280,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     def _fail_closed(detail: str | None = None) -> int:
         out = fail_ask_hook_output(hook_event, detail)
         if out is not None:
+            _note_blocked_prompt(bridge_dir, hook_event, out)
             sys.stdout.write(json.dumps(out))
         return 0
 
@@ -1339,8 +1341,15 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
     hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
     if hook_output is not None:
+        _note_blocked_prompt(bridge_dir, hook_event, hook_output)
         sys.stdout.write(json.dumps(hook_output))
     return 0
+
+
+def _note_blocked_prompt(bridge_dir: Path, hook_event: object, output: dict[str, object]) -> None:
+    """A blocked prompt drops its hidden guidance, so the runner sends that guidance again."""
+    if hook_event == "UserPromptSubmit" and output.get("decision") == "block":
+        mark_instructions_redeliver(bridge_dir)
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1586,6 +1595,7 @@ def _main_route_turn(argv: list[str]) -> int:
     # it a replay", so a marker we could not write means we must not block.
     if not _write_turn_routing_marker(bridge_dir, session_id, decision):
         return 0
+    mark_instructions_redeliver(bridge_dir)
     sys.stdout.write(
         json.dumps(
             {

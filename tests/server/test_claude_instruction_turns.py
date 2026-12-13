@@ -44,6 +44,7 @@ from tests.runner.helpers import make_test_terminal_instance
         "cancel-delivery",
         "write-failure",
         "startup-write-failure",
+        "blocked-prompt",
     ],
 )
 async def test_hidden_update_lifecycle(
@@ -227,6 +228,12 @@ async def test_hidden_update_lifecycle(
                 startup = context("startup-context")
                 assert startup == PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + old_text
                 return
+            if mode == "blocked-prompt":
+                # The hook reads the update, then a policy hook blocks that prompt.
+                await turn()
+                notice = context("instructions-update")
+                assert notice == compose_project_instructions_update(new_text)
+                hook._note_blocked_prompt(bridge_dir, "UserPromptSubmit", {"decision": "block"})
             if mode == "undelivered":
                 await turn(failed=True)
                 assert instructions.session_instructions_update(session_id) is not None
