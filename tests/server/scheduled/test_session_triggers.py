@@ -1208,6 +1208,9 @@ def test_tickets_of_one_project_read_it_once_per_render(stores: _Stores, db_uri:
         access_provider=SqlProjectShareProvider(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         conversation_store=stores.conversations,
+        # The beta gate caches the project for a few seconds; a stopped clock keeps a slow
+        # run's gate from reading it again, so only the render's reads are counted.
+        monotonic=lambda: 0.0,
     )
     try:
         project = factory.settings.update(
