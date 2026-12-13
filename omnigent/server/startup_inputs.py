@@ -101,13 +101,16 @@ _MANAGER_LABELS = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, MANAGER_TARGET_LABEL)
 
 
 def _unlinked_manager_input(app: Any, conv: Any) -> bool:
-    """Whether *conv* is a Slack manager's session whose watcher Unlink already deleted."""
+    """Whether *conv* is a Slack manager's session whose watcher is gone or Factory is off."""
+    from omnigent.factory.slack_manager_fire import manager_factory
+
     task_id = conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
     tasks = getattr(app.state, "scheduled_task_store", None)
     if not conv.labels.get(MANAGER_TARGET_LABEL) or not task_id or tasks is None:
         return False
     task = tasks.get(task_id)
-    return task is None or task.state == "deleted"
+    # A Factory switched off while the sandbox started holds the prompt, as a poll would be.
+    return task is None or task.state == "deleted" or manager_factory(app.state, task) is None
 
 
 class PendingInputRetryResult(NamedTuple):

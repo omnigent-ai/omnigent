@@ -98,7 +98,7 @@ def _threads(text: str, channel_id: str) -> list[dict[str, str]]:
     rest = text[start + len(_THREADS_LABEL) :].lstrip()
     try:
         value, _end = json.JSONDecoder().raw_decode(rest)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise RecoveryUnreadable("its tracked threads aren't valid JSON") from error
     if isinstance(value, dict):
         value = [
@@ -131,7 +131,7 @@ def _send_outcome(output: str | None) -> str:
         return "unknown"
     try:
         result = json.loads(output)
-    except ValueError:
+    except (ValueError, RecursionError):
         return "unknown"
     if not isinstance(result, dict):
         return "unknown"
@@ -241,7 +241,7 @@ def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) ->
             continue
         try:
             arguments = json.loads(data.arguments)
-        except ValueError:
+        except (ValueError, RecursionError):
             arguments = None
         message = arguments.get("message") if isinstance(arguments, dict) else None
         # Only a title on the message's first line; quoted Slack text below can't name a send.

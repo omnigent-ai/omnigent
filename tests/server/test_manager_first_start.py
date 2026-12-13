@@ -420,10 +420,14 @@ async def test_unlink_before_a_first_start_registers_leaves_no_sandbox_or_prompt
     assert saved <= {session_id for session_id, _reason in startup.launch_failures}
 
 
-# Guards that a first prompt saved before Unlink is never sent once its runner connects; a
-# reviewer would miss it because delivery starts on connect, before the fire's own check.
+# Guards that a first prompt saved before Unlink or Factory off is never sent once its runner
+# connects; a reviewer would miss it because delivery starts on connect, before the fire's check.
 @pytest.mark.asyncio
-async def test_a_first_prompt_saved_before_unlink_is_never_delivered(make: Any) -> None:  # noqa: F811
+@pytest.mark.parametrize("stopped_by", ["unlink", "bind_after_off"])
+async def test_a_first_prompt_saved_before_unlink_is_never_delivered(
+    make: Any,  # noqa: F811
+    stopped_by: str,
+) -> None:
     from starlette.datastructures import Headers
 
     from omnigent.server.host_registry import HostRegistry
@@ -454,9 +458,12 @@ async def test_a_first_prompt_saved_before_unlink_is_never_delivered(make: Any) 
         user_id=watcher.user_id,
         headers=Headers({}),
     )
-    removed = await client.delete(f"{_links(project)}/{binding['id']}")
-    assert removed.status_code == 200, removed.text
-    # The runner connects after Unlink and delivery runs, as on the host's replica.
+    if stopped_by == "unlink":
+        removed = await client.delete(f"{_links(project)}/{binding['id']}")
+        assert removed.status_code == 200, removed.text
+    else:
+        _features(app, "-factory")
+    # The runner connects afterwards and delivery runs, as on the host's replica.
     try:
         await inputs._deliver(app, session.id, saved)
         assert sent == []

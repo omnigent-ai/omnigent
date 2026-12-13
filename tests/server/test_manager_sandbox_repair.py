@@ -472,6 +472,7 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         ("garbled_checkpoint", 409, "Unlink, then link the channel again"),
         ("bad_date", 409, "Unlink, then link the channel again"),
         ("future_date", 409, "Unlink, then link the channel again"),
+        ("deep_nesting", 409, "Unlink, then link the channel again"),
         ("young_check", 409, "still running"),
         ("unnamed_poll", 409, "still running"),
         ("not_stopped", 409, "hasn't stopped"),
@@ -498,6 +499,7 @@ async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
         "bad_timestamp": 'Slack threads: [{"thread_ts":"invalid","through":"1700000000.000001"}]',
         "bad_date": "Slack threads: []",
         "future_date": "Slack threads: []",
+        "deep_nesting": "Slack threads: " + "[" * 10_000,
     }
     if damage in damaged_threads:
         checkpoint = {"bad_date": "2026-02-31T00:00:00Z", "future_date": _iso(-3600)}.get(
