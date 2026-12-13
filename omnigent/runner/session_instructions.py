@@ -10,6 +10,8 @@ offers a session (``session_skills``) are kept the same way.
 Processes without a launch record after restart or eviction wait until their next launch.
 Unknown removals are not announced, avoiding removal notices for non-Factory sessions.
 Terminal-only users receive edits on the next routed message or relaunch.
+An update read by a prompt that a policy or routing hook then blocks arrives with the
+next change, or at the session's next launch.
 """
 
 from __future__ import annotations

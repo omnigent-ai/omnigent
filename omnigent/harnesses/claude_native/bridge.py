@@ -131,8 +131,6 @@ CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
 CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
 CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE = "startup_instructions_update.txt"
-#: Written when a prompt hook blocks a prompt, which drops any guidance it carried.
-CLAUDE_INSTRUCTIONS_REDELIVER_FILE = "instructions_redeliver"
 
 
 def write_instructions_update(bridge_dir: Path, text: str) -> None:
@@ -143,23 +141,6 @@ def write_instructions_update(bridge_dir: Path, text: str) -> None:
 def write_startup_instructions_update(bridge_dir: Path, text: str) -> None:
     """Replace the persistent project update without changing other startup context."""
     _write_private_file(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE, text)
-
-
-def mark_instructions_redeliver(bridge_dir: Path) -> None:
-    """Note that Claude blocked a prompt, so any guidance it carried is sent again."""
-    with contextlib.suppress(OSError):
-        (bridge_dir / CLAUDE_INSTRUCTIONS_REDELIVER_FILE).touch()
-
-
-def consume_instructions_redeliver(bridge_dir: Path) -> bool:
-    """Whether a prompt was blocked since the last check, clearing the note."""
-    try:
-        (bridge_dir / CLAUDE_INSTRUCTIONS_REDELIVER_FILE).unlink()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return False
-    return True
 
 
 _logger = logging.getLogger(__name__)
@@ -2056,7 +2037,6 @@ def prepare_bridge_dir(
         for filename in (
             CLAUDE_INSTRUCTIONS_UPDATE_FILE,
             CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
-            CLAUDE_INSTRUCTIONS_REDELIVER_FILE,
             _SERVER_FILE,
             _STATE_FILE,
             _HOOKS_FILE,
