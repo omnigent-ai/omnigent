@@ -1056,6 +1056,13 @@ scheduled_task_scheduler:
   themselves created, and runs older than the 20-read window are not archived
   by this path.
 
+  Known limit of the pin coordination: pin writers take the conversation-row
+  lock only on replicas where the flag is on and the window is set. A pin
+  written by an older replica, or by one with the flag off, can land between
+  an archive's locked read and its commit; the pinned session is then archived
+  anyway, and Unarchive restores it. Turn the flag on only after every replica
+  runs this version with the same window, and leave it on.
+
 ## Turning automations off for some callers
 
 A deployment can pass `create_app(automations=...)`: a bool, or a zero-arg
