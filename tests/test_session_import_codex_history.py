@@ -169,9 +169,12 @@ class CodexHistoryTest(unittest.TestCase):
             THREAD, [_meta(THREAD), _message("user", "q", 1), _message("assistant", "a", 2)]
         )
         self._thread_row(THREAD, base)
+        # Blank and corrupt leading lines must not hide the base the fork names.
         fork = self._rollout(
             FORK,
             [
+                "",
+                "{not json",
                 _meta(FORK, 2, {"thread_id": THREAD, "end_ordinal_exclusive": 2}),
                 _message("user", "forked", 3),
             ],
@@ -224,11 +227,24 @@ class CodexHistoryTest(unittest.TestCase):
     def test_metadata_only_fork_over_the_read_budget_is_not_empty(self) -> None:
         self._inherited_base()
         fork = self._rollout(
-            FORK, [_meta(FORK, 5, {"thread_id": THREAD, "end_ordinal_exclusive": 5})]
+            FORK,
+            ["", "{not json", _meta(FORK, 5, {"thread_id": THREAD, "end_ordinal_exclusive": 5})],
         )
         self._thread_row(FORK, fork)
         with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", fork.stat().st_size // 2):
             session = load_codex_session(FORK, codex_home=self.home)
+        self.assertEqual(
+            _texts(session.items), ["user:q1", "assistant:a1", "user:q2", "assistant:a2"]
+        )
+
+    def test_metadata_only_fork_after_blank_and_corrupt_lines_is_not_empty(self) -> None:
+        self._inherited_base()
+        fork = self._rollout(
+            FORK,
+            ["", "{not json", _meta(FORK, 5, {"thread_id": THREAD, "end_ordinal_exclusive": 5})],
+        )
+        self._thread_row(FORK, fork)
+        session = load_codex_session(FORK, codex_home=self.home)
         self.assertEqual(
             _texts(session.items), ["user:q1", "assistant:a1", "user:q2", "assistant:a2"]
         )

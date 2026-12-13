@@ -1704,22 +1704,31 @@ def _codex_native_thread_ids(omnigent_session_id: str) -> frozenset[str]:
     return frozenset(thread_ids)
 
 
+def _first_codex_record(lines: Iterable[str]) -> dict[str, object] | None:
+    """The first line that decodes to a JSON object; blank and corrupt lines are skipped."""
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            return record
+    return None
+
+
 def _codex_rollout_meta(path: Path) -> dict[str, object] | None:
     """Return a Codex rollout's ``session_meta`` payload, if present.
 
-    ``session_meta`` is the first record in a rollout, so only the first line is
-    read. ``None`` when the file is unreadable or does not start with one.
+    ``session_meta`` is the first record in a rollout, so the read stops at the
+    first record that decodes. ``None`` when the file is unreadable or does not
+    start with one.
     """
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
-            first = handle.readline()
+            record = _first_codex_record(handle)
     except OSError:
         return None
-    try:
-        record = json.loads(first)
-    except ValueError:
-        return None
-    if not isinstance(record, dict) or record.get("type") != "session_meta":
+    if record is None or record.get("type") != "session_meta":
         return None
     payload = record.get("payload")
     return payload if isinstance(payload, dict) else None
@@ -1958,15 +1967,12 @@ def load_codex_session(
 
     with rollout_path.open(encoding="utf-8", errors="replace") as handle:
         own_lines = list(handle)
+    # A blank or corrupt leading line must not hide the metadata that names the base.
+    first = _first_codex_record(own_lines)
     meta: dict[str, object] = {}
-    if own_lines:
-        try:
-            first = json.loads(own_lines[0])
-        except json.JSONDecodeError:
-            first = None
-        if isinstance(first, dict) and first.get("type") == "session_meta":
-            payload = first.get("payload")
-            meta = payload if isinstance(payload, dict) else {}
+    if first is not None and first.get("type") == "session_meta":
+        payload = first.get("payload")
+        meta = payload if isinstance(payload, dict) else {}
     own_ids = _codex_rollout_ids(rollout_path)
     own_rollout_id = own_ids[1] if own_ids is not None else thread_id
     inherited_lines = _codex_inherited_lines(
