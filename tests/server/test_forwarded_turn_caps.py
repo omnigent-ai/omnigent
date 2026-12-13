@@ -579,8 +579,14 @@ async def test_full_cap_rolls_back_claim_and_leaves_input_retryable(capped_input
 # Guards that a claim cancelled after its transaction commits puts its input back in the queue;
 # a reviewer would miss it because the thread finishes the claim before the cancel is raised.
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cap", [LEVEL_EDIT, None], ids=["capped", "uncapped"])
-async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(capped_input, cap):
+@pytest.mark.parametrize(
+    ("cap", "requeue_fails"),
+    [(LEVEL_EDIT, False), (None, False), (LEVEL_EDIT, True)],
+    ids=["capped", "uncapped", "requeue-fails"],
+)
+async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(
+    capped_input, monkeypatch, cap, requeue_fails
+):
     import sqlalchemy as sa
 
     store, sid = capped_input
@@ -595,6 +601,12 @@ async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(capped
     context = StartupInputContext(
         _forwarded_caps_app(), Headers(), None, saved.id, factory_level_cap=cap
     )
+    if requeue_fails:
+
+        async def broken_unclaim(*_args: object) -> None:
+            raise RuntimeError("the requeue write failed")
+
+        monkeypatch.setattr(context, "_unclaim", broken_unclaim)
     reached, release = threading.Event(), threading.Event()
 
     def hold_claim(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
@@ -613,8 +625,11 @@ async def test_a_claim_cancelled_after_it_commits_leaves_its_input_queued(capped
             await claim
     finally:
         db_event.remove(sa.Engine, "after_cursor_execute", hold_claim)
-    assert store.get_item(sid, saved.id).status == "in_progress"
-    assert await context.claim(store, sid)
+    # A failed requeue is logged; the cancel still propagates and the claim stays as it was.
+    expected = "incomplete" if requeue_fails else "in_progress"
+    assert store.get_item(sid, saved.id).status == expected
+    if not requeue_fails:
+        assert await context.claim(store, sid)
 
 
 @pytest.mark.asyncio

@@ -361,8 +361,17 @@ class StartupInputContext:
             # A cancel can land after this claim committed: put back only the input it won,
             # unless a stop cancelled the session's startup, which settles that input itself.
             won_claim = bool(claimed) and claimed[-1]
-            if won_claim and not await asyncio.to_thread(_stopped, store, session_id):
-                await self._unclaim(store, session_id)
+            try:
+                if won_claim and not await asyncio.to_thread(_stopped, store, session_id):
+                    await self._unclaim(store, session_id)
+            except Exception:
+                # The original cancel or error still propagates; this input expires as before.
+                _logger.warning(
+                    "Could not requeue input %s for session %s",
+                    self.input_id,
+                    session_id,
+                    exc_info=True,
+                )
             raise
         if won and self.factory_level_cap is not None and not capped:
             # Caps were switched off while the capped input waited, so it fails, not runs uncapped.
