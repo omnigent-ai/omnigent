@@ -220,7 +220,31 @@ def _claude_servers(
             # A session check refuses to certify a listing built over unreadable
             # plugin layers; the host inventory UI keeps its best-effort behaviour.
             _collect_unreadable_plugin_layers(ctx, unreadable)
-        for key, install_path in _plugin_install_paths(ctx, _enabled_plugin_keys(ctx)).items():
+            from omnigent.spec.skill_sources import _claude_user_dir
+
+            managed = _claude_user_dir(ctx) / "plugins" / "managed_plugins.json"
+            if managed.exists():
+                data = _read_json(managed)
+                managed_keys = data.get("managed_plugins") if isinstance(data, dict) else None
+                if not isinstance(managed_keys, list):
+                    # The managed tier force-enables plugins; a file that exists
+                    # but cannot be read into that shape could hold any of them,
+                    # so the session listing refuses rather than omit them.
+                    unreadable.append(managed)
+            skipped: set[str] | None = set()
+        else:
+            skipped = None
+        install_paths = _plugin_install_paths(ctx, _enabled_plugin_keys(ctx), skipped)
+        if skipped:
+            # An enabled plugin whose installation cannot be resolved or
+            # accessed could hold any server; a listing that silently omitted it
+            # could certify "nothing new" over a thinner set. The host
+            # inventory UI keeps its best-effort behaviour.
+            raise ValueError(
+                "an enabled plugin's installation cannot be resolved: "
+                + ", ".join(sorted(skipped))
+            )
+        for key, install_path in install_paths.items():
             plugin = key.split("@", 1)[0]
             manifest = _read_json(install_path / ".claude-plugin" / "plugin.json")
             tables = [_servers_in(_read_json(install_path / ".mcp.json")), _servers_in(manifest)]

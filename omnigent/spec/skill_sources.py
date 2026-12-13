@@ -541,9 +541,17 @@ def _trusted_plugin_roots(plugins_root: Path) -> tuple[Path, ...]:
 
 
 def _plugin_install_paths(
-    ctx: SkillSourceContext, enabled: set[str] | None = None
+    ctx: SkillSourceContext,
+    enabled: set[str] | None = None,
+    skipped: set[str] | None = None,
 ) -> dict[str, Path]:
-    """Map installed plugin keys to trusted paths, optionally filtering by enablement."""
+    """Map installed plugin keys to trusted paths, optionally filtering by enablement.
+
+    ``skipped``, when given, collects the enabled keys that had registry entries
+    but no usable install path — unresolvable, outside the trusted roots,
+    unreadable, or not a directory — so a strict caller can refuse rather than
+    silently omit them.
+    """
     data = _read_json(_claude_user_dir(ctx) / "plugins" / "installed_plugins.json")
     if data is None:
         return {}
@@ -560,6 +568,7 @@ def _plugin_install_paths(
         # A plugin may have multiple scope entries (user/project); take the
         # first one carrying a usable installPath rather than assuming it's
         # entries[0], whose scope may not have an installed path.
+        usable = False
         for entry in entries:
             path = entry.get("installPath") if isinstance(entry, dict) else None
             if not (isinstance(path, str) and path):
@@ -604,7 +613,10 @@ def _plugin_install_paths(
                 )
                 continue
             out[key] = resolved
+            usable = True
             break
+        if not usable and skipped is not None:
+            skipped.add(key)
     return out
 
 

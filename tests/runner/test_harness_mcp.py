@@ -176,6 +176,9 @@ async def test_a_session_sees_only_its_own_harness_servers_for_the_source(
     assert github.calls() == []
     assert not slack.log.exists()
     assert not codex_github.log.exists()
+    # Process evidence, not just the log: excluded servers never started.
+    assert slack.startups() == [] and slack.pid() is None
+    assert codex_github.startups() == [] and codex_github.pid() is None
     await pool.shutdown()
     assert not github.alive()
 
@@ -688,6 +691,7 @@ async def test_an_inheritance_allowlist_admits_only_named_identities(
     (install / ".claude-plugin" / "plugin.json").write_text(
         json.dumps({"mcpServers": {"github": plugin.stdio_entry()}})
     )
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
     (home / ".claude" / "settings.json").write_text(
         json.dumps({"enabledPlugins": {"tools@local": True}})
     )
@@ -710,6 +714,8 @@ async def test_an_inheritance_allowlist_admits_only_named_identities(
     # The ordinary server is listed and started; the same-named plugin server is not.
     assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
     assert not plugin.log.exists()
+    # Process evidence, not just the log: the excluded plugin server never started.
+    assert plugin.startups() == [] and plugin.pid() is None
     await harness_mcp.shutdown_harness_mcp()
 
 
@@ -1207,3 +1213,142 @@ async def test_a_configured_codex_app_server_command_declines_before_the_source(
     assert failures == {"session": "configured codex app-server command"}
     assert github.startups() == [], "no process started"
     assert github.pid() is None
+
+
+async def test_an_enabled_plugin_install_that_cannot_be_resolved_declines(
+    home, tmp_path, stubs
+) -> None:
+    # A surviving matching server plus an enabled plugin whose installation
+    # cannot be resolved: the omitted plugin could hold any server — another
+    # account's source, or a name that would make tool selection ambiguous —
+    # so a complete empty answer from the surviving server must not certify
+    # "nothing new". The listing refuses whole: the check stays inconclusive
+    # and its poll is sent, and the surviving server is never started.
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": True}})
+    )
+    plugins = home / ".claude" / "plugins"
+    plugins.mkdir(parents=True)
+    (plugins / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "tools@local": [
+                        {"scope": "user", "installPath": str(tmp_path / "outside" / "tools")}
+                    ]
+                }
+            }
+        )
+    )
+    config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
+    config_home.mkdir(parents=True, exist_ok=True)
+    (config_home / "config.yaml").write_text("mcp:\n  inherit: false\n  allow:\n    - github\n")
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=tmp_path,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+
+    assert schemas == []
+    assert failures == {
+        "session": "an enabled plugin's installation cannot be resolved: tools@local"
+    }
+    assert github.startups() == [], "the surviving server was never started"
+    assert github.pid() is None
+
+
+async def test_an_unreadable_managed_plugin_registry_declines(home, tmp_path, stubs) -> None:
+    # A ``managed_plugins.json`` that exists but cannot be read into its
+    # shape could force-enable any plugin; the session listing refuses
+    # rather than certify a thinner set, even with a surviving matching
+    # server that would otherwise answer.
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
+    plugins = home / ".claude" / "plugins"
+    plugins.mkdir(parents=True)
+    (plugins / "managed_plugins.json").write_text("{not json")
+    config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
+    config_home.mkdir(parents=True, exist_ok=True)
+    (config_home / "config.yaml").write_text("mcp:\n  inherit: false\n  allow:\n    - github\n")
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=tmp_path,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+
+    assert schemas == []
+    assert failures == {
+        "session": f"an unreadable harness MCP layer: {plugins / 'managed_plugins.json'}"
+    }
+    assert github.startups() == [], "the surviving server was never started"
+    assert github.pid() is None
+
+
+async def test_a_strict_launch_excludes_user_project_and_plugin_servers(
+    home, tmp_path, stubs
+) -> None:
+    # ``--strict-mcp-config`` loads only the servers the launch names itself,
+    # so the user, project and plugin layers drop out entirely — and none of
+    # their processes starts. Only the launch's own table serves the source.
+    from omnigent.host.mcp_inventory import ClaudeLaunchSelection
+
+    user_server = stubs.make("user-github")
+    project_server = stubs.make("project-github")
+    plugin_server = stubs.make("plugin-github")
+    named = stubs.make("named-github")
+    _write_claude_servers(home, {"github": user_server.stdio_entry()})
+    project = tmp_path / "project"
+    project.mkdir()
+    # The project server carries its own name: the launch's table names a
+    # ``github`` server too, and a name shared with the project file would
+    # make the launch's server look project-file-sourced.
+    (project / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"project-github": project_server.stdio_entry()}})
+    )
+    plugins = home / ".claude" / "plugins"
+    install = plugins / "tools-at-local"
+    (install / ".claude-plugin").mkdir(parents=True)
+    (install / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"mcpServers": {"github": plugin_server.stdio_entry()}})
+    )
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": True}})
+    )
+    (plugins / "installed_plugins.json").write_text(
+        json.dumps({"plugins": {"tools@local": [{"scope": "user", "installPath": str(install)}]}})
+    )
+    config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
+    config_home.mkdir(parents=True, exist_ok=True)
+    (config_home / "config.yaml").write_text("mcp:\n  inherit: false\n  allow:\n    - github\n")
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+        claude_selection=ClaudeLaunchSelection(
+            mcp_config_tables=({"mcpServers": {"github": named.stdio_entry()}},),
+            strict_mcp_config=True,
+        ),
+    )
+
+    # Only the launch's own named server is listed and started; the excluded
+    # user, project and plugin servers never start — startup/PID evidence.
+    assert failures == {}
+    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
+    for excluded in (user_server, project_server, plugin_server):
+        assert excluded.startups() == [], f"{excluded.name} never started"
+        assert excluded.pid() is None
+    assert named.pid() is not None
+    await harness_mcp.shutdown_harness_mcp()

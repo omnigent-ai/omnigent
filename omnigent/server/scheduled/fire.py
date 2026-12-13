@@ -287,14 +287,9 @@ class _PromptSendProgress:
 # Set around a run's dispatch; ``_send_prompt`` marks it just before sending.
 # A shared object rather than a flag, so a mark made in a child task is still seen.
 class _JoinedWrites:
-    """Offloaded label writes that never outlive their check.
+    """Offloaded label writes: pending writes finish before the check releases them.
 
-    Each write runs shielded, so cancelling the check does not abort it; when the
-    cancellation arrives while a write is in flight, the write is awaited to
-    completion before the check ends. A check cancelled at its deadline
-    therefore finishes its writes before it finishes, and a successor that waits
-    for the check's task — as the scheduler does — cannot have its own writes
-    overtaken by a stale one.
+    Each write runs shielded, so cancelling the check never aborts one.
     """
 
     def __init__(self) -> None:
@@ -320,17 +315,12 @@ class _JoinedWrites:
             self._pending.discard(task)
 
     async def drain(self) -> None:
-        """Await every in-flight write, whatever happened to the check.
+        """Await every in-flight write, across repeated cancellations.
 
-        The fence: called by the check's outermost entry, so the task the
-        scheduler awaits cannot finish while a write is running. A cancellation
-        arriving mid-drain — a backstop or shutdown cancelling the check a
-        second time — does not abandon the remaining writes: the drain keeps
-        waiting and re-raises only once every write has finished. Each write
-        is discarded here once awaited: the owner that would otherwise discard
-        it — the check's cancelled coroutine — may not be scheduled again for
-        some time, and awaiting a write that is already done does not yield,
-        so a drain that only waited would spin.
+        A cancellation mid-drain keeps the remaining writes waited; the drain
+        re-raises only once every write has finished. Finished writes are
+        discarded here, so one whose owner is not scheduled again cannot spin
+        the loop.
         """
         cancelled = False
         while self._pending:

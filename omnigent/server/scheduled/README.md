@@ -493,7 +493,11 @@ walked tree never certifies a candidate, since another may sit behind an
 unread thread — so a pathological tree cannot hold the runner — against the same canonical `plugin:<plugin>:<server>` identities for
 plugin servers. A server excluded by those settings is never started; a server of another
 harness never is either, and the session's project settings gate its plugins the same
-way its launches do. A native Codex session reads the servers its launch materialized
+way its launches do. A plugin layer an enabled plugin's installation cannot resolve, or
+a managed-plugin registry that exists but cannot be read into its shape, refuses the
+whole listing — an omitted plugin could hold any server, so a surviving match's
+complete empty answer must not certify "nothing new" — while the host inventory UI
+keeps its best-effort behaviour. A native Codex session reads the servers its launch materialized
 into its private per-session `CODEX_HOME` (user and profile entries, minus the relay),
 and its discovery resolves the servers with the filtered runner environment only when
 the session's app-server is the plain Codex binary: a configured app-server command —
