@@ -2674,6 +2674,10 @@ def create_app(
         ``None`` — which follows the ``comment_sharing`` release feature in
         ``OMNIGENT_FEATURES``. Reported by ``GET /v1/info`` as
         ``comment_sharing_enabled``.
+        Rollback order: turn this off and pause identity migrations, run the
+        migration downgrade (it demotes level-5 grants to read), and only once it
+        finishes, with no level-5 writer left, let an older build serve. An older
+        build treats level 5 as owner access.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
