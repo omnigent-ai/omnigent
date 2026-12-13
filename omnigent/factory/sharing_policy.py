@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
 from omnigent.stores.conversation_store import ConversationStore
@@ -45,6 +46,29 @@ def factory_sharing_mode(state: Any) -> SharingMode:
     except Exception:
         _logger.warning("Couldn't read the sharing mode; project sharing is off", exc_info=True)
         return SharingMode.OFF
+
+
+def require_factory_sharing_allowed(state: Any, owner_id: str | None) -> None:
+    """Refuse a new project share or Slack link unless the deployment's pilot hook allows
+    *owner_id*. With no hook set, everyone is allowed; a hook that raises or doesn't return
+    ``True`` refuses.
+
+    :raises OmnigentError: ``FORBIDDEN`` when the owner is not allowed.
+    """
+    hook = getattr(state, "factory_sharing_allowed", None)
+    if hook is None:
+        return
+    try:
+        allowed = hook(owner_id) is True
+    except Exception:
+        _logger.warning(
+            "Couldn't read the Factory sharing pilot; sharing is refused", exc_info=True
+        )
+        allowed = False
+    if not allowed:
+        raise OmnigentError(
+            "Sharing isn't turned on for this project's owner", code=ErrorCode.FORBIDDEN
+        )
 
 
 def _capped(level: int, allowed: Iterable[int]) -> int | None:
@@ -144,6 +168,7 @@ class SharingPolicyProvider:
         return self.inner.grants(project, after=after, limit=limit)
 
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        require_factory_sharing_allowed(self._state, project.user_id)
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF or self._caps_project_levels():
             # A project has no working directory; the directory rule applies to sessions.

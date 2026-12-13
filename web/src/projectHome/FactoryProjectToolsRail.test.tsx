@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { useSession } from "@/hooks/useSession";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FactoryProjectToolsRail, availableProjectTool } from "./FactoryProjectToolsRail";
 import { projectToolSearch } from "./projectHomeNavigation";
@@ -210,6 +211,68 @@ it("shows the Lead's avatar, falling back to the chat icon, without requests of 
   expect(within(lead).getByTestId("rail-lead-avatar")).toBeInTheDocument();
   // Only the open's own roster read; the avatar and its badge add none.
   expect(requests).toEqual([`/v1/projects/${PROJECT_ID}/identities?limit=100`]);
+});
+
+function LeadChatProbe() {
+  const { session } = useSession(SESSION_ID);
+  return <output aria-label="Lead chat title">{session?.title ?? ""}</output>;
+}
+
+// Guards the Lead badge's cache reader: rendered after the Lead chat, it must not break the chat's refetch.
+it("refetches the Lead chat's session once when the rail's badge renders last", async () => {
+  let title = "First title";
+  const sessionReads: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith(`/v1/sessions/${SESSION_ID}?`)) {
+        sessionReads.push(url);
+        return Response.json({
+          id: SESSION_ID,
+          object: "session",
+          title,
+          harness: "claude-native",
+        });
+      }
+      if (url.startsWith(`/v1/projects/${PROJECT_ID}/identities?`)) return Response.json(ROSTER);
+      return Response.json({}, { status: 404 });
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  client.setQueryData(["projects"], [{ id: PROJECT_ID, name: "Example" }]);
+  client.setQueryData(factoryKeys.identities(PROJECT_ID), ROSTER);
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider delayDuration={0}>
+        <MemoryRouter initialEntries={["/projects/Example"]}>
+          <Routes>
+            <Route
+              path="/projects/:projectName"
+              element={
+                <>
+                  <LeadChatProbe />
+                  <RailJourney />
+                </>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() =>
+    expect(screen.getByLabelText("Lead chat title")).toHaveTextContent("First title"),
+  );
+  expect(sessionReads).toHaveLength(1);
+  // The rail rendered last, so its options are the query's; the refetch must still reach the server.
+  title = "Second title";
+  await act(() => client.invalidateQueries({ queryKey: ["session", SESSION_ID] }));
+  await waitFor(() =>
+    expect(screen.getByLabelText("Lead chat title")).toHaveTextContent("Second title"),
+  );
+  expect(sessionReads).toHaveLength(2);
+  expect(client.getQueryState(["session", SESSION_ID])?.status).toBe("success");
 });
 
 function BoardLookup() {

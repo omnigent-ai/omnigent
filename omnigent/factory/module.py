@@ -15,6 +15,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
+from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
     FactoryAccess,
@@ -30,6 +31,7 @@ from omnigent.factory.project_settings import (
     FactorySettingsSnapshot,
     factory_turned_on,
 )
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.stages import (
     STAGES_MAX,
@@ -138,6 +140,20 @@ def settings_view(
     return view
 
 
+def _settings_response(
+    factory: FactoryRuntime, project: Project, caller: FactoryCaller
+) -> dict[str, Any]:
+    """The settings response for *project*. Opening its seal may call the key service,
+    so routes run this in a thread rather than on the event loop."""
+    return settings_view(
+        factory.settings.snapshot(project),
+        caller,
+        factory.tickets.filter_groups,
+        beta_available=factory.beta_ready(),
+        owner_handoffs_available=factory.owner_handoffs_enabled(),
+    )
+
+
 def gate(
     access: FactoryAccess,
     *,
@@ -178,14 +194,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def get_factory_settings(request: Request, caller: reader) -> dict[str, Any]:
         """The project's Factory settings."""
         factory = factory_for(request, caller.project.user_id)
-        return await asyncio.to_thread(
-            settings_view,
-            factory.settings.snapshot(caller.project),
-            caller,
-            factory.tickets.filter_groups,
-            beta_available=factory.beta_ready(),
-            owner_handoffs_available=factory.owner_handoffs_enabled(),
-        )
+        return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 
     @router.put("/projects/{project_id}/factory")
     async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:
@@ -209,14 +218,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(
-            settings_view,
-            factory.settings.snapshot(project),
-            caller,
-            factory.tickets.filter_groups,
-            beta_available=factory.beta_ready(),
-            owner_handoffs_available=factory.owner_handoffs_enabled(),
-        )
+        return await asyncio.to_thread(_settings_response, factory, project, caller)
 
     @router.patch("/projects/{project_id}/factory/settings")
     async def update_factory_settings(
@@ -227,14 +229,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:
-            return await asyncio.to_thread(
-                settings_view,
-                factory.settings.snapshot(caller.project),
-                caller,
-                factory.tickets.filter_groups,
-                beta_available=factory.beta_ready(),
-                owner_handoffs_available=factory.owner_handoffs_enabled(),
-            )
+            return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
@@ -244,14 +239,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(
-            settings_view,
-            factory.settings.snapshot(project),
-            caller,
-            factory.tickets.filter_groups,
-            beta_available=factory.beta_ready(),
-            owner_handoffs_available=factory.owner_handoffs_enabled(),
-        )
+        return await asyncio.to_thread(_settings_response, factory, project, caller)
 
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
@@ -269,6 +257,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller.project.id,
             actor=caller.actor,
             actor_level=caller.level,
+            authority=caller.authority,
             # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
             document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
             moves=body.moves,

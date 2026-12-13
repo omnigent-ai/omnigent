@@ -82,8 +82,8 @@ Chromium binary.
 
 Each session works in its own tabs of that one Chrome:
 
-- A session opens its own blank tab the first time its tab is shown, and its
-  tab picker lists only its own tabs.
+- A session opens its own blank tab the first time its tab is shown, and the
+  workspace rail lists, opens and closes only its own tabs.
 - Pop-ups and links opened in a new tab belong to the session whose tab opened
   them.
 - A tab no session owns, such as one an agent opened directly, goes to the next
@@ -91,7 +91,8 @@ Each session works in its own tabs of that one Chrome:
   it.
 - When the server stops a runner, the tabs of each session it was the current
   runner for are closed, including a session `/clear` continued on it and any
-  pop-ups those tabs opened while nobody watched. A session's current runner is
+  pop-ups those tabs opened while nobody watched. They close even when the host
+  can't record it in its state file. A session's current runner is
   the one launched for it last, else the one that last showed its tabs. Relaunching a session keeps its tabs. A runner that exits by itself, or a
   session deleted without stopping its runner, leaves its tabs open until
   Chrome restarts. When Chrome restarts, every session gets a fresh tab.
@@ -208,7 +209,8 @@ choice, kept on this device, for where Omnigent opens a page for you:
   tabs, as the switch did.
 - **Chrome browser** opens them in the session's Chrome browser tab, opening
   the tab if it isn't open. In the desktop app, the workspace's new browser tab
-  (⌘T) opens the Chrome browser tab too.
+  (⌘T) opens the Chrome browser, showing the session's Chrome tabs, when it isn't
+  in the rail, and a new Chrome tab once it is.
 
 The switch's setting carries over: on becomes **In-app browser** and off
 becomes **System browser**. In a plain browser, which has no in-app browser,
@@ -577,10 +579,18 @@ warning. Page addresses are never logged above debug level.
   **Retry** to dial at once.
 - A managed profile's policy can stop the tab showing some pages, such as a
   force-installed extension's New Tab page. Those tabs are left out of the
-  picker until they show another page; if no other tab is open, the pane opens
+  rail until they show another page; if no other tab is open, the pane opens
   a blank one.
-- The pane follows one tab at a time; pick another from the toolbar when Chrome
-  has several. When the same Chrome is open in several windows, the last one
-  resized sets the page size for all of them.
+- Each Chrome tab is a tab in the workspace rail; the pane shows the one picked
+  there. The rail refreshes the list while the Chrome browser is on screen, so
+  tabs opened meanwhile appear the next time it is. When it is shown again, the
+  host shows the tab it showed last, and the rail follows. A chat link opens in
+  a new Chrome tab.
+- Tabs aren't restored. After the session is stopped or Chrome restarts, the
+  session starts again with a single blank tab, as before Chrome tabs were
+  rail tabs; the rail's remembered list is only what it shows until the host
+  reports. Reopening the pages left open could come back as a change of its own.
+- When the same Chrome is open in several windows, the last one resized sets
+  the page size for all of them.
 - The picture is a stream of JPEG frames relayed through the server, so expect
   more delay than a local browser, growing with the distance to the host.

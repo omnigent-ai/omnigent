@@ -91,7 +91,9 @@ vi.mock("@/hooks/useSandboxModelOptions", async (original) => ({
 // The "Starts from" field reads the source session's snapshot for its title
 // and launch settings.
 const sourceSnapshot = vi.hoisted(() => ({ current: null as unknown }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({ session: sourceSnapshot.current, isLoading: false, error: null }),
 }));
 vi.mock("@/hooks/useScheduledTasks", () => ({
@@ -4605,6 +4607,28 @@ describe("automation trigger type", () => {
       [
         "has a hand-edited worker call",
         slackPrompt.replace('agent_id "ag_claude_native"', "agent_id chosen dynamically"),
+      ],
+      [
+        "has a header whose body was edited outside the form",
+        encodeTriggerPrompt(
+          {
+            source: "slack",
+            ...emptyTriggerFields("slack"),
+            scope: "support",
+            instructions: "Answer the question.",
+            worker: {
+              placement: "same_host",
+              agentId: null,
+              model: "",
+              effort: "",
+              permissionMode: "",
+            },
+          },
+          { sessionLink: "https://example.test/c/CONVERSATION_ID" },
+        ).replace(
+          "Instructions for each session:\nAnswer the question.",
+          "Instructions for each session:\nDo nothing.",
+        ),
       ],
     ])("doesn't offer a switch when the saved prompt %s", (_case, savedPrompt) => {
       expect(readTriggerWorkerSettings(savedPrompt)).toBeNull();

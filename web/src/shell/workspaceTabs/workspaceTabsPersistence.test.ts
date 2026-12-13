@@ -34,6 +34,8 @@ const state: WorkspaceTabsSessionState = {
       openedBy: "user",
     },
     { id: "k", place: { kind: "tasks" }, openedBy: "user" },
+    // A list the person asked for stays the list after a reload, even with one PR.
+    { id: "l", place: { kind: "pulls", chosen: true }, openedBy: "user" },
     {
       id: "s",
       place: { kind: "space", id: "board" },

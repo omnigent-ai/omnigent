@@ -1375,6 +1375,97 @@ function UserBubble({
   const { toggleActions, visibilityClassName, visibilityToggle, actionsId, isMobile } =
     useMessageActionVisibility(awaitingAgent);
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
+  const author = bubble.createdBy;
+  const canEdit =
+    editSentMessage !== null &&
+    (!bubble.pending || bubble.accepted === true) &&
+    (author === undefined || author === getCurrentUserId()) &&
+    text.trim().length > 0;
+  const messageState = (
+    <>
+      {bubble.uploadFailure !== undefined && bubble.uploadFailure.fileId === undefined && (
+        <div className="flex justify-end pt-1">
+          <FailedAttachment name="this message" failure={bubble.uploadFailure} image={false} />
+        </div>
+      )}
+      {bubble.undelivered && (
+        <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
+      )}
+      {bubble.rateLimited !== undefined && <RateLimitedSendNotice send={bubble.rateLimited} />}
+      {bubble.pending && bubble.stillSending && (
+        <div
+          className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-muted-foreground"
+          data-testid="message-still-sending"
+        >
+          <Loader2Icon size={12} className="animate-spin" aria-hidden />
+          Still sending…
+        </div>
+      )}
+      {visibilityToggle}
+      <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
+        {awaitingAgent && (
+          <span
+            tabIndex={!text && !isMobile ? 0 : undefined}
+            className={cn(
+              "max-w-full text-balance text-right text-sm leading-4 text-muted-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring",
+              isMobile ? "opacity-100" : visibilityClassName,
+            )}
+            data-testid="message-awaiting-agent"
+          >
+            The agent will read this after its current step
+          </span>
+        )}
+        <div id={actionsId} className={cn("flex shrink-0 items-center gap-3", visibilityClassName)}>
+          {ts && (
+            <span
+              className="shrink-0 select-none whitespace-nowrap text-sm leading-4 text-foreground/56"
+              data-testid="message-timestamp"
+            >
+              {ts}
+            </span>
+          )}
+          <MessageActions className="shrink-0">
+            {text && (
+              <MessageAction
+                tooltip="Copy"
+                size="icon-xxs"
+                className="max-md:size-8"
+                onClick={handleCopy}
+                componentId="chat.message.copy_user"
+              >
+                {isCopied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+              </MessageAction>
+            )}
+            {canEdit && (
+              <MessageAction
+                tooltip="Edit and resend"
+                size="icon-xxs"
+                className="max-md:size-8"
+                onClick={() =>
+                  editSentMessage({
+                    text: isShellCommand ? text : userMessageBody(bubble.content),
+                  })
+                }
+                componentId="chat.message.edit_user"
+              >
+                <PencilIcon size={14} />
+              </MessageAction>
+            )}
+            <MessageAction
+              tooltip={isLinkCopied ? "Copied!" : "Copy link"}
+              size="icon-xxs"
+              className="max-md:size-8"
+              data-testid="copy-message-link"
+              disabled={bubble.pending}
+              onClick={handleCopyLink}
+            >
+              {isLinkCopied ? <CheckIcon size={14} /> : <Link2Icon size={14} />}
+            </MessageAction>
+          </MessageActions>
+        </div>
+      </div>
+    </>
+  );
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
   const isLong = renderedText.length > COLLAPSE_THRESHOLD;
@@ -1400,7 +1491,7 @@ function UserBubble({
     const parsed = parseSystemMessage(text);
     if (parsed) return <SystemMessageView message={parsed} />;
   }
-  if (ticketUpdate && !bubble.pending && !bubble.undelivered) {
+  if (ticketUpdate) {
     return (
       <TicketUpdatePreview
         message={ticketUpdate}
@@ -1409,6 +1500,9 @@ function UserBubble({
         systemText={joinTextBlocks(bubble.content)}
         sessionId={sessionId}
         createdAtS={bubble.createdAtS}
+        pending={bubble.pending === true}
+        deliveryState={bubble.pending ? messageState : undefined}
+        onClick={bubble.pending ? toggleActions : undefined}
         fallback={<UserBubble bubble={bubble} skipTicketUpdates />}
       />
     );
@@ -1427,15 +1521,7 @@ function UserBubble({
     );
   }
   // Badge OTHER contributors' messages only (never your own).
-  const author = bubble.createdBy;
   const showAuthorBadge = shouldShowAuthorBadge(author, getCurrentAuthorId(), isSessionShared);
-  // Edit copies the text of a message you sent, shared session or not; single-user
-  // messages carry no author. A pending message counts once the server has it.
-  const canEdit =
-    editSentMessage !== null &&
-    (!bubble.pending || bubble.accepted === true) &&
-    (author === undefined || author === getCurrentUserId()) &&
-    text.trim().length > 0;
 
   return (
     <Message
@@ -1659,90 +1745,7 @@ function UserBubble({
             )}
           </div>
         </div>
-        {bubble.uploadFailure !== undefined && bubble.uploadFailure.fileId === undefined && (
-          <div className="flex justify-end pt-1">
-            <FailedAttachment name="this message" failure={bubble.uploadFailure} image={false} />
-          </div>
-        )}
-        {bubble.undelivered && (
-          <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
-        )}
-        {bubble.rateLimited !== undefined && <RateLimitedSendNotice send={bubble.rateLimited} />}
-        {bubble.pending && bubble.stillSending && (
-          <div
-            className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-muted-foreground"
-            data-testid="message-still-sending"
-          >
-            <Loader2Icon size={12} className="animate-spin" aria-hidden />
-            Still sending…
-          </div>
-        )}
-        {visibilityToggle}
-        <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
-          {awaitingAgent && (
-            <span
-              tabIndex={!text && !isMobile ? 0 : undefined}
-              className={cn(
-                "max-w-full text-balance text-right text-sm leading-4 text-muted-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring",
-                isMobile ? "opacity-100" : visibilityClassName,
-              )}
-              data-testid="message-awaiting-agent"
-            >
-              The agent will read this after its current step
-            </span>
-          )}
-          <div
-            id={actionsId}
-            className={cn("flex shrink-0 items-center gap-3", visibilityClassName)}
-          >
-            {ts && (
-              <span
-                className="shrink-0 select-none whitespace-nowrap text-sm leading-4 text-foreground/56"
-                data-testid="message-timestamp"
-              >
-                {ts}
-              </span>
-            )}
-            <MessageActions className="shrink-0">
-              {text && (
-                <MessageAction
-                  tooltip="Copy"
-                  size="icon-xxs"
-                  className="max-md:size-8"
-                  onClick={handleCopy}
-                  componentId="chat.message.copy_user"
-                >
-                  {isCopied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-                </MessageAction>
-              )}
-              {canEdit && (
-                <MessageAction
-                  tooltip="Edit and resend"
-                  size="icon-xxs"
-                  className="max-md:size-8"
-                  onClick={() =>
-                    editSentMessage({
-                      text: isShellCommand ? text : userMessageBody(bubble.content),
-                    })
-                  }
-                  componentId="chat.message.edit_user"
-                >
-                  <PencilIcon size={14} />
-                </MessageAction>
-              )}
-              <MessageAction
-                tooltip={isLinkCopied ? "Copied!" : "Copy link"}
-                size="icon-xxs"
-                className="max-md:size-8"
-                data-testid="copy-message-link"
-                disabled={bubble.pending}
-                onClick={handleCopyLink}
-              >
-                {isLinkCopied ? <CheckIcon size={14} /> : <Link2Icon size={14} />}
-              </MessageAction>
-            </MessageActions>
-          </div>
-        </div>
+        {messageState}
       </div>
     </Message>
   );

@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -73,6 +74,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import Deadline, budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent
@@ -231,7 +233,11 @@ async def test_host_notifications_survive_recovery_retirement(
 
 
 async def _connect_host(
-    app: FastAPI, host_id: str = _HOST_ID, *, name: str = "laptop"
+    app: FastAPI,
+    host_id: str = _HOST_ID,
+    *,
+    name: str = "laptop",
+    recover_interrupted_sessions: bool = False,
 ) -> ApplicationCommunicator:
     """Connect a mock host over the WebSocket tunnel and wait for it
     to register in the app's host registry.
@@ -247,7 +253,12 @@ async def _connect_host(
     assert accepted["type"] == "websocket.accept"
 
     hello = encode_host_frame(
-        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name=name)
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name=name,
+            recover_interrupted_sessions=recover_interrupted_sessions,
+        )
     )
     await comm.send_input({"type": "websocket.receive", "text": hello})
     registry = app.state.host_registry
@@ -2650,6 +2661,92 @@ async def test_native_message_relaunch_runner_never_connects_keeps_runner_failed
     assert elapsed < 0.3 + budget(5.0)
     [event] = _runner_client_wait_events(caplog)
     assert (event.attributes["outcome"], event.attributes["attempts"]) == ("never_connected", 0)
+
+
+async def _serve_launches_until_cancelled(
+    comm: ApplicationCommunicator, served: list[HostLaunchRunnerFrame]
+) -> None:
+    """Acknowledge each launch the host is asked for; the runners never connect."""
+    while True:
+        served.append(await _serve_one_launch(comm, launch_status="launched"))
+
+
+async def test_saved_native_input_runner_never_connects_fails_once(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued input whose relaunched runner never connects fails once, with its error.
+
+    The real saved-input dispatch launches; the send route raises instead of persisting a
+    failure turn, so the input fails through its delivery path. Later recovery passes skip it.
+    """
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.3)
+    queued_text = "Queued while the host was away."
+
+    app = _host_app(
+        db_uri,
+        tmp_path,
+        host_session_recovery=True,
+        project_store=SqlAlchemyProjectStore(db_uri),
+    )
+    comm = await _connect_host(app, recover_interrupted_sessions=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    served: list[HostLaunchRunnerFrame] = []
+    recoverer = app.state.host_session_recoverer
+    responder: asyncio.Task[None] | None = None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        try:
+            session_id = await _native_host_session(client, app, db_uri, comm)
+            store.append(
+                session_id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        status="in_progress",
+                        stable_id=uuid4().hex,
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": queued_text}]
+                        ),
+                    )
+                ],
+            )
+            responder = asyncio.create_task(_serve_launches_until_cancelled(comm, served))
+            connection = app.state.host_registry.get(_HOST_ID)
+            for _ in range(3):
+                await recoverer.recover(connection, [])
+        finally:
+            if responder is not None:
+                responder.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await responder
+            if recoverer is not None and recoverer.startup_inputs is not None:
+                await recoverer.startup_inputs.shutdown()
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            await comm.wait(timeout=budget(5.0))
+
+    assert len(served) == 1
+    assert [saved.status for saved in store.list_pending_inputs(session_id)] == ["failed"]
+    items = store.list_items(session_id, limit=100).data
+    assert [item.data.message for item in items if item.type == "error"] == [
+        f"The message is saved but could not be delivered. {_RUNNER_NOT_AVAILABLE}"
+    ]
+    delivered = [
+        item
+        for item in items
+        if item.type == "message" and item.data.content[0]["text"] == queued_text
+    ]
+    assert delivered == []
 
 
 async def test_native_message_relaunch_unanswered_launch_is_not_host_offline_while_connected(

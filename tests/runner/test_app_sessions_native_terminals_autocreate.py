@@ -5486,6 +5486,11 @@ async def test_claude_skill_bundle_survives_retries_and_transfer_until_bridge_cl
     materialized_bundle: bool,
 ) -> None:
     """Generated skills share the bridge lifetime; supplied bundles remain caller-owned."""
+    # Some sandboxes can't read /proc/sys, so owner claims carry no boot identity and a
+    # dead owner never counts as gone. Pin the claim identity; the sweep still needs the
+    # owner process to be dead.
+    monkeypatch.setattr("omnigent.native.owner_claim.current_boot_id", lambda: "test-boot")
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: "pid:[1]")
     isolate_provider_resolution(monkeypatch, tmp_path / "config-home")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))

@@ -23,7 +23,7 @@ from omnigent.factory.beta.slack_link import (
     record,
 )
 from omnigent.factory.beta.store import BetaStoreError
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_manager_edits import WATCHER_SETTINGS_MESSAGE
 from omnigent.factory.slack_trigger import (
     ManagerPlacement,
@@ -276,7 +276,7 @@ def pause_unbound_manager(
     reason = "The Slack link or its project is no longer available; the manager is paused."
     if (
         project is not None
-        and factory_settings(project.config).get("enabled") is True
+        and factory_enabled(project.config)
         and owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
     ):
         if not factory.beta_ready():
