@@ -5876,6 +5876,21 @@ async def test_existing_external_session_ids_reports_only_recorded_ids(
     assert conversation_store.existing_external_session_ids(["sid-native"]) == set()
 
 
+def test_existing_external_session_ids_probes_each_candidate_for_one_row(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """External ids are not unique, so a duplicated id is probed for one row, not every copy."""
+    for _ in range(25):
+        conv = conversation_store.create_conversation(title="duplicate")
+        conversation_store.set_external_session_id(conv.id, "sid-dup")
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        present = conversation_store.existing_external_session_ids(["sid-dup", "sid-absent"])
+    assert present == {"sid-dup"}
+    probes = [statement for statement in statements if "external_session_id" in statement]
+    assert len(probes) == 2
+    assert all(re.search(r"\bLIMIT\b", probe) for probe in probes)
+
+
 def test_find_conversation_by_external_session_id_returns_earliest(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,

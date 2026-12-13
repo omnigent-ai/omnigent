@@ -988,7 +988,7 @@ class ConversationStore(ABC):
         """
         Return which of these external (harness) session ids a conversation still records.
 
-        One bounded lookup, so a caller can check a remembered id set against
+        A bounded probe per id, so a caller can check a remembered id set against
         persistence before trusting it. A backend that does not override this
         raises ``NotImplementedError``, and the caller then trusts nothing.
 
