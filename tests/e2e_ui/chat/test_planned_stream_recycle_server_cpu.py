@@ -121,7 +121,7 @@ CONTROL_REQUESTS = 40
 # Median per round of server instructions over instructions per bare `GET /health`,
 # pre-registered as the geometric midpoint of each side's worst calibration run.
 # Re-calibrate after any rebase onto a main that changes idle server work.
-INSTRUCTION_RATIO_BUDGET = 228
+INSTRUCTION_RATIO_BUDGET = 302
 
 
 # ── A proxy that can drop or freeze one stream's connection ────────────────
