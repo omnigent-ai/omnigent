@@ -27,6 +27,7 @@ __all__ = [
     "WRITE_DEADLINE_MARGIN_SECONDS",
     "WriteDeadlineExceeded",
     "check_write_fence",
+    "now",
     "unfenced",
     "write_fence",
 ]
@@ -36,16 +37,23 @@ WRITE_DEADLINE_MARGIN_SECONDS: Final = 5.0
 
 
 class WriteDeadlineExceeded(StoreError):
-    """A write stopped before creating another file: its deadline passed, or ownership moved.
+    """A write stopped before creating another file: its deadline passed, or ownership moved or
+    is not known.
 
-    The write may be retried. Files it already created stay in place.
+    The write may be retried. Files it already created stay in place. :attr:`reason` is
+    ``"deadline"``, ``"moved"`` or ``"ownership_unknown"``.
     """
+
+    def __init__(self, message: str, *, reason: str = "deadline") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
 class _Fence:
     deadline: float
-    still_owned: Callable[[], bool] | None
+    # Only True (current ownership confirmed) lets the write go on; False and None refuse it.
+    still_owned: Callable[[], bool | None] | None
 
 
 _fence: contextvars.ContextVar[_Fence | None] = contextvars.ContextVar(
@@ -53,10 +61,22 @@ _fence: contextvars.ContextVar[_Fence | None] = contextvars.ContextVar(
 )
 
 
+def now() -> float:
+    """The monotonic time a write's deadline is measured on; a request takes it when admitted."""
+    return time.monotonic()
+
+
 @contextlib.contextmanager
-def write_fence(seconds: float, still_owned: Callable[[], bool] | None = None) -> Iterator[None]:
-    """Run the enclosed write under a deadline *seconds* from now, and the ownership check."""
-    token = _fence.set(_Fence(time.monotonic() + seconds, still_owned))
+def write_fence(
+    seconds: float,
+    still_owned: Callable[[], bool | None] | None = None,
+    *,
+    admitted_at: float | None = None,
+) -> Iterator[None]:
+    """Run the enclosed write under a deadline *seconds* after *admitted_at* (now, if omitted),
+    and the ownership check."""
+    start = now() if admitted_at is None else admitted_at
+    token = _fence.set(_Fence(start + seconds, still_owned))
     try:
         yield
     finally:
@@ -75,12 +95,22 @@ def unfenced() -> Iterator[None]:
 
 
 def check_write_fence() -> None:
-    """Raise :class:`WriteDeadlineExceeded` if the enclosing write is past its deadline or no
-    longer owned. Does nothing outside a fence."""
+    """Raise :class:`WriteDeadlineExceeded` if the enclosing write is past its deadline, or its
+    ownership is not confirmed current. Does nothing outside a fence."""
     fence = _fence.get()
     if fence is None:
         return
     if time.monotonic() > fence.deadline:
         raise WriteDeadlineExceeded("The write passed its time limit; retry it")
-    if fence.still_owned is not None and not fence.still_owned():
-        raise WriteDeadlineExceeded("This space moved to another replica; retry the write")
+    if fence.still_owned is None:
+        return
+    owned = fence.still_owned()
+    if owned is None:
+        raise WriteDeadlineExceeded(
+            "Ownership of this space is not known right now; retry shortly",
+            reason="ownership_unknown",
+        )
+    if owned is not True:
+        raise WriteDeadlineExceeded(
+            "This space moved to another replica; retry the write", reason="moved"
+        )

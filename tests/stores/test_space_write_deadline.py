@@ -20,31 +20,33 @@ def _files(tmp_path: Path) -> LocalSpaceFiles:
     return LocalSpaceFiles(tmp_path / "space", tmp_path / "tmp")
 
 
-def test_a_write_past_its_deadline_creates_no_file(tmp_path: Path) -> None:
+CREATE_FENCE_GRID = [
+    # (fence seconds, ownership answer, refusal reason or None when the create goes through)
+    pytest.param(60.0, lambda: True, None, id="inside-deadline-owned"),
+    pytest.param(-1.0, lambda: True, "deadline", id="past-deadline"),
+    pytest.param(60.0, lambda: False, "moved", id="ownership-moved"),
+    pytest.param(60.0, lambda: None, "ownership_unknown", id="ownership-unknown"),
+    pytest.param(None, None, None, id="no-fence"),
+]
+
+
+@pytest.mark.parametrize(("seconds", "owned", "refusal"), CREATE_FENCE_GRID)
+def test_a_create_is_refused_only_past_its_deadline_or_without_confirmed_ownership(
+    tmp_path: Path, seconds: float | None, owned, refusal: str | None
+) -> None:
     files = _files(tmp_path)
-    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
+    if seconds is None:
         files.create_json("a.json", {"x": 1})
-    assert not (tmp_path / "space" / "a.json").exists()
+    elif refusal is None:
+        with write_fence(seconds, owned):
+            files.create_json("a.json", {"x": 1})
+    else:
+        with write_fence(seconds, owned), pytest.raises(WriteDeadlineExceeded) as refused:
+            files.create_json("a.json", {"x": 1})
+        assert refused.value.reason == refusal
 
-
-def test_a_write_whose_ownership_moved_creates_no_file(tmp_path: Path) -> None:
-    files = _files(tmp_path)
-    with pytest.raises(WriteDeadlineExceeded), write_fence(60.0, lambda: False):
-        files.create_json("a.json", {"x": 1})
-    assert not (tmp_path / "space" / "a.json").exists()
-
-
-def test_a_write_inside_its_deadline_and_ownership_creates_its_file(tmp_path: Path) -> None:
-    files = _files(tmp_path)
-    with write_fence(60.0, lambda: True):
-        files.create_json("a.json", {"x": 1})
-    assert files.read_json("a.json") == {"x": 1}
-
-
-def test_writes_outside_a_fence_are_not_checked(tmp_path: Path) -> None:
-    files = _files(tmp_path)
-    files.create_json("b.json", {"y": 2})
-    assert files.read_json("b.json") == {"y": 2}
+    assert (tmp_path / "space" / "a.json").exists() is (refusal is None)
+    assert list((tmp_path / "tmp").iterdir()) == []
 
 
 def test_a_rename_past_its_deadline_leaves_the_metadata_alone_for_every_replica(

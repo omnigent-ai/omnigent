@@ -79,6 +79,9 @@ from omnigent.stores.space_store.deadline import (
     WriteDeadlineExceeded,
     write_fence,
 )
+from omnigent.stores.space_store.deadline import (
+    now as write_clock_now,
+)
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon_user_id
 from omnigent.telemetry.events import (
@@ -330,19 +333,20 @@ class _SpaceRoute(APIRoute):
                 try:
                     response = await original(request)
                 finally:
-                    # The cleanup is a shielded task, so repeated cancellation cannot skip it. It
-                    # waits for the worker, which may still write, then drops what a read filled.
+                    # One shielded task: it waits for the worker, drops what the request may have
+                    # left, and releases its count. Repeated cancellation cannot skip any of these.
                     work = getattr(request.state, "space_work", None)
                     watched = decision.watched
-                    if (work is not None and not work.done()) or (
+                    settle = (work is not None and not work.done()) or (
                         watched is not None
                         and space_id is not None
                         and watched.holds_or_filling(space_id)
-                    ):
-                        cleanup = asyncio.ensure_future(_settle_then_drop(work, watched, space_id))
-                        await asyncio.shield(cleanup)
-                    if release is not None:
-                        await release()
+                    )
+                    if settle or release is not None:
+                        finish = asyncio.ensure_future(
+                            _finish_request(work, watched, space_id, settle, release)
+                        )
+                        await asyncio.shield(finish)
             except _SPACE_ERRORS as exc:
                 return space_failure(exc, getattr(request.state, "space_request_id", None))
             except OmnigentError as exc:
@@ -364,9 +368,20 @@ class _SpaceRoute(APIRoute):
         return guarded
 
 
-def _drop_if_held(cache: SpaceCache, space_id: str) -> None:
-    if cache.holds_or_filling(space_id):
-        cache.drop_space(space_id)
+async def _finish_request(
+    work: asyncio.Future[Any] | None,
+    watched: SpaceCache | None,
+    space_id: str | None,
+    settle: bool,
+    release: Callable[[], Awaitable[None]] | None,
+) -> None:
+    """Settle what an uncached or watched request left, then release its count."""
+    try:
+        if settle:
+            await _settle_then_drop(work, watched, space_id)
+    finally:
+        if release is not None:
+            await release()
 
 
 def _space_route_class(owner_gate: Callable[[Request, str | None], _OwnerDecision]) -> type:
@@ -498,8 +513,11 @@ def create_spaces_router(
     flag_on_since: list[float | None] = [None]
     # When the drain that follows turning the cache off ends (None when not draining).
     drain_until: list[float | None] = [None]
-    # A generation per acquisition: a catch-up clears only the acquisition it was started for.
+    # One generation per acquisition: a catch-up clears only the one it started for.
     acquired_at: dict[str, tuple[int, float]] = {}
+    # The generation of each acquisition still held. Catch-up does not clear it, so a write is
+    # refused only once the acquisition it was admitted under is lost.
+    held_generation: dict[str, int] = {}
     generations = itertools.count(1)
     # Ownership notifications and catch-ups run on different threads; they change these together.
     acquisition_lock = threading.Lock()
@@ -509,6 +527,7 @@ def create_spaces_router(
     def _forget_acquisition(space_id: str) -> None:
         with acquisition_lock:
             acquired_at.pop(space_id, None)
+            held_generation.pop(space_id, None)
 
     ownership.on_lost(_forget_acquisition)
     ownership.on_lost(owner_cache.drop_space)
@@ -522,7 +541,9 @@ def create_spaces_router(
 
         async def release() -> None:
             try:
-                await asyncio.to_thread(_drop_if_held, owner_cache, space_id)
+                # Nothing to drop is the common case: no executor hop for it.
+                if owner_cache.holds_or_filling(space_id):
+                    await asyncio.to_thread(owner_cache.drop_space, space_id)
             finally:
                 _uncount(space_id)
 
@@ -645,8 +666,13 @@ def create_spaces_router(
         )
 
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
-        decision = _decide(space_owner_cache_enabled(request.app.state), space_id)
-        if decision.cache is None and decision.routing_key is None and space_id is not None:
+        enabled = space_owner_cache_enabled(request.app.state)
+        decision = _decide(enabled, space_id)
+        if space_id is not None:
+            # A write's deadline and ownership are those of its admission, not its worker's start.
+            request.state.admitted_at = write_clock_now()
+            request.state.admitted_generation = held_generation.get(space_id)
+        if enabled and decision.cache is None and decision.routing_key is None and space_id:
             return replace(decision, track=_track_uncached)
         return decision
 
@@ -673,7 +699,9 @@ def create_spaces_router(
 
     def _on_acquired(space_id: str) -> None:
         with acquisition_lock:
-            acquired_at[space_id] = (next(generations), clock())
+            generation = next(generations)
+            acquired_at[space_id] = (generation, clock())
+            held_generation[space_id] = generation
         owner_cache.drop_space(space_id)
 
     ownership.on_acquired(_on_acquired)
@@ -781,13 +809,25 @@ def create_spaces_router(
                 # it did before the feature.
                 return operation(service)
             app_id = request.path_params.get("app_id")
-            still_owned = (
-                (lambda: ownership.owns(app_id) is not False) if app_id is not None else None
-            )
+            admitted_at = getattr(request.state, "admitted_at", None)
+            admitted_generation = getattr(request.state, "admitted_generation", None)
+
+            def still_owned() -> bool | None:
+                # Confirmed current ownership, under the acquisition the write was admitted under.
+                if app_id is None or held_generation.get(app_id) != admitted_generation:
+                    return False
+                return ownership.owns(app_id)
+
             try:
-                with write_fence(write_deadline_seconds, still_owned):
+                with write_fence(
+                    write_deadline_seconds,
+                    still_owned if app_id is not None else None,
+                    admitted_at=admitted_at,
+                ):
                     return operation(service)
             except WriteDeadlineExceeded as error:
+                if error.reason == "ownership_unknown":
+                    raise _ownership_unknown() from error
                 raise SpaceError(
                     "WRITE_DEADLINE", str(error), 503, details={"retryable": True}
                 ) from error

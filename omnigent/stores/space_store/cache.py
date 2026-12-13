@@ -38,8 +38,8 @@ _MISS: Final = object()
 # A file the store reported missing. The owner's own create replaces it, and nothing else writes
 # the space while this process owns it, so it stays valid until then.
 _ABSENT: Final = object()
-# Attributes of the wrapped store that callers may probe with getattr. They are forwarded
-# uncached: the cache serves only the read methods it wraps.
+# Attributes of the wrapped store that callers may probe with getattr. They are not cached: the
+# cache serves only the read methods it wraps, each path on its own.
 # Retained Python objects are several times their JSON size; estimates stay conservative.
 _RETAINED_FACTOR: Final = 3
 _OVERHEAD_BYTES: Final = 128
@@ -380,7 +380,8 @@ class CachedSpaceFiles(SpaceFiles):
         return self._inner.supports_delete
 
     def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        """Hits are answered from the cache; the misses go to the store as one batch."""
+        """Each path is cached on its own: hits come from memory, and the misses go to the store as
+        one batch. Only operations that span several spaces bypass the cache."""
         normalized = [_normalized(path) for path in paths]
         results: list[BatchResult | None] = [None] * len(normalized)
         misses: list[int] = []
@@ -410,7 +411,8 @@ class CachedSpaceFiles(SpaceFiles):
         return [result for result in results if result is not None]
 
     def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        """Cached listings are answered from memory; the rest go to the store as one batch."""
+        """Each directory is cached on its own: cached listings come from memory, and the rest
+        go to the store as one batch. Only operations spanning several spaces bypass the cache."""
         normalized = [_normalized(path) for path in paths]
         results: list[BatchResult | None] = [None] * len(normalized)
         misses: list[int] = []

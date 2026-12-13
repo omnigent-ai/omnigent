@@ -520,19 +520,50 @@ def test_deleting_one_file_drops_its_cached_contents(scope: LocalSpaceFiles) -> 
     assert files.read_json("data/claims/two.json") == {"claim": 2}
 
 
+class PausedAbsence(CountingFiles):
+    """Pauses one read of *name* after the store has reported it missing, before it returns."""
+
+    def __init__(self, inner: SpaceFiles, name: str) -> None:
+        super().__init__(inner)
+        self.name = name
+        self.paused = threading.Event()
+        self.resume = threading.Event()
+
+    def read_json(self, path: str) -> dict:
+        if path != self.name or self.paused.is_set():
+            return super().read_json(path)
+        try:
+            return super().read_json(path)
+        except NotFound:
+            self.paused.set()
+            self.resume.wait(10)
+            raise
+
+
 def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_rejected(
-    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
+    scope: LocalSpaceFiles,
 ) -> None:
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
     scope.mkdirs("data/cards")
-    with pytest.raises(NotFound):
-        files.read_json("data/cards/late.json")  # the absence is now cached
+    paused = PausedAbsence(scope, "data/cards/late.json")
+    files = _cache().files(paused, SPACE, SHARED)
+    outcome: list[BaseException | dict] = []
 
-    # The fill after the write is rejected, as it is when another write lands in between.
-    monkeypatch.setattr(SpaceCache, "put", lambda self, key, value, epoch: None)
+    def reader() -> None:
+        try:
+            files.read_json("data/cards/late.json")
+        except NotFound as error:
+            outcome.append(error)
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert paused.paused.wait(10)
+    # The create commits and invalidates while the reader still holds its pre-write epoch.
     files.create_json("data/cards/late.json", {"title": "Late"})
-    monkeypatch.undo()
+    paused.resume.set()
+    thread.join(10)
 
+    # The reader's absence fill was refused by the epoch, so the created file is what is read.
+    assert isinstance(outcome[0], NotFound)
     assert files.read_json("data/cards/late.json") == {"title": "Late"}
 
 
