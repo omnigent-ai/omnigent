@@ -242,6 +242,26 @@ describe("useLivePullRequests", () => {
     vi.useRealTimers();
   });
 
+  it("refreshes at the host's refresh interval when its retry interval is longer", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const refreshMs = 120_000;
+    setOmnigentHostConfig({
+      pollIntervals: { canvasPullRequests: refreshMs / 1000, canvasPullRequestRetry: 300 },
+    });
+    vi.mocked(pullRequestHooks.fetchPullRequestInfo)
+      .mockResolvedValueOnce(info(openPr(FORGE_URL)))
+      .mockResolvedValue(info({ ...openPr(FORGE_URL), state: "MERGED" }));
+    const sessions = [session("s", "main")];
+    const { result } = renderHook(() => useLivePullRequests(sessions), { wrapper });
+    await waitFor(() => expect(result.current.s?.state).toBe("OPEN"));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(refreshMs + 50);
+    });
+    await waitFor(() => expect(result.current.s?.state).toBe("MERGED"));
+    vi.useRealTimers();
+  });
+
   it("ignores pull requests without an https URL", async () => {
     vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockResolvedValue(
       info({

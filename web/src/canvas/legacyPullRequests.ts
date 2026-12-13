@@ -117,9 +117,10 @@ export function useLivePullRequests(
 
   useEffect(() => {
     if (!enabled) return;
-    const timer = setInterval(() => setTick((value) => value + 1), retryMs);
+    // The shorter cadence, so neither a refresh nor a retry waits for the other's tick.
+    const timer = setInterval(() => setTick((value) => value + 1), Math.min(refreshMs, retryMs));
     return () => clearInterval(timer);
-  }, [enabled, retryMs]);
+  }, [enabled, refreshMs, retryMs]);
 
   useEffect(() => {
     const queue = queueRef.current;
