@@ -1524,6 +1524,30 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
     assert max(removed) <= 64  # the removal budget bounded it too
 
 
+def test_a_file_over_a_retired_directory_too_big_for_one_step_is_busy() -> None:
+    # A retired tree bigger than one cleanup step still occupies the file's
+    # physical slot: the create answers busy — never a collision — and the
+    # drain's steps and the client's retries finish clearing it.
+    store, files, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("big")
+    for number in range(volume_module._DRAIN_REMOVALS_PER_STEP + 1):
+        handle.create_json(f"big/{number:03d}.json", {"n": number})
+    handle.delete_tree("big")
+    with pytest.raises(Busy, match="still clearing"):
+        handle.create_json("big", {"kind": "file"})
+    # The drain's own steps make progress; the retry then lands.
+    while store._drain_step():
+        pass
+    handle.create_json("big", {"kind": "file"})
+    assert handle.read_json("big") == {"kind": "file"}
+    # The retired tree's records are gone; the pointer mirror keeps its
+    # history, and the new file is the slot's only content.
+    assert not [
+        path for path in files.tree() if "/big/" in path and ".json" in path and "/.p/" not in path
+    ]
+
+
 def test_a_partway_create_failure_leaves_no_visible_space() -> None:
     # The store's create fails between publishing the marker and the space's
     # metadata: the marker is removed under the owner lock, so the space

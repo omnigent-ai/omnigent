@@ -1092,6 +1092,22 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             # A create is publishing under the lock; its marker is not stale.
             return
 
+    def _clear_retired_slot(self, directory: str) -> None:
+        """Clear a retired tree that still occupies a file's physical slot.
+
+        The pointer already hid the tree from every reader, so this is the
+        deferred cleanup brought forward within one step's budgets; a tree
+        too big for one step answers busy, and the drain's own steps — and
+        the client's retries — finish it. Tolerates a concurrent drain of
+        the same tree: both only remove entries, and an emptied or vanished
+        directory ends the walk.
+        """
+        _, complete, _ = self._drain_subtree(
+            [directory], _DRAIN_REMOVALS_PER_STEP, [_DRAIN_READS_PER_STEP]
+        )
+        if not complete:
+            raise Busy("A retired directory is still clearing; try again") from None
+
     # ── Owner index ─────────────────────────────────────────
 
     def _owner_dir(self, owner_id: str, registration: str | None = None) -> str:
@@ -1883,17 +1899,17 @@ class _VolumeSpaceFiles(SpaceFiles):
                 parent_exists = optimistic[0]
             else:
                 parent_exists = self._store._directory_exists(parent)
-            # A directory can occupy the same logical path at a
-            # generation address; the create-only upload only conflicts
-            # with the plain representation.
+            # A directory can occupy the same logical path at a generation
+            # address (the live replacement, a conflict), or as the retired
+            # tree the deferred cleanup has not removed (no collision: the
+            # file's slot is cleared within one cleanup step's budgets).
+            target = f"{parent}/{parts[-1]}"
             directory = self._resolve(parts, include_self=True, snapshot=snapshot)
-            plain = f"{logical}/{parts[-1]}"
-            if (
-                directory is not None
-                and directory[0] != plain
-                and self._store._directory_exists(directory[0])
-            ):
-                raise Conflict("Space file already exists", reason="already_exists") from None
+            if directory is not None and directory[0] != target:
+                if self._store._directory_exists(directory[0]):
+                    raise Conflict("Space file already exists", reason="already_exists") from None
+                if self._store._directory_exists(target):
+                    self._store._clear_retired_slot(target)
         if not parent_exists:
             raise NotFound("Space directory not found")
         if not self._store._upload_create_only(f"{parent}/{parts[-1]}", encoded):
