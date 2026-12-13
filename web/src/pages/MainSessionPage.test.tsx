@@ -331,14 +331,75 @@ describe("MainSessionPage", () => {
     expect(navigate.mock.calls.map(([to]) => to)).not.toContain("/c/conv_new");
   });
 
-  it("archives its session even when the page is gone before naming it loses", async () => {
-    const server = newServer();
-    let releaseCreate: (session: { id: string }) => void = () => {};
+  /** Makes the next create wait until the returned function releases it. */
+  function holdCreate(): (session: { id: string }) => void {
+    let release: (session: { id: string }) => void = () => {};
     vi.mocked(createSession).mockReturnValue(
       new Promise((resolve) => {
-        releaseCreate = resolve as typeof releaseCreate;
+        release = resolve as typeof release;
       }),
     );
+    return (session) => release(session);
+  }
+
+  it("can't start a second session when the logo is clicked while one is being created", async () => {
+    const server = newServer();
+    const releaseCreate = holdCreate();
+    renderPage();
+    fireEvent.click(await screen.findByTestId("main-session-start"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+
+    // The logo opens this page again; its read says there's no Main session yet.
+    fireEvent.click(screen.getByRole("link", { name: "Main logo" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+    expect(startButton()).toBeDisabled();
+    fireEvent.click(startButton());
+
+    releaseCreate({ id: "conv_new" });
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
+    expect(createSession).toHaveBeenCalledOnce();
+    expect(server.puts).toEqual(["conv_new"]);
+  });
+
+  it("names a session it finishes after the user left, without taking them there", async () => {
+    const server = newServer();
+    const releaseCreate = holdCreate();
+    renderPage();
+    fireEvent.click(await screen.findByTestId("main-session-start"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    // The user opens another conversation.
+    cleanup();
+
+    releaseCreate({ id: "conv_new" });
+
+    await waitFor(() => expect(server.mainSessionId).toBe("conv_new"));
+    expect(navigate).not.toHaveBeenCalledWith("/c/conv_new", { replace: true });
+  });
+
+  it("starts over when the session it started can no longer be Main", async () => {
+    const server = newServer({
+      putAnswers: [
+        Response.json({}, { status: 404 }),
+        Response.json(
+          { error: { message: "Only your own open top-level session" } },
+          { status: 400 },
+        ),
+      ],
+    });
+    renderPage();
+    fireEvent.click(await screen.findByTestId("main-session-start"));
+    await waitFor(() => expect(startButton()).toHaveTextContent("Try again"));
+    // The started session was archived meanwhile, so naming it is refused.
+    fireEvent.click(startButton());
+
+    await waitFor(() => expect(startButton()).toHaveTextContent("Start Main"));
+    expect(screen.getByTestId("main-session-error")).toHaveTextContent("Only your own");
+    expect(server.puts).toEqual(["conv_new", "conv_new"]);
+  });
+
+  it("archives its session even when the page is gone before naming it loses", async () => {
+    const server = newServer();
+    const releaseCreate = holdCreate();
     renderPage();
     fireEvent.click(await screen.findByTestId("main-session-start"));
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());

@@ -29,19 +29,31 @@ function MainSessionSetup({
   created,
   setCreated,
   naming,
+  starting,
+  setStarting,
 }: {
   /** A session made by a Start whose naming failed: trying again names it, not a new one. */
   created: string | null;
   setCreated: (sessionId: string | null) => void;
   /** The session a Start is naming now, which that Start cleans up if it loses. */
   naming: { current: string | null };
+  /** Whether a Start is under way; kept by the page so another visit can't start a second. */
+  starting: boolean;
+  setStarting: (starting: boolean) => void;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const start = useSessionStart(MAIN_SESSION_SCOPE);
   const choose = useChooseMainSession();
-  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A Start that finishes after the user left opens nothing: they've gone somewhere else.
+  const shown = useRef(false);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
 
   const startMain = async () => {
     setStarting(true);
@@ -56,6 +68,11 @@ function MainSessionSetup({
       try {
         await choose.mutateAsync(sessionId);
       } catch (refused) {
+        if (refused instanceof MainSessionError && refused.status === 400) {
+          // The started session can't be Main any more (archived or deleted): start over.
+          setCreated(null);
+          throw refused;
+        }
         if (!(refused instanceof MainSessionError) || refused.status !== 409) throw refused;
         // Another tab made one first. This Start archives its own session, even if the page
         // has since gone, and the page opens the other one once the refreshed state names it.
@@ -67,7 +84,7 @@ function MainSessionSetup({
       }
       setCreated(null);
       // Back from the new session skips this page, which would only open it again.
-      navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
+      if (shown.current) navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
     } catch (failed) {
       setError(
         isMainSessionUnsupported(failed)
@@ -164,6 +181,7 @@ export function MainSessionPage() {
   // Kept here, not in the setup, which an error screen can replace while a read is failing.
   const [created, setCreated] = useState<string | null>(null);
   const naming = useRef<string | null>(null);
+  const [starting, setStarting] = useState(false);
 
   // An older server answered this visit's read: open New session, as the logo would there,
   // unless this page started a session that Try again still has to name.
@@ -185,9 +203,19 @@ export function MainSessionPage() {
   }, [created, navigate, queryClient, sessionId]);
 
   let content;
-  if (created !== null && sessionId === null) {
-    // A started session still has to be named: Try again stays, whatever the reads say.
-    content = <MainSessionSetup created={created} setCreated={setCreated} naming={naming} />;
+  const setup = (
+    <MainSessionSetup
+      created={created}
+      setCreated={setCreated}
+      naming={naming}
+      starting={starting}
+      setStarting={setStarting}
+    />
+  );
+  if (starting || (created !== null && sessionId === null)) {
+    // A Start under way, or a started session still to be named, keeps setup and its button,
+    // whatever this visit's read says.
+    content = setup;
   } else if (!available) {
     content = (
       <p className="text-sm text-muted-foreground" data-testid="main-session-unavailable">
@@ -203,7 +231,7 @@ export function MainSessionPage() {
   } else if (!settled || sessionId !== null) {
     content = <Loader2Icon className="size-5 animate-spin text-muted-foreground" aria-hidden />;
   } else {
-    content = <MainSessionSetup created={created} setCreated={setCreated} naming={naming} />;
+    content = setup;
   }
   return (
     <PageScroll maxWidthClassName="max-w-5xl">
