@@ -105,6 +105,7 @@ from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
     RECOVERY_LABEL_PREFIX,
     RECOVERY_NOTICE,
@@ -146,6 +147,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -155,6 +157,7 @@ from omnigent.stores.conversation_store import (
     DailyCostState,
     DeletedConversation,
     DeliveryClaim,
+    LabelChange,
     LoopSessionSupersededError,
     ProfileHostBinding,
     SessionActivity,
@@ -3855,6 +3858,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         status: str | None,
         expired_since: int | None = None,
         created_at: int | None = None,
+        label_change: LabelChange | None = None,
     ) -> bool:
         from omnigent.stores.automatic_updates import (
             EXPIRED_AUTOMATIC_LABEL,
@@ -3887,6 +3891,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_conversation(session, conversation_id)
             result = cast("CursorResult[Any]", session.execute(statement))
             dropped = result.rowcount > 0
+            if dropped and label_change is not None:
+                self._apply_label_change(session, conversation_id, label_change)
             if dropped and expired_since is not None:
                 # The count shares this transaction, so a failed ledger write rolls
                 # back the discard instead of deleting an input that is never counted.
@@ -3906,6 +3912,38 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_session_immediate, "transition_pending_input", write
         )
 
+    def _apply_label_change(
+        self, session: Session, conversation_id: str, change: LabelChange
+    ) -> None:
+        """Called under the conversation lock; raising rolls back the input write too."""
+        row = session.get(
+            SqlConversationLabel,
+            (current_workspace_id(), conversation_id, change.key),
+            with_for_update=True,
+        )
+        previous = row.value if row is not None else None
+        value = change.apply(previous)
+        if row is None and value is not None and session.get_bind().dialect.name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            # A legacy writer can insert the missing key without locking the conversation.
+            statement = (
+                pg_insert(SqlConversationLabel)
+                .values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=conversation_id,
+                    key=change.key,
+                    value=value,
+                    updated_at=now_epoch(),
+                )
+                .on_conflict_do_nothing(index_elements=["workspace_id", "conversation_id", "key"])
+                .returning(SqlConversationLabel.key)
+            )
+            if session.scalar(statement) is None:
+                raise ConcurrentLabelInsert
+        elif value != previous:
+            self._write_locked_label(session, conversation_id, change.key, row, value)
+
     def _write_automatic_expiry(
         self,
         session: Session,
@@ -3916,8 +3954,18 @@ class SqlAlchemyConversationStore(ConversationStore):
         """Set, create or clear the expiry ledger; *label* is the row read under the lock."""
         from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
 
+        self._write_locked_label(session, conversation_id, EXPIRED_AUTOMATIC_LABEL, label, value)
+
+    def _write_locked_label(
+        self,
+        session: Session,
+        conversation_id: str,
+        key: str,
+        label: SqlConversationLabel | None,
+        value: str | None,
+    ) -> None:
         if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
-            raise ValueError("Automatic update count exceeds label storage limit")
+            raise ValueError("Label value exceeds label storage limit")
         if value is None:
             if label is not None:
                 session.delete(label)
@@ -3926,7 +3974,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationLabel(
                     workspace_id=current_workspace_id(),
                     conversation_id=conversation_id,
-                    key=EXPIRED_AUTOMATIC_LABEL,
+                    key=key,
                     value=value,
                     updated_at=now_epoch(),
                 )
@@ -4247,6 +4295,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         items: list[NewConversationItem],
         *,
         delivery_claim: DeliveryClaim | None = None,
+        label_change: LabelChange | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -4266,6 +4315,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             len(items) != 1 or items[0].stable_id != delivery_claim.completed
         ):
             raise ValueError("A delivery claim requires its single stable input")
+        if label_change is not None and (
+            len(items) != 1
+            or not items[0].stable_id
+            or items[0].response_id != PENDING_INPUT_RESPONSE_ID
+        ):
+            raise ValueError("A label change requires one stable pending input")
         now = now_epoch()
 
         # Encode every item payload up front, in one batch, BEFORE opening the
@@ -4418,6 +4473,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         for row, data in zip(existing_rows, decoded, strict=True)
                     }
                 )
+                if label_change is not None and items[0].stable_id not in existing_by_id:
+                    self._apply_label_change(session, conversation_id, label_change)
                 if all(item.stable_id in existing_by_id for item in items):
                     # Pure duplicate re-post: nothing inserts, so leave
                     # ``updated_at`` and the position counter untouched — a
@@ -4917,7 +4974,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if expected is None:
 
             def insert_absent(session: Session) -> None:
-                if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+                if key == FORWARDED_INPUT_CAP_LABEL or key.startswith(LOOP_TIMER_LABEL_PREFIX):
                     self._lock_conversation(session, conversation_id)
                 session.execute(
                     insert(SqlConversationLabel).values(
@@ -4945,7 +5002,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
         def write(session: Session) -> bool:
-            if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+            if key == FORWARDED_INPUT_CAP_LABEL or key.startswith(LOOP_TIMER_LABEL_PREFIX):
                 self._lock_conversation(session, conversation_id)
             statement = (
                 delete(SqlConversationLabel).where(*match)

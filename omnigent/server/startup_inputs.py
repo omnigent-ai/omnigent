@@ -13,6 +13,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Literal, NamedTuple
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -294,13 +295,13 @@ class StartupInputContext:
         from omnigent.server.factory_turn_cap import (
             cap_not_preserved,
             inputs_closed,
-            reserve_input,
+            write_with_input_cap,
         )
 
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = await self.factory_cap_enabled(store, session_id, conversation=conversation)
-        won = await to_thread_joined(
+        transition = partial(
             store.transition_pending_input,
             session_id,
             self.input_id,
@@ -308,19 +309,29 @@ class StartupInputContext:
             status="incomplete",
             created_at=self.input_created_at,
         )
+        if capped and self.factory_level_cap is not None:
+            try:
+                won = await write_with_input_cap(
+                    store,
+                    session_id,
+                    self.input_id,
+                    self.factory_level_cap,
+                    transition,
+                )
+            except OmnigentError as error:
+                if error.code != ErrorCode.FACTORY_ROUTER_UNAVAILABLE:
+                    raise
+                self.deferred = True
+                return False
+        else:
+            won = await to_thread_joined(transition)
         if won and self.factory_level_cap is not None and not capped:
             # Caps were switched off while the capped input waited, so it fails, not runs uncapped.
             await self._unclaim(store, session_id)
             raise cap_not_preserved()
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
-            # Only the claim's winner reserves, and before the prompt is sent: a claimant
-            # that lost to an input which has since ended would save its cap again for good.
-            # The input's save reserved the cap already; this keeps a retried input capped.
             try:
-                await to_thread_joined(
-                    reserve_input, store, session_id, self.input_id, self.factory_level_cap
-                )
                 # Read after the transition, as a continuation reads the inputs after
                 # closing the queue, so one of them always sees the other.
                 self.deferred = await to_thread_joined(inputs_closed, store, session_id)
@@ -683,43 +694,29 @@ class ManagedStartupInputs:
                 )
             }
         )
-        try:
-            if factory_level_cap is not None:
-                from omnigent.server.factory_turn_cap import reserve_unsaved_input
+        append = partial(
+            self.conversations.append,
+            session_id,
+            [item],
+            **({"delivery_claim": delivery_claim} if delivery_claim is not None else {}),
+        )
+        if factory_level_cap is None:
+            saved = await to_thread_joined(append)
+        else:
+            from omnigent.server.factory_turn_cap import write_with_input_cap
 
-                await to_thread_joined(
-                    reserve_unsaved_input,
-                    self.conversations,
-                    session_id,
-                    input_id,
-                    factory_level_cap,
-                )
-            # Joined, so a create undone after a cancellation deletes this input too.
-            saved = await to_thread_joined(
-                self.conversations.append,
+            saved = await write_with_input_cap(
+                self.conversations,
                 session_id,
-                [item],
-                **({"delivery_claim": delivery_claim} if delivery_claim is not None else {}),
+                input_id,
+                factory_level_cap,
+                append,
             )
-            if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
-                raise OmnigentError(
-                    "This input id already belongs to a different message",
-                    code=ErrorCode.CONFLICT,
-                )
-            if factory_level_cap is not None:
-                from omnigent.server.factory_turn_cap import confirm_saved_input
-
-                await to_thread_joined(
-                    confirm_saved_input,
-                    self.conversations,
-                    session_id,
-                    input_id,
-                    factory_level_cap,
-                )
-        except BaseException:
-            if factory_level_cap is not None:
-                await self._release_unsaved_input(session_id, input_id)
-            raise
+        if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
+            raise OmnigentError(
+                "This input id already belongs to a different message",
+                code=ErrorCode.CONFLICT,
+            )
         if first:
             await to_thread_joined(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
@@ -755,20 +752,6 @@ class ManagedStartupInputs:
                     self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
                 )
         return saved[0]
-
-    async def _release_unsaved_input(self, session_id: str, input_id: str) -> None:
-        """Remove an enqueue's reservation unless its input was saved, even if cancelled."""
-        from omnigent.server.factory_turn_cap import release_unsaved_input
-
-        try:
-            await to_thread_joined(release_unsaved_input, self.conversations, session_id, input_id)
-        except Exception:
-            # The enqueue's own error matters more; the reservation stays, which is logged.
-            _logger.exception(
-                "Could not release the cap reserved for unsaved input %s in session %s",
-                input_id,
-                session_id,
-            )
 
     async def record_launch_failure(
         self,
