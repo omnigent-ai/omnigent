@@ -195,7 +195,6 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_CALLS,
     TRIGGER_CHECK_MAX_COMBINED_KEYS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
-    TRIGGER_CHECK_MAX_RECORDED_KEYS,
     TRIGGER_CHECK_MAX_TOOLS,
     TRIGGER_CHECK_RESPONSE_MAX_BYTES,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
@@ -216,6 +215,7 @@ from omnigent.server.scheduled.trigger_check import (
     plan_calls,
     query_since,
     seen_keys,
+    seen_label_room,
     trigger_check_accepted_key,
     trigger_check_adapter,
     trigger_check_label_keys,
@@ -1036,56 +1036,6 @@ async def _runner_call(
 #: Run outcomes whose prompt the runner accepted. A failed dispatch or an admission
 #: refusal records another status, so a check's prospective keys stay unhandled until
 #: a poll actually reaches the session.
-_DELIVERED_RUN_STATUSES = frozenset({"succeeded", "running"})
-#: How many of a task's recent runs one check scans for a delivered prompt.
-_DELIVERED_RUN_SCAN = 20
-
-
-async def _delivered_prompt_at(
-    deps: FireDeps, task: ScheduledTask, checked_at: int | None, accepted_label: str | None
-) -> int | None:
-    """The start of the run that delivered the poll a check precedes, or ``None``.
-
-    Delivery is affirmative only: the task's accepted label — written by the fire
-    whose runner took the prompt, while the task's checks were enabled and a
-    prospective seen label was pending — names the run (its id and its start). A
-    ``succeeded`` run the label does not name — a legacy run, a flag-off fire, an
-    older server, or one whose prompt the runner refused — proves nothing, so its
-    keys stay new and the poll goes out. When ``checked_at`` — the check's own
-    time — is given, the run must also have started at or after it, so an older run
-    that merely finishes later never validates keys its prompt predates. Without a
-    check time the named run still anchors the window (a burst past one poll's
-    keys writes no seen label to check against). The return is the run's start,
-    not its finish: the window re-anchors where the poll began, so items the poll
-    already carried stay behind it. ``None`` leaves every seen key unhandled, so
-    the poll is sent.
-    """
-    named = parse_accepted(accepted_label)
-    if named is None:
-        return None
-    run_id, started_at = named
-    list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
-    if list_runs is None:
-        return None
-    runs, _ = await asyncio.to_thread(
-        list_runs, scheduled_task_id=task.id, limit=_DELIVERED_RUN_SCAN
-    )
-    for run in runs:
-        if (
-            run.id == run_id
-            and run.fired_at == started_at
-            and run.status in _DELIVERED_RUN_STATUSES
-            and (checked_at is None or run.fired_at >= checked_at)
-        ):
-            return run.fired_at
-    return None
-
-
-def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now: int) -> bool:
-    """Whether checks are still enabled for ``task``, read at each use."""
-    return resolver.resolve(task, now).check_enabled
-
-
 def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
     """Whether this task's trigger checks run, read live at each use.
 
@@ -1136,21 +1086,53 @@ async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Con
         return
     try:
         runs, _ = await asyncio.to_thread(
-            list_runs, scheduled_task_id=task.id, limit=_DELIVERED_RUN_SCAN
+            list_runs, scheduled_task_id=task.id, limit=_ACCEPTED_RUN_SCAN
         )
         run = next(run for run in runs if run.id == context.run_id)
     except (Exception, StopIteration):  # noqa: BLE001 — evidence only; a miss skips the write
         return
     if run.fired_at is None:
         return
+    # Each accepted poll of this configuration counts once toward whatever deficit
+    # the pending seen state carries, from the count that state started at.
+    accepted_key = trigger_check_accepted_key(task.id)
+    prior = parse_accepted(conv.labels.get(accepted_key), fingerprint)
+    count = (prior[2] + 1) if prior is not None else 1
     try:
         await asyncio.to_thread(
             deps.conversation_store.set_labels,
             conv.id,
-            {trigger_check_accepted_key(task.id): format_accepted(run.id, run.fired_at)},
+            {accepted_key: format_accepted(fingerprint, run.id, run.fired_at, count)},
         )
     except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
         return
+
+
+#: How many of a task's recent runs one acceptance write scans for its own run.
+_ACCEPTED_RUN_SCAN = 20
+
+
+def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now: int) -> bool:
+    """Whether checks are still enabled for ``task``, read at each use."""
+    return resolver.resolve(task, now).check_enabled
+
+
+def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Whether this task's trigger checks run, read live at each use.
+
+    Only a trigger automation qualifies: a non-trigger continued automation keeps
+    the origin behavior even with the flag on. The read goes through the same
+    resolver the check uses, so a flag flip between runs is honored without a
+    restart. Without a resolver the origin behavior stands: the flag-dependent
+    fire-path behaviors (recording a refused prompt as a failed run, counting the
+    accepted polls) do not happen.
+    """
+    if not is_trigger_automation(task):
+        return False
+    resolver = deps.trigger_poll_resolver
+    if resolver is None:
+        return False
+    return resolver.resolve(task, int(time.time())).check_enabled
 
 
 async def _run_trigger_check(
@@ -1214,20 +1196,14 @@ async def _run_trigger_check(
     ):
         return _inconclusive(task, "no_runner")
     labels = conversation.labels
-    # Seen keys count as handled only once the run that carried the poll after their
-    # check is recorded as accepted: a failed dispatch leaves them unhandled, and so
-    # does an older run that merely finishes later than the check.
-    checked = parse_seen(labels.get(seen_key), fingerprint)
-    delivered_at = await _delivered_prompt_at(
-        deps,
-        task,
-        int(checked[0].timestamp()) if checked is not None else None,
-        labels.get(trigger_check_accepted_key(task.id)),
-    )
+    # Seen keys count as handled only once the accepted polls their check requires
+    # are counted: a refused or failed dispatch leaves them unhandled, and so does
+    # a burst larger than one poll until the manager has been polled enough times.
+    accepted_label = labels.get(trigger_check_accepted_key(task.id))
     since = query_since(
         labels.get(since_key),
         labels.get(seen_key),
-        delivered_at,
+        accepted_label,
         now,
         fingerprint,
     )
@@ -1291,11 +1267,12 @@ async def _run_trigger_check(
             return _inconclusive(task, "result_unknown")
         parts.append(part)
     result = combine_results(parts)
+
     if len(result.keys) > TRIGGER_CHECK_MAX_COMBINED_KEYS:
         # The combined answer is larger than one check may read, so its later on-loop
         # work stays bounded and this poll is sent without recording anything.
         return _inconclusive(task, "result_unknown")
-    handled = seen_keys(labels.get(seen_key), delivered_at, fingerprint)
+    handled = seen_keys(labels.get(seen_key), accepted_label, fingerprint)
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
@@ -1309,20 +1286,40 @@ async def _run_trigger_check(
         # A partial result may hide older, unreturned items, so it must not move the window.
         return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
-    if len(unseen) > TRIGGER_CHECK_MAX_HANDLED_PER_POLL:
-        # The manager handles a bounded number per run, so this poll would leave some unhandled.
-        # Leaving the state unchanged keeps the next check answering "new".
-        return False
-    if len({item_key_hash(key) for key in result.keys}) > TRIGGER_CHECK_MAX_RECORDED_KEYS:
+    if len({item_key_hash(key) for key in result.keys}) > seen_label_room(fingerprint):
         # The label cannot hold every key, so a partial record would hide some of them later.
         return False
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
-    # The poll is sent with these items, so the next check must not report them again.
+    # The poll is sent with these items, so the next check must not report them
+    # again — once the manager has been polled often enough to handle them. One
+    # poll handles at most ``TRIGGER_CHECK_MAX_HANDLED_PER_POLL``; a larger burst
+    # records the deficit and keeps answering "new" until it is covered. A still
+    # pending earlier state keeps its own base, so acceptances already counted
+    # since it was written keep shrinking the remaining deficit instead of a
+    # rewrite inflating it.
+    accepted = parse_accepted(accepted_label, fingerprint)
+    prior = parse_seen(labels.get(seen_key), fingerprint)
+    pending_hashes = {item_key_hash(key) for key in unseen}
+    if prior is not None and prior[1] - handled:
+        # An uncovered state's keys are still pending alongside anything new.
+        pending_hashes |= prior[1]
+        accepted_base = prior[3]
+    else:
+        accepted_base = accepted[2] if accepted is not None else 0
+    polls_needed = max(1, -(-len(pending_hashes) // TRIGGER_CHECK_MAX_HANDLED_PER_POLL))
     await asyncio.to_thread(
         deps.conversation_store.set_labels,
         conversation.id,
-        {seen_key: format_seen(now, result.keys, fingerprint)},
+        {
+            seen_key: format_seen(
+                now,
+                result.keys,
+                fingerprint,
+                polls_needed=polls_needed,
+                accepted_base=accepted_base,
+            )
+        },
     )
     return False
 

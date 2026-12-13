@@ -374,21 +374,24 @@ def trigger_check_accepted_key(task_id: str) -> str:
     return f"{TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX}{digest}"
 
 
-def format_accepted(run_id: str, fired_at: int) -> str:
-    """The accepted label: the run that took a prospective poll's prompt, and its start."""
-    return f"{run_id} {fired_at}"
+def format_accepted(fingerprint: str, run_id: str, fired_at: int, count: int) -> str:
+    """The accepted label: fingerprint, the run that took a prompt, its start, and
+    how many accepted polls this configuration has delivered."""
+    return f"{fingerprint} {run_id} {fired_at} {count}"
 
 
-def parse_accepted(
-    value: str | None,
-) -> tuple[str, int] | None:
-    """The (run id, start time) an accepted label names, or ``None`` when unusable."""
+def parse_accepted(value: str | None, fingerprint: str) -> tuple[str, int, int] | None:
+    """The (run id, start time, acceptance count) an accepted label under
+    ``fingerprint`` names, or ``None`` — another configuration's evidence is none."""
     if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
         return None
-    run_id, _, stamp = value.partition(" ")
-    if not run_id or not stamp.isdigit():
+    tokens = value.split(" ")
+    if len(tokens) != 4 or tokens[0] != fingerprint:
         return None
-    return run_id, int(stamp)
+    run_id, stamp, count = tokens[1], tokens[2], tokens[3]
+    if not run_id or not stamp.isdigit() or not count.isdigit():
+        return None
+    return run_id, int(stamp), int(count)
 
 
 def format_since(now: int, fingerprint: str) -> str:
@@ -409,7 +412,7 @@ def parse_since(value: str | None, fingerprint: str) -> datetime | None:
 def query_since(
     since_label: str | None,
     seen_label: str | None,
-    delivered_at: int | None,
+    accepted_label: str | None,
     now: int,
     fingerprint: str,
 ) -> datetime:
@@ -417,13 +420,11 @@ def query_since(
 
     Labels written under another configuration are ignored, and so are anchors in
     the future: malformed or edited state must not narrow a window to one that has
-    not happened yet. ``delivered_at`` — the start of a run whose prompt the runner
-    accepted after the check — is both the seen time's validation and, itself, an
-    anchor: a burst of more items than one poll may record freezes the ``since`` and
-    ``seen`` labels (their writes are conditional), and without the delivered
-    anchor the window would never move past it and every later poll would send.
-    Anchoring at the accepted poll's start keeps the burst from repeating, and it
-    never moves the start later than a poll that actually ran. With no valid
+    not happened yet. The seen anchor applies only once its accepted polls are
+    counted — a burst larger than one poll's handling keeps polling until the
+    manager has actually been polled enough times to cover it, and only then does
+    the window move past that check's time. An accepted poll on its own is not an
+    anchor: it proves delivery, not that the backlog was handled. With no valid
     time, the window starts an hour back.
     """
     limit = datetime.fromtimestamp(now, tz=UTC)
@@ -431,13 +432,9 @@ def query_since(
     since = parse_since(since_label, fingerprint)
     if since is not None and since <= limit:
         starts.append(since)
-    seen = valid_seen(seen_label, delivered_at, fingerprint)
+    seen = valid_seen(seen_label, accepted_label, fingerprint)
     if seen is not None and seen[0] <= limit:
         starts.append(seen[0])
-    if delivered_at is not None:
-        delivered = datetime.fromtimestamp(delivered_at, tz=UTC)
-        if delivered <= limit:
-            starts.append(delivered)
     if not starts:
         return limit - TRIGGER_CHECK_LOOKBACK
     return max(starts) - TRIGGER_CHECK_OVERLAP
@@ -464,52 +461,89 @@ def item_key_hash(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:TRIGGER_CHECK_HASH_CHARS]
 
 
-def format_seen(now: int, keys: Sequence[str], fingerprint: str) -> str:
-    """The ``seen`` label for a sent check: fingerprint, check time, then the keys' hashes.
+def seen_label_room(fingerprint: str, polls_needed: int = 1, accepted_base: int = 0) -> int:
+    """How many key hashes a seen label with this prefix can hold.
 
-    The hash list is cut so the value stays within the label cap, keeping the first keys.
+    The fire path refuses to write a state whose hashes would not all fit, so the
+    label is never silently cut: a cut record would hide the keys it dropped.
     """
-    prefix = f"{fingerprint} {format_check_time(now)}"
+    prefix = (
+        f"{fingerprint} {format_check_time(0)} {polls_needed} {accepted_base}"
+    )
+    return (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
+
+
+def format_seen(
+    now: int,
+    keys: Sequence[str],
+    fingerprint: str,
+    *,
+    polls_needed: int = 1,
+    accepted_base: int = 0,
+) -> str:
+    """The ``seen`` label for a sent check: fingerprint, check time, the accepted-poll
+    deficit, the acceptance count it is measured from, then the keys' hashes.
+
+    One poll handles at most ``TRIGGER_CHECK_MAX_HANDLED_PER_POLL`` items, so a
+    check that finds more records how many accepted polls must follow before its
+    keys count as handled. The hash list is cut so the value stays within the
+    label cap, keeping the first keys.
+    """
+    prefix = f"{fingerprint} {format_check_time(now)} {polls_needed} {accepted_base}"
     room = (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
     hashes = list(dict.fromkeys(item_key_hash(key) for key in keys))[:room]
     return " ".join([prefix, *hashes])
 
 
-def parse_seen(value: str | None, fingerprint: str) -> tuple[datetime, frozenset[str]] | None:
+def parse_seen(
+    value: str | None, fingerprint: str
+) -> tuple[datetime, frozenset[str], int, int] | None:
     """Read a ``seen`` label written under ``fingerprint``, or ``None`` when it is not usable."""
     if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
         return None
     tokens = value.split(" ")
-    if len(tokens) < 2 or tokens[0] != fingerprint:
+    if len(tokens) < 4 or tokens[0] != fingerprint:
         return None
-    stamp, hashes = tokens[1], tokens[2:]
+    stamp, polls, base, hashes = tokens[1], tokens[2], tokens[3], tokens[4:]
     moment = _check_time(stamp)
-    if moment is None or not all(_HASH.fullmatch(item) for item in hashes):
+    if (
+        moment is None
+        or not polls.isdigit()
+        or not base.isdigit()
+        or not all(_HASH.fullmatch(item) for item in hashes)
+    ):
         return None
-    return moment, frozenset(hashes)
+    return moment, frozenset(hashes), int(polls), int(base)
 
 
 def valid_seen(
-    value: str | None, delivered_at: int | None, fingerprint: str
+    seen_label: str | None, accepted_label: str | None, fingerprint: str
 ) -> tuple[datetime, frozenset[str]] | None:
-    """The check time and hashes of a ``seen`` label, if a delivered poll followed it.
+    """The check time and hashes of a ``seen`` label, once its accepted polls are counted.
 
-    ``delivered_at`` is the time of a run whose prompt the runner accepted: a failed
-    dispatch or an admission refusal does not validate a label, so nothing it lists
-    counts as handled and it does not move the window.
+    A check's keys count as handled only after the manager was actually polled
+    enough times to handle them: the seen state names how many accepted polls it
+    needs and the acceptance count it started from, and the accepted label under
+    the same fingerprint counts upward from there. A failed dispatch, a refusal or
+    another configuration's acceptance does not validate the label, so nothing it
+    lists counts as handled and it does not move the window.
     """
-    parsed = parse_seen(value, fingerprint)
-    if parsed is None or delivered_at is None:
+    parsed = parse_seen(seen_label, fingerprint)
+    accepted = parse_accepted(accepted_label, fingerprint)
+    if parsed is None or accepted is None:
         return None
-    checked_at, hashes = parsed
-    if delivered_at < checked_at.timestamp():
+    checked_at, hashes, polls_needed, accepted_base = parsed
+    _run_id, _started_at, count = accepted
+    if count - accepted_base < polls_needed:
         return None
     return checked_at, hashes
 
 
-def seen_keys(value: str | None, delivered_at: int | None, fingerprint: str) -> frozenset[str]:
+def seen_keys(
+    seen_label: str | None, accepted_label: str | None, fingerprint: str
+) -> frozenset[str]:
     """The hashes a ``seen`` label counts as handled, or none when the label is not valid."""
-    seen = valid_seen(value, delivered_at, fingerprint)
+    seen = valid_seen(seen_label, accepted_label, fingerprint)
     return frozenset() if seen is None else seen[1]
 
 
