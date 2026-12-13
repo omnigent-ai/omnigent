@@ -1677,6 +1677,10 @@ function startInboxPoller(
   }, 250);
 }
 
+// omp's bun loader probes `.default` first (S(s) = s.default ?? s);
+// a bare CJS function export makes `s.default` undefined on some
+// interop paths → "does not export a valid factory". Setting
+// .default on the function itself satisfies both shapes.
 module.exports = function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
@@ -2874,3 +2878,7 @@ module.exports = function (pi) {
     }
   });
 };
+// bun-interop: the loader probes `.default` first; aliasing the
+// factory onto itself satisfies `s.default ?? s` for both CJS and
+// ESM import paths.
+module.exports.default = module.exports;
