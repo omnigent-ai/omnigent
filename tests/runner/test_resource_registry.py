@@ -1827,7 +1827,12 @@ class _HiddenInputBoxSession:
         record |= {"status": status, "statusUpdatedAt": int(self._clock["now"] * 1000)}
         if waiting_for is not None:
             record["waitingFor"] = waiting_for
+        previous_mtime_ns = (
+            self._status_file.stat().st_mtime_ns if self._status_file.exists() else 0
+        )
         self._status_file.write_text(json.dumps(record), encoding="utf-8")
+        modified = max(previous_mtime_ns, self._status_file.stat().st_mtime_ns) + 1_000_000_000
+        os.utime(self._status_file, ns=(modified, modified))
 
     async def tick_at(self, now: float, pane: str, *, drain: bool = True) -> None:
         self._clock["now"] = now
@@ -2465,6 +2470,7 @@ async def test_failed_hook_does_not_republish_stale_running_status(
                 )
             )
         else:
+            previous_mtime_ns = status_file.stat().st_mtime_ns if status_file.exists() else 0
             status_file.write_text(
                 json.dumps(
                     {
@@ -2474,7 +2480,7 @@ async def test_failed_hook_does_not_republish_stale_running_status(
                     }
                 )
             )
-            modified = status_file.stat().st_mtime_ns + 1_000_000_000
+            modified = max(previous_mtime_ns, status_file.stat().st_mtime_ns) + 1_000_000_000
             os.utime(status_file, ns=(modified, modified))
 
     write_state("working")
