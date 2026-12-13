@@ -20,6 +20,7 @@ import {
 } from "./composerEnginePolicy";
 import {
   composerTargetOf,
+  type ComposerEditorSurface,
   type ComposerInputEngine,
   type ComposerTextTarget,
 } from "./composerInput";
@@ -672,6 +673,22 @@ describe("list indentation on each engine", () => {
     expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
     expect(target.value).toBe(draft);
     expect(target.selectionStart).toBe(draft.length);
+  });
+
+  it("reveals the restored caret after a CodeMirror list edit", async () => {
+    await loadedCodeMirror();
+    const draft = "- a\n- b\n- c\n- d";
+    render(<Harness engine="codemirror" initial={draft} />);
+    const input = composerInput();
+    const target = composerTargetOf(input) as ComposerEditorSurface;
+    act(() => target.setSelectionRange(draft.indexOf("b"), draft.indexOf("b")));
+    const select = vi.spyOn(target, "setSelectionRange");
+    const reveal = vi.spyOn(target, "revealCaret");
+
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+    expect(target.value).toBe("- a\n  - b\n- c\n- d");
+    const selected = select.mock.invocationCallOrder.at(-1)!;
+    expect(reveal.mock.invocationCallOrder.at(-1)!).toBeGreaterThan(selected);
   });
 
   it("undoes a CodeMirror indent that moves an item's children in one step", async () => {

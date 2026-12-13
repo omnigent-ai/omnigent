@@ -110,6 +110,11 @@ describe("composerListIndentEdit", () => {
     ["numbered item, continuing the parent's numbering", "1. a\n   1. x|", "1. a\n2. x|"],
     ["past nested siblings", "- a\n  - x\n    - deep\n  - y|", "- a\n  - x\n    - deep\n- y|"],
     ["a bullet into a numbered parent list", "1. a\n   - b|", "1. a\n2. b|"],
+    [
+      "bullet whose new marker widens, keeping the bullets left under it",
+      "9. a\n   - x|\n   - y",
+      "9. a\n10. x|\n    - y",
+    ],
     ["tab-indented item", "- a\n\t- b|", "- a\n- b|"],
     ["blank item under a paragraph", "  - a\n    - |", "  - a\n  - |"],
     [
@@ -150,6 +155,12 @@ describe("composerListIndentEdit", () => {
       "8. a\n   1. x|\n9. b\n   - c",
       true,
       "8. a\n9. x|\n10. b\n    - c",
+    ],
+    [
+      "the items left under a moved item whose marker widens",
+      "9. a\n   1. x|\n   2. y\n   3. z\n10. b",
+      true,
+      "9. a\n10. x|\n    1. y\n    2. z\n11. b",
     ],
   ])("renumbers %s", (_case, draft, outdent, expected) => {
     expect(press(draft, outdent)).toBe(expected);
@@ -252,6 +263,7 @@ describe("composerListNewlineEdit", () => {
       "1. a\n   - x\n2. |",
     ],
     ["a nested bullet a level", "- a\n  - b\n    - |", "- a\n  - b\n  - |"],
+    ["a nested bullet past a widening number", "9. a\n   - |\n   - y", "9. a\n10. |\n    - y"],
   ])("moves an empty item out: %s", (_case, draft, expected) => {
     expect(newline(draft)).toBe(expected);
   });

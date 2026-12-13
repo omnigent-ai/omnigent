@@ -44,6 +44,12 @@ export function insertComposerText(
   return true;
 }
 
+/** Scroll *target*'s caret into view after a script moved the selection. */
+export function revealComposerCaret(target: ComposerTextTarget) {
+  if (isComposerTextarea(target)) revealCaretLine(target);
+  else target.revealCaret();
+}
+
 /** Move the selection away and back, which ends the browser's open typing undo group. */
 function breakTypingGroup(textarea: HTMLTextAreaElement) {
   const { selectionStart, selectionEnd, selectionDirection } = textarea;

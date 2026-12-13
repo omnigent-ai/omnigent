@@ -44,7 +44,6 @@ interface PlacedListItem {
 
 interface ListItemPrefix {
   marker: string;
-  spacing: string;
   /** The column of the marker, with tabs expanded. */
   column: number;
   /** The column where the item's text starts. */
@@ -84,7 +83,6 @@ function listItemPrefix(line: string): ListItemPrefix | null {
   const startsPastMarker = line.length === whole!.length || textColumn - markerEnd > TAB_STOP;
   return {
     marker: marker!,
-    spacing: spacing!,
     column,
     contentColumn: startsPastMarker ? markerEnd + 1 : textColumn,
     prefixLength: indent!.length + marker!.length,
@@ -389,12 +387,21 @@ function moveItems(
     rewriteItem(lines, parsed, sibling, indent + marker);
     marker = nextMarker(marker, destination.alike);
   }
-  // Outdenting leaves the later items under the moved one, as a new list. Numbering it
-  // from 1 first keeps it a list: a later number can't interrupt the moved item's text.
+  // Outdenting leaves the later items under the moved one, as a new list: indented at least
+  // to its text, and numbered from 1, since a later number can't interrupt that text.
   const restartsNext = outdent && next && nextPrefix && isOrderedMarker(nextPrefix.marker);
-  if (restartsNext) {
-    const nextLine = lines[firstLine(parsed, next)]!;
-    rewriteItem(lines, parsed, next, `${leadingWhitespace(nextLine)}1${nextPrefix.marker.at(-1)}`);
+  if (outdent && next) {
+    const movedText = listItemPrefix(lines[firstLine(parsed, moving.at(-1)!)]!)!.contentColumn;
+    for (const left of siblings.slice(end)) {
+      const prefix = linePrefix(lines, parsed, left);
+      if (!prefix) break;
+      const leftMarker = left === next && restartsNext ? `1${prefix.marker.at(-1)}` : prefix.marker;
+      if (prefix.column >= movedText && leftMarker === prefix.marker) continue;
+      const line = lines[firstLine(parsed, left)]!;
+      const leftIndent =
+        prefix.column >= movedText ? leadingWhitespace(line) : " ".repeat(movedText);
+      rewriteItem(lines, parsed, left, leftIndent + leftMarker);
+    }
   }
   renumberFrom(lines, index);
   if (next) renumberFrom(lines, firstLine(parsed, next), Boolean(restartsNext));

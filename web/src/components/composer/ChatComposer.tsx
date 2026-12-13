@@ -18,7 +18,7 @@ import { ArrowUpIcon, Loader2Icon, SquareIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import { cn } from "@/lib/utils";
-import { insertComposerText } from "@/lib/composerText";
+import { insertComposerText, revealComposerCaret } from "@/lib/composerText";
 import {
   composerListIndentEdit,
   composerListNewlineEdit,
@@ -638,6 +638,8 @@ function applyComposerListEdit(
   const { start, end, text, selectionStart, selectionEnd } = edit;
   if (insertComposerText(target, text, start, end, { separateUndo })) {
     target.setSelectionRange(selectionStart, selectionEnd);
+    // The insert revealed the end of the replaced text, which can lie lines past the caret.
+    revealComposerCaret(target);
   }
 }
 
