@@ -131,8 +131,9 @@ class StubMcpServer:
         lines = [line for line in self.pid_file.read_text().splitlines() if line.strip()]
         return [int(line) for line in lines]
 
-    def alive(self) -> bool:
-        pid = self.pid()
+    def alive(self, pid: int | None = None) -> bool:
+        """Whether a process of this server is alive — its latest, or a named pid."""
+        pid = self.pid() if pid is None else pid
         if pid is None:
             return False
         try:

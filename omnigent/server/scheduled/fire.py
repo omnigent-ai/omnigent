@@ -318,10 +318,16 @@ class _JoinedWrites:
 
         The non-abandonable fence: called by the check's outermost entry, so
         the task the scheduler awaits cannot finish while a write is running.
+        Each write is discarded here once awaited: the owner that would
+        otherwise discard it — the check's cancelled coroutine — may not be
+        scheduled again for some time, and awaiting a write that is already
+        done does not yield, so a drain that only waited would spin.
         """
         while self._pending:
+            task = next(iter(self._pending))
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.shield(next(iter(self._pending)))
+                await asyncio.shield(task)
+            self._pending.discard(task)
 
 
 _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
@@ -1095,22 +1101,25 @@ async def _runner_call(
     return None if called is None else called.get("output")
 
 
-def _accepted_anchor(accepted_label: str | None) -> int | None:
-    """The start of the accepted poll the accepted label names, whatever its config.
+def _accepted_anchor(accepted_label: str | None, fingerprint: str) -> int | None:
+    """The start of the accepted poll the accepted label names, for this config.
 
     The label is server-written only while the task's checks were enabled, so its
     start is positive acceptance evidence — unlike a `succeeded` run, which a
-    refused prompt also records while checks are off. The fingerprint is not
-    matched here: the anchor bounds time, and an accepted poll under an earlier
-    configuration was still an accepted poll.
+    refused prompt also records while checks are off. Its fingerprint must match
+    the current configuration: an acceptance under an earlier scope proves
+    nothing about this one, so after an edit the check has no trustworthy
+    window until this configuration's own first accepted poll establishes one.
     """
     if not accepted_label or len(accepted_label) > 256:
         return None
     tokens = accepted_label.split(" ")
     if len(tokens) != 4:
         return None
-    _fingerprint, _run_id, stamp, _count = tokens
-    return int(stamp) if stamp.isdigit() else None
+    label_fingerprint, _run_id, stamp, _count = tokens
+    if label_fingerprint != fingerprint or not stamp.isdigit():
+        return None
+    return int(stamp)
 
 
 async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
@@ -1218,13 +1227,11 @@ async def _record_unresolved(
 
     An over-capacity answer owes ``ceil(items / 10)`` accepted polls, by the same
     per-poll rule as ordinary debt, and resolves once they are counted. An
-    incomplete page owes zero: its unreturned remainder is unknown, and no
-    guessed poll count proves coverage, so only evidence about the window from
-    the bound resolves it — a complete recordable answer replaces the marker
-    with ordinary debt, and a complete empty answer over that window proves
-    nothing exists since the bound and may skip. While the marker stands the
-    window keeps starting at that bound — never at the task's run time, which a
-    refused or failed fire also advances — and no answer may skip. A state with
+    incomplete page owes zero: its unreturned remainder is unknown, no guessed
+    poll count proves coverage, and its window can never become complete, so
+    it is never retried — while it stands the check sends its poll with no
+    source search, and the window keeps starting at that bound until the
+    trigger's configuration changes. A state with
     recorded hashes stands only while its debt is outstanding: uncovered debt is
     left untouched, and covered state yields to a new marker.
     """
@@ -1369,11 +1376,18 @@ async def _run_trigger_check_once(
     ):
         return _inconclusive(task, "no_runner")
     labels = conversation.labels
+    standing = parse_seen(labels.get(seen_key), fingerprint)
+    if standing is not None and not standing[1] and standing[2] == 0:
+        # An incomplete marker's window cannot become complete — retrying pays
+        # for discovery and a search on every interval and then polls anyway —
+        # so the check does not retry: the poll is sent with no check cost, and
+        # the marker holds its bound until the trigger's configuration changes.
+        return _inconclusive(task, "incomplete_marker")
     # Seen keys count as handled only once the accepted polls their check requires
     # are counted: a refused or failed dispatch leaves them unhandled, and so does
     # a burst larger than one poll until the manager has been polled enough times.
     accepted_label = labels.get(trigger_check_accepted_key(task.id))
-    accepted_poll_at = _accepted_anchor(accepted_label)
+    accepted_poll_at = _accepted_anchor(accepted_label, fingerprint)
     since = query_since(
         labels.get(since_key),
         labels.get(seen_key),
@@ -1461,41 +1475,14 @@ async def _run_trigger_check_once(
         prior is not None
         and not prior[1]
         and valid_seen(labels.get(seen_key), accepted_label, fingerprint) is None
+        and not _result_recordable(result, handled, fingerprint, since)
     ):
-        if prior[2] == 0:
-            # An incomplete marker: no guessed poll count covers it, so only
-            # evidence about the window from its bound resolves it. The clamp
-            # keeps this search at or before that bound, so a complete empty
-            # answer proves nothing exists since the bound and may skip, and a
-            # complete answer with items replaces the marker below.
-            if not result.complete:
-                return False
-        else:
-            # An over-capacity marker owes known polls: no answer may skip until
-            # they are counted, and only a recordable answer replaces it.
-            if not _result_recordable(result, handled, fingerprint, since):
-                return False
+        # An over-capacity marker owes known polls: no answer may skip until
+        # they are counted, and only a recordable answer replaces it.
+        return False
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
-        if prior is not None and not prior[1] and prior[2] == 0:
-            # Resolve only the marker this search read; preserve a
-            # successor's state.
-            marker = labels.get(seen_key)
-            resolve = getattr(deps.conversation_store, "resolve_label_if", None)
-            try:
-                if resolve is None:
-                    raise NotImplementedError
-                await writes.run(
-                    resolve,
-                    conversation.id,
-                    seen_key,
-                    marker if marker is not None else "",
-                    {since_key: format_since(now, fingerprint)},
-                )
-            except NotImplementedError:
-                return _inconclusive(task, "no_atomic_label_resolution")
-            return True
         await writes.run(
             deps.conversation_store.set_labels,
             conversation.id,

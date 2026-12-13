@@ -460,10 +460,14 @@ servers the session's harness itself is configured with; then at most five `tool
 (one per scope entry, when a source has no cross-scope search), and at most one label
 write per check. The runner is read, never woken, and every reply is size-bounded: a listing over
 `TRIGGER_CHECK_MAX_TOOLS` tools or a reply over `TRIGGER_CHECK_RESPONSE_MAX_BYTES` is
-treated as no answer and the poll is sent. On the runner, a harness-side check holds one
+treated as no answer and the poll is sent. On the runner, a harness-side check opens at
+most eight matching source servers for one source — a larger resolution is declined whole,
+so subprocess growth cannot be proportional to configuration size — and holds one
 warm MCP connection per matching source server it has listed — one process for a stdio
-server, one HTTP connection for a remote one — under the bridge's own idle retirement, so
-a session's steady state is one live connection per source server its checks reach.
+server, one HTTP connection for a remote one — under the bridge's own idle retirement,
+which drains idle connections about ten minutes after a session's checks stop reaching
+them, so a session's steady state is one live connection per source server its checks
+reach.
 A check runs in the background and defers its
 poll, so a slow runner holds up no other task; at most 8 checks are awaited at once per
 server process, and a poll beyond that is sent without a check. A check that times out is
@@ -586,9 +590,10 @@ them needs. Until that many accepted polls are counted the keys stay unhandled, 
 still answers "new" — no answer, empty or not, may skip its poll — and the window is clamped to
 the bound the finding search covered. A poll that handles
 fewer items than it was sent (for example, after a refused call) is retried at the hourly safety
-net. A scope whose window from an incomplete marker's bound keeps returning an incomplete page
-polls every time until a complete answer arrives over that window or the trigger changes: the
-unknown remainder cannot be covered by a guessed poll count.
+net. An incomplete page is not retried at all: its marker's window can never become complete,
+so while it stands the check sends its poll with no source search — no discovery cost, no call —
+and the marker holds its bound until the trigger's configuration changes, when the new
+configuration ignores it and establishes its own evidence.
 
 The check loads the manager with the labels the continued-session rules read (a fixed set, listed
 beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),

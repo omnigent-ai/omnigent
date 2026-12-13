@@ -38,6 +38,32 @@ def _reap_spawned_stubs():
     reap_spawned_stubs()
 
 
+@pytest.fixture(autouse=True)
+async def _finalize_warm_pools(monkeypatch: pytest.MonkeyPatch):
+    """Shut every warm pool a test built, even when its assertions fail.
+
+    The per-test pools and the module-level pool are finalized after the test
+    whatever happened inside it, so a failing assertion cannot leak a stub
+    process into the next one.
+    """
+    import contextlib
+
+    made: list = []
+    real_pool = harness_mcp.HarnessMcpPool
+
+    def recorded(*args, **kwargs):
+        pool = real_pool(*args, **kwargs)
+        made.append(pool)
+        return pool
+
+    monkeypatch.setattr(harness_mcp, "HarnessMcpPool", recorded)
+    yield
+    for pool in made:
+        with contextlib.suppress(Exception):
+            await pool.shutdown()
+    await harness_mcp.shutdown_harness_mcp()
+
+
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An isolated home, config root and admission state the test writes."""
@@ -350,6 +376,7 @@ async def test_an_unapproved_project_file_server_is_not_started(
     )
     assert schemas == []
     assert failures == {}
+    assert github.startups() == [], "no process ever started"
     assert github.pid() is None
 
     if approval_metadata != "entry":
@@ -707,6 +734,8 @@ async def test_a_saved_disable_excludes_the_server_without_a_failure(
     assert schemas == []
     assert failures == {}
     assert not github.log.exists()
+    assert github.startups() == [], "no process ever started"
+    assert github.pid() is None
 
 
 async def test_one_servers_failure_does_not_hide_another_servers_tools(
@@ -796,7 +825,11 @@ async def test_a_warm_connection_is_reused_and_a_changed_configuration_reconnect
     # The replaced connection's process was reaped, not left behind.
     assert github.startups() == [first_pid, github.pid()]
     await pool.shutdown()
-    await poll_until_async(lambda: not github.alive(), timeout_s=15)
+    # Every process this stub ever started is retired at shutdown — the old
+    # connection's pid too, not just the latest one.
+    await poll_until_async(
+        lambda: not any(github.alive(pid) for pid in github.startups()), timeout_s=15
+    )
 
 
 async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs) -> None:
@@ -1106,3 +1139,29 @@ async def test_a_tool_beyond_the_discovery_limit_refuses_the_server(
     ]
     assert failures == {}
     await harness_mcp.shutdown_harness_mcp()
+
+
+async def test_more_matching_servers_than_one_check_may_open_declines(
+    home, tmp_path, stubs
+) -> None:
+    # A source resolved by more servers than one check may open is declined
+    # whole, so opening connections cannot grow with the configuration: no
+    # process starts, and the failure names the bound.
+    from omnigent.runner.harness_mcp import MAX_SERVERS_PER_SOURCE
+
+    made = [stubs.make(f"github-{index}") for index in range(MAX_SERVERS_PER_SOURCE + 1)]
+    _write_claude_servers(home, {server.name: server.stdio_entry() for server in made})
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=tmp_path,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+    assert schemas == []
+    assert failures == {"github": "more matching servers than a check may open"}, (
+        "the whole listing is declined with the bound's reason"
+    )
+    assert all(server.pid() is None for server in made), "no process started"
+    assert all(server.startups() == [] for server in made), "no process ever started"

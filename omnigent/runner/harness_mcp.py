@@ -47,6 +47,10 @@ RETIREMENT_INTERVAL_SECONDS = 60.0
 # A server that lists more tools than this is reported instead of listed, so one listing
 # stays bounded.
 MAX_TOOLS_PER_SERVER = 500
+# One check opens at most this many matching servers for a source, so
+# subprocess growth cannot be proportional to configuration size; a larger
+# resolution is declined whole.
+MAX_SERVERS_PER_SOURCE = 8
 # A trigger source may also be served by harness servers named for its vendor.
 _SOURCE_NAME_ALIASES = {"jira": ("jira", "atlassian")}
 
@@ -600,6 +604,12 @@ class HarnessMcpPool:
             claude_launch_env,
             claude_selection,
         )
+        if len(resolved) > MAX_SERVERS_PER_SOURCE:
+            # More matching servers than one check may open: opening each
+            # would grow subprocesses with the configuration, so the whole
+            # listing is declined and the check stays inconclusive.
+            skipped[source] = "more matching servers than a check may open"
+            return [], skipped
         schemas: list[dict[str, Any]] = []
         for server in resolved:
             try:

@@ -4847,47 +4847,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
             return [row[0] for row in ap_sess.execute(stmt).all()]
 
-    def resolve_label_if(
-        self,
-        conversation_id: str,
-        key: str,
-        expected: str,
-        updates: dict[str, str],
-    ) -> bool:
-        """Upsert ``updates`` and delete ``key`` when it still holds ``expected``.
-
-        One transaction whose updates apply only when the delete matched: the
-        stored value still equals the caller's expected value. A concurrent
-        writer that replaced the value keeps its own label and its own state —
-        a stale check cannot remove or overwrite a successor's state. ``True``
-        when the delete matched; ``False`` when the value differed, and then
-        nothing changed.
-        """
-        stamp = now_epoch()
-
-        def write(session: Session) -> bool:
-            # The affected-row count is portable (no DELETE ... RETURNING on
-            # MySQL); the store's other conditional writes use it the same way.
-            matched = (
-                cast(
-                    _RowCountResult,
-                    session.execute(
-                        delete(SqlConversationLabel).where(
-                            SqlConversationLabel.workspace_id == current_workspace_id(),
-                            SqlConversationLabel.conversation_id == conversation_id,
-                            SqlConversationLabel.key == key,
-                            SqlConversationLabel.value == expected,
-                        )
-                    ),
-                ).rowcount
-                > 0
-            )
-            if matched and updates:
-                _upsert_labels(session, conversation_id, updates, stamp)
-            return matched
-
-        return run_write_transaction(self._conv_session_immediate, "resolve_label_if", write)
-
     def delete_label(
         self,
         conversation_id: str,

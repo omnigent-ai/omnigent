@@ -420,15 +420,6 @@ class _Conversations:
     def delete_label(self, conversation_id: str, key: str) -> None:
         self.labels.pop(key, None)
 
-    def resolve_label_if(
-        self, conversation_id: str, key: str, expected: str, updates: dict[str, str]
-    ) -> bool:
-        matched = self.labels.get(key) == expected
-        if matched:
-            self.labels.pop(key, None)
-            self.labels.update(updates)
-        return matched
-
 
 def _deps(
     conversation_store, runner_router=None, permission_store=None, task_store=None
@@ -2215,12 +2206,13 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
         store.update(task.id, last_run_at=NOW - 60)
         edited = store.get(task.id)
         result = await build_trigger_check(_deps(conversations, task_store=store))(edited, NOW)
-        assert result is False  # the old item answers "new": the poll goes out
-        # The window came from the last actual poll, never from the old-scope
-        # acceptance or its labels.
-        # The anchor is the last run the runner accepted — the delivered poll the
-        # task was seeded with — never the task's run-time stamp.
-        assert adapter.since == [datetime.fromtimestamp(NOW - 600, tz=UTC) - TRIGGER_CHECK_OVERLAP]
+        assert result is False  # no trustworthy window: the poll goes out
+        # The old-scope acceptance is not evidence for the new scope — its
+        # fingerprint does not match — so the check has no window at all: no
+        # search runs, and the old unhandled item is left for the poll the
+        # check sends, never silently covered by an empty answer over a
+        # shorter window.
+        assert adapter.since == []
 
 
 # A trigger's check is cancelled when it is disabled, through the feature flag or the hook.
@@ -2472,29 +2464,28 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
     runner.reply = {"result": {"output": json.dumps({"total_count": 25, "items": page})}}
     _record_poll(store, task_id, NOW + 60, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 120) is False
+    marker_state = {k: v for k, v in conversations.labels.items() if k != ACCEPTED_LABEL}
+    assert SEEN_LABEL in marker_state
+
+    # The marker stands: no later check retries the window — the window from its
+    # bound cannot become complete, so retrying would pay for discovery and a
+    # search on every interval and then poll anyway. The poll is sent with no
+    # source call at all.
+    searches_before = len(runner.calls)
     _record_poll(store, task_id, NOW + 180, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
-
+    assert len(runner.calls) == searches_before, "the marker is not retried"
     later = {k: v for k, v in conversations.labels.items() if k != ACCEPTED_LABEL}
-    queries = [call["params"]["arguments"]["query"] for call in runner.calls[1::2]]
-    # The first query had no stored boundary; after the state is set, every query
-    # shares it: an incomplete page moves no window.
-    assert len(queries) == 3 and len(set(queries[1:])) == 1
-    assert queries[1].endswith(
-        datetime.fromtimestamp(NOW - 300, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    )
+    assert later == marker_state, "the standing marker is left unchanged"
+    parsed = parse_seen(later[SEEN_LABEL], GITHUB_FP)
+    assert parsed is not None and parsed[1] == frozenset() and parsed[2] == 0
+    # The marker's window keeps its bound: the search that wrote it covered
+    # from the seeded boundary, and no later query moves it.
     if already_seen:
-        # The seeded debt is covered by its acceptance, so the incomplete page
-        # takes a marker — its bound is this check's clamped window, and the
-        # recovery below still holds: the next queries share the marker's bound.
-        assert SEEN_LABEL in later and parse_seen(later[SEEN_LABEL], GITHUB_FP) is not None
-    else:
-        # Without a recorded state the incomplete search leaves the unresolved
-        # marker: the since label stands, and the marker carries the window the
-        # search covered — no key is claimed, and no acceptance covers it.
-        assert set(later) - set(state) == {SEEN_LABEL}
-        parsed = parse_seen(later[SEEN_LABEL], GITHUB_FP)
-        assert parsed is not None and parsed[1] == frozenset() and parsed[2] == 0
+        # The seeded debt was covered by its acceptance, so the marker's bound is
+        # this check's clamped window.
+        assert parsed[4] == datetime.fromtimestamp(NOW - 300, tz=UTC)
+    del state
 
 
 @pytest.mark.parametrize("feature", [True, False], ids=["feature-on", "feature-off"])
@@ -3884,7 +3875,10 @@ async def test_an_unrecordable_result_keeps_its_search_window(
     # cannot be recorded — a complete result larger than the label holds, or an
     # incomplete page — leaves the unresolved marker carrying the bound the
     # search started at. A later poll's run time, accepted or not, cannot move
-    # the window past it, and no answer skips while the marker stands.
+    # the window past it, and no answer skips while the marker stands: an
+    # over-capacity marker owes known polls and retries until they are counted,
+    # while an incomplete marker is not retried at all — its window cannot
+    # become complete — so its poll is sent with no source call.
     def marker_of(conversation_id, task_id):
         seen_key = trigger_check_label_keys(task_id)[1]
         saved = conversation_store.get_conversation(conversation_id, label_keys=(seen_key,)).labels
@@ -3977,43 +3971,26 @@ async def test_an_unrecordable_result_keeps_its_search_window(
     await _deliver_accepted_prompt(
         store, conversation_store, conversation_id, task_id, refused=True
     )
-    # Accepted polls do not resolve the marker either: the 100-item
-    # example — an incomplete page, acceptances, then a complete empty answer
-    # over a shorter window — must not skip. While the page stays incomplete,
-    # the trigger keeps polling and the window keeps the marker's bound.
+    # The marker stands, so no later check retries the window: the window from
+    # its bound cannot become complete, and retrying would pay for discovery
+    # and a search on every interval and then poll anyway. Accepted polls do
+    # not resolve it either — no guessed poll count covers an incomplete page —
+    # so each later poll is sent with no source call at all, and the marker
+    # keeps its bound until the trigger's configuration changes.
     for _ in range(3):
         await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
     runner.now = NOW + 120
+    searches_before = len(runner.calls)
     assert (
         await build_trigger_check(_deps(conversation_store, task_store=store))(
             store.get(task_id), NOW + 120
         )
         is False
-    )
+    ), "the marker's poll is sent, never a skip"
+    assert len(runner.calls) == searches_before, "the window is not retried"
     still = marker_of(conversation_id, task_id)
     assert still is not None and still[2] == 0, "the marker still stands"
-    query = runner.calls[-1]["params"]["arguments"]["query"]
-    bound = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=UTC
-    )
-    assert bound <= datetime.fromtimestamp(NOW - 480, tz=UTC), "the window kept the bound"
-
-    # Resolution, path (b): a complete empty answer over the window from the
-    # bound proves nothing exists since it, and the check skips — writing the
-    # since anchor and clearing the marker.
-    runner.force_reply('{"total_count": 0, "items": []}')
-    assert (
-        await build_trigger_check(_deps(conversation_store, task_store=store))(
-            store.get(task_id), NOW + 240
-        )
-        is True
-    )
-    saved = conversation_store.get_conversation(
-        conversation_id, label_keys=trigger_check_label_keys(task_id)
-    ).labels
-    since_key = trigger_check_label_keys(task_id)[0]
-    assert since_key in saved, "the empty proof wrote the since anchor"
-    assert marker_of(conversation_id, task_id) is None, "the marker was cleared"
+    assert still == marker, "the standing marker is left unchanged"
 
 
 async def test_a_failed_check_and_refused_delivery_keep_the_accepted_window(
@@ -4183,111 +4160,10 @@ async def test_enabling_after_a_refused_poll_polls_until_an_accepted_one(
     assert bound == datetime.fromtimestamp(run.fired_at, tz=UTC) - TRIGGER_CHECK_OVERLAP
 
 
-async def test_a_cancelled_check_cannot_delete_a_successors_marker(
-    store, monkeypatch, github_builtin, db_uri: str
-) -> None:
-    # Check A answers "nothing new" over an incomplete marker's bound, and its
-    # single resolution write is delayed before it lands. Check B records a
-    # newer marker while A's write is still in flight; A is then released.
-    # The write is conditional — it deletes only the marker value A read — so
-    # B's marker survives, and the join means the write cannot land after A's
-    # task ends.
-    conversation_store, conversation_id = _real_conversation(db_uri)
-    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
-    since_key, seen_key = trigger_check_label_keys(task_id)
-    fingerprint = GITHUB_FP
-
-    # The standing incomplete marker A resolves, with the accepted poll that
-    # anchors the window.
-    marker_value = format_seen(NOW - 60, (), fingerprint, polls_needed=0, searched_from=NOW - 600)
-    conversation_store.set_labels(
-        conversation_id,
-        {
-            seen_key: marker_value,
-            trigger_check_accepted_key(task_id): format_accepted(
-                fingerprint, "run-a", NOW - 180, 1
-            ),
-        },
-    )
-    store.update(task_id, last_run_at=NOW - 120)
-
-    write_started = threading.Event()
-    release = threading.Event()
-    real_resolve = conversation_store.resolve_label_if
-
-    def gated_resolve(conversation_id_, key, expected, updates):
-        write_started.set()
-        release.wait(5)
-        return real_resolve(conversation_id_, key, expected, updates)
-
-    monkeypatch.setattr(conversation_store, "resolve_label_if", gated_resolve)
-    _connect(monkeypatch, _github_runner('{"total_count": 0, "items": []}', conversation_id))
-    deps = _deps(conversation_store, task_store=store)
-    check_a = _build_trigger_check_real(deps)
-    pending = asyncio.create_task(check_a(store.get(task_id), NOW))
-    await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
-
-    # A's write is in flight: check B records a newer marker meanwhile.
-    b_marker = format_seen(NOW, (), fingerprint, polls_needed=0, searched_from=NOW - 300)
-    await asyncio.to_thread(conversation_store.set_labels, conversation_id, {seen_key: b_marker})
-
-    # Release A: its conditional delete runs against B's marker and does not
-    # match, so B's marker survives and A's anchor does not land either.
-    release.set()
-    assert await pending is True
-    saved = conversation_store.get_conversation(
-        conversation_id, label_keys=(since_key, seen_key)
-    ).labels
-    assert saved[seen_key] == b_marker, "B's marker survived A's stale resolution"
-    # The mismatched transaction changed nothing at all: no since anchor from
-    # A either. A's answer never became state; the poll it answered for is
-    # simply not the one that landed.
-    assert since_key not in saved, "A's anchor did not land over B's marker"
-
-
-async def test_a_store_without_the_atomic_resolution_never_skips(
-    store, monkeypatch, github_builtin, db_uri: str
-) -> None:
-    # A store that never implements the atomic primitive (embedding stores
-    # subclass the public base): nothing resolves, the marker stands unchanged,
-    # and the poll is sent with its reason — never a skip, never a partial
-    # delete-and-anchor.
-    conversation_store, conversation_id = _real_conversation(db_uri)
-
-    def no_atomic(conversation_id_, key, expected, updates):
-        raise NotImplementedError
-
-    monkeypatch.setattr(conversation_store, "resolve_label_if", no_atomic)
-    _connect(monkeypatch, _github_runner('{"total_count": 0, "items": []}', conversation_id))
-    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
-    since_key, seen_key = trigger_check_label_keys(task_id)
-    accepted_key = trigger_check_accepted_key(task_id)
-    fingerprint = GITHUB_FP
-    marker_value = format_seen(NOW - 60, (), fingerprint, polls_needed=0, searched_from=NOW - 600)
-    conversation_store.set_labels(
-        conversation_id,
-        {
-            seen_key: marker_value,
-            accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1),
-        },
-    )
-    store.update(task_id, last_run_at=NOW - 120)
-
-    outcome = await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
-        store.get(task_id), NOW
-    )
-    assert outcome is False
-    saved = conversation_store.get_conversation(
-        conversation_id, label_keys=(since_key, seen_key)
-    ).labels
-    assert saved[seen_key] == marker_value, "the marker stands unchanged"
-    assert since_key not in saved, "no anchor was written"
-
-
 async def test_a_cancelled_check_writes_before_its_successor(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    # The fence: a check whose unconditional seen write is already running in
+    # The fence: a check whose unconditional label write is already running in
     # its thread is cancelled at its deadline; its entry drains the write, so
     # the successor the scheduler then starts cannot overtake it — the
     # successor's write lands after the old one and survives.
@@ -4305,6 +4181,11 @@ async def test_a_cancelled_check_writes_before_its_successor(
     real_set = conversation_store.set_labels
 
     def gated_set(conversation_id_, updates):
+        # Gate specifically the check's own state writes — the since anchor
+        # and the seen record — never the anchor seeding below, which is
+        # stored before this wrapper exists.
+        if not ({since_key, seen_key} & set(updates)):
+            return real_set(conversation_id_, updates)
         if write_started.is_set():
             order.append("successor")
             return real_set(conversation_id_, updates)
@@ -4313,19 +4194,21 @@ async def test_a_cancelled_check_writes_before_its_successor(
         order.append("cancelled-check")
         return real_set(conversation_id_, updates)
 
-    monkeypatch.setattr(conversation_store, "set_labels", gated_set)
-    _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
-    # The accepted poll that anchors A's window, so A reaches its seen write.
+    # Seed the anchor before installing the wrapper, so the first gated call
+    # really is check A's own state write.
     conversation_store.set_labels(
         conversation_id, {accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1)}
     )
+    monkeypatch.setattr(conversation_store, "set_labels", gated_set)
+    _connect(monkeypatch, _github_runner(_search(), conversation_id))
     store.update(task_id, last_run_at=NOW - 120)
     deps = _deps(conversation_store, task_store=store)
     check_a = _build_trigger_check_real(deps)
     pending = asyncio.create_task(check_a(store.get(task_id), NOW))
 
-    # A's seen write is in flight when A is cancelled; A's entry drains it
-    # before the task the scheduler awaits finishes.
+    # A's quiet answer reaches its since write, which is in flight when A is
+    # cancelled; A's entry drains it before the task the scheduler awaits
+    # finishes.
     await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
     pending.cancel()
     release.set()
@@ -4333,7 +4216,8 @@ async def test_a_cancelled_check_writes_before_its_successor(
         await pending
     assert order == ["cancelled-check"], "the cancelled check's write completed first"
 
-    # The successor's write lands after the old one and survives.
+    # The successor's write lands after the old one and survives. Its search
+    # reports a new item, so its own seen record runs after A's drained write.
     monkeypatch.setattr(
         route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=None)
     )
@@ -4350,3 +4234,112 @@ async def test_a_cancelled_check_writes_before_its_successor(
     assert parsed is not None and parsed[1] == {item_key_hash(ITEM_A)}, (
         "the successor's write survived"
     )
+    assert since_key in saved, "A's drained since anchor survived"
+
+
+async def test_an_edited_trigger_anchors_only_on_its_own_acceptance(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # Scope A's poll is accepted and its label stands. The trigger is edited to
+    # scope B, which has an unhandled item older than A's acceptance: A's
+    # acceptance proves nothing about B's scope, so B's first check has no
+    # trustworthy window and polls (no skip). After an accepted poll under B
+    # the accepted label carries B's fingerprint, and the next check anchors on
+    # B's own acceptance.
+    from omnigent.server.routes import sessions as route_sessions
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    other_config = {**GITHUB_CONFIG, "scope": "owner/other"}
+    other_prompt = _generated_prompt(other_config)
+    other_fp = trigger_config_fingerprint(other_config)
+    assert other_fp != GITHUB_FP
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    accepted_key = trigger_check_accepted_key(task_id)
+    check = _build_trigger_check_real(_deps(conversation_store, task_store=store))
+
+    # An accepted poll under A while checks are on: the accepted label carries
+    # A's fingerprint, anchored ten minutes ago.
+    accepted = route_sessions._SessionEventDispatchResult(
+        item_id="item-1", pending_id=None, accepted=True
+    )
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
+    )
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    task = store.get(task_id)
+    a_run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert a_run is not None
+    a_lease = StartupLease(store, a_run, now=lambda: task.next_run_at, lease_seconds=600)
+    flag_on = _deps(conversation_store, task_store=store)
+    flag_on.trigger_poll_resolver = _resolver(enabled=True)
+    await fire_mod.ClaimedRunExecutor(flag_on).fire(task, a_lease)
+    seeded = parse_accepted(
+        conversation_store.get_conversation(
+            conversation_id, label_keys=(accepted_key,)
+        ).labels.get(accepted_key),
+        GITHUB_FP,
+    )
+    assert seeded is not None, "A's accepted poll wrote its anchor"
+
+    # Edit the trigger to scope B; its item is older than A's acceptance.
+    store.update(task_id, prompt=other_prompt)
+    item_at = seeded[1] - 1800
+    runner = _WindowRunner([(ITEM_B, item_at)], conversation_id, now=NOW + 60)
+    _connect(monkeypatch, runner)
+    store.update(task_id, last_run_at=NOW - 120)
+
+    # B's first check has no trustworthy window — A's acceptance does not
+    # transfer — so it polls without skipping, and B's older item is not
+    # silently covered by an empty answer.
+    assert await check(store.get(task_id), NOW + 60) is False
+    assert runner.calls == [], "no window, no source search to trust"
+
+    # An accepted poll under B replaces the accepted label with B's own.
+    task = store.get(task_id)
+    b_run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert b_run is not None
+    b_lease = StartupLease(store, b_run, now=lambda: task.next_run_at, lease_seconds=600)
+    await fire_mod.ClaimedRunExecutor(flag_on).fire(task, b_lease)
+    rebased = parse_accepted(
+        conversation_store.get_conversation(
+            conversation_id, label_keys=(accepted_key,)
+        ).labels.get(accepted_key),
+        other_fp,
+    )
+    assert rebased is not None and rebased[0] == b_run.id, "B has its own anchor"
+
+    # The next check anchors on B's acceptance: the item B created after that
+    # poll answers "new" and sends the poll, bounded by B's own start.
+    after = b_run.fired_at + 60
+    runner.items = [(ITEM_B, b_run.fired_at + 30)]
+    runner.now = after
+    store.update(task_id, last_run_at=b_run.fired_at)
+    assert await check(store.get(task_id), after) is False
+    query = runner.calls[-1]["params"]["arguments"]["query"]
+    bound = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=UTC
+    )
+    assert bound == datetime.fromtimestamp(b_run.fired_at, tz=UTC) - TRIGGER_CHECK_OVERLAP
+    del since_key, seen_key
