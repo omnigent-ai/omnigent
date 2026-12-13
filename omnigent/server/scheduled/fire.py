@@ -1043,27 +1043,6 @@ async def _runner_call(
     return None if called is None else called.get("output")
 
 
-#: Run outcomes whose prompt the runner accepted. A failed dispatch or an admission
-#: refusal records another status, so a check's prospective keys stay unhandled until
-#: a poll actually reaches the session.
-def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
-    """Whether this task's trigger checks run, read live at each use.
-
-    Only a trigger automation qualifies: a non-trigger continued automation keeps
-    the origin behavior even with the flag on. The read goes through the same
-    resolver the check uses, so a flag flip between runs is honored without a
-    restart. Without a resolver the origin behavior stands: the flag-dependent
-    fire-path behaviors (recording a refused prompt as a failed run, naming the
-    accepted run) do not happen.
-    """
-    if not is_trigger_automation(task):
-        return False
-    resolver = deps.trigger_poll_resolver
-    if resolver is None:
-        return False
-    return resolver.resolve(task, int(time.time())).check_enabled
-
-
 async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
     """Name the run that took a prospective poll's prompt, in the check's own state.
 
@@ -1216,7 +1195,12 @@ async def _run_trigger_check(
         accepted_label,
         now,
         fingerprint,
+        task.last_run_at,
     )
+    if since is None:
+        # No trustworthy window and no last poll to reach back to: an empty
+        # answer over a shorter window could certify a gap that went unsearched.
+        return _inconclusive(task, "no_window")
     runner_client = await _get_runner_client(
         conversation.id, deps.runner_router, conversation=conversation
     )
@@ -1295,6 +1279,11 @@ async def _run_trigger_check(
     if not result.complete:
         # A partial result may hide older, unreturned items, so it must not move the window.
         return False
+    prior = parse_seen(labels.get(seen_key), fingerprint)
+    if prior is not None and prior[1] - handled:
+        # An uncovered debt keeps its keys, polls needed and base until covered:
+        # a rewrite could let a later acceptance earn credit it never delivered.
+        return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
     if len({item_key_hash(key) for key in result.keys}) > seen_label_room(fingerprint):
         # The label cannot hold every key, so a partial record would hide some of them later.
@@ -1304,20 +1293,9 @@ async def _run_trigger_check(
     # The poll is sent with these items, so the next check must not report them
     # again — once the manager has been polled often enough to handle them. One
     # poll handles at most ``TRIGGER_CHECK_MAX_HANDLED_PER_POLL``; a larger burst
-    # records the deficit and keeps answering "new" until it is covered. A still
-    # pending earlier state keeps its own base, so acceptances already counted
-    # since it was written keep shrinking the remaining deficit instead of a
-    # rewrite inflating it.
+    # records the deficit and keeps answering "new" until it is covered.
     accepted = parse_accepted(accepted_label, fingerprint)
-    prior = parse_seen(labels.get(seen_key), fingerprint)
-    pending_hashes = {item_key_hash(key) for key in unseen}
-    if prior is not None and prior[1] - handled:
-        # An uncovered state's keys are still pending alongside anything new.
-        pending_hashes |= prior[1]
-        accepted_base = prior[3]
-    else:
-        accepted_base = accepted[2] if accepted is not None else 0
-    polls_needed = max(1, -(-len(pending_hashes) // TRIGGER_CHECK_MAX_HANDLED_PER_POLL))
+    polls_needed = max(1, -(-len(unseen) // TRIGGER_CHECK_MAX_HANDLED_PER_POLL))
     await asyncio.to_thread(
         deps.conversation_store.set_labels,
         conversation.id,
@@ -1327,7 +1305,7 @@ async def _run_trigger_check(
                 result.keys,
                 fingerprint,
                 polls_needed=polls_needed,
-                accepted_base=accepted_base,
+                accepted_base=accepted[2] if accepted is not None else 0,
             )
         },
     )

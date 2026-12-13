@@ -46,7 +46,6 @@ from omnigent.server.scheduled.schedule import continued_task_sandbox_host_id
 from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS,
     TRIGGER_CHECK_LABEL_MAX_LENGTH,
-    TRIGGER_CHECK_LOOKBACK,
     TRIGGER_CHECK_MAX_CALLS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_IN_FLIGHT,
@@ -417,11 +416,30 @@ def test_the_fingerprint_binds_the_searched_fields_and_nothing_else() -> None:
     assert base != trigger_config_fingerprint({"source": "github", "event": "pr", "scope": "a/b"})
 
 
-def test_query_since_defaults_to_the_lookback_without_a_valid_check_time() -> None:
-    lookback_start = datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK
-    assert query_since(None, None, None, NOW, FAKE_FP) == lookback_start
-    # An accepted poll on its own cannot anchor the window: it proves delivery,
-    # not that the backlog was handled.
+def test_oversized_equal_length_scopes_fingerprint_differently() -> None:
+    # Two accepted scopes over the fingerprint bound, with the same length: their
+    # content is digested, so they are different triggers — never one identity.
+    first = ",".join(f"owner-{n}/repo-{n:04d}" for n in range(190))
+    second = first[:-1] + "X"
+    assert len(first) == len(second) and len(first) > 2048
+    one = trigger_config_fingerprint({"source": "github", "event": "issue", "scope": first})
+    two = trigger_config_fingerprint({"source": "github", "event": "issue", "scope": second})
+    assert one != two
+    assert one == trigger_config_fingerprint(
+        {"source": "github", "event": "issue", "scope": first}
+    )
+
+
+def test_query_without_an_anchor_reaches_back_to_the_last_poll() -> None:
+    # No valid anchor: the window reaches back to the task's last actual poll, so
+    # an empty answer can never certify a gap that went unsearched — however long
+    # the deployment's safety net is.
+    last_poll = NOW - 2 * 60 * 60  # two hours ago, past the old one-hour default
+    assert query_since(None, None, None, NOW, FAKE_FP, last_poll) == (
+        datetime.fromtimestamp(last_poll, tz=UTC) - TRIGGER_CHECK_OVERLAP
+    )
+    # An accepted poll on its own cannot anchor the window either: it proves
+    # delivery, not that the backlog was handled.
     assert (
         query_since(
             None,
@@ -429,14 +447,20 @@ def test_query_since_defaults_to_the_lookback_without_a_valid_check_time() -> No
             format_accepted(FAKE_FP, "run-1", NOW - 60, 3),
             NOW,
             FAKE_FP,
+            last_poll,
         )
-        == lookback_start
+        == datetime.fromtimestamp(last_poll, tz=UTC) - TRIGGER_CHECK_OVERLAP
     )
-    assert query_since("not a time", None, None, NOW, FAKE_FP) == lookback_start
+    assert query_since("not a time", None, None, NOW, FAKE_FP, last_poll) == (
+        datetime.fromtimestamp(last_poll, tz=UTC) - TRIGGER_CHECK_OVERLAP
+    )
     # A naive stored time is unusable, so it does not move the window.
-    assert query_since(f"{FAKE_FP} 2030-01-01T12:00:00", None, None, NOW, FAKE_FP) == (
-        lookback_start
+    assert query_since(f"{FAKE_FP} 2030-01-01T12:00:00", None, None, NOW, FAKE_FP, last_poll) == (
+        datetime.fromtimestamp(last_poll, tz=UTC) - TRIGGER_CHECK_OVERLAP
     )
+    # Without a last poll either there is no trustworthy window: the check must
+    # poll instead of certifying anything.
+    assert query_since(None, None, None, NOW, FAKE_FP, None) is None
 
 
 def test_a_valid_seen_time_later_than_the_since_label_starts_the_window() -> None:
@@ -449,7 +473,7 @@ def test_a_valid_seen_time_later_than_the_since_label_starts_the_window() -> Non
     # The covered check's time is the anchor: the window moves past it, not past
     # the accepted run that followed it.
     assert query_since(
-        format_since(int(since.timestamp()), FAKE_FP), seen_label, accepted, NOW, FAKE_FP
+        format_since(int(since.timestamp()), FAKE_FP), seen_label, accepted, NOW, FAKE_FP, None
     ) == (seen_at - TRIGGER_CHECK_OVERLAP)
 
 
@@ -463,12 +487,12 @@ def test_a_pending_poll_deficit_does_not_move_the_window() -> None:
     # The deficit is not covered: the seen keys do not count and the window stays
     # at the since label until the second accepted poll is counted.
     assert query_since(
-        format_since(int(since.timestamp()), FAKE_FP), seen_label, accepted, NOW, FAKE_FP
+        format_since(int(since.timestamp()), FAKE_FP), seen_label, accepted, NOW, FAKE_FP, None
     ) == (since - TRIGGER_CHECK_OVERLAP)
     # The second acceptance covers it, and the window moves past the check.
     covered = format_accepted(FAKE_FP, "run-2", int(seen_at.timestamp()) + 1200, 2)
     assert query_since(
-        format_since(int(since.timestamp()), FAKE_FP), seen_label, covered, NOW, FAKE_FP
+        format_since(int(since.timestamp()), FAKE_FP), seen_label, covered, NOW, FAKE_FP, None
     ) == (seen_at - TRIGGER_CHECK_OVERLAP)
 
 
@@ -480,7 +504,7 @@ def test_another_configurations_acceptance_is_no_evidence() -> None:
     accepted = format_accepted("other-fp", "run-1", int(seen_at.timestamp()) + 600, 5)
 
     assert query_since(
-        format_since(int(since.timestamp()), FAKE_FP), seen_label, accepted, NOW, FAKE_FP
+        format_since(int(since.timestamp()), FAKE_FP), seen_label, accepted, NOW, FAKE_FP, None
     ) == (since - TRIGGER_CHECK_OVERLAP)
 
 
@@ -496,6 +520,7 @@ def test_a_later_since_label_wins_over_an_older_valid_seen_time() -> None:
         accepted,
         NOW,
         FAKE_FP,
+        None,
     ) == (since - TRIGGER_CHECK_OVERLAP)
 
 
@@ -549,9 +574,13 @@ async def test_nothing_new_skips_and_advances_the_cursor(
     since_key, _ = trigger_check_label_keys(task.id)
     saved = conversation_store.get_conversation(conversation_id, label_keys=(since_key,))
     assert saved.labels == {since_key: format_since(NOW, GITHUB_FP)}
-    # With no check time stored, the window starts an hour back.
+    # With no check time stored, the window reaches back to the task's last
+    # actual poll, never past an unsearched gap.
     assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]
-    window_start = datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK
+    last_poll = store.get(task.id).last_run_at
+    window_start = datetime.fromtimestamp(
+        last_poll - int(TRIGGER_CHECK_OVERLAP.total_seconds()), tz=UTC
+    )
     expected = window_start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert runner.calls[1]["params"]["arguments"]["query"].endswith(f"created:>={expected}")
 
@@ -1871,12 +1900,17 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
     if change == "scope-edited":
         # The edit must also defeat a persisted, completed old-scope acceptance:
         # an old-scope run the runner accepted is no evidence and no anchor for
-        # the new scope, so its search starts from the fallback lookback and an
-        # old unhandled item is still found.
+        # the new scope, so its search starts from the last actual poll and an
+        # old unhandled item is still found. The old and new scopes are both
+        # oversized and equal in length, so only their digested content
+        # distinguishes them.
         conversations = _Conversations()
-        old_fp = trigger_config_fingerprint(FAKE_CONFIG)
+        first = ",".join(f"owner-{n}/repo-{n:04d}" for n in range(190))
+        second = first[:-1] + "X"
+        assert len(first) == len(second) and len(first) > 2048
+        old_fp = trigger_config_fingerprint({**FAKE_CONFIG, "scope": first})
         new_prompt = (
-            f"<!-- omnigent-trigger v1 {json.dumps({**FAKE_CONFIG, 'scope': 'new'})} -->\n"
+            f"<!-- omnigent-trigger v1 {json.dumps({**FAKE_CONFIG, 'scope': second})} -->\n"
             + TRIGGER_BODY
         )
         new_fp = trigger_config_fingerprint(parse_trigger_config(new_prompt))
@@ -1905,8 +1939,9 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
         edited = store.get(task.id)
         result = await build_trigger_check(_deps(conversations, task_store=store))(edited, NOW)
         assert result is False  # the old item answers "new": the poll goes out
-        # The window came from the fallback, not from the old-scope acceptance.
-        assert adapter.since == [datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK]
+        # The window came from the last actual poll, never from the old-scope
+        # acceptance or its labels.
+        assert adapter.since == [datetime.fromtimestamp(NOW - 60, tz=UTC) - TRIGGER_CHECK_OVERLAP]
 
 
 # A trigger's check is cancelled when it is disabled, through the feature flag or the hook.
@@ -2909,13 +2944,13 @@ async def test_an_older_run_finishing_later_does_not_validate_seen_keys(
 
 
 async def _deliver_accepted_prompt(
-    store, conversation_store, conversation_id, task_id: str
-) -> None:
-    """Run one real claimed fire whose runner accepts the prompt, and stamp the task."""
+    store, conversation_store, conversation_id, task_id: str, *, refused: bool = False
+) -> int:
+    """Run one real claimed fire at ``at`` whose runner takes (or refuses) the prompt."""
     from omnigent.server.routes import sessions as route_sessions
 
     accepted = route_sessions._SessionEventDispatchResult(
-        item_id="item-1", pending_id=None, accepted=True
+        item_id=None if refused else "item-1", pending_id=None, accepted=not refused
     )
     monkeypatch = pytest.MonkeyPatch()
     try:
@@ -2933,24 +2968,25 @@ async def _deliver_accepted_prompt(
         from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 
         task = store.get(task_id)
+        at = task.next_run_at
         run = store.claim_scheduled_run(
             task,
-            now=task.next_run_at,
-            next_run_at=task.next_run_at + 600,
+            now=at,
+            next_run_at=at + 600,
             host_id=uuid.uuid4().hex,
             lease_seconds=600,
         )
         assert run is not None
-        lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+        lease = StartupLease(store, run, now=lambda: at, lease_seconds=600)
         fire_deps = _deps(conversation_store, task_store=store)
         fire_deps.trigger_poll_resolver = _resolver(enabled=True)
         await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
         # The fire stamped the real clock; the synthetic timeline resumes.
-        runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
-        latest = runs[0]
-        store.update(task_id, last_run_at=latest.fired_at or task.next_run_at)
+        store.update(task_id, last_run_at=at)
+        return at
     finally:
         monkeypatch.undo()
+    return 0  # unreachable; the finally above always returns or raises
 
 
 async def test_a_burst_past_one_polls_keys_needs_enough_accepted_polls(
@@ -2960,37 +2996,60 @@ async def test_a_burst_past_one_polls_keys_needs_enough_accepted_polls(
     # state records a two-poll deficit. After the first accepted poll the next
     # check still polls — acceptance proves delivery, not that the manager
     # finished the backlog — and only after the second accepted poll, with
-    # nothing new, does a check skip.
+    # nothing new, does a check skip. When the items then change versions, the
+    # new keys carry no credit from the covered debt, and a refused third
+    # prompt leaves them polling: the 2 → 3 → 2 shrink never happens.
     conversation_store, conversation_id = _real_conversation(db_uri)
-    items = [(f"https://example.test/owner/repo/issues/{n}", NOW - 60) for n in range(15)]
-    runner = _WindowRunner(items, conversation_id, now=NOW)
+    v1 = [(f"https://example.test/owner/repo/issues/{n}", NOW - 60) for n in range(15)]
+    runner = _WindowRunner(v1, conversation_id, now=NOW)
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = build_trigger_check(_deps(conversation_store, task_store=store))
+    task = store.get(task_id)
+
+    def seen_state() -> tuple[int, int, int]:
+        saved = conversation_store.get_conversation(
+            conversation_id, label_keys=(SEEN_LABEL,)
+        ).labels
+        _, hashes, polls_needed, base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+        return len(hashes), polls_needed, base
 
     # The burst answers "new": the poll is sent, and the state holds every key
     # with a two-poll deficit.
-    assert await check(store.get(task_id), NOW) is False
-    saved = conversation_store.get_conversation(conversation_id, label_keys=(SEEN_LABEL,)).labels
-    _, hashes, polls_needed, base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
-    assert len(hashes) == 15 and polls_needed == 2 and base == 0
+    assert await check(task, NOW) is False
+    assert seen_state() == (15, 2, 0)
 
     # One accepted poll: still one short. The next check answers "new" again and
-    # polls, without inflating the deficit the first acceptance already shrank.
-    await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
-    runner.now = NOW + 600
-    task = store.get(task_id)
-    assert await check(task, task.next_run_at - 60) is False
-    saved = conversation_store.get_conversation(conversation_id, label_keys=(SEEN_LABEL,)).labels
-    _, hashes, polls_needed, base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
-    assert len(hashes) == 15 and polls_needed == 2 and base == 0
+    # polls, and the uncovered debt is left exactly as it was.
+    fired = await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
+    runner.now = fired + 60
+    assert await check(store.get(task_id), fired + 60) is False
+    assert seen_state() == (15, 2, 0)
 
     # The second accepted poll covers the deficit: with nothing new, the next
     # check answers "nothing new" and skips its poll.
-    await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
-    runner.now = NOW + 1200
-    task = store.get(task_id)
-    assert await check(task, task.next_run_at - 60) is True
+    fired = await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
+    runner.now = fired + 60
+    assert await check(store.get(task_id), fired + 60) is True
+
+    # Every item now changes version: the new keys are unseen, and none of the
+    # covered debt's credit applies to them. The state is new, with its own
+    # two-poll deficit measured from the two acceptances already counted.
+    changed_at = fired + 90
+    v2 = [(f"https://example.test/owner/repo/issues/{n}?v=2", changed_at) for n in range(15)]
+    runner.items = v2
+    runner.now = fired + 120
+    assert await check(store.get(task_id), fired + 120) is False
+    assert seen_state() == (15, 2, 2)
+
+    # The third prompt is refused: no acceptance is counted, the deficit stays
+    # uncovered, and the next check still answers "new" and polls — never a skip.
+    fired = await _deliver_accepted_prompt(
+        store, conversation_store, conversation_id, task_id, refused=True
+    )
+    runner.now = fired + 60
+    assert await check(store.get(task_id), fired + 60) is False
+    assert seen_state() == (15, 2, 2)
 
 
 async def test_a_refused_prompt_keeps_the_origin_run_status_with_checks_off(
@@ -3345,3 +3404,44 @@ async def test_an_old_runner_answers_the_harness_fallback_with_its_own_listing(
     # The old runner answered the harness request with its session listing: one
     # listing per check, never two.
     assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]
+
+
+async def test_a_long_safety_net_never_certifies_an_unsearched_gap(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # A six-hour safety net: the last poll went out two hours ago, checks were
+    # enabled after it, and an item was updated ninety minutes ago. With no
+    # valid anchor, the window reaches back to that last poll — not to a short
+    # default — so the item is found, the check answers "new", and the poll goes
+    # out. An empty answer over a shorter window would have skipped it.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    updated_at = NOW - 90 * 60
+    last_poll = NOW - 2 * 60 * 60
+    runner = _WindowRunner(
+        [("https://example.test/owner/repo/issues/1", updated_at)], conversation_id, now=NOW
+    )
+    _connect(monkeypatch, runner)
+    task = _task(
+        store,
+        prompt=GITHUB_PROMPT,
+        session_id=conversation_id,
+        last_run_at=last_poll,
+    )
+    store.update(task.id, last_run_at=last_poll)
+    check = build_trigger_check(
+        _deps(conversation_store, task_store=store),
+        _resolver(defaults=TriggerPollSettings(check_max_skip_seconds=6 * 60 * 60)),
+    )
+
+    task = store.get(task.id)
+    assert await check(task, NOW) is False
+    query = runner.calls[-1]["params"]["arguments"]["query"]
+    window_start = datetime.fromtimestamp(
+        last_poll - int(TRIGGER_CHECK_OVERLAP.total_seconds()), tz=UTC
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert query.endswith(f"created:>={window_start}")
+    # Nothing was certified: no label moved.
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL, ACCEPTED_LABEL)
+    ).labels
+    assert SINCE_LABEL not in saved

@@ -331,14 +331,11 @@ def _admitted_by_allowlist(
 ) -> bool:
     """Whether the launch's allowlist admits the server, by the launch's own rules.
 
-    Claude's allowlist admission is transport-specific — the same rules
-    ``mcp_disabled_servers`` enforces and documents in its strict-mode checks
-    (``_claude_inherited_denials``): once the allowlist carries ``serverCommand``
-    entries, stdio servers are admitted by command only and the name entries no
-    longer apply to them; once it carries ``serverUrl`` entries, remote servers
-    are admitted by URL only. A name entry never lets a server of one transport
-    in through the other transport's rule, so a same-named server running a
-    different command is not admitted by the name entry.
+    Transport-specific allowlist entries override name admission, exactly as
+    ``mcp_disabled_servers`` documents in its strict-mode checks: command entries
+    admit stdio servers by command only, URL entries admit remote servers by URL
+    only, and a name entry never admits a server through the other transport's
+    rule.
     """
     if any("serverCommand" in entry for entry in allow_entries):
         if server.summary["transport"] == "stdio":

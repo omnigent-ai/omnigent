@@ -337,7 +337,10 @@ def trigger_config_fingerprint(config: Mapping[str, Any]) -> str:
             continue
         serialized = json.dumps(value, sort_keys=True, separators=(",", ":"))
         fields[name] = (
-            f"<oversized {len(serialized)}>"
+            # A field larger than the fingerprint bound is digested by its
+            # content, never by its length: two equal-length scopes are different
+            # scopes, and the 8 KiB header cap already bounds the work.
+            f"<sha256:{hashlib.sha256(serialized.encode('utf-8')).hexdigest()}>"
             if len(serialized) > TRIGGER_FINGERPRINT_MAX_BYTES
             else value
         )
@@ -415,7 +418,8 @@ def query_since(
     accepted_label: str | None,
     now: int,
     fingerprint: str,
-) -> datetime:
+    last_poll_at: int | None,
+) -> datetime | None:
     """The window start: the latest of the anchors, less the overlap.
 
     Labels written under another configuration are ignored, and so are anchors in
@@ -424,8 +428,15 @@ def query_since(
     counted — a burst larger than one poll's handling keeps polling until the
     manager has actually been polled enough times to cover it, and only then does
     the window move past that check's time. An accepted poll on its own is not an
-    anchor: it proves delivery, not that the backlog was handled. With no valid
-    time, the window starts an hour back.
+    anchor: it proves delivery, not that the backlog was handled.
+
+    With no valid anchor, the window reaches back to the task's last actual poll,
+    so a complete empty answer never certifies a gap that went unsearched — a
+    longer safety net must not let a short default window skip items newer than
+    the last poll. Without a last-poll time either, there is no trustworthy
+    window: the answer is ``None`` and the caller polls instead. A seen state
+    whose accepted polls are still owed clamps the start to its own check time:
+    its keys are unhandled, and the window must keep reaching them.
     """
     limit = datetime.fromtimestamp(now, tz=UTC)
     starts: list[datetime] = []
@@ -436,8 +447,18 @@ def query_since(
     if seen is not None and seen[0] <= limit:
         starts.append(seen[0])
     if not starts:
-        return limit - TRIGGER_CHECK_LOOKBACK
-    return max(starts) - TRIGGER_CHECK_OVERLAP
+        if last_poll_at is None:
+            return None
+        starts.append(datetime.fromtimestamp(last_poll_at, tz=UTC))
+    start = max(starts)
+    pending = parse_seen(seen_label, fingerprint)
+    if pending is not None and (seen is None or pending[0] < seen[0]):
+        # A still-uncovered debt holds keys its own check found: the window may
+        # not start after that check, or those unhandled items would sit in an
+        # unsearched gap and an empty answer could skip them.
+        checked_at = pending[0]
+        start = min(start, checked_at if checked_at <= limit else limit)
+    return start - TRIGGER_CHECK_OVERLAP
 
 
 def trigger_check_wanted(

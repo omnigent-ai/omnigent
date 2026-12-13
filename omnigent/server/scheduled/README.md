@@ -449,17 +449,19 @@ source (a registered adapter, a session, and a poll recorded within the last hou
 asks the session's runner for one coarse search. Checks run each time a trigger's poll
 comes due — after a skip or a normal poll that is every `TRIGGER_POLL_SECONDS` (two
 minutes by default), on the saved schedule otherwise. Per eligible poll the cost is the
-admission reads the fire itself takes (a projected conversation read of the routing and
-trigger labels while claiming the occurrence, an admission read of the same
-conversation, the agent read admission performs, and — since delivery provenance replaced
-the run-time stamp — one bounded, indexed read of the task's recent run rows for its
-capped delivery history), one `tools/list` to the runner for the session's own tools and,
+admission reads the fire itself takes (a projected conversation read of the routing,
+admission and trigger labels, and the agent read admission performs), one `tools/list` to
+the runner for the session's own tools and,
 only when that listing serves no usable search tool, a second `tools/list` for the MCP
 servers the session's harness itself is configured with; then at most five `tools/call`s
 (one per scope entry, when a source has no cross-scope search), and at most one label
 write per check. The runner is read, never woken, and every reply is size-bounded: a listing over
 `TRIGGER_CHECK_MAX_TOOLS` tools or a reply over `TRIGGER_CHECK_RESPONSE_MAX_BYTES` is
-treated as no answer and the poll is sent. A check runs in the background and defers its
+treated as no answer and the poll is sent. On the runner, a harness-side check holds one
+warm MCP connection per matching source server it has listed — one process for a stdio
+server, one HTTP connection for a remote one — under the bridge's own idle retirement, so
+a session's steady state is one live connection per source server its checks reach.
+A check runs in the background and defers its
 poll, so a slow runner holds up no other task; at most 8 checks are awaited at once per
 server process, and a poll beyond that is sent without a check. A check that times out is
 abandoned rather than awaited, so a search it already sent may still run on the runner
