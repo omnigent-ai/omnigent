@@ -702,26 +702,38 @@ def harness_stub(tmp_path: Path) -> Any:
 
 @pytestmark_procfs
 @pytest.mark.parametrize(
-    "resume",
-    [None, "3f9d2b1a-7c44-4a91-9b0e-5d1f6a2c8e10"],
-    ids=["fresh-launch", "resumed-external-session"],
+    ("resume", "command"),
+    [
+        (None, "claude"),
+        ("3f9d2b1a-7c44-4a91-9b0e-5d1f6a2c8e10", "claude"),
+        (None, "claude-team"),
+    ],
+    ids=["fresh-launch", "resumed-external-session", "configured-command"],
 )
 async def test_a_harness_listing_and_call_serve_one_check(
-    harness_home, harness_stub, tmp_path, resume
+    harness_home, harness_stub, tmp_path, resume, command
 ) -> None:
     # The full path runs for real: route, session context, the live Claude process's
     # procfs context, inventory, connection and the external server; only the server's
     # reply is scripted. A fresh launch carries no session flag at all and a resumed
     # one carries Claude's own external session UUID — neither names the Omnigent
-    # conversation — so the route selects the CLI by terminal ownership in both
-    # shapes, through the wrapper chain that changes the environment (HOME).
+    # conversation — so the route selects the CLI by terminal ownership in every
+    # shape, through the wrapper chain that changes the environment (HOME). The
+    # configured-command shape runs the CLI under the executable the session's
+    # supported command override names, so the walk accepts that basename too.
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": harness_stub.entry()}})
     )
     harness_stub.set_mode("output", "stub-output")
+    if command != "claude":
+        config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
+        config_home.mkdir(parents=True, exist_ok=True)
+        (config_home / "config.yaml").write_text(
+            f"harness:\n  claude-native:\n    command: {command}\n"
+        )
     h = Harness(runtime_cwd=tmp_path, harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
-        harness_home, tmp_path, [], cwd=tmp_path, resume=resume
+        harness_home, tmp_path, [], cwd=tmp_path, resume=resume, executable_name=command
     )
     try:
         _, listed = await h.execute(
@@ -1616,8 +1628,9 @@ def _claude_terminal(
     separator: bool = False,
     split_command: bool = False,
     extra_claude: int = 0,
+    executable_name: str = "claude",
 ) -> SimpleNamespace:
-    """A live terminal whose wrapper chain runs a ``claude``-named stub process.
+    """A live terminal whose wrapper chain runs a Claude-named stub process.
 
     The wrapper's own environment changes (``HOME`` and ``env_extra``) reach the stub,
     which carries ``argv`` — the same shape a native terminal's launcher chain
@@ -1625,7 +1638,8 @@ def _claude_terminal(
     launch carries it; a fresh launch (``resume=None``) carries no session flag at
     all, so the route must select the stub by terminal ownership alone. The
     returned terminal's pane pid is the wrapper's, so the route resolves the stub
-    through its process tree, as it does a real session.
+    through its process tree, as it does a real session. ``executable_name`` is
+    the basename the session's configured Claude command runs under.
     """
     import os
     import shlex
@@ -1635,7 +1649,7 @@ def _claude_terminal(
 
     bin_dir = tmp_path / "claude-bin"
     bin_dir.mkdir(exist_ok=True)
-    claude_bin = bin_dir / "claude"
+    claude_bin = bin_dir / executable_name
     if not claude_bin.exists():
         claude_bin.symlink_to(sys.executable)
     lines = [
@@ -1688,7 +1702,9 @@ def _claude_terminal(
                     tokens = [part for part in handle.read().split(b"\0") if part]
             except OSError:
                 continue
-            if tokens and os.path.basename(tokens[0].decode("utf-8", "replace")) == "claude":
+            if tokens and (
+                os.path.basename(tokens[0].decode("utf-8", "replace")) == executable_name
+            ):
                 found += 1
             try:
                 with open(f"/proc/{pid}/task/{pid}/children", "rb") as handle:

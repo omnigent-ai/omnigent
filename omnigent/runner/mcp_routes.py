@@ -128,11 +128,14 @@ def _parse_launch_json(value: str, launch_cwd: Path | None) -> dict[str, object]
     return parsed if isinstance(parsed, dict) else None
 
 
-def _claude_cli_pid(pane_pid: int | None) -> int | None:
+def _claude_cli_pid(
+    pane_pid: int | None, executables: tuple[str, ...] = ("claude",)
+) -> int | None:
     """The Claude CLI process of one session terminal, from its pane's process tree.
 
     The pane's foreground process may be a wrapper chain, so descendants are scanned
-    for the process the terminal owns: its executable is ``claude``. A fresh launch
+    for the process the terminal owns: its executable is ``claude``, or the basename
+    of the session's configured Claude command. A fresh launch
     carries no session argument at all, and a resumed one carries Claude's own
     external session id — neither names the Omnigent conversation — so ownership of
     the pane, not any argument value, selects the process. Exactly one such process
@@ -205,15 +208,41 @@ def _claude_cli_pid(pane_pid: int | None) -> int | None:
         seen.add(pid)
         tokens = cmdline(pid)
         # The terminal owns exactly one Claude CLI: the process whose executable
-        # is ``claude``. Wrapper launchers have their own executable names, and
-        # no session argument is required — a fresh launch carries none.
+        # is ``claude`` or the session's configured command's basename. Wrapper
+        # launchers have their own executable names, and no session argument is
+        # required — a fresh launch carries none.
         is_claude_cli = bool(tokens) and (
-            os.path.basename(tokens[0].decode("utf-8", "replace")) == "claude"
+            os.path.basename(tokens[0].decode("utf-8", "replace")) in executables
         )
         if is_claude_cli:
             candidates.append(pid)
         pending.extend(children_of(pid, reads_budget))
     return candidates[0] if len(candidates) == 1 else None
+
+
+def _configured_claude_executables(workspace: Path) -> tuple[str, ...]:
+    """The executable names this session's Claude command may run under.
+
+    The same resolution the terminal's launcher performed for the session's
+    workspace — the supported command override — so a session configured with a
+    renamed or relocated CLI is still found by its own executable name.
+    """
+    from omnigent.config import load_effective_config
+    from omnigent.harness_startup_config import resolve_harness_command
+
+    names = {"claude"}
+    try:
+        command = resolve_harness_command(
+            "claude-native",
+            default="claude",
+            cfg=load_effective_config(workspace=workspace),
+        )
+    except Exception:  # noqa: BLE001 — an unreadable config only narrows the match
+        return ("claude",)
+    first = command.strip().split(" ")[0] if command.strip() else ""
+    if first:
+        names.add(os.path.basename(first) or first)
+    return tuple(sorted(names))
 
 
 def _claude_cli_context(pid: int) -> ClaudeSessionLaunch | None:
@@ -382,7 +411,7 @@ def _session_claude_launch(
         pane_pid = instance.pane_pid_sync()
     except Exception:  # noqa: BLE001 — a dead pane only declines the check
         pane_pid = None
-    cli_pid = _claude_cli_pid(pane_pid)
+    cli_pid = _claude_cli_pid(pane_pid, _configured_claude_executables(workspace))
     if cli_pid is None:
         # No single Claude CLI process carries this session's id: the pane is
         # gone, the tree is unreadable, or more than one candidate matched.

@@ -878,18 +878,15 @@ async def test_a_reply_that_cannot_be_an_answer_is_refused_before_the_adapter(
     body, reason
 ) -> None:
     # The refusal guards: an error reply and an input request never reach the
-    # adapter, so no fabricated output can turn them into a check answer. Each
-    # guard is asserted on its own — remove it and this fails.
+    # adapter, so no fabricated output can turn them into a check answer. A
+    # real response envelope, so each case reaches its own guard — remove a
+    # guard and its case fails.
+    import httpx
+
     from omnigent.server.scheduled.fire import _runner_result
 
-    class _Reply:
-        status_code = 200
-        content = json.dumps(body).encode()
-
-        async def json(self):
-            return body
-
-    assert await _runner_result(_Reply()) is None, reason
+    reply = httpx.Response(200, content=json.dumps(body).encode())
+    assert await _runner_result(reply) is None, reason
 
 
 async def test_an_adapter_error_sends_the_poll(store, monkeypatch) -> None:
@@ -4590,6 +4587,16 @@ async def test_a_store_without_conditional_writes_never_checks(
         target = inherited.__new__(inherited)
     try:
         task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+        # A valid window — the accepted anchor — so the decline comes from the
+        # missing primitive alone, never from an earlier no-window refusal.
+        conversation_store.set_labels(
+            conversation_id,
+            {
+                trigger_check_accepted_key(task_id): format_accepted(
+                    GITHUB_FP, "run-a", NOW - 180, 1
+                )
+            },
+        )
         _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
         store.update(task_id, last_run_at=NOW - 120)
         outcome = await _build_trigger_check_real(_deps(target, task_store=store))(
@@ -4597,9 +4604,12 @@ async def test_a_store_without_conditional_writes_never_checks(
         )
         assert outcome is False
         saved = conversation_store.get_conversation(
-            conversation_id, label_keys=trigger_check_label_keys(task_id)
+            conversation_id,
+            label_keys=(*trigger_check_label_keys(task_id), trigger_check_accepted_key(task_id)),
         ).labels
-        assert saved == {}, "nothing was written"
+        assert set(saved) == {trigger_check_accepted_key(task_id)}, (
+            "nothing was written beyond the seeded anchor"
+        )
     finally:
         # The deleted attribute belongs to the class; restore it for the rest
         # of the suite.
