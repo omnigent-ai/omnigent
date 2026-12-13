@@ -4,7 +4,7 @@
 
 import type { Conversation } from "@/hooks/useConversations";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
-import { LEVEL_OWNER } from "@/lib/permissionsApi";
+import { LEVEL_OWNER, grantCovers } from "@/lib/permissionsApi";
 import {
   AVAILABLE,
   type CommandAvailability,
@@ -145,7 +145,8 @@ export function sessionOwnership(
 ): "mine" | "theirs" | "unknown" {
   if (singleUser) return "mine";
   if (row.owner != null) return row.owner === viewerId ? "mine" : "theirs";
-  if (row.permission_level != null && row.permission_level >= LEVEL_OWNER) return "mine";
+  // A Comment grant's raw level is above Owner's, so rank levels rather than compare them.
+  if (row.permission_level != null && grantCovers(row.permission_level, LEVEL_OWNER)) return "mine";
   // No viewer yet, or a header-auth server that names none: nothing shows the row is theirs.
   return "unknown";
 }
