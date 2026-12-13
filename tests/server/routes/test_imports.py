@@ -1642,6 +1642,7 @@ async def test_local_import_reports_host_empty_sessions_as_skipped_not_failed(
     assert body["failed"] == 0
     assert body["skipped"] == 1
     assert [entry["external_session_id"] for entry in body["skipped_sessions"]] == ["claude-empty"]
+    assert body["skipped_sessions"][0]["code"] == "session_empty"
 
 
 async def test_local_import_storage_error_fails_only_its_session(
@@ -1674,9 +1675,12 @@ async def test_local_import_storage_error_fails_only_its_session(
         )
     assert resp.status_code == 200
     events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
-    assert [e["external_session_id"] for e in events if e["event"] == "failed"] == [
-        "claude-explode"
-    ]
+    failed = [e for e in events if e["event"] == "failed"]
+    assert [e["external_session_id"] for e in failed] == ["claude-explode"]
+    # An unexpected storage failure is retryable and names its server log entry.
+    assert failed[0]["code"] == "internal"
+    assert failed[0]["retryable"] is True
+    assert failed[0]["error_id"].startswith("err_")
     done = events[-1]
     assert done["event"] == "done"
     assert done["imported"] == 1
@@ -1747,3 +1751,38 @@ async def test_host_disconnect_marker_ends_the_import_as_host_disconnected() -> 
         await first
     assert raised.value.import_code == ImportErrorCode.HOST_DISCONNECTED
     assert raised.value.retryable is True
+
+
+async def test_local_import_stream_ends_with_the_classified_host_error(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that drops mid-import ends the stream with its import code, not a generic error."""
+    import httpx
+
+    from omnigent.session_import.errors import ImportErrorCode
+
+    async def _fake_stream(**_kwargs: object):
+        yield _streamed_claude_session("claude-before-drop", "a prompt")
+        raise LocalImportError(
+            "host 'host_0123456789abcdef0123456789abcdef' disconnected mid-import",
+            import_code=ImportErrorCode.HOST_DISCONNECTED,
+        )
+
+    app, _store = _stream_test_app(db_uri, _fake_stream, monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        resp = await c.post(
+            "/v1/imports/local/stream",
+            json={"host_id": "host_0123456789abcdef0123456789abcdef", "source": "claude"},
+        )
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    error = next(e for e in events if e["event"] == "error")
+    assert error["code"] == "host_disconnected"
+    assert error["retryable"] is True
+    assert "disconnected mid-import" in error["message"]
+    assert "stopped unexpectedly" not in error["message"]
+    assert events[-1]["event"] == "done"
+    assert events[-1]["imported"] == 1

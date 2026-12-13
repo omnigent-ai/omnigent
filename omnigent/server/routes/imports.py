@@ -40,6 +40,7 @@ from omnigent.session_import import (
 from omnigent.session_import.errors import (
     ImportErrorCode,
     LocalImportError,
+    import_code_is_retryable,
     mentions_missing_sqlite,
     missing_sqlite_error,
     reports_empty_session,
@@ -56,6 +57,22 @@ _logger = logging.getLogger(__name__)
 _LOCAL_IMPORT_STREAM_ERROR_MESSAGE = (
     "The local session import stopped unexpectedly. Retry the import or contact an administrator."
 )
+
+
+def _local_import_error_event(error: LocalImportError) -> dict[str, object]:
+    """The stream's ``error`` fields for a classified import failure.
+
+    The message is already user-safe by construction, so it is sent as is.
+    """
+    fields: dict[str, object] = {
+        "code": error.import_code,
+        "retryable": error.retryable,
+        "message": error.message,
+    }
+    for key in ("fix_commands", "host_name"):
+        if key in error.details:
+            fields[key] = error.details[key]
+    return fields
 
 
 def _record_local_import_failure(error: OmnigentError) -> tuple[str, str]:
@@ -191,6 +208,11 @@ class ImportFailureRef(BaseModel):
     external_session_id: str | None = None
     source: str | None = None
     reason: str
+    # The import code and whether a re-run can fix it; ``error_id`` names the
+    # server log entry for an unexpected failure.
+    code: str | None = None
+    retryable: bool | None = None
+    error_id: str | None = None
 
 
 class LocalImportResponse(BaseModel):
@@ -678,23 +700,40 @@ def create_imports_router(
         counts["failed"] = 0
         counts["skipped"] = 0
 
-        def _ref(external_session_id: object, source: object, reason: str) -> ImportFailureRef:
+        def _ref(
+            external_session_id: object,
+            source: object,
+            reason: str,
+            code: str,
+            error_id: str | None = None,
+        ) -> ImportFailureRef:
             return ImportFailureRef(
                 external_session_id=(
                     external_session_id if isinstance(external_session_id, str) else None
                 ),
                 source=source if isinstance(source, str) else None,
                 reason=reason,
+                code=code,
+                retryable=import_code_is_retryable(code),
+                error_id=error_id,
             )
 
-        def _fail(external_session_id: object, source: object, reason: str) -> None:
+        def _fail(
+            external_session_id: object,
+            source: object,
+            reason: str,
+            code: str,
+            error_id: str | None = None,
+        ) -> None:
             counts["failed"] += 1
-            failures.append(_ref(external_session_id, source, reason))
+            failures.append(_ref(external_session_id, source, reason, code, error_id))
 
         def _skip(external_session_id: object, source: object, reason: str) -> None:
             # Nothing to import, not a failure: reported on its own list.
             counts["skipped"] += 1
-            skipped.append(_ref(external_session_id, source, reason))
+            skipped.append(
+                _ref(external_session_id, source, reason, ImportErrorCode.SESSION_EMPTY)
+            )
 
         # Set by the stream to the sessions the host couldn't read (no frame
         # arrives for them): a count (every host) plus per-session reasons (newer
@@ -724,10 +763,14 @@ def create_imports_router(
                 # balloon a batch import's memory.
                 or len(raw_items) > MAX_IMPORT_ITEMS
             ):
+                too_large = isinstance(raw_items, list) and len(raw_items) > MAX_IMPORT_ITEMS
                 _fail(
                     external_session_id,
                     session_source,
                     "This session's transcript was malformed or too large to import.",
+                    ImportErrorCode.SESSION_TOO_LARGE
+                    if too_large
+                    else ImportErrorCode.SESSION_UNREADABLE,
                 )
                 continue
             # The guard above rejected None and anything outside valid_sources
@@ -765,10 +808,21 @@ def create_imports_router(
                 if exc.code == ErrorCode.CONFLICT:
                     counts["already_imported"] += 1
                     continue
-                _fail(external_session_id, source, exc.message)
+                if isinstance(exc, LocalImportError):
+                    code = exc.import_code
+                elif exc.http_status >= 500:
+                    code = ImportErrorCode.INTERNAL
+                else:
+                    code = ImportErrorCode.INVALID_REQUEST
+                _fail(external_session_id, source, exc.message, code)
                 continue
             except ValueError:
-                _fail(external_session_id, source, "This session's data could not be imported.")
+                _fail(
+                    external_session_id,
+                    source,
+                    "This session's data could not be imported.",
+                    ImportErrorCode.INVALID_REQUEST,
+                )
                 continue
             except HTTPException:
                 # Host authorization can change during a batch. Retain the
@@ -777,16 +831,24 @@ def create_imports_router(
                     external_session_id,
                     source,
                     "This session's host is no longer available to you.",
+                    ImportErrorCode.INVALID_REQUEST,
                 )
                 continue
             except Exception:
                 # One session's storage failure must not end the batch; the
-                # details stay in the server log, not in the user's message.
-                _logger.exception("import_local: saving a session failed source=%r", source)
+                # error id ties the user's message to the server log entry.
+                error_id = f"err_{secrets.token_hex(16)}"
+                _logger.exception(
+                    "import_local: saving a session failed source=%r error_id=%s",
+                    source,
+                    error_id,
+                )
                 _fail(
                     external_session_id,
                     source,
                     "This session could not be saved. Import again to retry it.",
+                    ImportErrorCode.INTERNAL,
+                    error_id,
                 )
                 continue
             counts["imported"] += 1
@@ -806,14 +868,23 @@ def create_imports_router(
                         str(entry.get("reason") or "This session has no history to import."),
                     )
                     continue
+                host_code = entry.get("code")
                 _fail(
                     entry.get("external_session_id"),
                     entry.get("source"),
                     str(entry.get("reason") or "This session could not be read on the host."),
+                    host_code
+                    if isinstance(host_code, str)
+                    else ImportErrorCode.SESSION_UNREADABLE,
                 )
         else:
             for _ in range(int(stats.get("host_failed", 0))):
-                _fail(None, None, "This session could not be read on the host.")
+                _fail(
+                    None,
+                    None,
+                    "This session could not be read on the host.",
+                    ImportErrorCode.SESSION_UNREADABLE,
+                )
 
     @router.post(
         "/imports/local",
@@ -918,7 +989,7 @@ def create_imports_router(
             counts: dict[str, int] = {}
             failures: list[ImportFailureRef] = []
             skipped: list[ImportFailureRef] = []
-            error: tuple[str, str] | None = None
+            error: dict[str, object] | None = None
             try:
                 async for ref in _import_local_core(
                     body,
@@ -933,10 +1004,15 @@ def create_imports_router(
                     yield _import_event_line(
                         {"event": "session", "session_id": ref.session_id, "title": ref.title}
                     )
+            except LocalImportError as exc:
+                # A classified failure (dropped or stalled host) has a user-safe
+                # message and a code the client can act on.
+                error = _local_import_error_event(exc)
             except OmnigentError as exc:
-                # The read dropped/stalled mid-stream. The 200 + partial body is
-                # already sent, so report the failure inline rather than raising.
-                error = _record_local_import_failure(exc)
+                # The 200 + partial body is already sent, so report the failure
+                # inline rather than raising.
+                error_id, message = _record_local_import_failure(exc)
+                error = {"error_id": error_id, "message": message}
             # Per-session failures (with reasons) after the successes so the
             # caller can name each one, not just count them.
             for failure in failures:
@@ -944,14 +1020,7 @@ def create_imports_router(
             for entry in skipped:
                 yield _import_event_line({"event": "skipped", **entry.model_dump()})
             if error is not None:
-                error_id, message = error
-                yield _import_event_line(
-                    {
-                        "event": "error",
-                        "error_id": error_id,
-                        "message": message,
-                    }
-                )
+                yield _import_event_line({"event": "error", **error})
             yield _import_event_line(
                 {
                     "event": "done",
