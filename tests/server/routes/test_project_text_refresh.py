@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,7 +30,6 @@ from omnigent.server.project_text_refresh import (
 )
 from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.server.session_instructions import register_session_instructions_provider
-from omnigent.server.stale_runner_refresh import relaunch_at_turn_end
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -262,9 +262,15 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     assert _init_bodies(requests) == []
 
 
+def _dashed_upper(identity_id: str) -> str:
+    """Another spelling the identity routes accept for a stored id."""
+    return str(uuid.UUID(identity_id)).upper()
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route_id", ["lead_alias", "dashed_uppercase_uuid"])
 async def test_a_persona_edit_pushes_only_the_sessions_of_that_role(
-    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
+    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str, route_id: str
 ) -> None:
     client, app = factory_app
     requests: list[httpx.Request] = []
@@ -277,12 +283,14 @@ async def test_a_persona_edit_pushes_only_the_sessions_of_that_role(
         await _initialize(app, db_uri, session_id)
     requests.clear()
 
-    edited = await client.patch(
-        f"/v1/projects/{project_id}/identities/orchestrator",
+    # Each spelling the routes accept must reach the sessions, which carry the stored id.
+    path_id = "orchestrator" if route_id == "lead_alias" else _dashed_upper(LEAD_IDENTITY_UUID)
+    response = await client.patch(
+        f"/v1/projects/{project_id}/identities/{path_id}",
         json={"instructions": "Own the release."},
         headers=AS_ALICE,
     )
-    assert edited.status_code == 200, edited.text
+    assert response.status_code == 200, response.text
     await _settle()
     pushed = _pushed(requests)
     assert [session_id for session_id, _ in pushed] == [lead_session]
@@ -331,7 +339,7 @@ async def test_an_idle_session_on_an_old_runner_is_reset_once_and_a_repeat_edit_
 
 
 @pytest.mark.asyncio
-async def test_a_busy_session_is_reset_once_at_its_turn_end_however_often_it_is_edited(
+async def test_a_busy_session_on_an_old_runner_is_not_reset_until_an_edit_finds_it_idle(
     factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
 ) -> None:
     client, app = factory_app
@@ -339,7 +347,6 @@ async def test_a_busy_session_is_reset_once_at_its_turn_end_however_often_it_is_
     _attach_runner(app, requests, capabilities=[])
     project_id = await _project(client, db_uri)
     session_id = _live_session(db_uri, project_id)
-    conversations = SqlAlchemyConversationStore(db_uri)
 
     with _status(session_id, "running"):
         await _edit_mandate(client, project_id, "Ship weekly.")
@@ -347,12 +354,7 @@ async def test_a_busy_session_is_reset_once_at_its_turn_end_however_often_it_is_
         assert _resets(requests) == []
 
     with _status(session_id, "idle"):
-        relaunch_at_turn_end(app, conversations.get_conversation(session_id))
-        await _settle()
-        assert _resets(requests) == [session_id]
-        # The turn-end hook has nothing left to do for this session.
-        relaunch_at_turn_end(app, conversations.get_conversation(session_id))
-        await _settle()
+        await _edit_mandate(client, project_id, "Ship hourly.")
         assert _resets(requests) == [session_id]
 
 

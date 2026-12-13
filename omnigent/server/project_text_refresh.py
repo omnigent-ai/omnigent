@@ -20,10 +20,12 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
+from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.stale_runner_refresh import keep_task, relaunch_once
+from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 
@@ -134,8 +136,9 @@ async def _push_text(
     The generation pins the request to the tunnel that was checked.
     """
     envelope = await with_session_instructions({SESSION_INIT_PAYLOAD_KEY: {}}, conversation)
-    text = envelope[SESSION_INIT_PAYLOAD_KEY].get("session_instructions")
-    if text is None:
+    init = envelope.get(SESSION_INIT_PAYLOAD_KEY)
+    text = init.get("session_instructions") if isinstance(init, dict) else None
+    if not isinstance(text, str):
         return None
     return await runner_client.post(
         f"/v1/sessions/{quote(conversation.id, safe='')}/instructions",
@@ -145,8 +148,22 @@ async def _push_text(
     )
 
 
+# The labels a refresh reads: the native harness wrapper, and the inputs of the session
+# instruction providers (fork source, project identity). A provider reading another label
+# must add it here, or its sessions are refreshed without it.
+_REFRESH_LABEL_KEYS = (
+    WRAPPER_LABEL_KEY,
+    FORK_SOURCE_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
+
+
 async def _refresh_session(app: Any, conversation: Any, *, initializer: Any) -> bool:
-    """Refresh one candidate; returns whether a request went to its runner."""
+    """Refresh one candidate; returns whether it used a slot of the per-edit cap.
+
+    A slot is used once a push is attempted or a reset is sent, whatever the outcome, so
+    failures count toward the cap too.
+    """
     from omnigent.server.routes._sessions.helpers import _native_coding_agent_for_session
 
     agent = _native_coding_agent_for_session(conversation)
@@ -158,6 +175,7 @@ async def _refresh_session(app: Any, conversation: Any, *, initializer: Any) -> 
         return False
     generation = connection.generation
     capabilities = connection.hello.capabilities or []
+    charged = False
     try:
         if CAP_PROJECT_INSTRUCTION_REFRESH in capabilities and agent.harness in PUSH_HARNESSES:
             # Only a session this process initialized on this tunnel is sent the route; its
@@ -169,6 +187,7 @@ async def _refresh_session(app: Any, conversation: Any, *, initializer: Any) -> 
             )
             if not initializer.is_initialized(conversation, routed.client):
                 return False
+            charged = True
             response = await _push_text(
                 conversation, routed.client, generation=generation, timeout=_PUSH_TIMEOUT_S
             )
@@ -181,12 +200,13 @@ async def _refresh_session(app: Any, conversation: Any, *, initializer: Any) -> 
                     response.status_code,
                 )
             return True
+        # Only an admitted reset uses a slot; a busy session is left as it is.
         return await relaunch_once(app, conversation, generation=generation)
     except Exception:
         _logger.warning(
             "Could not refresh project text for session %s", conversation.id, exc_info=True
         )
-        return False
+        return charged
 
 
 async def _refresh_project_sessions(app: Any, project_id: str, identity_id: str | None) -> None:
@@ -207,7 +227,9 @@ async def _refresh_project_sessions(app: Any, project_id: str, identity_id: str 
         )
         examined += page.examined
         if page.candidates:
-            found = await asyncio.to_thread(conversations.get_conversations, page.candidates)
+            found = await asyncio.to_thread(
+                conversations.get_conversations, page.candidates, label_keys=_REFRESH_LABEL_KEYS
+            )
             for session_id in page.candidates:
                 conversation = found.get(session_id)
                 if conversation is None:

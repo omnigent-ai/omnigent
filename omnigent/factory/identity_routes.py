@@ -21,11 +21,11 @@ from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
     IDENTITY_PAGE_MAX,
-    LEAD_IDENTITY_ID,
     LEAD_IDENTITY_UUID,
     RETIRE_REASON_MAX_CHARS,
     REVIEWER_IDENTITY_MAX,
     SESSION_OVERRIDE_KEYS,
+    identity_key,
 )
 from omnigent.factory.module import gate
 from omnigent.server.auth import LEVEL_MANAGE
@@ -259,7 +259,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         }
         updated = await run(request, caller, identities.update_identity, identity_id, **changes)
         if "name" in changes or "instructions" in changes:
-            stored_id = LEAD_IDENTITY_UUID if identity_id == LEAD_IDENTITY_ID else identity_id
+            # The store accepts other spellings of an id; sessions carry its stored form.
+            stored_id = identity_key(identity_id) or identity_id
             refresh_after_project_text_edit(request.app, caller.project, identity_id=stored_id)
         return updated
 
