@@ -681,8 +681,6 @@ export class TerminalSession implements DraftTerminal {
   private readonly fit: FitAddon;
   /** Finds text in the scrollback and highlights the matches. */
   private readonly search: SearchAddon;
-  /** WebGL renderer addon, or ``null`` when WebGL is unavailable. */
-  private readonly webgl: WebglAddon | null;
   private readonly ws: WebSocket;
   private readonly listenerCtl: AbortController;
   private readonly resizeObserver: ResizeObserver;
@@ -798,7 +796,7 @@ export class TerminalSession implements DraftTerminal {
     this.term.open(container);
     // Load the GPU renderer after open() (it needs the mounted canvas).
     // Falls back to the DOM renderer when WebGL is unavailable.
-    this.webgl = loadWebglRenderer(this.term);
+    loadWebglRenderer(this.term);
     try {
       this.fit.fit();
     } catch (err) {
@@ -1196,9 +1194,9 @@ export class TerminalSession implements DraftTerminal {
     } catch {
       /* noop */
     }
-    // Dispose the WebGL renderer before the terminal so its canvas and
-    // GL context are released while the terminal still owns them.
-    this.webgl?.dispose();
+    // term.dispose() tears down the core before its addons, so the WebGL
+    // addon skips rebuilding a DOM renderer (which would re-measure every
+    // glyph with a forced layout) on the way out.
     this.term.dispose();
   }
 
