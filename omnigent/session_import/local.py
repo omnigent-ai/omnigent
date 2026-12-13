@@ -819,13 +819,12 @@ def _claude_kept_record_uuids(transcript_path: Path, summary_uuid: str) -> list[
     return [uid for uid, _ in snapshot.entries if uid != summary_uuid]
 
 
-def _claude_read_start(transcript_path: Path) -> int:
+def _claude_read_start(transcript_path: Path, summary_offset: int) -> int:
     """Where a budgeted read of a compacted transcript starts: its first retained turn.
 
     The turns a compaction kept precede its summary, and the agent resumes with them,
     so the read begins at the earliest of them; with none, at the summary.
     """
-    summary_offset = _last_claude_compaction_offset(transcript_path)
     if summary_offset == 0:
         return 0
     with transcript_path.open("rb") as handle:
@@ -1082,8 +1081,17 @@ def _load_claude_budgeted(session_id: str, transcript_path: Path, size: int) -> 
     retained, then keeps the first items that fit.
     """
     compacted = size > _IMPORT_COMPACT_TRIM_BYTES
-    start = _claude_read_start(transcript_path) if compacted else 0
+    summary_offset = _last_claude_compaction_offset(transcript_path) if compacted else 0
+    start = _claude_read_start(transcript_path, summary_offset) if compacted else 0
     parsed, stopped_early = _read_claude_head(transcript_path, start)
+    if (
+        compacted
+        and start < summary_offset
+        and not any(item.is_compact_summary for item in parsed)
+    ):
+        # The budget ended before the summary, so the read holds turns the compaction
+        # discarded; the agent resumes from the summary, so read from it instead.
+        parsed, stopped_early = _read_claude_head(transcript_path, summary_offset)
     source_items = _items_from_last_compaction(parsed, transcript_path) if compacted else parsed
     items = tuple(_claude_import_item(item) for item in source_items)
     if not items:

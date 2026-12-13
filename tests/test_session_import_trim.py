@@ -767,6 +767,30 @@ class ClaudeBudgetTest(BudgetTestCase):
         assert [(i.type, i.data) for i in session.items] == [(i.type, i.data) for i in full.items]
         assert _text(session.items[1]) == "continue the retained request"
 
+    def test_budgeted_read_stopped_before_the_summary_drops_the_turns_it_discarded(self) -> None:
+        # Between a compaction's kept turns and its summary sit turns the agent no longer
+        # sees. A budget that ends before the summary must not import them.
+        records = retained_compaction_transcript(session_id=_CLAUDE_ID)
+        discarded = claude_record(
+            "user", "discarded", "result", "discarded prompt", session_id=_CLAUDE_ID
+        )
+        boundary = next(i for i, r in enumerate(records) if r.get("type") == "system")
+        records.insert(boundary, discarded)
+        records.append(
+            claude_record(
+                "user", "next", "summary", "post-compaction request", session_id=_CLAUDE_ID
+            )
+        )
+        lines = [json.dumps(r) for r in records]
+        _write_claude(self.home, _CLAUDE_ID, lines)
+        # The budget reaches the discarded turn but not the boundary or the summary.
+        self.budget(sum(len(line.encode()) + 1 for line in lines[1 : boundary + 1]))
+        session = load_local_session("claude", _CLAUDE_ID)
+        texts = [_text(item) for item in session.items if isinstance(item.data, MessageData)]
+        assert "discarded prompt" not in texts
+        assert _text(session.items[0]) == "summary of older context"
+        assert texts[-1] == "post-compaction request"
+
     def test_budgeted_full_history_import_reads_the_whole_transcript(self) -> None:
         lines = [json.dumps(r) for r in _retained_compaction_transcript()]
         _write_claude(self.home, _CLAUDE_ID, lines)
