@@ -75,3 +75,15 @@ it("keeps the WebGL addon's copy of the Node check off the host process", () => 
   });
   expect(processReads).toEqual([]);
 });
+
+// lib/xterm.js is the package's CJS build, so bundling it stands in for an upgrade that
+// moves the module the rewrite targets.
+it("fails the build when a listed package is bundled without its rewritten module", async () => {
+  await expect(
+    bundleModuleAsIife({
+      entry: "@xterm/xterm/lib/xterm.js",
+      name: "xtermCjsModule",
+      plugins: [forceBrowserPlatform()],
+    }),
+  ).rejects.toThrow("Bundled /@xterm/xterm/ without /@xterm/xterm/lib/xterm.mjs");
+});

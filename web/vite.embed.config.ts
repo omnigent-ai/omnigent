@@ -216,26 +216,55 @@ function resolveExternalCjsRequire(externals: readonly string[]): Plugin {
   };
 }
 
-// Each module below detects Node by reading `process`. A host's process shim makes
+// Each module below detects Node by reading `process`. A host's process shim can make
 // that detection fire, so rewrite `process` to `undefined` there and the browser branch runs.
 // Every other `process` read in these modules is typeof-guarded, so the rewrite is safe.
-const BROWSER_PLATFORM_MODULE_SUFFIXES = [
-  "/monaco-editor/esm/vs/base/common/platform.js",
+const BROWSER_PLATFORM_MODULES = [
+  { packageDir: "/monaco-editor/", suffix: "/monaco-editor/esm/vs/base/common/platform.js" },
   // xterm's core and its WebGL addon each inline their own copy of the Node check.
-  "/@xterm/xterm/lib/xterm.mjs",
-  "/@xterm/addon-webgl/lib/addon-webgl.mjs",
+  { packageDir: "/@xterm/xterm/", suffix: "/@xterm/xterm/lib/xterm.mjs" },
+  { packageDir: "/@xterm/addon-webgl/", suffix: "/@xterm/addon-webgl/lib/addon-webgl.mjs" },
 ];
 
 export function forceBrowserPlatform(): Plugin {
+  const bundledPackages = new Set<string>();
+  const rewrittenModules = new Set<string>();
   return {
     name: "force-browser-platform",
     enforce: "pre",
+    buildStart() {
+      bundledPackages.clear();
+      rewrittenModules.clear();
+    },
     transform(code, id) {
-      if (!BROWSER_PLATFORM_MODULE_SUFFIXES.some((suffix) => id.endsWith(suffix))) return;
+      for (const { packageDir } of BROWSER_PLATFORM_MODULES) {
+        if (id.includes(packageDir)) bundledPackages.add(packageDir);
+      }
+      const target = BROWSER_PLATFORM_MODULES.find(({ suffix }) => id.endsWith(suffix));
+      if (!target) return;
+      if (!code.includes("process")) {
+        this.error(`${target.suffix} no longer reads \`process\`; re-check its Node detection.`);
+      }
+      rewrittenModules.add(target.suffix);
       return transformWithOxc(code, id, {
         define: { process: "undefined" },
         sourcemap: true,
       });
+    },
+    buildEnd(error) {
+      if (error) return;
+      // A dependency upgrade that moves one of these modules would otherwise drop the rewrite
+      // without a trace and bring the Node detection back.
+      const missed = BROWSER_PLATFORM_MODULES.filter(
+        ({ packageDir, suffix }) =>
+          bundledPackages.has(packageDir) && !rewrittenModules.has(suffix),
+      );
+      if (missed.length > 0) {
+        this.error(
+          `Bundled ${missed.map(({ packageDir }) => packageDir).join(", ")} without ` +
+            `${missed.map(({ suffix }) => suffix).join(", ")}; update BROWSER_PLATFORM_MODULES.`,
+        );
+      }
     },
   };
 }
