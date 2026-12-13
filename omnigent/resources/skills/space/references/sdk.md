@@ -489,7 +489,7 @@ in a map keyed by an id the page chooses, and render `items` plus the pending en
 (`omni-working`, per `references/design.md`):
 
 ```js
-const pending = new Map(); // key -> { value, saved, seen, reads }
+const pending = new Map(); // key -> { value, saved, seen }
 let latest = null;
 function render() {
   const rows = latest ? latest.items.map((doc) => ({ ...doc.value, id: doc.id })) : [];
@@ -506,10 +506,10 @@ function render() {
 }
 ideas.watch((snapshot) => {
   latest = snapshot;
-  // A saved entry the watch has not shown is dropped at the second live snapshot after the
-  // resolve: by then the SDK has re-read after the write, so the record is in items, gone, or outside the page.
+  // A saved entry the watch has not shown is dropped at the first live snapshot after the
+  // resolve: that read can predate the record, and the SDK's follow-up read then shows it.
   if (snapshot.status === "live" && !snapshot.cached) {
-    for (const [key, entry] of pending) if (entry.saved && !entry.seen && ++entry.reads >= 2) pending.delete(key);
+    for (const [key, entry] of pending) if (entry.saved && !entry.seen) pending.delete(key);
   }
   render();
 });
@@ -517,7 +517,7 @@ async function addIdea(title) {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
   const key = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  pending.set(key, { value: { title }, saved: false, seen: false, reads: 0 });
+  pending.set(key, { value: { title }, saved: false, seen: false });
   render();
   try {
     await ideas.create({ title }, { id: key });
@@ -542,16 +542,20 @@ async function addIdea(title) {
   keep its row's edit controls disabled while it is pending, show the pending value in place of the record's row,
   and drop the entry when the call fails, when the watched `version` differs from the one this write started
   from, or when the watch no longer has the record.
-- A saved entry the watch has not shown is dropped at the second `live` snapshot after the resolve, counted per
-  entry in the listener: the SDK re-reads the collection once its own write resolves, so by that second read the
-  record is either in `items`, gone, or outside the watched first page (at most 100 records).
+- A saved entry the watch has not shown is dropped at the first `live` snapshot without the `cached` flag after
+  the resolve, or when the watch shows the record, whichever comes first; the snapshot is guaranteed, since the
+  SDK re-reads the collection once its own write resolves. A read already under way at the resolve can predate the
+  record, so the row can disappear for one read until the SDK's follow-up read shows it; it never stays on screen
+  for a record that is gone or outside the watched first page (at most 100 records).
 - On rejection, drop the entry and show the error (with a retry), so the page never shows a write that was not
-  saved; to retry a write whose outcome is unknown, reuse `idempotencyKey: error.operationId`.
+  saved. To retry a write whose outcome is unknown, retry the same call (the original `id` and value) with
+  `idempotencyKey: error.operationId`; the replay is looked up per record, so a different `id` targets another
+  record.
 - Do not seed records from the watch listener: a listener that calls `create` whenever `snapshot.items` is empty
   creates over and over. The first snapshot is `loading` with empty `items`, a failed first read arrives as
-  `reconnecting` with empty `items`, and while a create is unresolved the watch keeps showing an empty list until
-  its next read. Seed once, after the first `live` snapshot without the `cached` flag (a cached page can be out
-  of date, so do not act on it), and never while a create is pending.
+  `reconnecting` or `stale` with empty `items`, and while a create is unresolved the watch keeps showing an
+  empty list until its next read. Seed once, after the first `live` snapshot without the `cached` flag (a cached
+  page can be out of date, so do not act on it), and never while a create is pending.
 - The client allows at most 8 calls in flight at once (reads and actions included) and refuses more with
   `RESOURCE_EXHAUSTED`. A page that can start many writes at once — a bulk add, or fast repeated clicks — should
   send them one after another or a few at a time, and treat that code as retry later.
