@@ -42,6 +42,7 @@ from tests.runner.helpers import make_test_terminal_instance
         "replace",
         "cancel-delivery",
         "write-failure",
+        "startup-write-failure",
     ],
 )
 async def test_hidden_update_lifecycle(
@@ -129,18 +130,25 @@ async def test_hidden_update_lifecycle(
                 await turn()
                 assert context("instructions-update") == context("startup-context") == ""
             await refresh(new_text)
-            if mode in {"cancel-delivery", "write-failure"}:
+            if mode in {"cancel-delivery", "write-failure", "startup-write-failure"}:
                 written, cancel_sent, release_write = (threading.Event() for _ in range(3))
                 loop = asyncio.get_running_loop()
                 replace = os.replace
 
                 def intercept_write(source: Any, target: Any) -> None:
+                    if (
+                        mode == "startup-write-failure"
+                        and Path(target).name == bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE
+                    ):
+                        # Only the persistent copy fails; delivery must stay pending.
+                        raise OSError("Startup copy write failed.")
                     if Path(target).name == bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE:
                         if mode == "write-failure":
                             raise OSError("Context write failed.")
-                        loop.call_soon_threadsafe(task.cancel)
-                        cancel_sent.set()
-                        release_write.wait(timeout=10)
+                        if mode == "cancel-delivery":
+                            loop.call_soon_threadsafe(task.cancel)
+                            cancel_sent.set()
+                            release_write.wait(timeout=10)
                     replace(source, target)
                     if Path(target).name == bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE:
                         written.set()
@@ -158,7 +166,7 @@ async def test_hidden_update_lifecycle(
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
                     assert task.cancelled() == (mode == "cancel-delivery")
-                    if mode != "write-failure":
+                    if mode == "cancel-delivery":
                         assert await asyncio.to_thread(written.wait, 10)
                         runner.state.on_proxy_stream_end(session_id, cancelled=True)
                         assert not terminal.posted_bodies

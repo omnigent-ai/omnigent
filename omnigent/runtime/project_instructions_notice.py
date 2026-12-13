@@ -1,12 +1,10 @@
 """Compose project instruction updates for Claude's hidden runtime context."""
 
-import logging
 from pathlib import Path
 
 #: Runner hello capability: the runner saves project-instruction updates for its sessions.
 CAP_PROJECT_INSTRUCTION_REFRESH = "project_instruction_refresh"
 
-_logger = logging.getLogger(__name__)
 SAVED_OUTPUT_PREVIEW_NOTICE = "If this is a saved-output preview, read the whole saved file now."
 PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
     "Omnigent: this session's project instructions changed after it launched. "
@@ -43,9 +41,5 @@ def deliver_claude_instructions_update(bridge_dir: Path, text: str | None) -> No
     startup = PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + update.removeprefix(
         PROJECT_INSTRUCTIONS_UPDATED_NOTICE
     )
-    try:
-        write_startup_instructions_update(bridge_dir, startup)
-    except OSError:
-        _logger.warning(
-            "Could not retain changed project instructions for SessionStart.", exc_info=True
-        )
+    # A failure here propagates, so delivery stays pending and the next turn retries.
+    write_startup_instructions_update(bridge_dir, startup)
