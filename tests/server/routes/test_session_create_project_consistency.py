@@ -13,10 +13,11 @@ from fastapi import FastAPI
 from pydantic.version import version_short
 
 from omnigent.db.utils import builtin_agent_id
+from omnigent.errors import OmnigentError
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._session_create_validation import (
     resolve_project_session_create,
@@ -109,6 +110,87 @@ async def test_omitted_values_are_filled_and_membership_is_immediate(
     assert body["agent_id"] == CUSTOM_AGENT_ID
     assert body["workspace"] == "/work/project"
     assert body["project_id"] == project_id
+
+
+@pytest.mark.parametrize("archived_workers", [False, True], ids=["all-live", "archived"])
+async def test_full_session_family_reuses_archived_workers(
+    project_create_client: httpx.AsyncClient,
+    db_uri: str,
+    archived_workers: bool,
+) -> None:
+    # Admission spans concurrent requests; detached workers must remain readable in the archive.
+    import asyncio
+
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+        family_pinned_label_key,
+    )
+
+    client = project_create_client
+    project_id = await _project(client, {"agent_id": CUSTOM_AGENT_ID})
+    created = await client.post(
+        "/v1/sessions", json={"project_id": project_id}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    source_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation(agent_id=CUSTOM_AGENT_ID)
+        store.add_new_sibling(source_id, worker.id, user_id=ALICE)
+        workers.append(worker.id)
+    body = {"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": source_id}
+    if not archived_workers:
+        refused = await client.post("/v1/sessions", json=body, headers=_headers())
+        assert refused.status_code == 400, refused.text
+        assert "Archive finished sessions" in refused.text
+        assert len(store.get_session_family(source_id)) == MAX_SESSION_FAMILY_MEMBERS
+        return
+
+    store.set_family_pin(source_id, "123", user_id=ALICE)
+    store.set_family_pin(source_id, "456", user_id=BOB)
+    # Creation order differs from archive order; labels survive later session updates.
+    newer, oldest = workers[:2]
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for worker_id, stamp in ((newer, "200"), (oldest, "100")):
+        permissions.grant(ALICE, worker_id, LEVEL_OWNER)
+        permissions.grant(BOB, worker_id, LEVEL_READ)
+        shared = await client.get(f"/v1/sessions/{worker_id}", headers=_headers(BOB))
+        assert shared.status_code == 200, shared.text
+        store.update_conversation(worker_id, archived=True)
+        store.set_labels(worker_id, {ARCHIVED_AT_LABEL_KEY: stamp})
+    admitted = await client.post("/v1/sessions", json=body, headers=_headers())
+    assert admitted.status_code == 201, admitted.text
+    members = {member.id for member in store.get_session_family(source_id)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert oldest not in members and newer in members and admitted.json()["id"] in members
+
+    # Only one archived slot remains when two independent requests race for room.
+    outcomes = await asyncio.gather(
+        *(client.post("/v1/sessions", json=body, headers=_headers()) for _ in range(2))
+    )
+    assert sorted(response.status_code for response in outcomes) == [201, 400]
+    members = {member.id for member in store.get_session_family(source_id)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert newer not in members
+    for worker_id in (oldest, newer):
+        # HTTP reads use the same permission path after family membership is removed.
+        store_row = store.get_conversation(worker_id)
+        assert store_row is not None and store_row.archived and store_row.family_id is None
+        assert store_row.project_id == project_id
+        assert family_pinned_label_key(ALICE) not in store_row.labels
+        assert store_row.labels[family_pinned_label_key(BOB)] == "456"
+        for user in (ALICE, BOB):
+            readable = await client.get(f"/v1/sessions/{worker_id}", headers=_headers(user))
+            assert readable.status_code == 200, readable.text
+            assert readable.json()["archived"] is True
+    for user in (ALICE, BOB):
+        archive = await client.get(
+            "/v1/sessions", params={"visibility": "archived"}, headers=_headers(user)
+        )
+        assert archive.status_code == 200, archive.text
+        assert {oldest, newer} <= {row["id"] for row in archive.json()["data"]}
 
 
 async def test_explicit_values_are_not_overridden(
@@ -384,7 +466,17 @@ async def test_legacy_multi_error_order_starts_with_agent_id(
     ]
 
 
-@pytest.mark.parametrize("config_field", [("workspace", 123), ("git", "yes")])
+@pytest.mark.parametrize(
+    "config_field",
+    [
+        ("workspace", 123),
+        ("git", "yes"),
+        # The proactive-agent guard reads agent_id only after it validates.
+        ("agent_id", 123),
+        ("agent_id", ["not", "an", "id"]),
+        ("agent_id", {"id": "x"}),
+    ],
+)
 async def test_malformed_project_config_is_structured_400(
     project_create_client: httpx.AsyncClient,
     config_field: tuple[str, object],
@@ -550,6 +642,37 @@ async def test_shared_chokepoint_is_reusable_by_non_route_creators(
     assert resolved.body.workspace == "/scheduled"
 
 
+async def test_a_project_default_cannot_bind_the_proactive_agent(
+    project_create_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The hidden agent runs only on its schedule, whichever way a create names it."""
+    from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
+
+    # Seeded at boot, so a create that names it would otherwise find it.
+    SqlAlchemyAgentStore(db_uri).create(
+        PROACTIVE_AGENT_ID, "proactive", f"{CUSTOM_AGENT_ID}/bundle"
+    )
+    project_id = await _project(
+        project_create_client, {"agent_id": PROACTIVE_AGENT_ID, "workspace": "/work/project"}
+    )
+    response = await project_create_client.post(
+        "/v1/sessions", json={"project_id": project_id}, headers=_headers()
+    )
+    assert response.status_code == 400, response.text
+    assert "built-in schedule" in response.text
+    listed = await project_create_client.get("/v1/sessions", headers=_headers())
+    assert listed.json()["data"] == []
+    # Uploads and imports resolve project defaults through the same chokepoint.
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    with pytest.raises(OmnigentError, match="built-in schedule"):
+        await resolve_project_session_create(
+            body=ProjectSessionCreateRequest(project_id=project_id),
+            user_id=ALICE,
+            project_store=SqlAlchemyProjectStore(db_uri),
+        )
+
+
 def _import_payload(external_session_id: str, **extra: object) -> dict[str, object]:
     return {
         "source": "claude",
@@ -578,6 +701,7 @@ def _seed_claude_import_agent(db_uri: str) -> None:
 
 async def test_import_with_project_defaults_workspace_and_files_session(
     project_create_client: httpx.AsyncClient,
+    project_create_app: FastAPI,
     db_uri: str,
 ) -> None:
     """An import naming a project consumes the resolver's decisions for real."""
@@ -595,6 +719,29 @@ async def test_import_with_project_defaults_workspace_and_files_session(
     assert session.status_code == 200, session.text
     assert session.json()["workspace"] == "/work/import"
     assert session.json()["project_id"] == project_id
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    source_id = response.json()["session_id"]
+    project_create_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory"}
+    )
+    agent_headers = {
+        **_headers(),
+        **_bind_runner(db_uri, source_id),
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+    }
+    inherited = await project_create_client.post(
+        "/v1/imports",
+        json=_import_payload("inherited-import"),
+        headers=agent_headers,
+    )
+    assert inherited.status_code == 201, inherited.text
+    imported = SqlAlchemyConversationStore(db_uri).get_conversation(inherited.json()["session_id"])
+    assert imported is not None and imported.project_id == project_id
+    assert imported.workspace is None
 
 
 async def test_import_with_unowned_or_unknown_project_is_404(

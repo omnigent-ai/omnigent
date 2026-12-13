@@ -148,7 +148,7 @@ def test_canvas_page_groups_sessions_by_project_and_opens_them(
     page.route("**/v1/sessions/projects", lambda route: route.fulfill(json=projects))
 
     page.goto(live_server)
-    if width < 768:
+    if width < 1181:
         page.get_by_role("button", name="Open sidebar", exact=True).click()
     expect(page.get_by_text("Main session 0", exact=True).first).to_be_visible()
     page.get_by_test_id("canvas-nav").click()
@@ -180,7 +180,7 @@ def test_canvas_page_groups_sessions_by_project_and_opens_them(
 
     # Leaving and coming back through the sidebar reopens the last selected canvas.
     page.goto(live_server)
-    if width < 768:
+    if width < 1181:
         page.get_by_role("button", name="Open sidebar", exact=True).click()
     expect(page.get_by_text("Main session 0", exact=True).first).to_be_visible()
     page.get_by_test_id("canvas-nav").click()
@@ -192,7 +192,7 @@ def test_canvas_page_groups_sessions_by_project_and_opens_them(
 
     cards.click()
     expect(page).to_have_url(re.compile(r"/canvas/c/project-session\?canvas=project-release$"))
-    if width < 768:
+    if width < 1181:
         page.get_by_role("button", name="Back to canvas", exact=True).click()
         expect(cards).to_have_count(1)
     expect(page.get_by_role("region", name="Canvas pane", exact=True)).to_be_visible()
@@ -229,9 +229,15 @@ def test_canvas_page_remembers_a_dragged_card_across_reloads(
     before = card.bounding_box()
     assert before is not None
 
-    page.mouse.move(before["x"] + 20, before["y"] + 20)
+    # The sidebar's collapse can refit the view after measurement. Grab the
+    # center of the card so that a late refit does not move it off the pointer.
+    grab = card.bounding_box()
+    assert grab is not None
+    grab_x = grab["x"] + grab["width"] / 2
+    grab_y = grab["y"] + grab["height"] / 2
+    page.mouse.move(grab_x, grab_y)
     page.mouse.down()
-    page.mouse.move(before["x"] + 140, before["y"] + 300, steps=8)
+    page.mouse.move(grab_x + 120, grab_y + 280, steps=8)
     page.mouse.up()
     expect(page).to_have_url(re.compile(r"/canvas$"))
     page.wait_for_function(

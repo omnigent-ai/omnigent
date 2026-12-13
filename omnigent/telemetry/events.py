@@ -223,3 +223,66 @@ class PolicyDeletedEvent:
     scope: str
     session_id: str | None
     anon_user_id: str | None
+
+
+SPACE_CREATE_SOURCES = frozenset({"blank", "draft", "template", "copy"})
+SPACE_PUBLISH_KINDS = frozenset({"first", "republish"})
+SPACE_ACTION_CALLERS = frozenset({"viewer", "agent"})
+
+
+def _require_one_of(field_name: str, value: str, allowed: frozenset[str]) -> None:
+    if value not in allowed:
+        raise ValueError(f"{field_name} must be one of {sorted(allowed)}, not {value!r}")
+
+
+@dataclass
+class SpaceCreatedEvent:
+    """Fired when a space is created.
+
+    :param installation_id: Server-side installation ID.
+    :param anon_user_id: First 16 hex chars of ``sha256("<installation_id>:<user_id>")``.
+    :param source: How the space was made: ``"blank"``, ``"draft"`` (with a build
+        description), ``"template"`` or ``"copy"``.
+    """
+
+    installation_id: str | None
+    anon_user_id: str | None
+    source: str
+
+    def __post_init__(self) -> None:
+        _require_one_of("source", self.source, SPACE_CREATE_SOURCES)
+
+
+@dataclass
+class SpaceRevisionPublishedEvent:
+    """Fired when a space's revision is published.
+
+    :param installation_id: Server-side installation ID.
+    :param anon_user_id: First 16 hex chars of ``sha256("<installation_id>:<user_id>")``.
+    :param kind: ``"first"`` for a space's first publication, ``"republish"`` otherwise.
+    """
+
+    installation_id: str | None
+    anon_user_id: str | None
+    kind: str
+
+    def __post_init__(self) -> None:
+        _require_one_of("kind", self.kind, SPACE_PUBLISH_KINDS)
+
+
+@dataclass
+class SpaceActionRequestedEvent:
+    """Fired when a space action is newly requested (not for a retry or a join).
+
+    :param installation_id: Server-side installation ID.
+    :param anon_user_id: First 16 hex chars of ``sha256("<installation_id>:<user_id>")``.
+    :param caller: ``"viewer"`` for a person on the space page, ``"agent"`` for an
+        agent's session.
+    """
+
+    installation_id: str | None
+    anon_user_id: str | None
+    caller: str
+
+    def __post_init__(self) -> None:
+        _require_one_of("caller", self.caller, SPACE_ACTION_CALLERS)

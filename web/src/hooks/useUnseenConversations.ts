@@ -20,6 +20,11 @@
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
+import {
+  readHoldNotificationsForBackgroundWork,
+  subscribeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { authenticatedFetch } from "@/lib/identity";
 
 // Bumped whenever the local mirror is written, so in-tab subscribers (the
@@ -33,6 +38,9 @@ function notifySubscribers(): void {
   writeVersion += 1;
   for (const cb of subscribers) cb();
 }
+
+// Holding notifications for background work changes which rows read as unread.
+if (typeof window !== "undefined") subscribeHoldNotificationsForBackgroundWork(notifySubscribers);
 
 type LastSeenMap = Record<string, number>;
 
@@ -107,23 +115,42 @@ export function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
+/** The read-state PUT still out for each conversation, so a newer one can supersede it. */
+const readStateSyncs = new Map<string, AbortController>();
+
 /**
  * Pushes the calling user's read-state for one conversation to the server.
  * Best-effort and fire-and-forget: a failed PUT leaves the optimistic local
  * mirror in place, which the next mutation or a reload reconciles. Skips the
  * call when there's no baseline to report (nothing meaningful to sync).
  */
-async function syncReadState(conversationId: string): Promise<void> {
+async function syncReadState(conversationId: string, failedAction?: string): Promise<void> {
   const lastSeen = lastSeenMap[conversationId];
   if (lastSeen === undefined) return;
+  // A newer sync supersedes one still out: a rate-limited PUT retries its own
+  // body, which would otherwise land after the newer choice and overwrite it.
+  readStateSyncs.get(conversationId)?.abort();
+  const sync = new AbortController();
+  readStateSyncs.set(conversationId, sync);
   try {
-    await authenticatedFetch(`/v1/sessions/${encodeURIComponent(conversationId)}/read-state`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ last_seen: lastSeen, unread: explicitlyUnread.has(conversationId) }),
-    });
-  } catch {
-    // Network/auth errors must not break the UI; local state stays.
+    const res = await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(conversationId)}/read-state`,
+      {
+        method: "PUT",
+        // A newer sync of this conversation aborts this one (below), so its retry can't land late.
+        retryRateLimited: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ last_seen: lastSeen, unread: explicitlyUnread.has(conversationId) }),
+        signal: sync.signal,
+      },
+    );
+    if (!res.ok && failedAction && !sync.signal.aborted) showActionFailed(failedAction, res);
+  } catch (error) {
+    // Superseded: the newer sync reports for itself. Network/auth errors must not
+    // break the UI; local state stays.
+    if (failedAction && !sync.signal.aborted) showActionFailed(failedAction, error);
+  } finally {
+    if (readStateSyncs.get(conversationId) === sync) readStateSyncs.delete(conversationId);
   }
 }
 
@@ -199,6 +226,8 @@ export function useSeedReadState(conversations: readonly ReadStateSeed[] | undef
  * Not used in production.
  */
 export function resetReadStateForTests(): void {
+  for (const sync of readStateSyncs.values()) sync.abort();
+  readStateSyncs.clear();
   lastSeenMap = {};
   explicitlyUnread.clear();
   seeded.clear();
@@ -317,7 +346,7 @@ export function markConversationUnread(conversationId: string, updatedAt: number
   lastSeenMap[conversationId] = updatedAt - 1;
   persistToStorage();
   notifySubscribers();
-  void syncReadState(conversationId);
+  void syncReadState(conversationId, "sync the unread mark");
 }
 
 /**
@@ -338,7 +367,7 @@ export function markConversationRead(conversationId: string, updatedAt: number):
   if (!hadOverride && !advanced) return;
   persistToStorage();
   notifySubscribers();
-  void syncReadState(conversationId);
+  void syncReadState(conversationId, "sync the read mark");
 }
 
 /**
@@ -360,14 +389,30 @@ export function useUnseenTick(enabled = true): number {
   );
 }
 
+function subscribeToReadState(onChange: () => void): () => void {
+  subscribers.add(onChange);
+  return () => subscribers.delete(onChange);
+}
+
+/**
+ * Returns `read()`, re-evaluated on read-state mirror writes. Unlike
+ * `useUnseenTick`, a write re-renders the caller only when the result changes,
+ * so `read` must return a primitive or an otherwise stable value.
+ */
+export function useReadStateSnapshot<T>(read: () => T): T {
+  return useSyncExternalStore(subscribeToReadState, read, read);
+}
+
 export function useConversationReadState(
   conversationId: string,
   updatedAt: number,
   status: string | undefined,
 ): { unseen: boolean; explicitlyUnread: boolean } {
+  // The hold preference bit re-renders memoized rows whose unread dot it gates.
   const read = () =>
     (isConversationUnseen(conversationId, updatedAt, status) ? 1 : 0) |
-    (isExplicitlyUnread(conversationId) ? 2 : 0);
+    (isExplicitlyUnread(conversationId) ? 2 : 0) |
+    (readHoldNotificationsForBackgroundWork() ? 4 : 0);
   const state = useSyncExternalStore(
     (onChange) => {
       subscribers.add(onChange);
@@ -395,6 +440,13 @@ export function isConversationUnseen(
   status: string | undefined,
 ): boolean {
   return isUnseenSince(lastSeenMap[conversationId], updatedAt, status);
+}
+
+/** True when this client read the conversation at or after `updatedAt` (and it isn't marked unread). */
+export function hasSeenSince(conversationId: string, updatedAt: number): boolean {
+  if (explicitlyUnread.has(conversationId)) return false;
+  const baseline = lastSeenMap[conversationId];
+  return baseline !== undefined && baseline >= updatedAt;
 }
 
 function isUnseenSince(

@@ -14,6 +14,7 @@ from omnigent.models.model_fallbacks import (
     PI_ANTHROPIC_ADAPTIVE_THINKING,
     PI_ANTHROPIC_BUDGET_THINKING,
     PI_ANTHROPIC_THINKING_REQUIRED,
+    PI_GPT_NO_NONE_EFFORT,
 )
 from omnigent.models.model_metadata import ModelCapability, ModelMetadata
 
@@ -46,6 +47,7 @@ class DatabricksPiSurface(Enum):
     RESPONSES = "responses"
     COMPLETIONS = "completions"
     MLFLOW = "mlflow"
+    GEMINI = "gemini"
 
 
 def databricks_pi_surface_for_model(model_id: str) -> DatabricksPiSurface:
@@ -65,6 +67,8 @@ def databricks_pi_surface_for_model(model_id: str) -> DatabricksPiSurface:
     lower = model_id.lower()
     if "claude" in lower:
         return DatabricksPiSurface.ANTHROPIC
+    if lower.startswith("system.ai.gemini-"):
+        return DatabricksPiSurface.GEMINI
     if lower.startswith("system.ai."):
         # system.ai.* ids are not routable at /serving-endpoints; the ones whose
         # chat surface omits Pi's required finish reason need Responses instead.
@@ -92,6 +96,8 @@ class PiModelEntry(TypedDict):
     """One model as Pi's ``models.json`` declares it."""
 
     id: str
+    api: NotRequired[str]
+    baseUrl: NotRequired[str]
     input: NotRequired[list[str]]
     reasoning: NotRequired[bool]
     thinkingLevelMap: NotRequired[dict[str, str | None]]
@@ -123,6 +129,30 @@ def pi_model_with_thinking_defaults(entry: PiModelEntry) -> PiModelEntry:
     if model in PI_ANTHROPIC_THINKING_REQUIRED.model_ids and "thinkingLevelMap" not in entry:
         return {**entry, "reasoning": True, "thinkingLevelMap": {"off": None}}
     return entry
+
+
+def pi_thinking_level_map(model_id: str) -> dict[str, str | None] | None:
+    """Return Pi's ``thinkingLevelMap`` for models that cannot disable reasoning.
+
+    Pi sends ``none`` for ``off`` and offers ``minimal`` unless the entry marks
+    them unsupported, and treats unmapped ``xhigh``/``max`` as unsupported.
+
+    :param model_id: A model id, e.g. ``"system.ai.gpt-6-2-astra"``.
+    :returns: The level map, or ``None`` when no known restriction applies.
+    """
+    bare = model_id.lower().rsplit("/", 1)[-1].replace(".", "-")
+    bare = bare.removeprefix("system-ai-").removeprefix("databricks-")
+    if bare not in PI_GPT_NO_NONE_EFFORT.model_ids:
+        return None
+    return {"off": None, "minimal": None, "xhigh": "xhigh", "max": "max"}
+
+
+def pi_model_with_level_map(entry: PiModelEntry) -> PiModelEntry:
+    """Add the known thinking-level restrictions unless the entry already maps levels."""
+    level_map = pi_thinking_level_map(entry["id"])
+    if level_map is None or "thinkingLevelMap" in entry:
+        return entry
+    return {**entry, "reasoning": True, "thinkingLevelMap": level_map}
 
 
 def pi_model_is_reasoning(model_id: str) -> bool:
@@ -168,7 +198,7 @@ def pi_model_json_entry(model: ModelEntry) -> PiModelEntry:
         entry["maxTokens"] = model.metadata.max_output_tokens
     if pi_model_entry_is_reasoning(model):
         entry["reasoning"] = True
-    return entry
+    return pi_model_with_level_map(entry)
 
 
 def pi_generic_model_json_entry(

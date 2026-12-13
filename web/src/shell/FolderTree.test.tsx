@@ -540,26 +540,41 @@ describe("FolderTree change-status overlay", () => {
     expect(screen.getByTitle("Deleted")).toHaveTextContent("D");
   });
 
-  it("matches workspace-root change paths after re-rooting into a subfolder", () => {
-    renderTree({
-      files: [file("app.ts")],
-      browseLocation: "src",
-      changedFiles: [
-        {
-          path: "src/app.ts",
-          name: "app.ts",
-          status: "modified",
-          bytes: 12,
-          modified_at: null,
-          lines_added: null,
-          lines_removed: null,
-        },
-      ],
-    });
+  it.each(["tree", "search"])(
+    "matches workspace changes to %s rows after re-rooting into a subfolder",
+    async (view) => {
+      const files = [file("app.ts", 2048, Math.floor(Date.now() / 1000) - 240)];
+      renderTree({
+        files,
+        ...(view === "search" && { searchQuery: "app", searchResults: files }),
+        browseLocation: "src",
+        sort: "recent",
+        changedFiles: [
+          {
+            path: "src/app.ts",
+            name: "app.ts",
+            status: "modified",
+            bytes: null,
+            modified_at: null,
+            lines_added: 5,
+            lines_removed: 2,
+          },
+        ],
+      });
 
-    expect(screen.getByText("app.ts")).toHaveClass("text-amber-500");
-    expect(screen.getByTitle("Modified")).toHaveTextContent("M");
-  });
+      expect(screen.getByText("app.ts").closest("span")).toHaveClass("text-amber-500");
+      expect(screen.getByTitle("Modified")).toHaveTextContent("M");
+      expect(screen.getByText("4m")).toBeInTheDocument();
+      expect(screen.queryByText("2.0 KB")).not.toBeInTheDocument();
+
+      fireEvent.focus(screen.getByRole("button", { name: /^app\.ts/ }));
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip).toHaveTextContent("src/app.ts");
+      expect(tooltip).toHaveTextContent("Modified");
+      expect(tooltip).toHaveTextContent("+5 −2");
+      expect(tooltip).toHaveTextContent("2.0 KB");
+    },
+  );
 });
 
 describe("FolderTree nested lazy loading", () => {

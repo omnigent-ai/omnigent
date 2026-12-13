@@ -37,6 +37,7 @@ from omnigent.db.utils import (
     _create_engine,
     _is_read_only_statement,
     clear_engine_cache,
+    create_small_pool_engine,
     delete_fts_by_conversation,
     ensure_fts_table,
     generate_conversation_id,
@@ -121,6 +122,20 @@ class TestEngineCaching:
         clear_engine_cache()
         e2 = get_or_create_engine(uri)
         assert e1 is not e2
+
+
+def test_small_pool_engine_is_separate_and_keeps_the_connection_setup(db_uri: str) -> None:
+    engine = create_small_pool_engine(db_uri, pool_size=2, pool_timeout=1.5)
+    try:
+        assert engine is not get_or_create_engine(db_uri)
+        pool: Any = engine.pool
+        assert (pool.size(), pool._max_overflow, pool.timeout()) == (2, 0, 1.5)
+        if engine.dialect.name == "sqlite":
+            with engine.connect() as connection:
+                assert connection.exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
+                assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar() == 20_000
+    finally:
+        engine.dispose()
 
 
 # ── make_managed_session_maker ────────────────────────
