@@ -7,6 +7,9 @@ creating more files. Files already created stay, as with any partial write.
 
 The owner's grace period must be longer than the deadline plus a margin, so a write accepted by a
 former owner has finished or stopped before a new owner trusts its cache.
+
+The check runs before the commit (the replace or link), not inside the storage call. A call already
+past that check is not fenced across processes: the guarantee is time-bounded, not a fence.
 """
 
 from __future__ import annotations
