@@ -213,6 +213,8 @@ interface OpenTabCloseActions {
 }
 
 const NO_CLOSING_TERMINALS: readonly string[] = [];
+/** Frames a content-search focus request keeps trying before it gives up. */
+const SEARCH_FOCUS_FRAMES = 10;
 
 const OPEN_TAB_ACTIVE_CLASS =
   "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground";
@@ -1792,8 +1794,21 @@ function WorkspacePanelImpl({
       return;
     }
     if (!open || inert) return;
-    contentSearchInputRef.current?.focus();
-    setContentSearchFocusSession(null);
+    // A reopening rail may not take focus on its first frame, so retry for a few frames.
+    let frame = 0;
+    let attempts = 0;
+    const focusSearch = () => {
+      const input = contentSearchInputRef.current;
+      input?.focus();
+      attempts += 1;
+      if ((input !== null && document.activeElement === input) || attempts >= SEARCH_FOCUS_FRAMES) {
+        setContentSearchFocusSession(null);
+        return;
+      }
+      frame = requestAnimationFrame(focusSearch);
+    };
+    focusSearch();
+    return () => cancelAnimationFrame(frame);
   }, [
     contentSearchFocusSession,
     conversationId,

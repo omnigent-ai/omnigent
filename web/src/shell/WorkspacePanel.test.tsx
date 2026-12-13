@@ -871,6 +871,36 @@ describe("WorkspacePanel surface presentation", () => {
     },
   );
 
+  it("keeps a search focus request until the reopened rail's input takes focus", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) =>
+      frames.push(callback),
+    );
+    renderWorkspace({ showContentSearch: true, rightRailTab: "content-search", open: true });
+    const input = screen.getByTestId("content-search-stub");
+    const chord = { code: "KeyF", ctrlKey: true, shiftKey: true };
+    // A rail that is still laying out ignores focus, as a hidden input does.
+    const refuse = vi.spyOn(input, "focus").mockImplementation(() => {});
+    fireEvent.keyDown(window, chord);
+    expect(input).not.toHaveFocus();
+    refuse.mockRestore();
+    act(() => frames.shift()?.(0));
+    expect(input).toHaveFocus();
+    expect(frames).toEqual([]);
+
+    // An input that never takes focus stops retrying after a bounded number of frames.
+    input.blur();
+    vi.spyOn(input, "focus").mockImplementation(() => {});
+    fireEvent.keyDown(window, chord);
+    let retries = 0;
+    while (frames.length > 0 && retries < 100) {
+      retries += 1;
+      act(() => frames.shift()?.(0));
+    }
+    expect(frames).toEqual([]);
+    expect(retries).toBeLessThan(20);
+  });
+
   it.each([
     { showContentSearch: false },
     { showContentSearch: true, showFilesPanel: false },
