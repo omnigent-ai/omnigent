@@ -647,6 +647,13 @@ def create_spaces_router(
         max_subscribers_per_space=_max_subscribers_per_space(max_subscribers_per_space)
     )
     inflight_snapshots: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
+
+    def _space_gone(space_id: str) -> None:
+        """A deleted space drops its cached state and closes its push sockets: none of them can
+        resubscribe to it."""
+        owner_cache.drop_space(space_id)
+        hub.close_space(space_id, 4404)
+
     ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
     # Spaces acquired recently, with when; and those whose grace ended and are catching up.
     # When this process first saw the feature on (None while it is off).
@@ -900,7 +907,12 @@ def create_spaces_router(
                 ),
                 on_repair=owner_cache.drop_space,
                 on_commit=owner_cache.drop_space,
+                on_gone=_space_gone,
             )
+            if not space_owner_cache_enabled(request.app.state):
+                # With the feature off there is no deadline and no fence: the write runs as it
+                # did before the feature.
+                return operation(service)
             app_id = request.path_params.get("app_id")
             still_owned = (
                 (lambda: ownership.owns(app_id) is not False)

@@ -1349,7 +1349,7 @@ async def test_a_write_past_its_deadline_is_refused_with_a_retryable_error(
         return write_fence(-1.0 if expired["armed"] else seconds, still_owned)
 
     monkeypatch.setattr(spaces_routes, "write_fence", fence)
-    app = _app(stores, tmp_path, features="spaces")
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -1406,3 +1406,61 @@ def test_a_non_numeric_socket_bound_is_refused_when_the_router_is_built(
     monkeypatch.setenv("OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE", "many")
     with pytest.raises(ValueError, match="must be an integer"):
         _app(stores, tmp_path, features="spaces,space_owner_cache")
+
+
+async def test_with_the_feature_off_no_write_runs_under_a_deadline_or_fence(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Flag-off behaviour must equal main: the fence is never installed, so no write is timed.
+    from omnigent.server import spaces as spaces_routes
+
+    def fence_while_off(*_arguments, **_keywords):  # type: ignore[no-untyped-def]
+        raise AssertionError("the write fence ran with the feature off")
+
+    monkeypatch.setattr(spaces_routes, "write_fence", fence_while_off)
+    app = _app(stores, tmp_path, features="spaces")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        created = await client.post(
+            f"/v1/spaces/{space['id']}/rpc",
+            json=_rpc(space, "create", value={"title": "slow but fine"}, operation_id="off1"),
+            headers=_as(ALICE),
+        )
+
+    assert created.status_code == 200, created.text
+    assert created.json()["result"]["value"] == {"title": "slow but fine"}
+
+
+async def test_deleting_a_space_drops_its_owner_cache(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}"
+        assert (await client.get(base, headers=_as(ALICE))).status_code == 200  # warm
+        deleted = await client.delete(base, headers=_as(ALICE))
+        assert deleted.status_code in (200, 204), deleted.text
+        gone = await client.get(base, headers=_as(ALICE))
+
+    assert gone.status_code == 404
+
+
+def test_deleting_a_space_closes_its_open_push_sockets_with_4404(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(space))
+                assert socket.receive_json()["type"] == "snapshot"
+                deleted = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+                assert deleted.status_code in (200, 204), deleted.text
+                socket.receive_json()
+
+    assert closed.value.code == 4404
