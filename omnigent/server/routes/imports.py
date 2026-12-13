@@ -896,11 +896,6 @@ def _already_imported_error(message: str, session_id: str) -> LocalImportError:
     )
 
 
-# An import conversation without its items/external id that is older than this
-# was abandoned by a request that died (pod restart), not one still writing:
-# the stream deadline plus a generous allowance for one session's writes.
-_ABANDONED_IMPORT_AGE_S = 600
-
 # Strong refs to rollbacks that outlive their cancelled request.
 # custom-lint: disable-next=workspace-scoped-cache -- holds task objects, no tenant keys
 _PENDING_ROLLBACKS: set[asyncio.Task[None]] = set()
@@ -1037,8 +1032,6 @@ def create_imports_router(
 ) -> APIRouter:
     """Create the local-session import router."""
     router = APIRouter()
-    # Serializes discards of abandoned imports in this process; they are rare, so one lock.
-    abandoned_import_lock = asyncio.Lock()
 
     def _find_existing_session(
         source: ImportSource, external_session_id: str
@@ -1185,22 +1178,12 @@ def create_imports_router(
             try:
                 conversation = await asyncio.to_thread(_create)
             except ConversationAlreadyExistsError as exc:
-                # The deterministic id is taken: by a finished import (a real
-                # duplicate), or by one a crash left half-written, which would
-                # otherwise read as "already imported" forever.
+                # The deterministic id is taken by a finished import, or by a row
+                # a crash left half-written; both are reported, never replaced.
                 existing = await asyncio.to_thread(
                     conversation_store.get_conversation, conversation_id
                 )
-                if existing is None or not await _is_abandoned_import(
-                    existing, source, external_session_id, user_id
-                ):
-                    raise await _already_imported(existing) from exc
-                if not await _discard_abandoned_import(existing):
-                    raise await _already_imported(None) from exc
-                try:
-                    conversation = await asyncio.to_thread(_create)
-                except ConversationAlreadyExistsError as again:
-                    raise await _already_imported(None) from again
+                raise await _already_imported(existing) from exc
             # A store may assign its own id, so every
             # later write targets the created row, not the requested id.
             created.append(conversation.id)
@@ -1253,74 +1236,6 @@ def create_imports_router(
             await conversation_store.delete_conversation(replace_conversation_id)
         return created[0], title
 
-    async def _is_abandoned_import(
-        conversation: Any, source: ImportSource, external_session_id: str, user_id: str | None
-    ) -> bool:
-        """Whether this importer may replace an import a dead request half-wrote.
-
-        Only the deterministic import id qualifies (a native run of the same
-        session has its own id). It must be older than any live import could
-        be, and either never got its external id (written last) or holds no
-        items (older servers wrote the external id first). The id derives from
-        the source session alone, so another user importing the same external
-        id lands on the same row: only its owner may discard it.
-        """
-        if conversation.id != _import_conversation_id(source, external_session_id):
-            return False
-        created_at = getattr(conversation, "created_at", None)
-        if isinstance(created_at, (int, float)) and (
-            now_epoch() - created_at < _ABANDONED_IMPORT_AGE_S
-        ):
-            return False
-        if getattr(conversation, "external_session_id", None) == external_session_id:
-            page = await asyncio.to_thread(conversation_store.list_items, conversation.id, limit=1)
-            if page.data:
-                return False
-        return await _importer_owns_partial(conversation.id, user_id)
-
-    async def _discard_abandoned_import(conversation: Any) -> bool:
-        """Delete a half-written import judged abandoned, unless it was replaced since.
-
-        The judgment awaits reads, so a concurrent import may already have
-        replaced the row with a complete one; a changed ``created_at`` means
-        that happened, and the fresh row is kept (``False``). The re-read and
-        the delete run under one lock, so a second discard of the same row
-        cannot delete the row a first one's import just wrote.
-        """
-        async with abandoned_import_lock:
-            current = await asyncio.to_thread(conversation_store.get_conversation, conversation.id)
-            if current is None:
-                return True
-            if getattr(current, "created_at", None) != getattr(conversation, "created_at", None):
-                return False
-            _logger.warning("Replacing an abandoned partial import %s", conversation.id)
-            await conversation_store.delete_conversation(conversation.id)
-            return True
-
-    async def _importer_owns_partial(conversation_id: str, user_id: str | None) -> bool:
-        """Whether ``user_id`` may discard a half-written import row.
-
-        The owner check is the one ``--force`` replacement uses. A row that
-        never got its owner grant (the grant is written after the items)
-        belongs to nobody, so the importer may replace it. Auth off (no
-        permission store or user) is single-user, like the host check.
-        """
-        if permission_store is None or user_id is None:
-            return True
-        try:
-            await require_access(
-                user_id, conversation_id, LEVEL_OWNER, permission_store, conversation_store
-            )
-            return True
-        except OmnigentError:
-            pass
-        try:
-            return not await asyncio.to_thread(permission_store.has_any_grants, conversation_id)
-        except NotImplementedError:
-            # Stores whose ownership is fixed at create time (no grant rows)
-            # can't have an ownerless row; the owner check above is final.
-            return False
-
     @router.post(
         "/imports",
         response_model=ImportSessionResponse,
@@ -1340,16 +1255,6 @@ def create_imports_router(
         existing = await asyncio.to_thread(
             _find_existing_session, body.source, body.external_session_id
         )
-        if existing is not None and await _is_abandoned_import(
-            existing, body.source, body.external_session_id, user_id
-        ):
-            # Half-written by a request that died: replace it, don't report it.
-            if await _discard_abandoned_import(existing):
-                existing = None
-            else:
-                existing = await asyncio.to_thread(
-                    conversation_store.get_conversation, existing.id
-                )
         if existing is not None:
             await require_session_scope(request, existing.id)
             await require_access(
@@ -1614,11 +1519,6 @@ def create_imports_router(
                     conversation_store.find_conversation_by_external_session_id,
                     external_session_id,
                 )
-                if existing is not None and await _is_abandoned_import(
-                    existing, source, external_session_id, user_id
-                ):
-                    if await _discard_abandoned_import(existing):
-                        existing = None
                 if existing is not None:
                     counts["already_imported"] += 1
                     confirmed.append(external_session_id)

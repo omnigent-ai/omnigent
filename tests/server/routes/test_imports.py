@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -541,114 +540,6 @@ async def test_failed_delete_of_replaced_session_leaves_the_import_matched(
     reimported = await client.post("/v1/imports", json=payload)
     assert reimported.status_code == 201, reimported.text
     assert reimported.json()["session_id"] == import_id
-
-
-async def test_concurrent_imports_discard_an_abandoned_import_once(
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Two imports racing over one half-written row keep exactly one session.
-
-    Both requests read the abandoned row before either deletes it. Unlocked, the
-    second discard can delete the row the first import has just completed; the
-    discard lock makes its re-read and delete one step.
-    """
-    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
-    from omnigent.server.routes import imports as imports_module
-
-    _seed_claude_agent(db_uri)
-    external_id = "claude-abandoned"
-    conversation_id = imports_module._import_conversation_id("claude", external_id)
-    seeded_at = 1_000
-    clock = {"now": seeded_at}
-    monkeypatch.setattr(store_mod, "now_epoch", lambda: clock["now"])
-    monkeypatch.setattr(imports_module, "now_epoch", lambda: clock["now"])
-    store = SqlAlchemyConversationStore(db_uri)
-    store.create_conversation(
-        agent_id=builtin_agent_id("claude-native-ui"), conversation_id=conversation_id
-    )
-    store.set_external_session_id(conversation_id, external_id)
-    # Old enough that no live import could still be writing this row.
-    clock["now"] = seeded_at + 3_600
-
-    reads_of_abandoned_row: list[str] = []
-    deletes: list[str] = []
-    original_get = SqlAlchemyConversationStore.get_conversation
-    original_delete = SqlAlchemyConversationStore.delete_conversation
-
-    def get_conversation(self: SqlAlchemyConversationStore, session_id: str, **kwargs: Any) -> Any:
-        row = original_get(self, session_id, **kwargs)
-        if session_id == conversation_id and row is not None and row.created_at == seeded_at:
-            reads_of_abandoned_row.append(session_id)
-        return row
-
-    def import_has_landed() -> bool:
-        # The abandoned row also carries the external id, so compare its creation time.
-        row = store.find_conversation_by_external_session_id(external_id)
-        return row is not None and row.created_at != seeded_at
-
-    async def delete_conversation(
-        self: SqlAlchemyConversationStore, session_id: str, **kwargs: Any
-    ) -> bool:
-        # Yield so the other request can run between its read and this delete.
-        await asyncio.sleep(0)
-        is_first = not deletes
-        deletes.append(session_id)
-        if session_id == conversation_id:
-            if is_first:
-                # The first delete proceeds once both requests have read the abandoned row.
-                # The lock keeps the second read out, so this wait then ends on its timeout.
-                await _wait_until(lambda: len(reads_of_abandoned_row) >= 4, timeout_s=1.0)
-            else:
-                # The second discard runs once the first import has landed.
-                await _wait_until(import_has_landed, timeout_s=5.0)
-        return await original_delete(self, session_id, **kwargs)
-
-    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", get_conversation)
-    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", delete_conversation)
-
-    app = FastAPI()
-    app.include_router(
-        create_imports_router(store, SqlAlchemyAgentStore(db_uri)),
-        prefix="/v1",
-    )
-    _render_omnigent_errors(app)
-    payload = {
-        "source": "claude",
-        "external_session_id": external_id,
-        "workspace": "/repo",
-        "items": [
-            {
-                "type": "message",
-                "response_id": "claude:turn-1",
-                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-            }
-        ],
-    }
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as http:
-        first, second = await asyncio.gather(
-            http.post("/v1/imports", json=payload), http.post("/v1/imports", json=payload)
-        )
-
-    responses = sorted([first, second], key=lambda response: response.status_code)
-    assert [response.status_code for response in responses] == [201, 409], [
-        response.text for response in responses
-    ]
-    assert responses[0].json()["session_id"] == conversation_id
-    assert responses[1].json()["error"]["import_code"] == ImportErrorCode.ALREADY_IMPORTED
-    survivor = store.find_conversation_by_external_session_id(external_id)
-    assert survivor is not None and survivor.id == conversation_id
-    assert len(store.list_items(conversation_id).data) == 1
-
-
-async def _wait_until(done: Callable[[], bool], *, timeout_s: float) -> None:
-    """Yield to other tasks until *done* holds, giving up after *timeout_s* seconds."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
-    while not done() and loop.time() < deadline:
-        await asyncio.sleep(0.001)
 
 
 @pytest.mark.parametrize("host_owner,expected_status", [(None, 404), ("bob@example.com", 403)])

@@ -1,7 +1,7 @@
 """Session import is all-or-nothing: an interrupted import never reads as done.
 
 The external id (the dedupe key) is written last, writes are shielded and rolled
-back on cancellation, and a partial left by a dead request is replaced only by its owner.
+back on cancellation, and a row a dead request left is never replaced.
 """
 
 from __future__ import annotations
@@ -190,31 +190,15 @@ class AtomicImportTest(ImportPatchTestCase):
 
     # ── leftovers from a dead request ────────────────────────────────────────
 
-    def test_old_server_leftover_with_no_items_is_replaced(self) -> None:
-        # Older servers wrote the external id first, so a dead request left a
-        # findable conversation with no items.
-        store = FakeConversationStore()
-        _leftover(store, age_s=3600, external=True, items=0)
-        response = asyncio.run(_post_cli(store))
-        assert response.status_code == 201, response.text
-        assert len(store.items[_CID]) == 1
-
-    def test_leftover_without_external_id_is_replaced(self) -> None:
+    def test_a_half_written_import_is_not_replaced(self) -> None:
+        # The import id is deterministic, so a row a dead request left reads as
+        # already imported rather than being deleted and recreated by this import.
         store = FakeConversationStore()
         _leftover(store, age_s=3600, external=False, items=5)
         response = asyncio.run(_post_cli(store))
-        assert response.status_code == 201, response.text
-        assert len(store.items[_CID]) == 1
-        assert store.find_conversation_by_external_session_id(_EXT) is not None
-
-    def test_a_recent_partial_may_still_be_writing_so_it_is_kept(self) -> None:
-        for external in (True, False):
-            with self.subTest(external=external):
-                store = FakeConversationStore()
-                _leftover(store, age_s=30, external=external, items=0)
-                response = asyncio.run(_post_cli(store))
-                assert response.status_code == 409, response.text
-                assert _CID in store.conversations
+        assert response.status_code == 409, response.text
+        assert store.deleted == []
+        assert len(store.items[_CID]) == 5
 
     def test_complete_import_is_still_a_duplicate(self) -> None:
         store = FakeConversationStore()
@@ -228,135 +212,6 @@ class AtomicImportTest(ImportPatchTestCase):
         store.set_external_session_id("conv_native", _EXT)
         assert asyncio.run(_post_cli(store)).status_code == 409
         assert "conv_native" in store.conversations
-
-    def test_local_import_replaces_an_abandoned_partial(self) -> None:
-        store = FakeConversationStore()
-        sid = "s0"
-        cid = imports_module._import_conversation_id("claude", sid)
-        store.create_conversation(conversation_id=cid, title="partial")
-        store.conversations[cid].created_at = int(time.time()) - 3600
-        store.set_external_session_id(cid, sid)
-
-        async def scenario() -> list[dict[str, Any]]:
-            pair = TunnelPair()
-            app = imports_app(store, host_registry=pair.registry, host=host_record())
-            with patch_local_sessions({sid: local_session(sid)}):
-                async with pair:
-                    async with client(app) as http:
-                        response = await http.post(
-                            "/v1/imports/local/stream",
-                            json={"host_id": HOST_ID, "source": "all", "limit": 10},
-                        )
-            return ndjson(response)
-
-        done = asyncio.run(scenario())[-1]
-        assert (done["imported"], done["already_imported"]) == (1, 0)
-        assert len(store.items[cid]) == 1
-
-
-class _CreatorOwnedPermissions(FakePermissionStore):
-    """Like a store whose ownership is fixed at create time: no grant rows."""
-
-    def has_any_grants(self, conversation_id: str) -> bool:
-        raise NotImplementedError
-
-
-class AbandonedPartialOwnershipTest(ImportPatchTestCase):
-    """Only the importer's own (or an ownerless) leftover is replaced."""
-
-    def _owned_leftover(
-        self, owner: str | None, *, external: bool
-    ) -> tuple[FakeConversationStore, FakePermissionStore]:
-        store = FakeConversationStore()
-        # No external id: the new write order died mid-write. External id and
-        # no items: an older server died after recording the dedupe key.
-        _leftover(store, age_s=3600, external=external, items=0 if external else 5)
-        permissions = FakePermissionStore()
-        if owner is not None:
-            permissions.grant(owner, _CID, imports_module.LEVEL_OWNER)
-        return store, permissions
-
-    def test_another_users_partial_is_not_replaced(self) -> None:
-        store, permissions = self._owned_leftover("bob", external=False)
-        response = asyncio.run(_post_cli(store, permissions=permissions, user_id="alice"))
-        # The import is looked up by its id first, so a stranger gets the response
-        # for any existing import of this session.
-        assert response.status_code == 404, response.text
-        assert store.deleted == []
-        assert len(store.items[_CID]) == 5
-        assert ("alice", _CID) not in permissions.grants
-
-    def test_another_users_old_server_partial_is_not_replaced(self) -> None:
-        store, permissions = self._owned_leftover("bob", external=True)
-        response = asyncio.run(_post_cli(store, permissions=permissions, user_id="alice"))
-        # The response a stranger gets for any existing import of this session.
-        assert response.status_code == 404, response.text
-        assert store.deleted == []
-        assert store.find_conversation_by_external_session_id(_EXT) is store.conversations[_CID]
-
-    def test_own_partial_is_replaced(self) -> None:
-        for external in (False, True):
-            with self.subTest(external=external):
-                store, permissions = self._owned_leftover("alice", external=external)
-                response = asyncio.run(_post_cli(store, permissions=permissions, user_id="alice"))
-                assert response.status_code == 201, response.text
-                assert store.deleted == [_CID]
-                assert len(store.items[_CID]) == 1
-                assert store.find_conversation_by_external_session_id(_EXT) is not None
-                assert permissions.grants[("alice", _CID)] == imports_module.LEVEL_OWNER
-
-    def test_partial_that_never_got_an_owner_is_replaced(self) -> None:
-        # The owner grant is written after the items, so a request that died
-        # mid-append left a row nobody owns.
-        store, permissions = self._owned_leftover(None, external=False)
-        response = asyncio.run(_post_cli(store, permissions=permissions, user_id="alice"))
-        assert response.status_code == 201, response.text
-        assert len(store.items[_CID]) == 1
-        assert permissions.grants == {("alice", _CID): imports_module.LEVEL_OWNER}
-
-    def test_ownership_unknowable_without_grant_rows_keeps_the_partial(self) -> None:
-        # A store whose owner is fixed at create time has no grant rows to
-        # inspect; failing the owner check is final there.
-        store, _ = self._owned_leftover(None, external=False)
-        response = asyncio.run(
-            _post_cli(store, permissions=_CreatorOwnedPermissions(), user_id="alice")
-        )
-        assert response.status_code == 404, response.text
-        assert store.deleted == []
-
-    def test_local_import_keeps_another_users_partial(self) -> None:
-        store = FakeConversationStore()
-        sid = "s0"
-        cid = imports_module._import_conversation_id("claude", sid)
-        store.create_conversation(conversation_id=cid, title="partial")
-        store.conversations[cid].created_at = int(time.time()) - 3600
-        store.set_external_session_id(cid, sid)
-        permissions = FakePermissionStore()
-        permissions.grant("bob", cid, imports_module.LEVEL_OWNER)
-
-        async def scenario() -> list[dict[str, Any]]:
-            pair = TunnelPair()
-            # The host belongs to "local", who is importing.
-            app = imports_app(
-                store,
-                host_registry=pair.registry,
-                host=host_record(),
-                permission_store=permissions,
-                user_id="local",
-            )
-            with patch_local_sessions({sid: local_session(sid)}):
-                async with pair:
-                    async with client(app) as http:
-                        response = await http.post(
-                            "/v1/imports/local/stream",
-                            json={"host_id": HOST_ID, "source": "all", "limit": 10},
-                        )
-            return ndjson(response)
-
-        done = asyncio.run(scenario())[-1]
-        assert (done["imported"], done["already_imported"], done["failed"]) == (0, 1, 0)
-        assert store.deleted == []
-        assert cid not in store.items
 
 
 class DuplicateImportTest(ImportPatchTestCase):
@@ -377,8 +232,7 @@ class DuplicateImportTest(ImportPatchTestCase):
 
     def test_create_race_is_already_imported_not_a_failure(self) -> None:
         # Lost the race to a concurrent import of the same session: the
-        # deterministic id exists (young, so not abandoned) but the dedupe
-        # lookup ran before it was findable.
+        # deterministic id exists but the dedupe lookup ran before it was findable.
         store = FakeConversationStore()
         sid = "s0"
         cid = imports_module._import_conversation_id("claude", sid)

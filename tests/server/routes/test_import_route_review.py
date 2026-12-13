@@ -1,4 +1,4 @@
-"""Server-side import fixes: abandoned-partial recheck, the bounded continue-skip cache,
+"""Server-side import fixes: the bounded continue-skip cache,
 time-limit wording for a host that cannot skip known sessions, and stream progress.
 """
 
@@ -6,16 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-import time
 import types
 import unittest
 from typing import Any, cast
 
 import cachetools
-import httpx
 
 from omnigent.host.frames import HostImportLocalFrame
-from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import imports as imports_module
 from omnigent.session_import.errors import ImportErrorCode
 from tests._helpers.import_host_harness import (
@@ -27,7 +24,6 @@ from tests._helpers.import_host_harness import (
     host_record,
     imports_app,
     local_session,
-    message_item,
     ndjson,
     patch_local_sessions,
 )
@@ -53,61 +49,6 @@ def _cli_body() -> dict[str, Any]:
 
 def _requests(pair: TunnelPair) -> list[HostImportLocalFrame]:
     return [f for f in pair.to_host if isinstance(f, HostImportLocalFrame)]
-
-
-class AbandonedPartialRecheckTest(ImportPatchTestCase):
-    def _seed_abandoned_partial(self, store: FakeConversationStore) -> None:
-        store.create_conversation(conversation_id=_CID, title="partial")
-        store.conversations[_CID].created_at = int(time.time()) - 3600
-        store.items[_CID] = [message_item("old")]
-
-    def test_a_partial_replaced_while_it_was_judged_is_kept(self) -> None:
-        store = FakeConversationStore()
-        self._seed_abandoned_partial(store)
-        original_get = store.get_conversation
-        calls = 0
-
-        def _get(conversation_id: str) -> Any:
-            # The first read judges the partial; before the delete re-reads it,
-            # a concurrent import replaces it with a complete row.
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                fresh = types.SimpleNamespace(
-                    id=_CID,
-                    created_at=int(time.time()),
-                    external_session_id=_EXT,
-                    parent_conversation_id=None,
-                )
-                store.conversations[_CID] = fresh
-                store.external[_EXT] = _CID
-            return original_get(conversation_id)
-
-        store.get_conversation = _get  # type: ignore[method-assign]
-
-        async def scenario() -> httpx.Response:
-            app = imports_app(store, host_registry=HostRegistry(), host=host_record())
-            async with client(app) as http:
-                return await http.post("/v1/imports", json=_cli_body())
-
-        response = asyncio.run(scenario())
-        assert response.status_code == 409, response.text
-        assert response.json()["error"]["import_code"] == ImportErrorCode.ALREADY_IMPORTED
-        assert store.deleted == []
-        assert store.conversations[_CID].external_session_id == _EXT
-
-    def test_an_unchanged_abandoned_partial_is_still_replaced(self) -> None:
-        store = FakeConversationStore()
-        self._seed_abandoned_partial(store)
-
-        async def scenario() -> httpx.Response:
-            app = imports_app(store, host_registry=HostRegistry(), host=host_record())
-            async with client(app) as http:
-                return await http.post("/v1/imports", json=_cli_body())
-
-        response = asyncio.run(scenario())
-        assert response.status_code == 201, response.text
-        assert store.deleted == [_CID]
 
 
 class ContinueSkipCacheTest(ImportPatchTestCase):
