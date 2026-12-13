@@ -16,7 +16,13 @@ from typing import Protocol
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.entities import Conversation, ResolvedAccess
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin, level_rank, level_satisfies
+from omnigent.server.auth import (
+    LEVEL_MANAGE,
+    LEVEL_OWNER,
+    effective_admin,
+    level_rank,
+    level_satisfies,
+)
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore

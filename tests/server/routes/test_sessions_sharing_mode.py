@@ -1344,7 +1344,8 @@ async def test_public_comment_grant_rejected(
             json={"user_id": RESERVED_USER_PUBLIC, "level": LEVEL_COMMENT},
         )
         assert resp.status_code == 400, resp.text
-        assert "comment-only" in resp.text
+        # Refused by the public ceiling: Comment's raw level (5) exceeds both ceilings.
+        assert "Public access is limited to" in resp.text
 
 
 @pytest.mark.parametrize("level", [0, LEVEL_OWNER, 6])

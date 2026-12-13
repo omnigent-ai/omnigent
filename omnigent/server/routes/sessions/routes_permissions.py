@@ -147,9 +147,10 @@ def register_permissions_routes(
             level=body.level,
             load_workspace=lambda: _session_workspace(conversation_store, session_id),
         )
-        if body.level == LEVEL_COMMENT and not getattr(
-            request.app.state, "comment_sharing", lambda: False
-        )():
+        if (
+            body.level == LEVEL_COMMENT
+            and not getattr(request.app.state, "comment_sharing", lambda: False)()
+        ):
             raise OmnigentError(
                 "Comment access is not enabled on this Omnigent server.",
                 code=ErrorCode.FORBIDDEN,
