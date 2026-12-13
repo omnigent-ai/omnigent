@@ -1618,10 +1618,8 @@ class _VolumeSpaceFiles(SpaceFiles):
             else:
                 raw = self._store._try_download(target)
                 is_directory = raw is None and self._store._directory_exists(target)
-        # Fence the reuse: a whole-scope delete's drain can remove the
-        # pointer tree between the wave's liveness answer and its pointer
-        # probes, dressing old plain bytes up as current. A miss answers
-        # NotFound either way, so only returned bytes need the fence.
+        # A whole-scope delete can drain the pointer tree between the wave's liveness
+        # answer and its pointer probes, so returned bytes re-check liveness.
         if reused and raw is not None and not self._scope_alive_now(snapshot):
             raise NotFound("Space not found") from None
         if raw is None and is_directory:
