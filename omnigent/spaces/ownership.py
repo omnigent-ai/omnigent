@@ -47,6 +47,11 @@ class SpaceOwnership(ABC):
     :meth:`notify_lost` when it gives one up. Listeners (the owner cache, the push hub) then
     act on the change. A provider must report every acquisition, including one after an unknown
     interval, because the owner serves a newly acquired space uncached for a grace period.
+
+    Threading: listeners run synchronously on the thread that calls ``notify_*``, and the owner
+    cache's invalidation waits on a blocking lock. So notify from a worker thread, never from
+    the event loop. :meth:`owns` and :meth:`cache_epoch` are called on the event loop and
+    must not block; they must also be safe to call from any thread.
     """
 
     def _listeners(self, name: str) -> list[Callable[[str], None]]:

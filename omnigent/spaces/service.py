@@ -1228,14 +1228,14 @@ class SpaceService:
         space = self.store.create(
             self.viewer.user_id, _space_name(name), owner_registration=self.viewer.registration
         )
-        self._after_owned_write()
-        # The name, mode and owner a template reads from code/ alone.
-        if as_template:
-            self._make_template(space)
-        else:
-            self._save_settings(space, mode="space", name=space.name)
-        if text:
-            try:
+        try:
+            self._after_owned_write()
+            # The name, mode and owner a template reads from code/ alone.
+            if as_template:
+                self._make_template(space)
+            else:
+                self._save_settings(space, mode="space", name=space.name)
+            if text:
                 with self._writing_own_files():
                     self._own_draft(space).create(
                         "draft",
@@ -1244,13 +1244,15 @@ class SpaceService:
                         "draft-" + _digest([space.id, text]),
                         self.viewer.user_id,
                     )
-            except BaseException:
-                # Not left behind without the description the caller asked for, nor its folder.
+        except BaseException:
+            # Not left behind without what the caller asked for, nor its folder. Deletions only,
+            # so they finish even when the write deadline has passed.
+            with unfenced():
                 with contextlib.suppress(Exception):
                     self.store.delete(space.id)
                 with contextlib.suppress(Exception):
                     self._forget_own(space.id)
-                raise
+            raise
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
 
     def _make_template(self, space: Space) -> None:
@@ -1280,12 +1282,13 @@ class SpaceService:
     def _discard_new_space(self, space: Space) -> None:
         """Remove a space that creation failed to finish, its grants first, so a cleanup that
         fails part-way leaves no grant on it. Best effort, each step on its own."""
-        with contextlib.suppress(Exception):
-            self.access.forget(space.id)
-        with contextlib.suppress(Exception):
-            self.store.delete(space.id)
-        with contextlib.suppress(Exception):
-            self._forget_own(space.id)
+        with unfenced():
+            with contextlib.suppress(Exception):
+                self.access.forget(space.id)
+            with contextlib.suppress(Exception):
+                self.store.delete(space.id)
+            with contextlib.suppress(Exception):
+                self._forget_own(space.id)
 
     def _after_owned_write(self) -> None:
         """A write for the viewer's registration that lands after that account was deleted

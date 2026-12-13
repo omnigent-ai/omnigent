@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,11 @@ class CountingFiles(SpaceFiles):
 
     def delete_tree(self, path: str) -> None:
         self.inner.delete_tree(path)
+
+    @contextlib.contextmanager
+    def exclusive(self, name: str) -> Iterator[bool]:
+        with self.inner.exclusive(name) as held:
+            yield held
 
 
 @pytest.fixture
@@ -232,6 +238,14 @@ def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFil
     for name in ("a", "b", "c"):
         assert big.read_json(f"data/cards/{name}.json")["name"] == name
 
+    # The oversized space kept only its share: its oldest file went, the newest stayed.
+    within = CountingFiles(scope)
+    oversized_again = cache.files(within, SPACE, SHARED)
+    assert oversized_again.read_json("data/cards/a.json")["name"] == "a"
+    assert within.reads == 1
+    assert oversized_again.read_json("data/cards/c.json")["name"] == "c"
+    assert within.reads == 1
+
     counting = CountingFiles(scope)
     other = cache.files(counting, small_space, SHARED)
     assert other.read_json("data/cards/a.json")["name"] == "a"
@@ -262,12 +276,29 @@ def test_dropping_a_space_forgets_all_of_its_files(scope: LocalSpaceFiles) -> No
 
 def test_a_read_inside_the_store_lock_sees_the_store_not_the_cache(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    cache = _cache()
+    files = cache.files(CountingFiles(scope), SPACE, SHARED)
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
 
     (scope._root / "data/cards/one.json").write_text(json.dumps({"title": "Reclaimed!"}))
     with files.exclusive("cards"):
         assert files.read_json("data/cards/one.json") == {"title": "Reclaimed!"}
+
+
+def test_a_read_through_another_wrapper_inside_the_store_lock_sees_the_store(
+    scope: LocalSpaceFiles,
+) -> None:
+    # Each service call wraps the space's files afresh, so the lock holder's reads and a
+    # later wrapper's reads must agree while the lock is held.
+    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    cache = _cache()
+    holder = cache.files(CountingFiles(scope), SPACE, SHARED)
+    assert holder.read_json("data/cards/one.json") == {"title": "Ship"}
+
+    (scope._root / "data/cards/one.json").write_text(json.dumps({"title": "Published"}))
+    other = cache.files(CountingFiles(scope), SPACE, SHARED)
+    with holder.exclusive("lifecycle"):
+        assert other.read_json("data/cards/one.json") == {"title": "Published"}
 
 
 class Interleaved(CountingFiles):
@@ -373,6 +404,14 @@ def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
 
 def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together() -> None:
     commit = GroupCommit(linger_seconds=0.2)
+    batch_sizes: list[int] = []
+    execute = commit._execute
+
+    def recording(batch):  # type: ignore[no-untyped-def]
+        batch_sizes.append(len(batch))
+        execute(batch)
+
+    commit._execute = recording  # type: ignore[method-assign]
     started = threading.Event()
     release = threading.Event()
 
@@ -404,6 +443,8 @@ def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together()
         thread.join(timeout=10)
 
     assert sorted(results) == ["a", "b"]
+    # The two writers that arrived during the flush ran in one batch, after the held one.
+    assert batch_sizes == [1, 2]
 
 
 def test_an_insert_after_evicting_a_spaces_last_entry_stays_reachable(

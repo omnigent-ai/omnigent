@@ -90,6 +90,13 @@ def _covering_paths(directory: str, kind: str, name: str) -> list[str]:
     return paths
 
 
+def _held_spaces(held: threading.local) -> dict[str, int]:
+    spaces: dict[str, int] | None = getattr(held, "spaces", None)
+    if spaces is None:
+        spaces = held.spaces = {}
+    return spaces
+
+
 def _private(value: Any) -> Any:
     """A copy the cache owns, so callers cannot change what it holds."""
     return copy.deepcopy(value)
@@ -129,8 +136,28 @@ class SpaceCache:
         # The cache epoch (see :meth:`set_epoch`); 0 until the owner turns the cache on.
         self._epoch_value = 0
         self._filling: dict[str, int] = {}
+        # Per thread: the spaces whose store lock it holds, with the depth of each.
+        self._held = threading.local()
         self._bytes = 0
         self._space_bytes: dict[str, int] = {}
+
+    @contextlib.contextmanager
+    def holding(self, space_id: str) -> Iterator[None]:
+        """Mark this thread as holding *space_id*'s store lock, so its reads go to the store."""
+        spaces = _held_spaces(self._held)
+        spaces[space_id] = spaces.get(space_id, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = spaces[space_id] - 1
+            if remaining > 0:
+                spaces[space_id] = remaining
+            else:
+                del spaces[space_id]
+
+    def holds_lock(self, space_id: str) -> bool:
+        """Whether the calling thread holds *space_id*'s store lock."""
+        return _held_spaces(self._held).get(space_id, 0) > 0
 
     def files(self, inner: SpaceFiles, space_id: str, scope: str) -> CachedSpaceFiles:
         """*inner*, cached under the space and scope (``"shared"``, or a viewer's key)."""
@@ -339,12 +366,11 @@ class CachedSpaceFiles(SpaceFiles):
         self._space_id = space_id
         self._scope = scope
         self.batches_reads = inner.batches_reads
-        # Reads inside a store lock go to the store: a cached value may predate a write that
-        # the lock holder must see (a tombstone reclaimed by another writer, for one).
-        self._locked = threading.local()
 
     def _inside_lock(self) -> bool:
-        return getattr(self._locked, "depth", 0) > 0
+        # Reads inside a store lock go to the store: a cached value may predate a write the lock
+        # holder must see. The depth is per space, so every wrapper of the space agrees.
+        return self._cache.holds_lock(self._space_id)
 
     def _key(self, directory: str, kind: str, name: str) -> EntryKey:
         return (self._space_id, self._scope, directory, kind, name)
@@ -410,13 +436,8 @@ class CachedSpaceFiles(SpaceFiles):
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
-        with self._inner.exclusive(name) as held:
-            depth = getattr(self._locked, "depth", 0)
-            self._locked.depth = depth + 1
-            try:
-                yield held
-            finally:
-                self._locked.depth = depth
+        with self._inner.exclusive(name) as held, self._cache.holding(self._space_id):
+            yield held
 
     def delete_tree(self, path: str) -> None:
         path = _normalized(path)
