@@ -11,10 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-import pytest
 
 from omnigent.entities import Conversation, ResolvedAccess, ScheduledTask
 from omnigent.errors import OmnigentError
@@ -36,12 +36,17 @@ from omnigent.server.permissions import (
 )
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access_and_level_sync
 from omnigent.server.routes._sessions import orchestration
-from omnigent.server.routes.scheduled_task_permissions import register_scheduled_task_permissions_routes
 from omnigent.server.routes.comments import create_comments_router
+from omnigent.server.routes.scheduled_task_permissions import (
+    register_scheduled_task_permissions_routes,
+)
 from omnigent.server.routes.sessions import routes_items, routes_resources
 from omnigent.server.routes.sessions.routes_permissions import register_permissions_routes
 from omnigent.server.session_orchestration import require_owned_session
-from omnigent.server.session_sharing import SCHEDULED_TASK_GRANT_LEVELS, require_sharing_mode_allows_grant
+from omnigent.server.session_sharing import (
+    SCHEDULED_TASK_GRANT_LEVELS,
+    require_sharing_mode_allows_grant,
+)
 from omnigent.server.sharing_settings import PublicSharingMaxLevel, public_sharing_policy_scope
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -60,7 +65,9 @@ def test_resource_browse_owner_check_uses_permission_ranks():
     assert "level >= LEVEL_OWNER" not in source
 
 
-@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER])
+@pytest.mark.parametrize(
+    "level", [LEVEL_READ, LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER]
+)
 def test_session_owner_check_uses_permission_ranks(tmp_path: Path, level: int) -> None:
     # Side chats and the side-chat listing are owner-only; a comment grant is stored as 5.
     uri = f"sqlite:///{tmp_path / 'permissions.db'}"
@@ -80,8 +87,12 @@ def test_session_owner_check_uses_permission_ranks(tmp_path: Path, level: int) -
 
 
 @pytest.mark.parametrize("min_level", [LEVEL_OWNER, LEVEL_EDIT])
-@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER])
-def test_owned_session_check_uses_permission_ranks(tmp_path: Path, level: int, min_level: int) -> None:
+@pytest.mark.parametrize(
+    "level", [LEVEL_READ, LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER]
+)
+def test_owned_session_check_uses_permission_ranks(
+    tmp_path: Path, level: int, min_level: int
+) -> None:
     # Orchestration senders must own their session and peer messages need an editable
     # destination; a comment grant is stored as 5, above both raw levels.
     uri = f"sqlite:///{tmp_path / 'permissions.db'}"
@@ -89,11 +100,19 @@ def test_owned_session_check_uses_permission_ranks(tmp_path: Path, level: int, m
     permissions = SqlAlchemyPermissionStore(uri)
     conversation = conversations.create_conversation(workspace=str(tmp_path))
     permissions.grant("collaborator@example.com", conversation.id, level)
-    allowed = level == LEVEL_OWNER if min_level == LEVEL_OWNER else level in (LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER)
+    allowed = (
+        level == LEVEL_OWNER
+        if min_level == LEVEL_OWNER
+        else level in (LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER)
+    )
 
     def check() -> Conversation:
         return require_owned_session(
-            conversation.id, "collaborator@example.com", conversations, permissions, min_level=min_level
+            conversation.id,
+            "collaborator@example.com",
+            conversations,
+            permissions,
+            min_level=min_level,
         )
 
     if allowed:
@@ -110,7 +129,9 @@ class ProjectGrant:
     user_id: str
     level: int
 
-    def session_levels(self, user_id: str | None, sessions: Sequence[Conversation]) -> dict[str, int]:
+    def session_levels(
+        self, user_id: str | None, sessions: Sequence[Conversation]
+    ) -> dict[str, int]:
         return {session.id: self.level for session in sessions} if user_id == self.user_id else {}
 
     def shares_input(self, user_id: str, session: Conversation) -> bool:
@@ -118,7 +139,9 @@ class ProjectGrant:
 
 
 @pytest.fixture
-def owned_session(tmp_path: Path) -> tuple[SqlAlchemyConversationStore, SqlAlchemyPermissionStore, Conversation]:
+def owned_session(
+    tmp_path: Path,
+) -> tuple[SqlAlchemyConversationStore, SqlAlchemyPermissionStore, Conversation]:
     uri = f"sqlite:///{tmp_path / 'permissions.db'}"
     conversations = SqlAlchemyConversationStore(uri)
     permissions = SqlAlchemyPermissionStore(uri)
@@ -128,7 +151,8 @@ def owned_session(tmp_path: Path) -> tuple[SqlAlchemyConversationStore, SqlAlche
 
 
 @pytest.mark.parametrize(
-    ("level", "refused"), [(LEVEL_READ, False), (LEVEL_COMMENT, False), (LEVEL_EDIT, True), (LEVEL_MANAGE, True)]
+    ("level", "refused"),
+    [(LEVEL_READ, False), (LEVEL_COMMENT, False), (LEVEL_EDIT, True), (LEVEL_MANAGE, True)],
 )
 def test_private_session_check_ignores_comment_grants(
     owned_session: tuple[SqlAlchemyConversationStore, SqlAlchemyPermissionStore, Conversation],
@@ -141,7 +165,12 @@ def test_private_session_check_ignores_comment_grants(
 
     def check() -> Conversation:
         return require_owned_session(
-            conversation.id, "owner@example.com", conversations, permissions, private=True, owner_private=True
+            conversation.id,
+            "owner@example.com",
+            conversations,
+            permissions,
+            private=True,
+            owner_private=True,
         )
 
     if refused:
@@ -151,7 +180,9 @@ def test_private_session_check_ignores_comment_grants(
         assert check().id == conversation.id
 
 
-@pytest.mark.parametrize(("conferred", "allowed"), [(LEVEL_READ, False), (LEVEL_EDIT, True), (LEVEL_MANAGE, True)])
+@pytest.mark.parametrize(
+    ("conferred", "allowed"), [(LEVEL_READ, False), (LEVEL_EDIT, True), (LEVEL_MANAGE, True)]
+)
 def test_project_access_satisfies_comment_level(
     owned_session: tuple[SqlAlchemyConversationStore, SqlAlchemyPermissionStore, Conversation],
     conferred: int,
@@ -161,7 +192,9 @@ def test_project_access_satisfies_comment_level(
     conversations, permissions, conversation = owned_session
     with project_session_access_scope(ProjectGrant("member@example.com", conferred)):
         assert (
-            check_session_access("member@example.com", conversation.id, LEVEL_COMMENT, permissions, conversations)
+            check_session_access(
+                "member@example.com", conversation.id, LEVEL_COMMENT, permissions, conversations
+            )
             is allowed
         )
         if allowed:
@@ -172,7 +205,11 @@ def test_project_access_satisfies_comment_level(
         else:
             with pytest.raises(OmnigentError):
                 require_access_and_level_sync(
-                    "member@example.com", conversation.id, LEVEL_COMMENT, permissions, conversations
+                    "member@example.com",
+                    conversation.id,
+                    LEVEL_COMMENT,
+                    permissions,
+                    conversations,
                 )
 
 
@@ -190,7 +227,9 @@ def test_project_access_raises_a_comment_grant(
 
 
 def test_displayed_level_ranks_comment_below_public_edit() -> None:
-    access = ResolvedAccess(is_admin=False, user_grant_level=LEVEL_COMMENT, public_grant_level=LEVEL_EDIT)
+    access = ResolvedAccess(
+        is_admin=False, user_grant_level=LEVEL_COMMENT, public_grant_level=LEVEL_EDIT
+    )
     with public_sharing_policy_scope(lambda: PublicSharingMaxLevel.EDIT):
         assert resolved_level(access) == LEVEL_EDIT
     assert resolved_level(access) == LEVEL_COMMENT
@@ -207,7 +246,9 @@ def test_session_list_and_orphan_settling_rank_levels() -> None:
 
 @pytest.mark.parametrize("comment_sharing", [False, True])
 @pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_COMMENT])
-def test_session_comment_grants_need_comment_sharing(tmp_path: Path, comment_sharing: bool, level: int) -> None:
+def test_session_comment_grants_need_comment_sharing(
+    tmp_path: Path, comment_sharing: bool, level: int
+) -> None:
     uri = f"sqlite:///{tmp_path / 'permissions.db'}"
     conversations = SqlAlchemyConversationStore(uri)
     permissions = SqlAlchemyPermissionStore(uri)
@@ -231,7 +272,8 @@ def test_session_comment_grants_need_comment_sharing(tmp_path: Path, comment_sha
     app.include_router(router)
     with TestClient(app, headers={"X-Forwarded-Email": "owner@example.com"}) as client:
         response = client.put(
-            f"/sessions/{conversation.id}/permissions", json={"user_id": "reviewer@example.com", "level": level}
+            f"/sessions/{conversation.id}/permissions",
+            json={"user_id": "reviewer@example.com", "level": level},
         )
 
     allowed = comment_sharing or level != LEVEL_COMMENT
@@ -248,7 +290,7 @@ def test_read_only_sharing_allows_comment_for_sessions_only(mode: SharingMode) -
     with pytest.raises(OmnigentError):
         require_sharing_mode_allows_grant(state, level=LEVEL_EDIT, load_workspace=lambda: "/repo")
     # Automations grant Read only, whatever the session policy allows.
-    assert SCHEDULED_TASK_GRANT_LEVELS == frozenset({LEVEL_READ})
+    assert frozenset({LEVEL_READ}) == SCHEDULED_TASK_GRANT_LEVELS
 
 
 def test_automation_grant_refuses_comment_even_with_comment_sharing(tmp_path: Path) -> None:
@@ -281,7 +323,8 @@ def test_automation_grant_refuses_comment_even_with_comment_sharing(tmp_path: Pa
     app.include_router(router)
     with TestClient(app) as client:
         response = client.put(
-            f"/scheduled-tasks/{task.id}/permissions", json={"user_id": "reviewer@example.com", "level": LEVEL_COMMENT}
+            f"/scheduled-tasks/{task.id}/permissions",
+            json={"user_id": "reviewer@example.com", "level": LEVEL_COMMENT},
         )
 
     assert response.status_code == 400, response.text
@@ -334,12 +377,16 @@ def workspace_client(
             file.unlink()
         return httpx.Response(200, json={"content": file.read_text() if file.exists() else None})
 
-    runner = httpx.AsyncClient(base_url="http://runner.test", transport=httpx.MockTransport(runner_response))
+    runner = httpx.AsyncClient(
+        base_url="http://runner.test", transport=httpx.MockTransport(runner_response)
+    )
 
     async def runner_client(session_id: str, *, conversation: Conversation) -> httpx.AsyncClient:
         return runner
 
-    async def connected_runner(*, conv: Conversation, **kwargs: object) -> tuple[None, Conversation]:
+    async def connected_runner(
+        *, conv: Conversation, **kwargs: object
+    ) -> tuple[None, Conversation]:
         return None, conv
 
     monkeypatch.setattr(routes_resources, "_get_runner_client_for_resource_access", runner_client)
@@ -379,7 +426,9 @@ def test_working_file_reads(workspace_client: WorkspaceClient, path: str) -> Non
 
 
 @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
-def test_working_file_mutations_require_edit(workspace_client: WorkspaceClient, method: str) -> None:
+def test_working_file_mutations_require_edit(
+    workspace_client: WorkspaceClient, method: str
+) -> None:
     response = workspace_client.client.request(
         method,
         workspace_client.filesystem_url + "/note.txt",
@@ -405,5 +454,9 @@ def test_comments_require_comment_permission(workspace_client: WorkspaceClient) 
 
 
 def test_host_file_reads_require_owner(workspace_client: WorkspaceClient) -> None:
-    response = workspace_client.client.get(workspace_client.filesystem_url + "/etc/passwd?base=host")
-    assert response.status_code == (200 if workspace_client.level == LEVEL_OWNER else 403), response.text
+    response = workspace_client.client.get(
+        workspace_client.filesystem_url + "/etc/passwd?base=host"
+    )
+    assert response.status_code == (200 if workspace_client.level == LEVEL_OWNER else 403), (
+        response.text
+    )

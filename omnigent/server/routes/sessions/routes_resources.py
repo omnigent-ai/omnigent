@@ -1367,7 +1367,7 @@ def register_resources_routes(
                 permission_store,
                 conversation_store,
             )
-        return level == LEVEL_OWNER
+        return level_satisfies(level, LEVEL_OWNER)
 
     def _resolve_browse_path(request: Request, client_path: str) -> tuple[bool, str]:
         """Resolve a filesystem request path against its declared base.

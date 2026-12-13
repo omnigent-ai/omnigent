@@ -13,7 +13,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, level_satisfies
 from omnigent.server.feature_flags import Feature
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
@@ -36,7 +36,8 @@ def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionS
     cursor: str | None = None
     while True:
         grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
-        if any(g.user_id != user_id and g.level >= LEVEL_EDIT for g in grants):
+        # A Comment grant's raw level is above Edit's but cannot add input, so rank levels.
+        if any(g.user_id != user_id and level_satisfies(g.level, LEVEL_EDIT) for g in grants):
             return True
         if cursor is None:
             return False
@@ -126,7 +127,7 @@ def require_owned_session(
             if min_level == LEVEL_OWNER
             else permissions.get_direct(user_id, current.id)
         )
-        if grant is None or grant.level < min_level:
+        if grant is None or not level_satisfies(grant.level, min_level):
             break
         if private:
             # Owner-private data stays closed to editors of a shared session.
