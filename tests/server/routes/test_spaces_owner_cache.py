@@ -920,8 +920,15 @@ def test_a_write_succeeds_when_its_push_fails(
                 json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
                 headers=_as(ALICE),
             )
+            assert response.status_code == 200, response.text
+            fetched = client.post(
+                f"/v1/spaces/{space['id']}/rpc",
+                json=_rpc(space, "get", id=response.json()["result"]["id"]),
+                headers=_as(ALICE),
+            )
 
-    assert response.status_code == 200, response.text
+    # The write committed and persists, even though its push never left the hub.
+    assert fetched.json()["result"]["value"] == {"title": "Ship"}
 
 
 def test_a_malformed_space_id_never_reaches_the_ownership_provider(
@@ -1400,24 +1407,23 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
 def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_with_4409(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.server import spaces as spaces_routes
-
     owner = _Ownership(True)
-    original = spaces_routes.workspace_registration
+    registrations = stores.permissions.account_registrations
+    lost: list[str] = []
 
-    current: dict[str, str] = {}
+    def lose_meanwhile(user_ids: list[str]) -> dict:
+        # The real account lookup runs, and ownership is lost before its caller sees it.
+        answer = registrations(user_ids)
+        if lost:
+            owner.notify_lost(lost.pop())
+        return answer
 
-    def lose_ownership_meanwhile(raw):  # type: ignore[no-untyped-def]
-        if "space" in current:
-            owner.notify_lost(current.pop("space"))
-        return original(raw)
-
-    monkeypatch.setattr(spaces_routes, "workspace_registration", lose_ownership_meanwhile)
+    monkeypatch.setattr(stores.permissions, "account_registrations", lose_meanwhile)
     with _client_for(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
-        current["space"] = space["id"]
+        lost.append(space["id"])
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.receive_json()
