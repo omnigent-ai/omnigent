@@ -2440,6 +2440,7 @@ def create_app(
     ) = None,
     harness_install: bool | Callable[[], bool] | None = None,
     mcp_disabled_servers: bool | Callable[[], bool] | None = None,
+    import_save_concurrency: int | Callable[[], int] | None = None,
     server_config: dict[str, Any] | None = None,
     feature_flags: FeatureFlags | None = None,
     extension_state: ExtensionPluginState | None = None,
@@ -3556,6 +3557,8 @@ def create_app(
         project_store.set_access_provider(app.state.project_access_provider)
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
+    # Saves per local-session import; the route reads it per request.
+    app.state.import_save_concurrency = import_save_concurrency
     app.state.automations = True if automations is None else automations
     app.state.policy_modules = list(policy_modules or [])
 
