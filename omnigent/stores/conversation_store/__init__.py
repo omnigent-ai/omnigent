@@ -984,6 +984,19 @@ class ConversationStore(ABC):
         """
         ...
 
+    def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
+        """
+        Return which of these external (harness) session ids a conversation still records.
+
+        One bounded lookup, so a caller can check a remembered id set against
+        persistence before trusting it. A backend that does not override this
+        raises ``NotImplementedError``, and the caller then trusts nothing.
+
+        :param external_session_ids: Source harness session ids, e.g. ``["ses_abc"]``.
+        :returns: The subset that some conversation records.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def get_runner_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
         """

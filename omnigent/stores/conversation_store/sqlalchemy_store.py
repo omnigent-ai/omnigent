@@ -1937,6 +1937,20 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         return matches[0] if matches else None
 
+    def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
+        """One ``IN`` lookup on the external-id index, scoped to the current workspace."""
+        if not external_session_ids:
+            return set()
+        with self._session("select_existing_external_session_ids") as session:
+            return set(
+                session.execute(
+                    select(SqlConversationMetadata.external_session_id).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.external_session_id.in_(external_session_ids),
+                    )
+                ).scalars()
+            )
+
     def get_runner_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
         """
         Single ``SELECT id, runner_id WHERE id IN (...)`` — bulk

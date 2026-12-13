@@ -83,6 +83,13 @@ class FakeConversationStore:
         conversation_id = self.external.get(external_session_id)
         return self.conversations.get(conversation_id) if conversation_id else None
 
+    def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
+        return {
+            sid
+            for sid in external_session_ids
+            if self.find_conversation_by_external_session_id(sid) is not None
+        }
+
     def create_conversation(self, **kwargs: Any) -> Any:
         conversation_id = kwargs["conversation_id"]
         if conversation_id in self.conversations:

@@ -5861,6 +5861,21 @@ def test_find_conversation_by_external_session_id_matches_column_without_labels(
     assert conversation_store.find_conversation_by_external_session_id("sid-absent") is None
 
 
+async def test_existing_external_session_ids_reports_only_recorded_ids(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """One lookup for the import continuation cache: a deleted id stops matching."""
+    conv = conversation_store.create_conversation(title="native run")
+    conversation_store.set_external_session_id(conv.id, "sid-native")
+    assert conversation_store.existing_external_session_ids(["sid-native", "sid-absent"]) == {
+        "sid-native"
+    }
+    assert conversation_store.existing_external_session_ids([]) == set()
+
+    assert await conversation_store.delete_conversation(conv.id)
+    assert conversation_store.existing_external_session_ids(["sid-native"]) == set()
+
+
 def test_find_conversation_by_external_session_id_returns_earliest(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,

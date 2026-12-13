@@ -471,6 +471,17 @@ def _remember_continue_skip_ids(user_id: str | None, host_id: str, ids: Iterable
         _CONTINUE_SKIP_IDS[(user_id, host_id)] = tuple(newest)
 
 
+async def _still_imported_ids(conversation_store: ConversationStore, ids: list[str]) -> list[str]:
+    """The remembered ids the store still records; a deleted session must be read again."""
+    if not ids:
+        return []
+    try:
+        present = await asyncio.to_thread(conversation_store.existing_external_session_ids, ids)
+    except NotImplementedError:
+        return []
+    return [sid for sid in ids if sid in present]
+
+
 def _host_skips_known(host_conn: object) -> bool:
     """Whether the host can skip sessions the server already has, unread."""
     capabilities = getattr(getattr(host_conn, "hello", None), "capabilities", None) or ()
@@ -1430,7 +1441,11 @@ def create_imports_router(
         host_skipped = 0
         # Keyed by the registry's canonical id, whatever spelling the client used.
         skip_ids = (
-            _continue_skip_ids(user_id, host_conn.host_id) if body.session_id is None else []
+            await _still_imported_ids(
+                conversation_store, _continue_skip_ids(user_id, host_conn.host_id)
+            )
+            if body.session_id is None
+            else []
         )
         # External ids this run confirmed are in the store (imported or
         # already there), remembered if the run stops early.

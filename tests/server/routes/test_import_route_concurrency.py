@@ -635,6 +635,30 @@ class ImportConcurrencyTest(ImportPatchTestCase):
 
         _run(scenario())
 
+    def test_a_session_deleted_after_an_interrupted_batch_is_read_again(self) -> None:
+        # The remembered ids are a hint: a session deleted before the re-run must
+        # be sent to the host again instead of skipped as already imported.
+        async def scenario() -> None:
+            store = SlowStore()
+            first = ScriptedHost()
+            await _stream(
+                _app(store, first, 4),
+                first,
+                [_session("s0", total=2), ("disconnected", {})],
+            )
+            assert imports_module._continue_skip_ids(None, HOST_ID) == ["s0"]
+            await store.delete_conversation(_cid("s0"))
+
+            second = ScriptedHost()
+            events = await _stream(
+                _app(store, second, 4), second, [_session("s0", total=1), _done()]
+            )
+            assert second.sent[0].skip_external_session_ids == []
+            assert _kinds(events, "done")[0]["imported"] == 1
+            assert store.find_conversation_by_external_session_id("s0") is not None
+
+        _run(scenario())
+
     def test_client_gone_rolls_back_saves_in_flight_and_stops_the_host(self) -> None:
         async def scenario() -> None:
             store = SlowStore(delay=0.01)

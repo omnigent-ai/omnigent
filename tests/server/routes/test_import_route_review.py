@@ -64,10 +64,12 @@ class ContinueSkipCacheTest(ImportPatchTestCase):
         imports_module._remember_continue_skip_ids(None, HOST_ID, ["s0"])
 
         async def scenario() -> None:
+            # The remembered id is only sent while the store still records it.
+            store = FakeConversationStore()
+            store.create_conversation(conversation_id="conv_s0", title="s0")
+            store.set_external_session_id("conv_s0", "s0")
             pair = TunnelPair()
-            app = imports_app(
-                FakeConversationStore(), host_registry=pair.registry, host=host_record()
-            )
+            app = imports_app(store, host_registry=pair.registry, host=host_record())
             with patch_local_sessions({"s1": local_session("s1")}):
                 async with pair:
                     async with client(app) as http:
