@@ -3923,7 +3923,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         previous = row.value if row is not None else None
         value = change.apply(previous)
-        if row is None and value is not None and session.get_bind().dialect.name == "postgresql":
+        if (
+            row is None
+            and value is not None
+            and is_postgresql_family(session.get_bind().dialect.name)
+        ):
             from sqlalchemy.dialects.postgresql import insert as pg_insert
 
             # A legacy writer can insert the missing key without locking the conversation.
