@@ -1,8 +1,4 @@
-"""An over-long local history imports its first items, with a notice item at the end.
-
-A Claude or Codex transcript over the read budget is parsed only until the item cap
-or the budget is reached.
-"""
+"""An over-long local history imports its first items, with a notice item at the end."""
 
 from __future__ import annotations
 
@@ -17,13 +13,11 @@ from typing import Any
 from unittest import mock
 
 from omnigent.entities import (
-    CompactionData,
     ErrorData,
     MessageData,
     NewConversationItem,
     parse_item_data,
 )
-from omnigent.harnesses.claude_native.bridge import read_transcript_items_from_offset
 from omnigent.server.routes import imports as imports_module
 from omnigent.session_import import local as local_module
 from omnigent.session_import.local import (
@@ -32,7 +26,6 @@ from omnigent.session_import.local import (
     cap_import_items,
     load_local_session,
 )
-from omnigent.session_import.models import from_last_compaction
 from tests._helpers.claude_compaction import claude_record, retained_compaction_transcript
 
 _CLAUDE_ID = "a1b2c3d4-1234-5678-9abc-def012345670"
@@ -140,14 +133,10 @@ class CapImportItemsTest(unittest.TestCase):
         ).to_item()
         assert reparsed.data == notice.data
 
-    def test_notice_wording_for_one_item_and_an_unknown_count(self) -> None:
+    def test_notice_wording_for_one_item_kept(self) -> None:
         kept, _dropped = cap_import_items(_turns(1)[:3], max_items=2)
         assert _err(kept[-1]).message.endswith(
             "only its first 1 item was imported; the 2 later items were left out."
-        )
-        unknown = local_module._trimmed_history_notice(None, 1)
-        assert _err(unknown).message.endswith(
-            "only its first 1 item was imported; later history was left out."
         )
 
     def test_default_cap_is_the_server_limit(self) -> None:
@@ -320,7 +309,7 @@ class LoadLocalSessionTrimTest(LoaderTrimTestCase):
         assert len(session.items) == self.cap
         assert _text(session.items[0]) == "turn 0"
         assert _notice(session).message.endswith("the 31 later items were left out.")
-        assert (session.trimmed_item_count, session.later_history_omitted) == (31, False)
+        assert session.trimmed_item_count == 31
         assert session.native_title is None
         assert session.title == "turn 0"
 
@@ -342,7 +331,6 @@ class LoadLocalSessionTrimTest(LoaderTrimTestCase):
         write_claude_transcript(self.home, _CLAUDE_ID, turns=2)
         session = load_local_session("claude", _CLAUDE_ID)
         assert session.trimmed_item_count == 0
-        assert session.later_history_omitted is False
         assert len(session.items) == 8
         assert all(item.type != "error" for item in session.items)
         assert session == local_module.load_claude_session(_CLAUDE_ID)
@@ -362,7 +350,6 @@ class LoadLocalSessionTrimTest(LoaderTrimTestCase):
         assert session.title == "turn 5"
 
 
-# --- Budgeted read: a transcript larger than IMPORT_READ_BUDGET_BYTES is parsed only that far. ---
 def _notice(session: Any) -> ErrorData:
     notice = _err(session.items[-1])
     assert notice.code == IMPORT_TRIMMED_NOTICE_CODE, notice
@@ -530,24 +517,8 @@ def _write_codex(
     return path
 
 
-class BudgetTestCase(LoaderTrimTestCase):
-    """Real transcripts with a small read budget; the cap is large unless a test lowers it."""
-
-    cap = 1000
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.budget(4096)
-        # Fixtures are tiny; let the compaction trim apply as it would past 2 MiB.
-        self.enterContext(mock.patch.object(local_module, "_IMPORT_COMPACT_TRIM_BYTES", 0))
-
-    def budget(self, size: int) -> None:
-        self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", size))
-
-    def full_read(self, source: str, session_id: str) -> Any:
-        """The same transcript read whole (the budget made larger than the file)."""
-        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", 1 << 40):
-            return load_local_session(source, session_id)  # type: ignore[arg-type]
+class LoaderShapeTest(LoaderTrimTestCase):
+    """Loader outputs for tool-only sessions and Codex native titles."""
 
     def assert_importable(self, session: Any) -> None:
         """What the CLI and the host would send passes the server's own validation."""
@@ -569,145 +540,6 @@ class BudgetTestCase(LoaderTrimTestCase):
         )
         assert len(session.items) <= IMPORT_MAX_ITEMS
 
-
-class UnderBudgetTest(BudgetTestCase):
-    def test_a_file_within_the_budget_takes_the_full_read_unchanged(self) -> None:
-        path = _write_claude(self.home, _CLAUDE_ID, [r for n in range(3) for r in _claude_turn(n)])
-        rollout = _write_codex(
-            self.home, _CODEX_ID, [line for n in range(3) for line in _codex_turn(n)]
-        )
-        self.budget(max(path.stat().st_size, rollout.stat().st_size))
-        with (
-            mock.patch.object(
-                local_module, "_load_claude_budgeted", side_effect=AssertionError("budgeted")
-            ),
-            mock.patch.object(
-                local_module, "_load_codex_budgeted", side_effect=AssertionError("budgeted")
-            ),
-        ):
-            claude = load_local_session("claude", _CLAUDE_ID)
-            codex = load_local_session("codex", _CODEX_ID)
-        assert len(claude.items) == 12 and not _has_notice(claude)
-        assert (claude.trimmed_item_count, claude.later_history_omitted) == (0, False)
-        assert len(codex.items) == 13 and not _has_notice(codex)
-
-    def test_budgeted_parser_matches_the_offset_reader(self) -> None:
-        # Same records, items, ids and order as the reader the full load uses.
-        records: list[dict[str, Any] | str] = [r for n in range(30) for r in _claude_turn(n)]
-        records[40:40] = ['{"type":"ai-title","aiTitle":"t"}', "not json", "[1, 2]"]
-        path = _write_claude(self.home, _CLAUDE_ID, records, tail='{"partial":')
-        self.budget(1 << 40)
-        items, stopped_early = local_module._read_claude_head(path, 0)
-        expected = read_transcript_items_from_offset(
-            path, 0, start_line=0, agent_name="claude-native-ui"
-        ).items
-        assert items == expected and stopped_early is False
-
-
-class ClaudeBudgetTest(BudgetTestCase):
-    def test_reading_stops_at_the_budget_with_a_notice_at_the_end(self) -> None:
-        path = _write_claude(
-            self.home, _CLAUDE_ID, [r for n in range(200) for r in _claude_turn(n)]
-        )
-        session = load_local_session("claude", _CLAUDE_ID)
-        full = self.full_read("claude", _CLAUDE_ID)
-        kept = len(session.items) - 1
-        assert 0 < kept < len(full.items)
-        assert session.items[:kept] == full.items[:kept]
-        assert _notice(session).message == (
-            f"This session was too long to import in full, so only its first {kept:,} items were "
-            "imported; later history was left out."
-        )
-        assert (session.trimmed_item_count, session.later_history_omitted) == (0, True)
-        assert session.title == "turn 0"
-        # Only about the budget was parsed: the kept records fit in it.
-        assert kept * 100 < path.stat().st_size
-        self.assert_importable(session)
-
-    def test_reading_stops_at_the_item_cap(self) -> None:
-        _write_claude(self.home, _CLAUDE_ID, [r for n in range(200) for r in _claude_turn(n)])
-        self.budget(100_000)
-        with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 10):
-            session = load_local_session("claude", _CLAUDE_ID)
-            full = self.full_read("claude", _CLAUDE_ID)
-        assert len(session.items) == 10
-        assert session.items[:9] == full.items[:9]
-        assert session.later_history_omitted is True
-
-    def test_a_full_cap_says_later_history_only_when_items_follow(self) -> None:
-        # A cap of 5 leaves room for 4 items + the notice. Reading continues past
-        # the cap only to see whether anything importable follows.
-        self.budget(1 << 20)
-        records: list[dict[str, Any] | str] = [
-            *_claude_turn(0),
-            '{"type":"ai-title","aiTitle":"Only"}',
-        ]
-        path = _write_claude(self.home, _CLAUDE_ID, records)
-        more = _write_claude(
-            self.home, "b2c3d4e5-1234-5678-9abc-def012345671", [*records, *_claude_turn(1)]
-        )
-        with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 5):
-            items, stopped_early = local_module._read_claude_head(path, 0)
-            assert (len(items), stopped_early) == (4, False)
-            items, stopped_early = local_module._read_claude_head(more, 0)
-            assert (len(items), stopped_early) == (4, True)
-
-    def test_a_giant_first_record_is_imported_whole(self) -> None:
-        giant = "pasted " + "A" * 20_000
-        records = [
-            *_claude_turn(0, prompt=giant),
-            *[r for n in range(1, 50) for r in _claude_turn(n)],
-        ]
-        _write_claude(self.home, _CLAUDE_ID, records)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert _text(session.items[0]) == giant
-        assert session.later_history_omitted is True
-        self.assert_importable(session)
-
-    def test_a_giant_later_record_ends_the_read_before_it(self) -> None:
-        records = [
-            *_claude_turn(0),
-            {"type": "user", "message": {"role": "user", "content": "B" * 20_000}},
-        ]
-        records += [r for n in range(1, 5) for r in _claude_turn(n)]
-        _write_claude(self.home, _CLAUDE_ID, records)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert [i.type for i in session.items] == [
-            "message",
-            "message",
-            "function_call",
-            "function_call_output",
-            "error",
-        ]
-        assert session.later_history_omitted is True
-
-    def test_a_partial_trailing_line_past_the_budget_only_ends_the_read(self) -> None:
-        # (Within the budget a partial line is skipped like the offset reader
-        # does; see test_budgeted_parser_matches_the_offset_reader.)
-        records = [r for n in range(5) for r in _claude_turn(n)]
-        path = _write_claude(
-            self.home, _CLAUDE_ID, records, tail='{"type":"assistant","message":{"role":"assis'
-        )
-        self.budget(path.stat().st_size - 10)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert len(session.items) == 21 and session.later_history_omitted is True
-        self.assert_importable(session)
-
-    def test_one_giant_turn_is_cut_at_the_end(self) -> None:
-        records = [_claude_turn(0)[0], *[r for n in range(300) for r in _claude_tool_step(n)]]
-        _write_claude(self.home, _CLAUDE_ID, records)
-        for cap in (10, 11):
-            with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", cap):
-                self.budget(1 << 20)
-                session = load_local_session("claude", _CLAUDE_ID)
-            assert _text(session.items[0]) == "turn 0" and session.title == "turn 0"
-            assert len(session.items) == cap
-            # cap 10 ends on a call whose output was left out; both still import.
-            assert session.items[-2].type == (
-                "function_call" if cap == 10 else "function_call_output"
-            )
-            self.assert_importable(session)
-
     def test_a_session_of_only_tool_items_imports_untitled(self) -> None:
         _write_claude(self.home, _CLAUDE_ID, [r for n in range(300) for r in _claude_tool_step(n)])
         session = load_local_session("claude", _CLAUDE_ID)
@@ -716,173 +548,6 @@ class ClaudeBudgetTest(BudgetTestCase):
         )
         assert session.title is None
         self.assert_importable(session)
-
-    def test_starts_at_the_last_compaction_like_the_full_read(self) -> None:
-        records = [r for n in range(100) for r in _claude_turn(n)]
-        records[60:60] = [_summary("first summary")]
-        records[-30:-30] = [_summary("last summary")]
-        path = _write_claude(self.home, _CLAUDE_ID, records)
-        self.budget(path.stat().st_size // 2)
-        session = load_local_session("claude", _CLAUDE_ID)
-        full = self.full_read("claude", _CLAUDE_ID)
-        assert _text(session.items[0]) == "last summary" and _msg(session.items[0]).is_meta
-        assert not _has_notice(session)
-        assert [(i.type, i.data) for i in session.items] == [(i.type, i.data) for i in full.items]
-        assert session.title == full.title
-
-    def test_compaction_markers_that_are_not_boundaries_are_skipped(self) -> None:
-        quoted = {
-            "type": "user",
-            "message": {"role": "user", "content": 'look: {"isCompactSummary":true}'},
-        }
-        sidechain = {**_summary("sidechain summary"), "isSidechain": True}
-        records = [r for n in range(50) for r in _claude_turn(n)]
-        records[60:60] = [_summary("real summary")]
-        records[100:100] = [quoted, sidechain]
-        path = _write_claude(self.home, _CLAUDE_ID, records)
-        assert local_module._last_claude_compaction_offset(path) > 0
-        self.budget(path.stat().st_size // 2)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert _text(session.items[0]) == "real summary"
-
-    def test_compaction_then_budget(self) -> None:
-        records = [r for n in range(200) for r in _claude_turn(n)]
-        records[30:30] = [_summary("summary")]
-        _write_claude(self.home, _CLAUDE_ID, records)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert _text(session.items[0]) == "summary"
-        assert session.later_history_omitted is True
-        assert session.title == "turn 10"
-
-    def test_budgeted_read_keeps_the_turns_a_compaction_kept_before_its_summary(self) -> None:
-        # The turns a compaction kept sit before its summary, and the agent resumes with
-        # them after it; a read that starts at the summary drops them.
-        lines = [json.dumps(r) for r in _retained_compaction_transcript()]
-        _write_claude(self.home, _CLAUDE_ID, lines)
-        # The budget covers the file from the first kept turn on, not the older context.
-        self.budget(sum(len(line.encode()) + 1 for line in lines[1:]))
-        session = load_local_session("claude", _CLAUDE_ID)
-        full = self.full_read("claude", _CLAUDE_ID)
-        assert not _has_notice(session)
-        assert [(i.type, i.data) for i in session.items] == [(i.type, i.data) for i in full.items]
-        assert _text(session.items[1]) == "continue the retained request"
-
-    def test_budgeted_read_stopped_before_the_summary_drops_the_turns_it_discarded(self) -> None:
-        # Between a compaction's kept turns and its summary sit turns the agent no longer
-        # sees. A budget that ends before the summary must not import them.
-        records = retained_compaction_transcript(session_id=_CLAUDE_ID)
-        discarded = claude_record(
-            "user", "discarded", "result", "discarded prompt", session_id=_CLAUDE_ID
-        )
-        boundary = next(i for i, r in enumerate(records) if r.get("type") == "system")
-        records.insert(boundary, discarded)
-        records.append(
-            claude_record(
-                "user", "next", "summary", "post-compaction request", session_id=_CLAUDE_ID
-            )
-        )
-        lines = [json.dumps(r) for r in records]
-        _write_claude(self.home, _CLAUDE_ID, lines)
-        # The budget reaches the discarded turn but not the boundary or the summary.
-        self.budget(sum(len(line.encode()) + 1 for line in lines[1 : boundary + 1]))
-        session = load_local_session("claude", _CLAUDE_ID)
-        texts = [_text(item) for item in session.items if isinstance(item.data, MessageData)]
-        assert "discarded prompt" not in texts
-        assert _text(session.items[0]) == "summary of older context"
-        assert texts[-1] == "post-compaction request"
-
-    def test_budgeted_full_history_import_reads_the_whole_transcript(self) -> None:
-        lines = [json.dumps(r) for r in _retained_compaction_transcript()]
-        _write_claude(self.home, _CLAUDE_ID, lines)
-        self.budget(sum(len(line.encode()) + 1 for line in lines[1:]))
-        session = load_local_session("claude", _CLAUDE_ID, full_history=True)
-        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", 1 << 40):
-            full = load_local_session("claude", _CLAUDE_ID, full_history=True)
-        assert not _has_notice(session)
-        assert [i.type for i in session.items] == [
-            "message",
-            "message",
-            "function_call",
-            "function_call_output",
-            "compaction",
-            "message",
-        ]
-        assert [(i.type, i.data) for i in session.items] == [(i.type, i.data) for i in full.items]
-
-    def test_native_title_comes_from_the_whole_file(self) -> None:
-        records: list[dict[str, Any] | str] = [r for n in range(200) for r in _claude_turn(n)]
-        records.append(
-            json.dumps({"type": "custom-title", "customTitle": "Renamed", "sessionId": _CLAUDE_ID})
-        )
-        _write_claude(self.home, _CLAUDE_ID, records)
-        session = load_local_session("claude", _CLAUDE_ID)
-        assert session.later_history_omitted is True
-        assert session.title == "Renamed"
-
-
-class CodexBudgetTest(BudgetTestCase):
-    def test_codex_stops_at_the_budget(self) -> None:
-        _write_codex(self.home, _CODEX_ID, [line for n in range(150) for line in _codex_turn(n)])
-        session = load_local_session("codex", _CODEX_ID)
-        full = self.full_read("codex", _CODEX_ID)
-        kept = len(session.items) - 1
-        assert 0 < kept < len(full.items)
-        assert session.items[:kept] == full.items[:kept]
-        assert _notice(session).message.endswith("later history was left out.")
-        # The injected <environment_context> message is meta, so the title is the first prompt.
-        assert session.title == "turn 0" and session.workspace == "/repo"
-        self.assert_importable(session)
-
-    def test_codex_stops_at_the_item_cap(self) -> None:
-        _write_codex(self.home, _CODEX_ID, [line for n in range(150) for line in _codex_turn(n)])
-        self.budget(50_000)
-        with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 6):
-            session = load_local_session("codex", _CODEX_ID)
-            full = self.full_read("codex", _CODEX_ID)
-        assert session.items[:5] == full.items[:5] and len(session.items) == 6
-        assert session.later_history_omitted is True
-
-    def test_codex_past_the_budget_starts_at_the_full_read_last_compaction(self) -> None:
-        lines = [line for n in range(150) for line in _codex_turn(n)]
-        lines[100:100] = [_codex_compacted("first summary")]
-        lines[-30:-30] = [_codex_compacted("last summary")]
-        lines.append(_codex_line("session_meta", {"id": _CODEX_ID, "cwd": "/moved"}))
-        path = _write_codex(self.home, _CODEX_ID, lines)
-        self.budget(path.stat().st_size // 2)
-        session = load_local_session("codex", _CODEX_ID)
-        full = self.full_read("codex", _CODEX_ID)
-        first = session.items[0].data
-        assert isinstance(first, CompactionData) and first.compacted_messages is not None
-        assert first.compacted_messages[0]["content"][0][
-            "text"
-        ] == "last summary" and not _has_notice(session)
-        # A rollout past the read budget cannot import whole: it keeps the full read's
-        # items from the last compaction on, with the same turn ids and last session_meta cwd.
-        assert session.items == from_last_compaction(full.items)
-        assert session.workspace == full.workspace == "/moved"
-
-    def test_codex_giant_first_record_and_partial_tail(self) -> None:
-        lines = [
-            *_codex_turn(0, prompt="pasted " + "D" * 20_000),
-            *[line for n in range(1, 60) for line in _codex_turn(n)],
-        ]
-        _write_codex(
-            self.home,
-            _CODEX_ID,
-            lines,
-            tail='{"timestamp":"x","type":"response_item","payl',
-            internal=False,
-        )
-        session = load_local_session("codex", _CODEX_ID)
-        assert _text(session.items[0]).startswith("pasted DDD")
-        assert session.later_history_omitted is True
-        self.assert_importable(session)
-
-    def test_codex_giant_later_record_ends_the_read_before_it(self) -> None:
-        lines = [*_codex_turn(0), *_codex_turn(1, prompt="E" * 20_000), *_codex_turn(2)]
-        _write_codex(self.home, _CODEX_ID, lines)
-        session = load_local_session("codex", _CODEX_ID)
-        assert len(session.items) == 1 + 4 + 1 and session.later_history_omitted is True
 
     def test_codex_tool_items_only(self) -> None:
         steps = [

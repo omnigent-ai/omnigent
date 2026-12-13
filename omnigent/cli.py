@@ -7445,8 +7445,6 @@ class _SessionImportResult:
     http_status: int | None = None
     # Latest items left out because the history was over the import cap.
     trimmed_item_count: int = 0
-    # An uncounted amount of later history was left out (reading stopped early).
-    later_history_omitted: bool = False
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
@@ -7454,8 +7452,6 @@ class _SessionImportResult:
 
 def _trimmed_note(result: _SessionImportResult) -> str:
     """`` (later N left out: too long to import in full)`` for a trimmed import."""
-    if result.later_history_omitted:
-        return " (later history left out: too long to import in full)"
     if result.trimmed_item_count <= 0:
         return ""
     return f" (later {result.trimmed_item_count:,} left out: too long to import in full)"
@@ -7946,7 +7942,6 @@ def import_session_command(
             item_count=item_count,
             link=conversation_url(base_url, session_id),
             trimmed_item_count=imported.trimmed_item_count,
-            later_history_omitted=imported.later_history_omitted,
             trimmed=trimmed,
         )
 

@@ -176,21 +176,6 @@ class CliTrimTest(LoaderTrimTestCase):
         assert "Imported 8 item(s) into" in result.output
         assert "left out" not in result.output
 
-    def test_budgeted_read_says_later_history(self) -> None:
-        path = write_claude_transcript(self.home, _CLAUDE_ID, turns=40)
-        self.enterContext(
-            mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", path.stat().st_size // 4)
-        )
-        self.enterContext(mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 1000))
-        (payload,), _calls, result = self._import()
-        assert payload["items"][-1]["data"]["message"].endswith("later history was left out.")
-        imports_module.ImportSessionRequest.model_validate(payload)
-        count = len(payload["items"])
-        assert (
-            f"Imported {count} item(s) (later history left out: too long to import in full) into"
-            in result.output
-        )
-
 
 if __name__ == "__main__":
     unittest.main()
