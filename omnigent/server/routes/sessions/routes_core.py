@@ -171,6 +171,7 @@ from omnigent.server.routes._errors import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
+from omnigent.server.routes._json_response import json_model_response
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
@@ -3304,7 +3305,7 @@ def register_core_routes(
         include_live_status: bool = Query(default=True),
         refresh_state: bool = Query(default=False),
         include_usage: bool = Query(default=True),
-    ) -> SessionResponse:
+    ) -> Response:
         """
         Return a session snapshot: identity, status, and committed
         items.
@@ -3397,7 +3398,8 @@ def register_core_routes(
             session_live_state.reconcile_pending_count(
                 conv.id, conv.pending_elicitation_count, runner_id=conv.runner_id
             )
-        return snapshot
+        # A multi-MB snapshot encodes in Rust instead of jsonable_encoder's Python walk.
+        return json_model_response(snapshot, sub_response=response)
 
     @router.get(
         "/sessions/{session_id}/labels",
