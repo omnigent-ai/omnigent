@@ -125,6 +125,7 @@ import {
 } from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
+import type { LaunchNote } from "./launchNotes";
 import {
   createInitialConversationState,
   hasUnsentWorkToCarry,
@@ -2540,8 +2541,6 @@ export interface PendingInitialPrompt {
    *  first message. Skill invocations don't carry files (same as the
    *  in-session composer's slash-command path). */
   files?: File[];
-  /** The bubble `showHandedOffPrompt` already shows for this prompt, which its send takes over. */
-  pendingTempId?: string;
 }
 
 // First-message handoff from NewChatDialog to ChatPage, keyed by the
@@ -2634,53 +2633,9 @@ export function returnPendingInitialPrompt(
   ]);
 }
 
-/**
- * Show a first message handed to this page (a floating-panel launch) on its session at once, as
- * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
- * Only while the page's URL names the session.
- */
-export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
-  // Switch before the route commits so the page's first paint is this session.
-  void useChatStore.getState().switchTo(conversationId);
-  pendingSeq += 1;
-  const pendingTempId = `pend_${pendingSeq}`;
-  setterFor(conversationId)((s) => ({
-    pendingUserMessages: [
-      ...s.pendingUserMessages,
-      initialDraftBubble(pendingTempId, prompt.text, prompt.files),
-    ],
-  }));
-  setPendingInitialPrompt(conversationId, { ...prompt, pendingTempId });
-}
-
-/**
- * Send a prompt `showHandedOffPrompt` showed under its bubble, as New Chat's hydrate does; nothing
- * once Stop has taken it back. A skill's bubble gives way to the one `sendSlashCommand` shows.
- */
-export function sendHandedOffPrompt(
-  conversationId: string,
-  prompt: PendingInitialPrompt,
-  agentId: string,
-): void {
-  const tempId = prompt.pendingTempId;
-  const shown = setterForState(conversationId)?.pendingUserMessages.some(
-    (p) => p.tempId === tempId && p.initialDraft,
-  );
-  if (!shown) return;
-  const store = useChatStore.getState();
-  if (prompt.skill) {
-    setterFor(conversationId)((s) => ({
-      pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-    }));
-    void store.sendSlashCommand(prompt.skill.name, prompt.skill.args, agentId, {
-      pinnedConversationId: conversationId,
-    });
-    return;
-  }
-  void store.send(prompt.text, agentId, prompt.files ?? [], {
-    pinnedConversationId: conversationId,
-    reusePendingTempId: tempId,
-  });
+/** A launch note's bubble, built from the note each time it renders; the store never holds it. */
+export function launchNoteBubble(note: LaunchNote): PendingUserMessage {
+  return initialDraftBubble(`note_${note.stableId}`, note.text, note.files);
 }
 
 const HARNESS_CATALOG_QUERY = {

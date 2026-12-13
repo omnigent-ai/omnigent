@@ -6,10 +6,8 @@ const bridge = vi.hoisted(() => ({
   dismiss: vi.fn(),
   filePicker: vi.fn(),
   announceSupport: vi.fn(),
-  canHandOffLaunch: vi.fn(),
-  takeLaunchOffer: vi.fn(),
-  confirmLaunchOffer: vi.fn(),
-  declineLaunchOffer: vi.fn(),
+  withdrawLaunchNote: vi.fn(),
+  settleLaunchNote: vi.fn(),
 }));
 const bridgeOf = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/nativeBridge", () => ({ floatingComposerBridge: bridgeOf }));
@@ -19,18 +17,13 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   fetchSessionItemsPage: vi.fn(),
 }));
 vi.mock("@/lib/userInputDelivery", () => ({ sendVerdictFromServer: vi.fn() }));
-vi.mock("@/store/chatStore", () => ({
-  uploadFileBlocks: vi.fn(),
-  setPendingInitialPrompt: vi.fn(),
-  showHandedOffPrompt: vi.fn(),
-}));
+vi.mock("@/store/chatStore", () => ({ uploadFileBlocks: vi.fn() }));
 
 import { ApiError, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { sendVerdictFromServer } from "@/lib/userInputDelivery";
-import { setPendingInitialPrompt, showHandedOffPrompt, uploadFileBlocks } from "@/store/chatStore";
+import { uploadFileBlocks } from "@/store/chatStore";
 import type { FloatingLaunchRequest } from "@/shell/composerPresentation";
 import {
-  acceptLaunchOffer,
   launchFromPanel,
   LAUNCH_MESSAGE_MAX_BYTES,
   OPEN_FAILED_ERROR,
@@ -58,7 +51,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   bridgeOf.mockReturnValue(bridge);
   bridge.openInMainWindow.mockResolvedValue({ ok: true });
-  bridge.canHandOffLaunch.mockResolvedValue(false);
   vi.mocked(uploadFileBlocks).mockResolvedValue([]);
   vi.mocked(postEvent).mockResolvedValue({ queued: false } as Awaited<
     ReturnType<typeof postEvent>
@@ -74,7 +66,11 @@ describe("launchFromPanel", () => {
 
     const outcome = await launchFromPanel(request({ files: [file] }));
 
-    expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null);
+    expect(bridge.openInMainWindow).toHaveBeenCalledWith(
+      "/c/conv_1",
+      null,
+      expect.objectContaining({ sessionId: "conv_1" }),
+    );
     expect(uploadFileBlocks).toHaveBeenCalledWith("conv_1", [file]);
     expect(postEvent).toHaveBeenCalledTimes(1);
     // No hold for an offline host: the panel can't resend later.
@@ -95,8 +91,7 @@ describe("launchFromPanel", () => {
   it("posts nothing when the create already carried the message", async () => {
     const outcome = await launchFromPanel(request({ inputAccepted: true }));
 
-    expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null);
-    expect(bridge.canHandOffLaunch).not.toHaveBeenCalled();
+    expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null, null);
     expect(postEvent).not.toHaveBeenCalled();
     expect(outcome).toEqual(delivered);
   });
@@ -109,6 +104,20 @@ describe("launchFromPanel", () => {
       type: "slash_command",
       data: { kind: "skill", name: "review", arguments: "12", stable_id: postedStableId() },
     });
+  });
+
+  it("gives a skill launch no note and reads no attachment, and posts it once", async () => {
+    const file = new File(["x"], "a.txt");
+    const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+
+    await launchFromPanel(
+      request({ text: "/review 12", skill: { name: "review", args: "12" }, files: [file] }),
+    );
+
+    expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null, null);
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(uploadFileBlocks).not.toHaveBeenCalled();
+    expect(postEvent).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the prompt when the server answers with a refusal", async () => {
@@ -194,6 +203,23 @@ describe("launchFromPanel", () => {
     await expect(launchFromPanel(request())).resolves.toEqual(unknown);
   });
 
+  it("logs a rejected open, and still posts the message", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const gone = new Error("gone");
+    bridge.openInMainWindow.mockRejectedValue(gone);
+
+    expect(await launchFromPanel(request())).toEqual({
+      error: OPEN_FAILED_ERROR,
+      freshComposer: true,
+    });
+    expect(warn).toHaveBeenCalledWith(
+      "[floatingComposer] couldn't open a launch in a main window:",
+      gone,
+    );
+    expect(postEvent).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
   it("still sends the message when the shell throws while opening the session", async () => {
     bridge.openInMainWindow.mockImplementation(() => {
       throw new Error("gone");
@@ -233,279 +259,114 @@ describe("launchFromPanel", () => {
     expect(outcome).toEqual({ error: OPEN_FAILED_ERROR, freshComposer: true });
   });
 
-  describe("when the main window can send the message", () => {
-    it("hands over the message with its attachments as bytes, and posts nothing it sends", async () => {
+  describe("with a launch note for the main window", () => {
+    /** The note the panel handed the main window, which is the third argument of the open. */
+    const shownNote = () =>
+      vi.mocked(bridge.openInMainWindow).mock.calls[0]![2] as { stableId: string };
+
+    it("shows the message as a note before posting it, under the same id the post carries", async () => {
       const file = new File(["hello"], "notes.txt", { type: "text/plain" });
-      bridge.canHandOffLaunch.mockResolvedValue(true);
-      bridge.openInMainWindow.mockResolvedValue({ ok: true, delivery: "page" });
+      vi.mocked(uploadFileBlocks).mockResolvedValue([
+        { type: "input_file", file_id: "file_1", filename: "notes.txt" },
+      ]);
 
       const outcome = await launchFromPanel(request({ files: [file] }));
 
-      expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", {
+      expect(bridge.openInMainWindow).toHaveBeenCalledTimes(1);
+      const [path, message, note] = vi.mocked(bridge.openInMainWindow).mock.calls[0]!;
+      expect(path).toBe("/c/conv_1");
+      expect(message).toBeNull();
+      expect(note).toMatchObject({
+        sessionId: "conv_1",
         text: "Fix the build",
-        skill: null,
-        files: [{ name: "notes.txt", type: "text/plain", bytes: expect.any(Uint8Array) }],
+        files: [expect.objectContaining({ name: "notes.txt", type: "text/plain" })],
       });
-      const [handed] = vi.mocked(bridge.openInMainWindow).mock.calls[0]![1]!.files;
-      expect(new TextDecoder().decode(handed!.bytes)).toBe("hello");
-      expect(uploadFileBlocks).not.toHaveBeenCalled();
-      expect(postEvent).not.toHaveBeenCalled();
-      expect(outcome).toEqual(delivered);
-    });
-
-    it("delivers the message itself when the window didn't send it", async () => {
-      bridge.canHandOffLaunch.mockResolvedValue(true);
-      bridge.openInMainWindow.mockResolvedValue({ ok: true });
-
-      const outcome = await launchFromPanel(request());
-
+      expect(shownNote().stableId).toMatch(/^[0-9a-f]{32}$/);
       expect(postEvent).toHaveBeenCalledTimes(1);
-      expect(outcome).toEqual(delivered);
-    });
-
-    it("hands over a skill launch's name and arguments, never its attachments", async () => {
-      bridge.canHandOffLaunch.mockResolvedValue(true);
-      bridge.openInMainWindow.mockResolvedValue({ ok: true, delivery: "page" });
-
-      await launchFromPanel(
-        request({
-          text: "/review 12",
-          skill: { name: "review", args: "12" },
-          files: [new File(["x"], "a.txt")],
-        }),
+      expect(postedStableId()).toBe(shownNote().stableId);
+      expect(vi.mocked(bridge.openInMainWindow).mock.invocationCallOrder[0]!).toBeLessThan(
+        vi.mocked(postEvent).mock.invocationCallOrder[0]!,
       );
-
-      expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", {
-        text: "/review 12",
-        skill: { name: "review", args: "12" },
-        files: [],
-      });
-      expect(postEvent).not.toHaveBeenCalled();
+      expect(outcome).toEqual(delivered);
+      expect(bridge.withdrawLaunchNote).not.toHaveBeenCalled();
+      // The post went through: the note is cleaned up, and nothing is shown or sent for it.
+      expect(bridge.settleLaunchNote).toHaveBeenCalledWith("conv_1", shownNote().stableId);
     });
 
-    it.each([
-      [
-        "says it can't take the message",
-        (_cause: Error) => bridge.canHandOffLaunch.mockResolvedValue(false),
-        false,
-      ],
-      [
-        "has no way to ask",
-        (_cause: Error) => bridgeOf.mockReturnValue({ ...bridge, canHandOffLaunch: undefined }),
-        false,
-      ],
-      ["fails to answer", (cause: Error) => bridge.canHandOffLaunch.mockRejectedValue(cause), true],
-    ])("reads no attachment bytes when the shell %s", async (_case, setUp, logged) => {
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const cause = new Error("shell gone");
-      setUp(cause);
-      const file = new File(["x"], "a.txt");
-      const read = vi.spyOn(file, "arrayBuffer");
+    it("hands the note the attachment's bytes, as they were read", async () => {
+      const file = new File([new Uint8Array([104, 105])], "a.txt", { type: "text/plain" });
 
       await launchFromPanel(request({ files: [file] }));
 
-      expect(read).not.toHaveBeenCalled();
-      expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null);
-      if (logged) {
-        expect(warn).toHaveBeenCalledWith(
-          "[floatingComposer] couldn't prepare a launch's message:",
-          cause,
-        );
-      } else {
-        expect(warn).not.toHaveBeenCalled();
-      }
+      const [, , note] = vi.mocked(bridge.openInMainWindow).mock.calls[0]!;
+      expect(note.files).toEqual([expect.objectContaining({ name: "a.txt", type: "text/plain" })]);
+      expect(Array.from(note.files[0].bytes)).toEqual([104, 105]);
+    });
+
+    it("gives no note for an attachment it can't read, and still posts once", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const broken = new File(["x"], "broken.txt");
+      vi.spyOn(broken, "arrayBuffer").mockRejectedValue(new Error("unreadable"));
+
+      expect(await launchFromPanel(request({ files: [broken] }))).toEqual(delivered);
+      expect(warn).toHaveBeenCalledWith(
+        "[floatingComposer] couldn't prepare a launch's note:",
+        expect.any(Error),
+      );
+      expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null, null);
+      expect(postEvent).toHaveBeenCalledTimes(1);
       warn.mockRestore();
     });
 
-    it("reads no attachment bytes past the shared size cap", async () => {
-      const big = new File(["x"], "big.bin");
+    it("builds no note, and reads no attachment, on a shell that can't settle one", async () => {
+      bridgeOf.mockReturnValue({
+        openInMainWindow: vi.fn().mockResolvedValue({ ok: true }),
+        withdrawLaunchNote: vi.fn(),
+      });
+      const file = new File(["x"], "notes.txt", { type: "text/plain" });
+      const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+
+      expect(await launchFromPanel(request({ files: [file] }))).toEqual(delivered);
+      expect(arrayBuffer).not.toHaveBeenCalled();
+      expect(postEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it("withdraws its note when the server refuses the post", async () => {
+      vi.mocked(postEvent).mockResolvedValue({
+        denied: true,
+      } as Awaited<ReturnType<typeof postEvent>>);
+
+      expect(await launchFromPanel(request())).toEqual(failed);
+      expect(bridge.withdrawLaunchNote).toHaveBeenCalledWith("conv_1", shownNote().stableId);
+    });
+
+    it("withdraws its note when the outcome of the post is unknown", async () => {
+      vi.mocked(postEvent).mockRejectedValue(new Error("connection reset"));
+      vi.mocked(sendVerdictFromServer).mockResolvedValue(null);
+
+      expect(await launchFromPanel(request())).toEqual(unknown);
+      expect(bridge.withdrawLaunchNote).toHaveBeenCalledWith("conv_1", shownNote().stableId);
+    });
+
+    it("sends no note over the shared size cap, and still posts once", async () => {
+      const big = new File(["x"], "big.bin", { type: "application/octet-stream" });
+      const arrayBuffer = vi.spyOn(big, "arrayBuffer");
       Object.defineProperty(big, "size", { value: LAUNCH_MESSAGE_MAX_BYTES + 1 });
-      const read = vi.spyOn(big, "arrayBuffer");
-      bridge.canHandOffLaunch.mockResolvedValue(true);
 
       await launchFromPanel(request({ files: [big] }));
 
-      expect(read).not.toHaveBeenCalled();
-      expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null);
-      expect(uploadFileBlocks).toHaveBeenCalledWith("conv_1", [big]);
-    });
-
-    it("keeps the panel's own files when an attachment can't be read", async () => {
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const file = new File(["x"], "a.txt");
-      vi.spyOn(file, "arrayBuffer").mockRejectedValue(new Error("unreadable"));
-      bridge.canHandOffLaunch.mockResolvedValue(true);
-      vi.mocked(uploadFileBlocks).mockResolvedValue([]);
-
-      await launchFromPanel(request({ files: [file] }));
-
-      expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null);
-      expect(uploadFileBlocks).toHaveBeenCalledWith("conv_1", [file]);
+      expect(arrayBuffer).not.toHaveBeenCalled();
+      expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null, null);
       expect(postEvent).toHaveBeenCalledTimes(1);
-      expect(warn).toHaveBeenCalledWith(
-        "[floatingComposer] couldn't prepare a launch's message:",
-        expect.any(Error),
-      );
-      warn.mockRestore();
     });
 
-    it("reports unknown, not a resend, when opening rejects after the message was handed over", async () => {
-      bridge.canHandOffLaunch.mockResolvedValue(true);
-      bridge.openInMainWindow.mockRejectedValue(new Error("reply lost"));
+    it("still posts once on a shell that predates notes, with nothing to withdraw", async () => {
+      bridgeOf.mockReturnValue({ openInMainWindow: vi.fn().mockResolvedValue({ ok: true }) });
+      vi.mocked(postEvent).mockRejectedValue(new Error("connection reset"));
+      vi.mocked(sendVerdictFromServer).mockResolvedValue(null);
 
-      const outcome = await launchFromPanel(request());
-
-      expect(postEvent).not.toHaveBeenCalled();
-      expect(outcome).toEqual(unknown);
+      expect(await launchFromPanel(request())).toEqual(unknown);
+      expect(postEvent).toHaveBeenCalledTimes(1);
     });
   });
-});
-
-describe("acceptLaunchOffer", () => {
-  const offer = { offerId: 7, sessionId: "conv_1" };
-  const message = {
-    text: "Fix the build",
-    skill: null,
-    files: [{ name: "a.txt", type: "text/plain", bytes: new Uint8Array([104, 105]) }],
-  };
-
-  // The shell routes the page to the session before it offers the message.
-  beforeEach(() => window.history.replaceState({}, "", "/c/conv_1"));
-
-  it("shows the rebuilt message on its session only after the shell confirms it", async () => {
-    bridge.takeLaunchOffer.mockResolvedValue(message);
-    let confirm: (value: boolean) => void = () => {};
-    bridge.confirmLaunchOffer.mockReturnValue(
-      new Promise<boolean>((resolve) => {
-        confirm = resolve;
-      }),
-    );
-
-    const accepted = acceptLaunchOffer(offer);
-    await vi.waitFor(() => expect(bridge.confirmLaunchOffer).toHaveBeenCalledWith(7));
-    expect(showHandedOffPrompt).not.toHaveBeenCalled();
-    confirm(true);
-    await accepted;
-
-    expect(bridge.takeLaunchOffer).toHaveBeenCalledWith(7);
-    expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
-    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
-    expect(showHandedOffPrompt).toHaveBeenCalledTimes(1);
-    const [sessionId, prompt] = vi.mocked(showHandedOffPrompt).mock.calls[0]!;
-    expect(sessionId).toBe("conv_1");
-    expect(prompt.text).toBe("Fix the build");
-    expect(prompt.skill).toBeNull();
-    const [file] = prompt.files!;
-    expect(file).toBeInstanceOf(File);
-    expect(file).toMatchObject({ name: "a.txt", type: "text/plain", size: 2 });
-    expect(new TextDecoder().decode(new Uint8Array(await file!.arrayBuffer()))).toBe("hi");
-    expect(vi.mocked(showHandedOffPrompt).mock.invocationCallOrder[0]!).toBeGreaterThan(
-      bridge.confirmLaunchOffer.mock.invocationCallOrder[0]!,
-    );
-  });
-
-  it("queues a confirmed message for later when the page leaves the session during the confirm", async () => {
-    bridge.takeLaunchOffer.mockResolvedValue(message);
-    bridge.confirmLaunchOffer.mockImplementation(async () => {
-      window.history.replaceState({}, "", "/settings");
-      return true;
-    });
-
-    await acceptLaunchOffer(offer);
-
-    expect(showHandedOffPrompt).not.toHaveBeenCalled();
-    expect(setPendingInitialPrompt).toHaveBeenCalledWith(
-      "conv_1",
-      expect.objectContaining({ text: "Fix the build" }),
-    );
-  });
-
-  it("confirms nothing and queues nothing when an attachment can't be rebuilt", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const broken = {
-      text: "Fix the build",
-      skill: null,
-      files: [{ name: "a.txt", type: "text/plain", bytes: new Uint8Array([1]) }],
-    };
-    // A rebuild that throws part way through, as a corrupt attachment would.
-    Object.defineProperty(broken.files[0], "bytes", {
-      get() {
-        throw new Error("corrupt");
-      },
-    });
-    bridge.takeLaunchOffer.mockResolvedValue(broken);
-
-    await acceptLaunchOffer(offer);
-
-    expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
-    expect(bridge.declineLaunchOffer).toHaveBeenCalledWith(7);
-    expect(showHandedOffPrompt).not.toHaveBeenCalled();
-    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(
-      "[floatingComposer] couldn't take a launch's message:",
-      expect.any(Error),
-    );
-    warn.mockRestore();
-  });
-
-  it("confirms nothing when the page isn't on the session to send it", async () => {
-    bridge.takeLaunchOffer.mockResolvedValue(message);
-    window.history.replaceState({}, "", "/c/conv_other");
-
-    await acceptLaunchOffer(offer);
-
-    expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
-    expect(bridge.declineLaunchOffer).toHaveBeenCalledWith(7);
-    expect(showHandedOffPrompt).not.toHaveBeenCalled();
-    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
-  });
-
-  it("queues nothing when the shell refuses the confirm", async () => {
-    bridge.takeLaunchOffer.mockResolvedValue(message);
-    bridge.confirmLaunchOffer.mockResolvedValue(false);
-
-    await acceptLaunchOffer(offer);
-
-    expect(showHandedOffPrompt).not.toHaveBeenCalled();
-    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
-  });
-
-  it("confirms nothing when there is no message to take", async () => {
-    bridge.takeLaunchOffer.mockResolvedValue(null);
-
-    await acceptLaunchOffer(offer);
-
-    expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
-    expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
-    expect(showHandedOffPrompt).not.toHaveBeenCalled();
-    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
-  });
-
-  it("leaves the message to the panel when taking it fails, and never throws", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    bridge.takeLaunchOffer.mockRejectedValue(new Error("reply lost"));
-
-    await expect(acceptLaunchOffer(offer)).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith(
-      "[floatingComposer] couldn't take a launch's message:",
-      expect.any(Error),
-    );
-    warn.mockRestore();
-
-    expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
-    expect(bridge.declineLaunchOffer).toHaveBeenCalledWith(7);
-    expect(showHandedOffPrompt).not.toHaveBeenCalled();
-    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
-  });
-
-  it.each([["takeLaunchOffer"], ["confirmLaunchOffer"]] as const)(
-    "does nothing on a shell without %s, so the panel delivers",
-    async (missing) => {
-      bridgeOf.mockReturnValueOnce({ ...bridge, [missing]: undefined });
-
-      await acceptLaunchOffer(offer);
-
-      expect(bridge.takeLaunchOffer).not.toHaveBeenCalled();
-    },
-  );
 });
