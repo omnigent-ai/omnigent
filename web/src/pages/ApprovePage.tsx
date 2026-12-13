@@ -136,7 +136,12 @@ export function ApprovePage() {
             });
             return;
           }
-          setState({ kind: "error", message: `Server error: ${res.status}` });
+          // The server shows a request only to people who can answer it.
+          const message =
+            res.status === 403
+              ? "Only people with edit access can answer this request."
+              : `Server error: ${res.status}`;
+          setState({ kind: "error", message });
           return;
         }
         const data: ElicitationData = await res.json();

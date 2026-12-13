@@ -1895,9 +1895,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // per-user, so only the owner may type. They drive the agent via the
   // composer instead. Server enforces this too.
   const terminalReadOnly = !isOwnerLevel(permissionLevel);
-  // Approval verdicts are in-band edit events. Viewers below edit access may still
-  // read the transcript, but must not resolve prompts.
-  const approvalReadOnly = readOnlyReason !== null || !isEditorLevel(permissionLevel);
   const [warmTerminals, setWarmTerminals] = useState<WarmTerminalEntry[]>([]);
   useEffect(() => {
     if (!mountTerminal || !conversationId) return;
@@ -2017,7 +2014,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 agentsError={agentsError}
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
-                readOnly={approvalReadOnly}
+                readOnly={readOnlyReason !== null}
               />
             </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>

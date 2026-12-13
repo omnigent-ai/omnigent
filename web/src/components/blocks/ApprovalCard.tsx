@@ -299,8 +299,8 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
 }
 
 /**
- * Whether the viewer may answer the prompts in the chat below. A read-only viewer sees
- * "Waiting for an editor." instead of the answer controls.
+ * Whether the viewer may answer the prompts in the chat below. A viewer without edit access
+ * is told so instead of seeing the answer controls.
  */
 export const ApprovalAnswerableContext = createContext(true);
 
@@ -908,12 +908,14 @@ export function ApprovalCard({
     ? () => submit(elicitationId, sendFailure.action, sendFailure.content, sendFailure.meta)
     : undefined;
   // No editor can answer in a structurally read-only session.
-  const waitingForEditor = structurallyReadOnly ? (
+  const readOnlyNotice = structurallyReadOnly ? (
     <span className="text-xs italic">
       This session is read only, so this request can't be answered here.
     </span>
   ) : (
-    <span className="text-sm text-muted-foreground">Waiting for an editor.</span>
+    <span className="text-sm text-muted-foreground">
+      Only people with edit access can answer this request.
+    </span>
   );
   const sendFailureText =
     sendFailure?.reason === "offline" ? "Not sent. You're offline." : "Not sent. Couldn't send.";
@@ -965,7 +967,7 @@ export function ApprovalCard({
             </p>
           )}
           {readOnly
-            ? waitingForEditor
+            ? readOnlyNotice
             : unconfirmed &&
               nativeDelivery.action && (
                 <div className="flex flex-wrap gap-2">
@@ -1219,7 +1221,7 @@ export function ApprovalCard({
                 <div className="text-ui text-foreground">
                   <FilePathAwareMessageResponse>{planMarkdown}</FilePathAwareMessageResponse>
                 </div>
-                {waitingForEditor}
+                {readOnlyNotice}
               </>
             ) : (
               <ExitPlanModeReview
@@ -1235,7 +1237,7 @@ export function ApprovalCard({
           readOnly ? (
             <>
               <ReadOnlyQuestions questions={askPayload.questions} />
-              {waitingForEditor}
+              {readOnlyNotice}
             </>
           ) : (
             <AskUserQuestionForm
@@ -1259,7 +1261,7 @@ export function ApprovalCard({
                 <code className="rounded bg-muted px-1 py-0.5 font-mono">{codexCommand.cwd}</code>
               </span>
             )}
-            {readOnly ? waitingForEditor : codexCommandButtons}
+            {readOnly ? readOnlyNotice : codexCommandButtons}
           </>
         ) : (
           <>
@@ -1298,7 +1300,7 @@ export function ApprovalCard({
                     ))}
                   </ul>
                 )}
-                {waitingForEditor}
+                {readOnlyNotice}
               </>
             ) : isExternalUrl ? (
               <div className={cn("flex flex-wrap gap-2 pt-1", MOBILE_CHOICE_LIST_CLASS)}>

@@ -3262,7 +3262,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
     expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
   });
@@ -3283,7 +3285,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
     expect(within(questions).getByText("Vue")).toBeInTheDocument();
     expect(screen.queryByRole("radio")).toBeNull();
     expect(screen.queryByRole("button", { name: /submit|cancel/i })).toBeNull();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
   });
 
   it("says a send failed offline and resends the same verdict on Retry", () => {
@@ -3315,7 +3319,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
     expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
   });
@@ -3370,7 +3376,9 @@ describe("ApprovalCard — unconfirmed native delivery and answers that didn't r
     render(nativeCard({ answerable: false }));
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /retry sending/i })).toBeNull();
   });
 
@@ -3379,7 +3387,9 @@ describe("ApprovalCard — unconfirmed native delivery and answers that didn't r
       nativeCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
     );
 
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   });
 

@@ -66,10 +66,23 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
     ApprovalCard: (props: ComponentProps<typeof actual.ApprovalCard>) => {
       if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion || props.cwd)
         return <actual.ApprovalCard {...props} />;
-      const { elicitationId, message, status, allowAutoMode, onSubmit, readOnly, requester } =
-        props;
+      const {
+        elicitationId,
+        message,
+        status,
+        allowAutoMode,
+        onSubmit,
+        readOnly,
+        answerable,
+        requester,
+      } = props;
       return (
-        <div data-testid="approval-card" data-status={status} data-read-only={readOnly}>
+        <div
+          data-testid="approval-card"
+          data-status={status}
+          data-read-only={readOnly}
+          data-answerable={answerable}
+        >
           <span>{message}</span>
           {requester && (
             <span data-testid="approval-card-requester">
@@ -560,7 +573,9 @@ describe("InboxPage approval items", () => {
     renderPage();
 
     const card = await screen.findByTestId("approval-card");
-    expect(card).toHaveAttribute("data-read-only", "true");
+    // The viewer's access stops the answer, not the session.
+    expect(card).toHaveAttribute("data-read-only", "false");
+    expect(card).toHaveAttribute("data-answerable", "false");
     fireEvent.click(within(card).getByRole("button", { name: "Stub Accept" }));
     expect(sessionsApi.approve).not.toHaveBeenCalled();
     expect(card).toHaveAttribute("data-status", "pending");

@@ -23,6 +23,7 @@ import { writePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferen
 import { useChatStore } from "@/store/chatStore";
 
 import { useStopResponsePaletteCommand } from "./stopResponse";
+import { ApprovalAnswerableContext } from "@/components/blocks/ApprovalCard";
 import { Transcript } from "./Transcript";
 import { NO_PROMPT_YET } from "./latestMessageCommands";
 import { AT_NEWEST_MESSAGE, TranscriptPaletteCommands } from "./TranscriptPaletteCommands";
@@ -360,27 +361,29 @@ describe("useStopResponsePaletteCommand", () => {
 });
 
 /** The real transcript of conversation c1, holding whatever `useChatStore` holds. */
-function renderTranscript(quickPick: boolean, readOnly = false) {
+function renderTranscript(quickPick: boolean, readOnly = false, answerable = true) {
   const Flag = withFlag(quickPick);
   render(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter initialEntries={["/c/c1"]}>
         <Flag>
-          <Transcript
-            setConversationEl={vi.fn()}
-            containerEl={null}
-            scroller={null}
-            setScroller={vi.fn()}
-            sendScrollNonce={0}
-            hasMoreHistory={false}
-            loadingMoreHistory={false}
-            isMobileViewport={false}
-            showsWorking={false}
-            agentsError={null}
-            sandboxLaunching={false}
-            spacerMeasureRef={{ current: null }}
-            readOnly={readOnly}
-          />
+          <ApprovalAnswerableContext.Provider value={answerable}>
+            <Transcript
+              setConversationEl={vi.fn()}
+              containerEl={null}
+              scroller={null}
+              setScroller={vi.fn()}
+              sendScrollNonce={0}
+              hasMoreHistory={false}
+              loadingMoreHistory={false}
+              isMobileViewport={false}
+              showsWorking={false}
+              agentsError={null}
+              sandboxLaunching={false}
+              spacerMeasureRef={{ current: null }}
+              readOnly={readOnly}
+            />
+          </ApprovalAnswerableContext.Provider>
         </Flag>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -445,8 +448,21 @@ describe("Transcript message steps", () => {
 });
 
 describe("Transcript pending approvals", () => {
-  it("shows a read-only session's pending approval without its verdict actions", () => {
-    // WHY: the chat surface reaches the card only through Transcript's own prop.
+  it.each([
+    [
+      "a read-only session",
+      true,
+      true,
+      "This session is read only, so this request can't be answered here.",
+    ],
+    [
+      "a viewer without edit access",
+      false,
+      false,
+      "Only people with edit access can answer this request.",
+    ],
+  ])("hides a pending approval's verdict actions for %s", (_case, readOnly, answerable, notice) => {
+    // WHY: the chat passes session state and viewer access apart, each with its own text.
     const pending: ElicitationBlock = {
       type: "elicitation",
       ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r1", itemId: null },
@@ -462,11 +478,9 @@ describe("Transcript pending approvals", () => {
       response: null,
     };
     useChatStore.setState({ conversationId: "c1", blocks: [pending] });
-    renderTranscript(false, true);
+    renderTranscript(false, readOnly, answerable);
 
-    expect(
-      screen.getByText("This session is read only, so this request can't be answered here."),
-    ).toBeInTheDocument();
+    expect(screen.getByText(notice)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
   });
 });

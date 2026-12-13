@@ -336,23 +336,25 @@ export function InboxPage() {
         }))
       : [],
   });
-  const approvalReadOnly = items.map((item, index) => {
+  // Kept apart so the card can say whether the session or the viewer's access stops an answer.
+  const approvalAccess = items.map((item, index) => {
     if (item.resolveSessionId === item.row.id) {
-      return (
-        readOnlyReasonForSessionLabels(null, item.row) !== null ||
-        !isEditorLevel(item.row.permission_level)
-      );
+      return {
+        structurallyReadOnly: readOnlyReasonForSessionLabels(null, item.row) !== null,
+        answerable: isEditorLevel(item.row.permission_level),
+      };
     }
-    if (!subagentReadOnlyChecks) return !isEditorLevel(item.row.permission_level);
+    if (!subagentReadOnlyChecks) {
+      return { structurallyReadOnly: false, answerable: isEditorLevel(item.row.permission_level) };
+    }
     const target = targetSessionQueries[index]?.data;
-    return (
-      target == null ||
-      readOnlyReasonForSessionLabels(target, null) !== null ||
-      !isEditorLevel(target?.permissionLevel ?? item.row.permission_level)
-    );
+    return {
+      structurallyReadOnly: target == null || readOnlyReasonForSessionLabels(target, null) !== null,
+      answerable: isEditorLevel(target?.permissionLevel ?? item.row.permission_level),
+    };
   });
-  const approvalReadOnlyById = new Map<string, boolean>(
-    items.map((item, index) => [item.elicitation.elicitationId, approvalReadOnly[index] ?? true]),
+  const approvalAccessById = new Map(
+    items.map((item, index) => [item.elicitation.elicitationId, approvalAccess[index]]),
   );
 
   // Subscribed to the read-state mirror so "Mark as read" (here or in the
@@ -959,7 +961,9 @@ export function InboxPage() {
     if (entry.kind === "approval") {
       const { item } = entry;
       const verdict = verdictFor(item);
-      const readOnly = approvalReadOnlyById.get(item.elicitation.elicitationId) ?? true;
+      const access = approvalAccessById.get(item.elicitation.elicitationId);
+      const structurallyReadOnly = access?.structurallyReadOnly ?? true;
+      const answerable = access?.answerable ?? false;
       // Same display mapping the sidebar uses: native-wrapper sessions read
       // "Claude Code" / "Codex", never the internal agent name. Hidden when
       // it would just repeat the title (untitled native sessions).
@@ -987,8 +991,9 @@ export function InboxPage() {
             item={item}
             verdict={verdict}
             sendFailure={failureFor(item)}
-            onSubmit={readOnly ? () => {} : makeSubmit(item)}
-            readOnly={readOnly}
+            onSubmit={structurallyReadOnly || !answerable ? () => {} : makeSubmit(item)}
+            readOnly={structurallyReadOnly}
+            answerable={answerable}
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>

@@ -288,6 +288,18 @@ describe("ApprovePage states", () => {
     expect(screen.getByText("Approved")).toBeInTheDocument();
   });
 
+  it("tells a viewer without edit access that they can't answer", async () => {
+    // WHY: the server shows a request only at edit access, so a viewer lands on its 403.
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse(null, { ok: false, status: 403 }),
+    );
+    renderPage();
+    expect(
+      await screen.findByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
+  });
+
   it("surfaces a load error when the GET rejects", async () => {
     // WHY: a thrown fetch (network failure) routes to the `error` branch.
     vi.mocked(identity.authenticatedFetch).mockRejectedValue(new Error("offline"));
