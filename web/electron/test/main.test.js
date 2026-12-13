@@ -4620,7 +4620,7 @@ describe("floating panel wiring", () => {
     assert.equal(panel.destroyed, true);
   });
 
-  // The second slot stays so an older shell never sees a message to offer.
+  // Args: route, retired message slot (always null from the panel), launch note.
   const openFromPanel = async (h, routePath, launchMessage, launchNote) => ({
     ...(await h.ipc.get("omnigent:floating-composer:open-in-main-window")(
       fromPanel(h),
@@ -5069,6 +5069,16 @@ describe("floating panel wiring", () => {
 
     subscribeMain(h, main);
     assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+    // The note is still the panel's: a refused settlement would have ended it on subscribe.
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    assert.deepEqual(notesTo(main).at(-1), {
+      kind: "withdraw",
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
   });
 
   it("refuses to send notes to a window that subscribes without announcing support", async (t) => {

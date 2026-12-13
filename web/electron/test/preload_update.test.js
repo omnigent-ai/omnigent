@@ -75,6 +75,7 @@ describe("floating panel launch notes", () => {
   const NOTE = "omnigent:floating-composer:launch-note";
   const NOTES = "omnigent:floating-composer:launch-notes";
   const WITHDRAW = "omnigent:floating-composer:launch-note-withdraw";
+  const SETTLE = "omnigent:floating-composer:launch-note-settle";
   const takerSignals = (h) =>
     h.sends.filter((send) => send.channel === NOTES).map((send) => send.args);
   const show = {
@@ -122,6 +123,23 @@ describe("floating panel launch notes", () => {
     assert.deepEqual(takerSignals(h), []);
   });
 
+  it("opens a main window with the route and note, never a message", () => {
+    const h = loadPreload();
+    const note = { sessionId: "conv_1", stableId: "a".repeat(32), text: "Hi", files: [] };
+    h.desktop.floatingComposer.openInMainWindow("/c/conv_1", { text: "old" }, note);
+    h.desktop.floatingComposer.openInMainWindow("/c/conv_1");
+    const opens = h.invokes.filter(
+      (invoke) => invoke.channel === "omnigent:floating-composer:open-in-main-window",
+    );
+    assert.deepEqual(
+      opens.map(({ args, rest }) => [args, ...(rest ?? [])]),
+      [
+        ["/c/conv_1", null, note],
+        ["/c/conv_1", null, null],
+      ],
+    );
+  });
+
   it("sends the shell a launch's withdrawal with its session and note", () => {
     const h = loadPreload();
     h.desktop.floatingComposer.withdrawLaunchNote("conv_1", "a".repeat(32));
@@ -135,9 +153,7 @@ describe("floating panel launch notes", () => {
     const h = loadPreload();
     h.desktop.floatingComposer.settleLaunchNote("conv_1", "a".repeat(32));
     assert.deepEqual(
-      h.sends
-        .filter((send) => send.channel === "omnigent:floating-composer:launch-note-settle")
-        .map((send) => ({ ...send.args })),
+      h.sends.filter((send) => send.channel === SETTLE).map((send) => ({ ...send.args })),
       [{ sessionId: "conv_1", stableId: "a".repeat(32) }],
     );
   });

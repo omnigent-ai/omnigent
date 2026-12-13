@@ -94,7 +94,7 @@ function launchNoteSubscriber() {
   return (callback) => {
     if (typeof callback !== "function") return () => {};
     const subscription = {};
-    const listener = (_event, event) => callback(event);
+    const listener = (_event, noteEvent) => callback(noteEvent);
     ipcRenderer.on("omnigent:floating-composer:launch-note", listener);
     subscriptions.add(subscription);
     if (subscriptions.size === 1) {
@@ -408,7 +408,7 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
      * opens, and to their withdrawals. Returns an unsubscribe function.
      */
     onLaunchNote: launchNoteSubscriber(),
-    /** From the panel: its message was posted, so its note is dropped and nothing is shown. */
+    /** From the panel: its message was posted, so the server's copy takes the note's place. */
     settleLaunchNote: (sessionId, stableId) =>
       ipcRenderer.send("omnigent:floating-composer:launch-note-settle", { sessionId, stableId }),
     /** From the panel: the launch gave up on its message, so its note leaves the window. */

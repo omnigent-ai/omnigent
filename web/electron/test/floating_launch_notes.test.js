@@ -157,7 +157,7 @@ test("a window that switches server drops the notes queued for its old one", (t)
   assert.deepEqual(queued.sent, [], "the note was dropped when the window changed server");
 });
 
-// A reload keeps the webContents, so only its navigation, not its destruction, ends its notes.
+// A reload keeps the panel's webContents, so did-navigate ends its notes as destruction does.
 for (const goneEvent of ["destroyed", "render-process-gone", "did-navigate"]) {
   test(`a panel that goes away (${goneEvent}) withdraws the notes it delivered, sent or queued`, (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
