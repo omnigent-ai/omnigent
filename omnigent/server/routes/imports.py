@@ -885,13 +885,9 @@ def create_imports_router(
                 project_id=resolved_create.project_id,
             )
         except ConversationAlreadyExistsError as exc:
-            # Name the row that holds the import: a store may assign its own id.
-            existing = await asyncio.to_thread(
-                conversation_store.find_conversation_by_external_session_id, external_session_id
-            )
+            # The requested id is taken, so the row that holds the import is that id.
             raise _already_imported_error(
-                "This source session has already been imported",
-                existing.id if existing is not None else conversation_id,
+                "This source session has already been imported", conversation_id
             ) from exc
         try:
             await asyncio.to_thread(

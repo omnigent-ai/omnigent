@@ -1693,6 +1693,71 @@ async def test_local_import_storage_error_fails_only_its_session(
     assert done["failed"] == 1
 
 
+async def test_create_collision_names_the_import_without_another_lookup(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A create that collides on the import's id names that id; no external-id scan runs."""
+    from fastapi import FastAPI
+
+    from omnigent.server.routes import imports as imports_module
+    from omnigent.server.routes.imports import _import_conversation_id
+
+    agent_id = _seed_claude_agent(db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation_id = _import_conversation_id("claude", "race-2")
+    store.create_conversation(agent_id=agent_id, title="other", conversation_id=conversation_id)
+    real_get = SqlAlchemyConversationStore.get_conversation
+    real_find = SqlAlchemyConversationStore.find_conversation_by_external_session_id
+    finds: list[str] = []
+
+    def _get_misses_once(self: SqlAlchemyConversationStore, cid: str, **kwargs: Any):
+        # The pre-check misses the row, as when another import created it meanwhile.
+        if cid == conversation_id and not finds:
+            return None
+        return real_get(self, cid, **kwargs)
+
+    def _counted_find(self: SqlAlchemyConversationStore, external_session_id: str):
+        finds.append(external_session_id)
+        return real_find(self, external_session_id)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", _get_misses_once)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "find_conversation_by_external_session_id", _counted_find
+    )
+    app = _render_omnigent_errors(FastAPI())
+    app.include_router(
+        imports_module.create_imports_router(store, SqlAlchemyAgentStore(db_uri)), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        response = await c.post(
+            "/v1/imports",
+            json={
+                "source": "claude",
+                "external_session_id": "race-2",
+                "items": [
+                    {
+                        "type": "message",
+                        "response_id": "claude:1",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "hi"}],
+                        },
+                    }
+                ],
+            },
+        )
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert (error["import_code"], error["session_id"]) == (
+        ImportErrorCode.ALREADY_IMPORTED,
+        conversation_id,
+    )
+    # Only the pre-check looked the external id up.
+    assert finds == ["race-2"]
+
+
 async def test_host_disconnect_marker_ends_the_import_as_host_disconnected() -> None:
     """A tunnel that drops mid-import ends the stream with the retryable disconnect code."""
     from omnigent.server.routes import imports as imports_module
