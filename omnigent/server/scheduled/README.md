@@ -554,7 +554,10 @@ after that many newer ones could be recorded again.
 
 The host owner claims the runs on a later poll like a Run now request (within
 `poll_seconds`, 15 s by default). A batch that recorded runs wakes this replica's
-scheduler to poll at once (`PersistentTaskScheduler.wake`). While
+scheduler to claim pending runs at once (`PersistentTaskScheduler.wake`): a wake runs
+one pass of the pending-run claim, one page as a poll reads, and nothing else. Due
+tasks, recovery and initialization stay on the periodic poll, whose time a wake
+doesn't move. While
 `session_triggers` is on, and the fire callback delivers groups (the built-in
 executor, or a custom `on_fire` whose `ScheduledTaskDispatchHooks` sets
 `delivers_event_groups`), claiming one of a task's event runs takes the task's

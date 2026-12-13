@@ -3569,22 +3569,42 @@ async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unrea
         session_triggers.configure(None)
 
 
-async def test_a_wake_polls_before_the_interval(store) -> None:
+async def test_a_wake_claims_pending_runs_without_a_full_poll(store) -> None:
     clock = FakeClock(1_800_000_000)
     task = _continuing_event_task(store)
+    # Due tasks on a host another server owns: only a full poll reads them.
+    foreign = uuid.uuid4().hex
+    for index in range(3):
+        due = _task(store, f"foreign-{index}", host_id=foreign)
+        assert due.next_run_at is not None and due.next_run_at <= clock.now()
+
+    async def owned_hosts(keys):
+        return [key for key in keys if key != foreign]
+
+    due_reads: list[None] = []
+    list_due = store.list_due_tasks
+
+    def counting_list_due(*args, **kwargs):
+        due_reads.append(None)
+        return list_due(*args, **kwargs)
+
+    store.list_due_tasks = counting_list_due
     fire = AsyncMock()
     scheduler = PersistentTaskScheduler(
-        store, fire, AsyncMock(), now=clock.now, poll_seconds=3_600
+        store, fire, AsyncMock(), owned_hosts=owned_hosts, now=clock.now, poll_seconds=3_600
     )
     await scheduler.start()
     try:
-        # The first poll runs at start; the next is an hour away.
-        await poll_until_async(lambda: scheduler._wake_loop is not None)
+        # The first poll runs at start and reads the due tasks; the next is an hour away.
+        await poll_until_async(lambda: due_reads, timeout_s=10)
         await asyncio.sleep(0.2)
+        polled = len(due_reads)
         _record_events(store, task, ["s1"], int(clock.now()))
         # Woken from another thread, as the trigger worker does.
         await asyncio.to_thread(scheduler.wake)
         await poll_until_async(lambda: fire.await_count == 1, timeout_s=10)
+        # The wake claimed the event, and read no due tasks.
+        assert len(due_reads) == polled
     finally:
         await scheduler.stop()
     [run] = store.list_runs(task.id)[0]
@@ -3692,3 +3712,29 @@ async def test_a_fire_that_sends_one_event_gets_each_event_run_alone(store, db_u
     assert ScheduledTaskDispatchHooks(
         send_one, AsyncMock(), delivers_event_groups=True
     ).groups_events
+
+
+async def test_wakes_do_not_put_off_the_periodic_poll(store) -> None:
+    clock = FakeClock(1_800_000_000)
+    due_reads: list[float] = []
+    list_due = store.list_due_tasks
+
+    def counting_list_due(*args, **kwargs):
+        due_reads.append(time.monotonic())
+        return list_due(*args, **kwargs)
+
+    store.list_due_tasks = counting_list_due
+    scheduler = PersistentTaskScheduler(
+        store, AsyncMock(), AsyncMock(), now=clock.now, poll_seconds=0.5
+    )
+    await scheduler.start()
+    try:
+        await poll_until_async(lambda: due_reads, timeout_s=10)
+        started = time.monotonic()
+        # Woken more often than it polls, it still polls on its interval.
+        while time.monotonic() - started < 1.6:
+            scheduler.wake()
+            await asyncio.sleep(0.05)
+    finally:
+        await scheduler.stop()
+    assert len([at for at in due_reads if at >= started]) >= 2

@@ -656,10 +656,13 @@ class PersistentTaskScheduler:
                 self._loop = asyncio.create_task(self._run(), name="scheduled-task-poller")
 
     def wake(self) -> None:
-        """Poll now instead of at the next interval, e.g. once a held event can go out.
+        """Claim pending runs now, e.g. once a held event can go out.
 
-        Safe from any thread. Polls stay serialized, and a wake while one is under way
-        starts one more poll after it.
+        Safe from any thread. A wake runs one pass of :meth:`_claim_pending`, one page of
+        pending runs as a poll reads, and nothing else: due tasks, recovery and
+        initialization stay on the periodic poll, whose time a wake doesn't move. Passes
+        and polls stay serialized, and a wake while one is under way starts one pass
+        after it.
         """
         loop = self._wake_loop
         if loop is None or self._stopped:
@@ -689,17 +692,38 @@ class PersistentTaskScheduler:
         self._pending_cursor = None
 
     async def _run(self) -> None:
+        clock = asyncio.get_running_loop()
+        next_poll = clock.time()
         while True:
-            try:
-                await self.poll_once()
-            except Exception:
-                _logger.exception(
-                    "Could not check scheduled tasks for work; will check again on the next poll",
-                    extra=debug_event("scheduled_task_operation_failed", operation="poll"),
-                )
+            if clock.time() >= next_poll:
+                try:
+                    await self.poll_once()
+                except Exception:
+                    _logger.exception(
+                        "Could not check scheduled tasks for work; "
+                        "will check again on the next poll",
+                        extra=debug_event("scheduled_task_operation_failed", operation="poll"),
+                    )
+                next_poll = clock.time() + self._next_poll_delay()
+                continue
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), self._next_poll_delay())
-            self._wake.clear()
+                await asyncio.wait_for(self._wake.wait(), next_poll - clock.time())
+            if self._wake.is_set():
+                self._wake.clear()
+                try:
+                    await self._claim_pending_once()
+                except Exception:
+                    _logger.exception(
+                        "Could not claim pending runs after a wake; the next poll does",
+                        extra=debug_event("scheduled_task_operation_failed", operation="wake"),
+                    )
+
+    async def _claim_pending_once(self) -> None:
+        """A wake's pass: one page of pending runs, as a poll claims them, under its lock."""
+        async with self._poll_lock:
+            if self._stopped or not self._dispatching():
+                return
+            await self._claim_pending()
 
     def _next_poll_delay(self) -> float:
         """Return the live poll interval, or the configured one if it is unusable."""

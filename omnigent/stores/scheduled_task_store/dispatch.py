@@ -286,11 +286,13 @@ class ScheduledTaskDispatchStore(Protocol):
         Deleting a task prevents future claims; it does not cancel an existing
         claim. Startup and recovery may still record progress for that run.
 
-        *followers*, the runs claimed with this one that still share its lease, get the
-        same outcome in the same write: its session while it stays ``starting``, and its
-        status, error and session when it finishes, except that a prompt that started a
-        session leaves them ``succeeded``. After a *retryable* failure they are pending
-        again instead, for the retry or a later claim to deliver.
+        *followers*, the runs claimed with this one that still share its lease, get its
+        outcome in the same write when it finishes: its status, error and session, except
+        that a prompt that started a session leaves them ``succeeded``. While it stays
+        ``starting`` they get nothing, not even its session, so recovery takes each of them
+        as undelivered on any release. After a *retryable* failure, if a retry now waits,
+        they are pending again instead, for that retry to deliver; without one they fail
+        with it.
         """
         ...
 
