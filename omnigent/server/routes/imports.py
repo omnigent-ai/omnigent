@@ -73,6 +73,11 @@ from omnigent.tools.browser_agent_tools import browser_agent_tools_creation_labe
 
 _logger = logging.getLogger(__name__)
 
+
+class _ImportAbandonedError(Exception):
+    """The client left before an import's dedupe key was written, so nothing is committed."""
+
+
 _LOCAL_IMPORT_STREAM_ERROR_MESSAGE = (
     "The local session import stopped unexpectedly. Retry the import or contact an administrator."
 )
@@ -938,15 +943,18 @@ def _rollback_import_in_background(
     write: asyncio.Future[None],
     created: list[str],
 ) -> None:
-    """Roll back a cancelled import once its in-flight writes have finished."""
+    """Roll back a cancelled import whose write did not commit, once the write has finished."""
 
     async def _run() -> None:
-        with contextlib.suppress(BaseException):
+        try:
             await write
-        # Even a write that completed is undone: the caller never learned it
-        # succeeded, and an import is all-or-nothing from its point of view.
-        if created:
-            await _rollback_import(conversation_store, created[0])
+        except BaseException:  # noqa: BLE001 - a failed or cancelled write is partial either way
+            # Stopped before the dedupe key was written, so the row is partial.
+            if created:
+                await _rollback_import(conversation_store, created[0])
+            return
+        # Committed: the caller never saw the result, but the import is whole and
+        # a re-run reports it as already imported, so it is kept.
 
     task = asyncio.get_running_loop().create_task(_run())
     _PENDING_ROLLBACKS.add(task)
@@ -1176,6 +1184,9 @@ def create_imports_router(
         # Set once the row exists, so a rollback knows what to delete even when
         # a later write raised or the request was cancelled mid-write.
         created: list[str] = []
+        # Set when the request is cancelled; a write that has not yet reached its
+        # dedupe key then stops there, so its rollback removes the partial row.
+        abandoned = asyncio.Event()
 
         async def _already_imported(existing: Any | None) -> LocalImportError:
             # Name the session that holds the import; a store may assign its own
@@ -1236,7 +1247,10 @@ def create_imports_router(
                     LEVEL_OWNER,
                 )
             # Last: the external id is the dedupe key, so the source session only
-            # counts as imported once everything above has landed.
+            # counts as imported once everything above has landed. Past this point
+            # the import is committed and a cancelled request no longer undoes it.
+            if abandoned.is_set():
+                raise _ImportAbandonedError(external_session_id)
             await asyncio.to_thread(
                 conversation_store.set_external_session_id,
                 conversation.id,
@@ -1254,6 +1268,7 @@ def create_imports_router(
                 await _rollback_import(conversation_store, created[0])
             raise
         except BaseException:
+            abandoned.set()
             _rollback_import_in_background(conversation_store, write, created)
             raise
         if replace_conversation_id is not None and replace_conversation_id != created[0]:

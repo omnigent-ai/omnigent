@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +21,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import _ensure_default_agents
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import imports as imports_module
 from omnigent.server.routes.imports import (
     LocalImportRequest,
     _stream_local_sessions_from_host,
@@ -474,6 +476,91 @@ async def test_force_import_replaces_existing_session(
     items = await client.get(f"/v1/sessions/{conversation.id}/items")
     assert items.status_code == 200
     assert [item["content"][0]["text"] for item in items.json()["data"]] == ["new prompt"]
+
+
+async def test_forced_replacement_committed_before_cancellation_is_kept(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch,
+) -> None:
+    """A client that leaves after the replacement's last write keeps the replacement."""
+    _seed_claude_agent(db_uri)
+    external_session_id = "claude-force-cancelled"
+    old_prompt = {
+        "type": "message",
+        "response_id": "claude:old",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "old prompt"}]},
+    }
+    created = await client.post(
+        "/v1/imports",
+        json={
+            "source": "claude",
+            "external_session_id": external_session_id,
+            "workspace": "/repo/old",
+            "items": [old_prompt],
+        },
+    )
+    assert created.status_code == 201, created.text
+    original_id = created.json()["session_id"]
+
+    committed = threading.Event()
+    release = threading.Event()
+    original_set_external_id = SqlAlchemyConversationStore.set_external_session_id
+
+    def hold_after_commit(self, conversation_id: str, value: str):
+        # Parks the worker once the replacement's final write has committed.
+        result = original_set_external_id(self, conversation_id, value)
+        committed.set()
+        release.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_external_session_id", hold_after_commit)
+    replacing = asyncio.ensure_future(
+        client.post(
+            "/v1/imports",
+            json={
+                "source": "claude",
+                "external_session_id": external_session_id,
+                "workspace": "/repo/new",
+                "force": True,
+                "items": [
+                    {
+                        "type": "message",
+                        "response_id": "claude:new",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "new prompt"}],
+                        },
+                    }
+                ],
+            },
+        )
+    )
+    assert await asyncio.to_thread(committed.wait, 10)
+    replacing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await replacing
+    release.set()
+    # The rollback decision waits on the shielded write, so wait for it to settle.
+    await asyncio.gather(*list(imports_module._PENDING_ROLLBACKS), return_exceptions=True)
+
+    store = SqlAlchemyConversationStore(db_uri)
+    kept = store.find_conversation_by_external_session_id(external_session_id)
+    assert kept is not None
+    assert kept.id == original_id
+    assert kept.workspace == "/repo/new"
+    assert kept.title == "new prompt"
+    again = await client.post(
+        "/v1/imports",
+        json={
+            "source": "claude",
+            "external_session_id": external_session_id,
+            "workspace": "/repo/new",
+            "items": [old_prompt],
+        },
+    )
+    assert again.status_code == 409, again.text
+    assert again.json()["error"]["session_id"] == original_id
 
 
 async def test_failed_delete_of_replaced_session_leaves_the_import_matched(
