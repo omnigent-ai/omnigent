@@ -3247,3 +3247,147 @@ async def test_root_reconnect_requires_host_opt_in_before_suppressing_legacy_rec
                 session_id, recovery, replace(recovery, phase=phase)
             )
             assert not await probe(_RUNNER_ID, session_id)
+
+
+class _GatedInitTransport(httpx.AsyncBaseTransport):
+    """The runner's tunnel, except that session init gets a held reply naming its turn."""
+
+    def __init__(self, tunnel: WSTunnelTransport) -> None:
+        self._tunnel = tunnel
+        self.turn_running = True
+        self.release_init: asyncio.Event | None = None
+        self.inits = 0
+
+    def connection_generation(self) -> int | None:
+        return self._tunnel.connection_generation()
+
+    async def wait_for_runner(self, timeout_s: float) -> bool:
+        return await self._tunnel.wait_for_runner(timeout_s)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method != "POST" or request.url.path != "/v1/sessions":
+            return await self._tunnel.handle_async_request(request)
+        self.inits += 1
+        if self.release_init is not None:
+            await self.release_init.wait()
+        body = json.loads(request.content)
+        reply = {"id": body["session_id"], "agent_id": body["agent_id"], "status": "idle"}
+        return httpx.Response(201, json={**reply, "turn_running": self.turn_running})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_session_status_cache")
+@pytest.mark.parametrize("reconnect_during_check", [True, False])
+async def test_relay_failure_after_a_reconnect_here_leaves_the_turn_to_it(
+    tunnel_three_layer_stack: _TunnelStack,
+    monkeypatch: pytest.MonkeyPatch,
+    reconnect_during_check: bool,
+) -> None:
+    """An outage's late relay failure can't override a reconnect; without one it still fails."""
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.runner.routing import RoutedRunner
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import runner_tunnel
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from tests._helpers.polling import poll_until_async
+
+    ap_app = tunnel_three_layer_stack.ap_app
+    monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", 0.05)
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.05)
+    response = await tunnel_three_layer_stack.ap_client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({})},
+        files={"bundle": ("agent.tar.gz", _build_harness_agent_bundle(), "application/gzip")},
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["session_id"]
+    runner_id = "runner-relay-late-failure"
+    store = get_conversation_store()
+    store.replace_runner_id(session_id, runner_id)
+    store.set_session_live_status(session_id, "running")
+    sessions_module._session_status_cache[session_id] = "running"
+    registry = ap_app.state.tunnel_registry
+    transport = _GatedInitTransport(WSTunnelTransport(registry, runner_id))
+    client = httpx.AsyncClient(transport=transport, base_url="http://runner")
+    router = ap_app.state.runner_router
+    monkeypatch.setattr(
+        router,
+        "client_for_session_resources",
+        lambda conv_id, **_: RoutedRunner(runner_id=runner_id, client=client),
+    )
+    connected: list[Any] = []
+    real_hook = runner_tunnel._run_connect_hook
+
+    async def record_hook(hook: Any, connection: Any) -> None:
+        await real_hook(hook, connection)
+        connected.append(connection)
+
+    monkeypatch.setattr(runner_tunnel, "_run_connect_hook", record_hook)
+
+    # The relay's outage check reads the runner's liveness; hold that read at the driver.
+    check_started, release_check = threading.Event(), threading.Event()
+
+    def hold_liveness_read(*_args: Any) -> None:
+        if current_query_name() == "omnigent.conversation_store.get_runner_liveness":
+            check_started.set()
+            release_check.wait(timeout=budget(10.0))
+
+    engine = get_or_create_engine(store._engine.url.render_as_string(hide_password=False))
+    first = await _connect_runner_tunnel(ap_app, runner_id)
+    reconnect: ApplicationCommunicator | None = None
+    sa.event.listen(engine, "before_cursor_execute", hold_liveness_read)
+    try:
+        await _send_hello_and_wait(first, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
+        await poll_until_async(lambda: bool(connected), timeout_s=budget(5.0))
+        handle = sessions_module._runner_relay_tasks.get(session_id)
+        assert handle is not None
+        assert sessions_module._session_status_cache.get(session_id) == "running"
+
+        await first.send_input({"type": "websocket.disconnect", "code": 1006})
+        await first.wait(timeout=budget(2.0))
+        # Only the relay decides this outage; the runner-level grace timer is out of scope.
+        for task in asyncio.all_tasks():
+            if task.get_name() == f"runner-disconnect-grace-{runner_id}":
+                task.cancel()
+        assert await asyncio.to_thread(check_started.wait, budget(5.0))
+        if reconnect_during_check:
+            transport.turn_running = False
+            transport.release_init = asyncio.Event()
+            reconnect = await _connect_runner_tunnel(ap_app, runner_id)
+            await _send_hello_and_wait(
+                reconnect, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME]
+            )
+            await poll_until_async(lambda: transport.inits == 2, timeout_s=budget(5.0))
+        release_check.set()
+        await asyncio.wait_for(asyncio.shield(handle.task), timeout=budget(5.0))
+        if reconnect_during_check:
+            assert transport.release_init is not None
+            transport.release_init.set()
+            await poll_until_async(lambda: len(connected) == 2, timeout_s=budget(5.0))
+        conv = store.get_conversation(session_id)
+        assert conv is not None
+        error = sessions_module._last_task_error_from_labels(conv.labels)
+        if reconnect_during_check:
+            assert sessions_module._session_status_cache.get(session_id) == "idle"
+            assert error is None
+        else:
+            assert sessions_module._session_status_cache.get(session_id) == "failed"
+            assert error is not None and error["code"] == "runner_disconnected"
+    finally:
+        release_check.set()
+        if transport.release_init is not None:
+            transport.release_init.set()
+        sa.event.remove(engine, "before_cursor_execute", hold_liveness_read)
+        if reconnect is not None:
+            with contextlib.suppress(Exception):
+                await reconnect.send_input({"type": "websocket.disconnect", "code": 1000})
+                await reconnect.wait(timeout=budget(2.0))
+        handle = sessions_module._runner_relay_tasks.pop(session_id, None)
+        if handle is not None and not handle.task.done():
+            handle.task.cancel()
+            await asyncio.gather(handle.task, return_exceptions=True)
+        await client.aclose()

@@ -53,14 +53,13 @@ def _snapshot_status(client: httpx.Client, session_id: str) -> str | None:
     return response.json().get("status")
 
 
-def _runner_online(client: httpx.Client, session_id: str) -> bool:
-    """Whether the session's runner is connected to the current server."""
-    try:
-        response = client.get("/health", params={"session_id": session_id})
-        response.raise_for_status()
-    except httpx.HTTPError:
-        return False
-    return bool((response.json().get("session") or {}).get("runner_online"))
+def _recoveries_completed(server_home: Path, runner_id: str) -> int:
+    """How many reconnect recovery passes the server has logged as completed for the runner."""
+    marker = f"Runner recovery completed for {runner_id}"
+    return sum(
+        path.read_text(errors="replace").count(marker)
+        for path in (server_home / ".omnigent" / "logs").rglob("*.log")
+    )
 
 
 def _listed_status(client: httpx.Client, session_id: str) -> str | None:
@@ -137,8 +136,13 @@ def test_stop_clears_a_stale_running_session(
 
             # Restart on the idle row, which the reconnect leaves alone; a row going stale
             # after that, with the cache still cold, has nothing to settle it but Stop.
+            recovered = _recoveries_completed(stack.server_home, stack.runner_id)
             stack.restart_server()
-            poll_until(lambda: _runner_online(client, session_id), timeout_s=60)
+            # Wait out the reconnect's recovery pass, which would settle a row it read stale.
+            poll_until(
+                lambda: _recoveries_completed(stack.server_home, stack.runner_id) > recovered,
+                timeout_s=60,
+            )
             store.set_session_live_status(session_id, "running")
             assert _snapshot_status(client, session_id) == "running", "precondition"
             assert _listed_status(client, session_id) == "running", "precondition"

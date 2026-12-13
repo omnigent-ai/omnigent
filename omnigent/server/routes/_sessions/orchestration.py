@@ -11008,6 +11008,8 @@ async def _relay_runner_stream(
     outage_turn_id: str | None = None
     # Whether the session was already bound to another runner when the outage began.
     outage_bound_elsewhere = False
+    # The runner's tunnel connection here when the outage began, if any.
+    outage_generation: int | None = None
     retries = 0
 
     def _on_stream_ready() -> None:
@@ -11069,6 +11071,7 @@ async def _relay_runner_stream(
                 outage_id = uuid.uuid4().hex
                 outage_runner_id = runner_id
                 outage_turn_id = _session_active_response_cache.get(session_id)
+                outage_generation = _relay_connection_generation(runner_client)
                 _logger.info(
                     "Relay: runner transport lost for session=%s (intentional=%s, grace=%.1fs)",
                     session_id,
@@ -11134,7 +11137,15 @@ async def _relay_runner_stream(
             elif await _runner_disconnect_requires_failure(
                 session_id, conversation_store, origin="runner_disconnected_mid_turn"
             ):
-                decision = "failed_mid_turn"
+                # Checked after the last await, so nothing runs between it and the publish.
+                # A newer connection here means the runner came back during this outage's
+                # checks, and its reconnect settles the turn; with none, the failure is real.
+                current_generation = _relay_connection_generation(runner_client)
+                decision = (
+                    "reconnected_here"
+                    if current_generation is not None and current_generation != outage_generation
+                    else "failed_mid_turn"
+                )
             else:
                 decision = "idle_no_failure"
             # One row per outage outcome: which branch below fired, how long the
@@ -11204,6 +11215,14 @@ async def _relay_runner_stream(
             elif decision == "held_host_offline":
                 # The disconnect task holds the turn; the reconnect restarts the relay.
                 pass
+            elif decision == "reconnected_here":
+                _logger.info(
+                    "Relay: runner %s reconnected during the outage checks for session=%s; "
+                    "leaving the turn to the reconnect",
+                    outage_runner_id,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
             elif decision == "idle_no_failure":
                 # No evidence of an interrupted turn. Liveness drives the
                 # reconnect affordance; preserve status and prior error labels.
@@ -11241,7 +11260,7 @@ def _publish_turn_lost_with_runner(
     Publish a failed status for a turn whose runner is gone, as a runner disconnect.
 
     The client's SSE stream then sees a clean error event instead of silent
-    truncation (#1114).
+    truncation.
 
     :param status_intake: The observation's intake, so newer edges still win.
     :returns: Whether the failure applied, and the turn it ended.
@@ -11283,6 +11302,13 @@ async def _record_turn_lost_with_runner(
         conversation_store,
         owner_runner_id=runner_id,
     )
+
+
+def _relay_connection_generation(runner_client: httpx.AsyncClient) -> int | None:
+    """The relay runner's tunnel connection generation here; ``None`` without a tunnel."""
+    generation = getattr(getattr(runner_client, "_transport", None), "connection_generation", None)
+    current = generation() if callable(generation) else None
+    return current if isinstance(current, int) else None
 
 
 async def _fail_turn_lost_with_runner(
