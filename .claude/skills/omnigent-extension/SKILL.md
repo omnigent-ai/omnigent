@@ -18,8 +18,6 @@ sessions or chats render. They're also not Pi extensions, Claude Code plugins
 or agent skills. When a request needs more than a page plus the SDK, say which
 part V1 can't do before building the rest.
 
-Print this guide with `omni extensions skill`.
-
 ## Where to work
 
 The SDK is a private workspace package (`sdks/web-extension`) and isn't on
@@ -76,9 +74,12 @@ omni extensions check examples/extensions/<name>
 `check` loads the project's entry points from its source files the way the
 server loads installed ones, validates each manifest against `pyproject.toml`
 and resolves its bundle, without installing anything. It exits nonzero with
-the reason. It can't see other installed extensions, so a collision with one
-shows up only in `doctor` after installing. Never call an extension done
-without a passing check.
+the reason. Never call an extension done without a passing check.
+
+`check` reads the source tree, not the built package. It can't tell whether
+`package-data` actually puts `dist/` into the wheel, and it can't see other
+installed extensions, so a missing bundle or a collision shows up only in
+`doctor` after installing. Run both.
 
 Commit the built `dist/` files so the package installs without Node.js. For
 the package's own tests, `check_extension_package(manifest, project_root=...,
@@ -114,7 +115,7 @@ configuration.
 
 ## Done means
 
-- `omni extensions check` passes, and `doctor` passes once installed.
+- `omni extensions check` passes, and `omni extensions doctor` passes after installing.
 - The page renders in both themes, handles empty data and failed calls, and
   asks only for the permissions it uses.
 - Tell the person how to open it: the sidebar link, or

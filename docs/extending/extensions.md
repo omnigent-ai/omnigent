@@ -49,8 +49,9 @@ omni extensions doctor publisher.extension
 `check` loads the entry points a project's `pyproject.toml` declares from its
 own source files, as the server loads installed ones, and runs the server's
 per-extension manifest, metadata and bundle checks, so an author can validate
-a change without installing it or restarting. Collisions with other installed
-extensions are only visible to `doctor`.
+a change without installing it or restarting. It reads the source tree, not a
+built distribution: a bundle left out by `package-data`, or a collision with
+another installed extension, shows up only in `doctor` after installing.
 
 A broken extension does not stop healthy extensions or the server. Public
 catalog entries omit rejected extensions. Administrators can inspect concise
@@ -60,17 +61,12 @@ load and asset errors through `doctor` or `/v1/extensions/diagnostics`.
 
 ## Building with an agent
 
-`omni extensions skill` prints an agent skill that covers the whole loop:
-starting from the reference extension, the manifest rules, the SDK and its
-permissions, building, `check`, and installing. Save it where your coding
-agent loads skills, for example:
-
-```bash
-mkdir -p ~/.claude/skills/omnigent-extension
-omni extensions skill > ~/.claude/skills/omnigent-extension/SKILL.md
-```
-
-Agents working in this repository load it from `.claude/skills/`.
+The agent skill at
+[`.claude/skills/omnigent-extension/SKILL.md`](../../.claude/skills/omnigent-extension/SKILL.md)
+covers the whole loop: starting from the reference extension, where the rules
+and SDK are documented, building, `check`, and installing. Claude Code loads
+it in a checkout of this repository. For another coding agent, copy that
+folder into the agent's skills folder.
 
 See [Extension manifest](extension_manifest.md),
 [Browser extensions](browser_extensions.md), and the

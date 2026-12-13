@@ -6040,16 +6040,6 @@ def extensions_check(project_dir: Path) -> None:
         raise failure(f"{failed} of {len(results)} extension entry point(s) failed")
 
 
-@extensions_cli.command("skill")
-def extensions_skill() -> None:
-    """Print the agent skill for building an extension."""
-    from importlib import resources
-
-    click.echo(
-        resources.files("omnigent.extensions").joinpath("skill", "SKILL.md").read_text(), nl=False
-    )
-
-
 @cli.command("diagnose")
 @click.option(
     "--server",

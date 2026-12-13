@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -14,6 +15,7 @@ from omnigent.extensions import (
     ExtensionEntrypoints,
     ExtensionManifest,
     ExtensionPluginState,
+    check_extension_project,
 )
 from omnigent.extensions.assets import ResolvedBundle
 
@@ -157,10 +159,15 @@ def _manifest_source(*, browser: bool = False) -> str:
 
 
 def _write_extension_project(
-    root: Path, package: str, plugin_source: str, entry_points: dict[str, str]
+    root: Path,
+    package: str,
+    plugin_source: str,
+    entry_points: dict[str, str],
+    *,
+    flat: bool = False,
 ) -> Path:
-    """A src-layout ``acme-check-ext`` 1.0.0 with ``package/plugin.py`` and ``entry_points``."""
-    package_dir = root / "src" / package
+    """``acme-check-ext`` 1.0.0 with ``package/plugin.py`` in ``src/``, or the root if ``flat``."""
+    package_dir = (root if flat else root / "src") / package
     package_dir.mkdir(parents=True)
     (package_dir / "__init__.py").write_text("", encoding="utf-8")
     (package_dir / "plugin.py").write_text(plugin_source, encoding="utf-8")
@@ -279,9 +286,40 @@ def test_extensions_check_requires_declared_entry_points(tmp_path) -> None:
     assert "declares no 'omnigent.extensions' entry points" in result.output
 
 
-def test_extensions_skill_prints_agent_skill() -> None:
-    result = CliRunner().invoke(cli, ["extensions", "skill"])
+def test_check_extension_project_imports_a_flat_layout(forget_modules, tmp_path) -> None:
+    forget_modules("acme_check_flat")
+    project = _write_extension_project(
+        tmp_path,
+        "acme_check_flat",
+        _manifest_source(),
+        {"check": "acme_check_flat.plugin:get_manifest"},
+        flat=True,
+    )
 
-    assert result.exit_code == 0
-    assert result.output.startswith("---\nname: omnigent-extension\n")
-    assert "omni extensions check" in result.output
+    [result] = check_extension_project(project)
+
+    assert result.error is None
+    assert result.manifest is not None and result.manifest.id == "acme.check"
+
+
+def test_check_extension_project_rejects_a_module_imported_from_elsewhere(
+    forget_modules, monkeypatch, tmp_path
+) -> None:
+    forget_modules("acme_check_collide")
+    other = _write_extension_project(
+        tmp_path / "other", "acme_check_collide", _manifest_source(), {"check": "x:y"}
+    )
+    monkeypatch.syspath_prepend(str(other / "src"))
+    importlib.import_module("acme_check_collide.plugin")
+    project = _write_extension_project(
+        tmp_path / "project",
+        "acme_check_collide",
+        _manifest_source(),
+        {"check": "acme_check_collide.plugin:get_manifest"},
+    )
+
+    [result] = check_extension_project(project)
+
+    assert result.error is not None
+    assert "acme_check_collide.plugin was already imported from" in result.error
+    assert str(other.resolve()) in result.error
