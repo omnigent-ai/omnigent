@@ -1942,14 +1942,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not external_session_ids:
             return set()
         with self._session("select_existing_external_session_ids") as session:
-            return set(
-                session.execute(
+            return {
+                external_session_id
+                for external_session_id in session.execute(
                     select(SqlConversationMetadata.external_session_id).where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.external_session_id.in_(external_session_ids),
                     )
                 ).scalars()
-            )
+                if external_session_id is not None
+            }
 
     def get_runner_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
         """

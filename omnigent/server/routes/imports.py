@@ -568,7 +568,7 @@ def _host_wrong_replica_error(host: Host, absent: WrongReplicaError) -> WrongRep
     whose = f"“{name}”'s" if has_name else "your machine's"
     error = WrongReplicaError(
         f"Couldn't reach {whose} connection. Try again in a few seconds.",
-        host_id=absent.host_id,
+        host_id=host.host_id,
         replay_safe=absent.replay_safe,
     )
     error.details.update(
