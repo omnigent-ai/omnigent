@@ -39,6 +39,19 @@ async function readJson(res: Response): Promise<MainSessionState> {
 
 const MAIN_SESSION_QUERY_KEY = "main-session";
 
+// How many times each viewer's Main session was chosen here, by its shared query key. A read
+// that was on its way when a choice landed answers from before it, so it doesn't publish.
+const choiceCounts = new Map<string, number>();
+
+function choicesMade(sharedKey: readonly unknown[]): number {
+  return choiceCounts.get(JSON.stringify(sharedKey)) ?? 0;
+}
+
+function recordChoice(sharedKey: readonly unknown[]): void {
+  const key = JSON.stringify(sharedKey);
+  choiceCounts.set(key, (choiceCounts.get(key) ?? 0) + 1);
+}
+
 function useMainSessionKey() {
   const viewerId = useViewerId();
   return [
@@ -88,7 +101,9 @@ export function useMainSessionVisit(visit: string) {
     gcTime: 0,
     retry: retryUnlessUnsupported,
     queryFn: async ({ signal }) => {
-      const startedAt = Date.now();
+      // A shared read already on its way began before this visit; it mustn't land after it.
+      await queryClient.cancelQueries({ queryKey: sharedKey, exact: true });
+      const choices = choicesMade(sharedKey);
       let state: MainSessionState;
       try {
         state = await readJson(await authenticatedFetch("/v1/main-session", { signal }));
@@ -99,13 +114,10 @@ export function useMainSessionVisit(visit: string) {
         }
         throw error;
       }
-      // A cancelled read, or one a newer write overtook (a Main just chosen), mustn't replace it.
-      const shared = queryClient.getQueryState(sharedKey);
-      if (!signal.aborted && (shared === undefined || shared.dataUpdatedAt <= startedAt)) {
-        // An older shared read still in flight, such as the sidebar's, would land after this
-        // one and replace it, so it's cancelled first.
-        await queryClient.cancelQueries({ queryKey: sharedKey, exact: true });
-        if (!signal.aborted) queryClient.setQueryData(sharedKey, state);
+      // A cancelled read, or one a Main chosen while it was on its way overtook, mustn't
+      // replace the shared state.
+      if (!signal.aborted && choicesMade(sharedKey) === choices) {
+        queryClient.setQueryData(sharedKey, state);
       }
       return state;
     },
@@ -140,6 +152,7 @@ export function useChooseMainSession() {
     onMutate: () => queryClient.cancelQueries({ queryKey }),
     onSuccess: async (data) => {
       await queryClient.cancelQueries({ queryKey });
+      recordChoice(queryKey);
       queryClient.setQueryData(queryKey, data);
     },
     // A refusal (another tab made one first) means the cached value is stale.
