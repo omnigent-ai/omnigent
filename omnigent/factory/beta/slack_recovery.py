@@ -68,7 +68,12 @@ def _text(data: MessageData) -> str:
 
 def _reply_text(data: Any) -> str | None:
     # An interrupted reply may stop before its records, so it is not a completed one.
-    if isinstance(data, MessageData) and data.role == "assistant" and not data.interrupted:
+    if (
+        isinstance(data, MessageData)
+        and data.role == "assistant"
+        and not data.interrupted
+        and data.phase in (None, "final_answer")
+    ):
         return _text(data)
     return None
 
@@ -153,14 +158,7 @@ def read_recovery_record(
     page = conversations.list_items(session_id, limit=RECOVERY_PAGE_ITEMS, order="desc")
     items = page.data
     texts = [_reply_text(item.data) for item in items]
-    reply = next(
-        (
-            index
-            for index, text in enumerate(texts)
-            if text is not None and CHECKED_THROUGH_PATTERN.search(text)
-        ),
-        None,
-    )
+    reply = next((index for index, text in enumerate(texts) if text is not None), None)
     if reply is None:
         if page.has_more:
             raise RecoveryUnreadable("its last complete reply is too far back to read")
@@ -184,7 +182,10 @@ def read_recovery_record(
     if turn_start is None and page.has_more:
         raise RecoveryUnreadable("its last complete reply is too far back to read")
     text = texts[reply] or ""
-    claimed = CHECKED_THROUGH_PATTERN.findall(text)[-1]
+    checkpoints = CHECKED_THROUGH_PATTERN.findall(text)
+    if not checkpoints:
+        raise RecoveryUnreadable("its latest completed reply lacks a valid checkpoint")
+    claimed = checkpoints[-1]
     checked_through = validated_checkpoint(claimed, stored, now, strict=True)
     window = items[: len(items) if turn_start is None else turn_start]
     return _capped(

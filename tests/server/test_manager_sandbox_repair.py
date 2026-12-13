@@ -123,6 +123,8 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
     # A reply cut off after a newer CHECKED_THROUGH is not a completed record.
     interrupted = _message("assistant", f"CHECKED_THROUGH: {_iso(30)}\nSlack thr")
     interrupted.data.interrupted = True
+    progress = _message("assistant", "Checking the channel.")
+    progress.data.phase = "commentary"
     app.state.factory.conversation_store.append(
         session_id,
         [
@@ -131,6 +133,7 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
             *_send("call_failed", facts["failed"], refused),
             _message("assistant", reply),
             _message("user", "Poll Slack."),
+            progress,
             *_send("call_unknown", facts["unknown"], None),
             interrupted,
         ],
@@ -449,6 +452,8 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         ("missing_field", 409, "Unlink, then link the channel again"),
         ("bad_entry", 409, "Unlink, then link the channel again"),
         ("bad_timestamp", 409, "Unlink, then link the channel again"),
+        ("missing_checkpoint", 409, "Unlink, then link the channel again"),
+        ("garbled_checkpoint", 409, "Unlink, then link the channel again"),
         ("bad_date", 409, "Unlink, then link the channel again"),
         ("young_check", 409, "still running"),
         ("unnamed_poll", 409, "still running"),
@@ -482,6 +487,12 @@ async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
             watcher.session_id,
             [_message("assistant", f"CHECKED_THROUGH: {checkpoint}\n{damaged_threads[damage]}")],
         )
+    elif damage in ("missing_checkpoint", "garbled_checkpoint"):
+        _seed_record(app, watcher.session_id)
+        text = "Slack threads: []"
+        if damage == "garbled_checkpoint":
+            text += "\nCHECKED_THROUGH: unreadable"
+        conversations.append(watcher.session_id, [_message("assistant", text)])
     elif damage == "over_cap":
         threads = [{"thread_ts": _ts(5000 + n), "through": _ts(100)} for n in range(11)]
         _seed_record(app, watcher.session_id, threads=threads)
