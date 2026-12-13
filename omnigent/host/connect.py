@@ -3560,10 +3560,8 @@ class HostProcess:
                 try:
                     session, failure = await asyncio.to_thread(_load, source, session_id)
                     if session is None:
-                        # Unreadable, corrupt, or empty transcript: no frame to
-                        # send, but report it (with a reason) on the done frame
-                        # so the server's counts stay honest and the UI can
-                        # explain it.
+                        # No frame to send: report it with a reason on the done
+                        # frame so the server's counts stay honest.
                         failures.append(
                             {
                                 "external_session_id": session_id,
