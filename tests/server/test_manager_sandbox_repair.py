@@ -173,17 +173,18 @@ async def _recover(app: Any, task_id: str, fake: Any) -> None:
     from omnigent.server.scheduled.fire import ClaimedRunExecutor
 
     tasks = app.state.scheduled_task_store
-    later = time.time() + 3600
-    executor = ClaimedRunExecutor(
-        _deps_for_app(app, fake=fake, startup=FakeStartupInputs()), now=lambda: later
-    )
+    deps = _deps_for_app(app, fake=fake, startup=FakeStartupInputs())
+    drain = getattr(deps.sandbox_config, "shutdown_drain_s", 0.0) or 0.0
     for run in tasks.list_runs(task_id)[0]:
         if run.status == "starting":
+            # Just past this run's lease and drain, whatever the wall clock's minute.
+            later = max(time.time(), (run.lease_expires_at or 0) + drain) + 1
+            executor = ClaimedRunExecutor(deps, now=lambda at=later: at)
             status = await executor.recover(run)
             assert status is not None
             tasks.transition_starting_run(
                 run,
-                now=lambda: later,
+                now=lambda at=later: at,
                 status="failed" if status == "unsent" else status,
                 expired=True,
                 error_code="startup_expired",

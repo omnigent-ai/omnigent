@@ -1146,4 +1146,4 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
     assert len(delivered) == 1
     # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
-    assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS
+    assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
