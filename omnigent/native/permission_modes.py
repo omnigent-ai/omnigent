@@ -105,7 +105,7 @@ def without_codex_permission_args(
     stop_at_separator: bool = False,
 ) -> list[str]:
     """
-    Drop Codex's approval and sandbox selectors from launch args.
+    Drop supported separated, equals-joined, and standalone Codex permission selectors.
 
     :param args: Launch args, e.g. ``["--sandbox", "workspace-write", "--verbose"]``.
     :param required_value_options: Other options that own their next argument, even if it
@@ -144,16 +144,16 @@ def without_codex_permission_args(
             index += 1
             continue
         if arg in {"--config", "-c"} and has_value:
-            key = args[index + 1].partition("=")[0].strip()
-            if key in config_keys:
+            key, separator, _ = args[index + 1].partition("=")
+            if separator and key.strip() in config_keys:
                 index += 2
                 continue
             kept.extend(args[index : index + 2])
             index += 2
             continue
         if arg.startswith(("--config=", "-c=")):
-            key = arg.split("=", 1)[1].partition("=")[0].strip()
-            if key in config_keys:
+            key, separator, _ = arg.split("=", 1)[1].partition("=")
+            if separator and key.strip() in config_keys:
                 index += 1
                 continue
         kept.append(arg)

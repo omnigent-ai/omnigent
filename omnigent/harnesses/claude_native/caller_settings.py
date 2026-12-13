@@ -328,6 +328,7 @@ _CLAUDE_REQUIRED_VALUE_FLAGS = frozenset(
         "--system-prompt-file",
         "--system-prompt-snapshot",
         "--tools",
+        "--workload",
     }
 )
 

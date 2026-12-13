@@ -102,7 +102,9 @@ def test_a_mode_that_skips_approval_is_not_inherited(
     assert inherited_permission_mode(harness, mode, child_harness) is None
 
 
-@pytest.mark.parametrize("mode", list(PERMISSION_LAUNCH_ARGS["codex-native"]))
+@pytest.mark.parametrize(
+    "mode", [mode for mode, args in PERMISSION_LAUNCH_ARGS["codex-native"].items() if args]
+)
 def test_every_codex_mode_preset_is_dropped(mode: str) -> None:
     preset = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
     assert without_codex_permission_args([*preset, "--verbose"]) == ["--verbose"]
@@ -116,6 +118,8 @@ def test_every_codex_mode_preset_is_dropped(mode: str) -> None:
         (["--dangerously-bypass-approvals-and-sandbox"], []),
         (["--config=approval_policy=never", "-c", "sandbox_mode=read-only"], []),
         (["-c", "model=gpt-5", "--config=model_reasoning_effort=high"], None),
+        (["-c", "sandbox_mode"], None),
+        (["--config=sandbox_mode", "-c=approval_policy"], None),
         (["-c", "--verbose"], None),
         (["-c", "--sandbox", "workspace-write", "--verbose"], ["-c", "--verbose"]),
         (["--sandbox", "--permission-mode", "plan"], ["--permission-mode", "plan"]),
@@ -128,6 +132,8 @@ def test_every_codex_mode_preset_is_dropped(mode: str) -> None:
         "bypass-flag",
         "permission-config-keys",
         "other-config-keys-kept",
+        "claude-continue-with-permission-key-prompt",
+        "joined-config-without-assignment-kept",
         "claude-continue-flag-kept",
         "claude-continue-before-codex-flag",
         "valueless-selector-before-option",

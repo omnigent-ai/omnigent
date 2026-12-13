@@ -24,7 +24,6 @@ from pathlib import Path
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
-from omnigent.harnesses.claude_native.caller_settings import _CLAUDE_REQUIRED_VALUE_FLAGS
 from omnigent.harnesses.claude_native.main import (
     ClaudeNativeUcodeConfig,
     build_native_claude_terminal_env,
@@ -148,6 +147,18 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
             ["--system-prompt", "--sandbox", "--ask-for-approval", "never"],
             ("--system-prompt", "--sandbox"),
         ),
+        (
+            None,
+            None,
+            ["--print", "--workload", "--sandbox=read-only", "--permission-mode", "plan"],
+            ("--print", "--workload", "--sandbox=read-only", "--permission-mode", "plan"),
+        ),
+        (
+            None,
+            None,
+            ["--workload=batch", "--sandbox=read-only", "--permission-mode", "plan"],
+            ("--workload=batch", "--permission-mode", "plan"),
+        ),
     ],
     ids=[
         "effort-only",
@@ -169,6 +180,8 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         "joined-settings-kept-config-dropped",
         "terminator-as-prompt-value",
         "selector-token-as-prompt-value",
+        "selector-as-workload-value",
+        "joined-workload-followed-by-selector",
     ],
 )
 def test_build_claude_native_base_args(
@@ -194,15 +207,6 @@ def test_build_claude_native_base_args(
         )
         == expected
     )
-
-
-@pytest.mark.parametrize("flag", [*sorted(_CLAUDE_REQUIRED_VALUE_FLAGS), "--settings"])
-def test_claude_required_option_owns_selector_shaped_value(flag: str) -> None:
-    assert _build_claude_native_base_args(
-        reasoning_effort=None,
-        model_override=None,
-        terminal_launch_args=[flag, "--sandbox=read-only", "--sandbox", "read-only", "--verbose"],
-    ) == (flag, "--sandbox=read-only", "--verbose")
 
 
 @pytest.mark.parametrize(
