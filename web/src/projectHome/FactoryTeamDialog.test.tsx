@@ -2835,8 +2835,18 @@ describe("Factory routing and opt-in", () => {
       expect(await screen.findByRole("alert")).toHaveTextContent("Settings unavailable");
       expect(toggle).toHaveAttribute("aria-checked", String(!enabled));
       expect(toggle).toBeDisabled();
+      // Turning Factory on also starts the Lead; turning it off starts nothing.
       expect(writes(recorded)).toEqual([
         { method: "PUT", path: `${PROJECT}/factory`, body: JSON.stringify({ enabled: !enabled }) },
+        ...(enabled
+          ? []
+          : [
+              {
+                method: "POST",
+                path: `${PROJECT}/identities/orchestrator/session`,
+                body: undefined,
+              },
+            ]),
       ]);
     },
   );

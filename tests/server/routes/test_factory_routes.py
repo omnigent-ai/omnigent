@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
+import string
 import threading
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -975,6 +977,7 @@ class _CountingKeyService:
     def reset(self) -> None:
         self.encrypts = 0
         self.decrypts = 0
+        self.batch_sizes: list[int] = []
 
     def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
         self.encrypts += 1
@@ -987,6 +990,12 @@ class _CountingKeyService:
         if self.fail_decrypt:
             raise RuntimeError("key service offline")
         return _xor(ciphertext, bytes.fromhex(metadata["nonce"]))
+
+    def decrypt_many(
+        self, workspace_id: int, items: list[tuple[dict[str, str], bytes]]
+    ) -> list[bytes]:
+        self.batch_sizes.append(len(items))
+        return [self.decrypt(metadata, ciphertext) for metadata, ciphertext in items]
 
 
 def _xor(data: bytes, key: bytes) -> bytes:
@@ -1114,6 +1123,33 @@ async def test_plain_settings_written_before_encryption_read_back_and_seal_on_th
     stored = _stored_config(db_uri, project_id)["factory"]
     assert set(stored) == {"enabled", SEALED_SETTINGS_KEY, "sealed_length"}
     assert (await _view(client, project_id))["mandate"] == "Sealed on the next write."
+
+
+@pytest.mark.asyncio
+async def test_a_mandate_over_the_sealed_limit_is_refused_with_its_plain_bytes(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A mandate whose plain text fits but whose seal is over the limit says its plain size."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    # Plain settings the seal does not cover, so only the mandate's seal pushes the total over.
+    plain_settings = {"host_type": "managed", "model": "m" * 33_000}
+    await client.patch(
+        f"/v1/projects/{project_id}", json={"config": plain_settings}, headers=AS_ALICE
+    )
+    rng = random.Random(3)
+    alphabet = string.ascii_letters + string.digits + string.punctuation
+    # Random text does not compress, so its seal is larger than the plain text.
+    mandate = "".join(rng.choice(alphabet) for _ in range(31_000))
+    refused = await client.patch(
+        f"/v1/projects/{project_id}/factory/settings", json={"mandate": mandate}, headers=AS_ALICE
+    )
+    assert refused.status_code == 400, refused.text
+    named = re.search(r"the settings are ([\d,]+) bytes as plain text", refused.text)
+    assert named is not None, refused.text
+    assert len(mandate) + 33_000 <= int(named.group(1).replace(",", "")) < 65_536
+    assert "over the 65,536-byte limit once encrypted. Shorten it or the stages" in refused.text
+    assert (await _view(client, project_id)).get("mandate") != mandate
 
 
 @pytest.mark.asyncio
@@ -1356,6 +1392,57 @@ async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_k
     stored = _stored_config(db_uri, project_id)
     assert stored["model"] == "example-model"
     assert stored["factory"] == json.loads(before)["factory"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("projects", "disabled", "query", "outage", "batch_sizes"),
+    # A cold page is one key call; the unpaged list opens in page-sized chunks; an outage
+    # stops after its first failed call; a project with its own Factory off is not opened.
+    [
+        (3, 0, "?limit=50", False, [3]),
+        (201, 0, "", False, [200, 1]),
+        (201, 0, "", True, [200]),
+        (3, 2, "?limit=50", False, [3]),
+    ],
+)
+async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls(
+    server: Any,
+    db_uri: str,
+    key_service: _CountingKeyService,
+    projects: int,
+    disabled: int,
+    query: str,
+    outage: bool,
+    batch_sizes: list[int],
+) -> None:
+    client, _provider, _app = await server("factory")
+    mandates = {await _project(client, db_uri): f"Mandate {number}." for number in range(projects)}
+    for project_id, mandate in mandates.items():
+        await _set_mandate(client, project_id, mandate)
+    turned_off = [await _project(client, db_uri) for _ in range(disabled)]
+    for project_id in turned_off:
+        await _set_mandate(client, project_id, "Kept while off.")
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": False}
+        )
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = outage
+    listed = await client.get(f"/v1/projects{query}", headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    assert key_service.batch_sizes == batch_sizes
+    factory = {item["id"]: item["config"]["factory"] for item in listed.json()["data"]}
+    expected = {
+        project_id: {"enabled": True} if outage else {"enabled": True, "mandate": mandate}
+        for project_id, mandate in mandates.items()
+    }
+    assert {project_id: factory[project_id] for project_id in mandates} == expected
+    assert [factory[project_id] for project_id in turned_off] == [{"enabled": False}] * disabled
+    if not outage:
+        # The opened page is cached, so listing it again makes no key call.
+        assert (await client.get(f"/v1/projects{query}", headers=AS_ALICE)).json() == listed.json()
+        assert key_service.batch_sizes == batch_sizes
 
 
 @pytest.mark.asyncio

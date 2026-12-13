@@ -304,9 +304,10 @@ import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { isInClosedSidebar, registerSidebarRename } from "./sidebarRename";
 import { hasSessionDraft, useHasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { withUnreadState, type SessionState } from "@/hooks/useSessionState";
+import type { SessionState } from "@/hooks/useSessionState";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
+import { hiddenRowsMarkerState } from "@/shell/hiddenRowsMarker";
 import { useChatStore } from "@/store/chatStore";
 import {
   isConversationUnseen,
@@ -2362,7 +2363,7 @@ function ProjectFolder({
     : heldFolderRows(conversations, activeConversationId, collapsedFamilies);
   const heldIds = new Set(orderSessionFamilies(heldRows, collapsedFamilies).map((row) => row.id));
   const isHidden = (_row: unknown, index: number) => !heldIds.has(conversations[index].id);
-  const marker = projectMarkerState(
+  const marker = hiddenRowsMarkerState(
     conversations.filter(isHidden),
     states.filter(isHidden),
     startingConversationId,
@@ -2370,7 +2371,7 @@ function ProjectFolder({
   // "Show more" carries the badge of the rows it hides, as a collapsed header does.
   const hiddenMarker =
     expanded && visibleCount < conversations.length
-      ? projectMarkerState(
+      ? hiddenRowsMarkerState(
           conversations.slice(visibleCount),
           states.slice(visibleCount),
           startingConversationId,
@@ -4924,53 +4925,6 @@ function UngroupDropZone({ nest }: { nest: boolean }) {
       {nest ? "Remove from nest" : "Remove from project"}
     </div>
   );
-}
-
-/** Surface the most actionable state across a collapsed project's loaded rows. */
-function projectMarkerState(
-  conversations: Conversation[],
-  states: readonly (SessionState | null)[],
-  startingConversationId: string | null,
-): SessionState | null {
-  let awaiting = 0;
-  let terminalReason: string | undefined;
-  let running = false;
-  let starting = false;
-  let background = false;
-  let error = false;
-  let disconnected = false;
-  let unseen = false;
-  for (const [i, c] of conversations.entries()) {
-    const state = withUnreadState(
-      states[i],
-      showsUnreadFor(c, isConversationUnseen(c.id, c.updated_at, c.status)),
-    );
-    if (state?.kind === "awaiting") {
-      awaiting += state.count;
-      terminalReason ??= state.terminalReason;
-    } else if (state?.kind === "running" && !state.background) {
-      running = true;
-    } else if (c.id === startingConversationId) {
-      starting = true;
-    } else if (state?.kind === "running") {
-      background = true;
-    } else if (state?.kind === "error") {
-      error = true;
-    } else if (state?.kind === "disconnected") {
-      disconnected = true;
-    } else if (state?.kind === "unseen") {
-      unseen = true;
-    }
-  }
-  if (awaiting > 0) return { kind: "awaiting", count: awaiting };
-  if (terminalReason) return { kind: "awaiting", count: 0, terminalReason };
-  if (running) return { kind: "running" };
-  if (starting) return { kind: "starting" };
-  if (background) return { kind: "running", background: true };
-  if (error) return { kind: "error" };
-  if (disconnected) return { kind: "disconnected" };
-  if (unseen) return { kind: "unseen" };
-  return null;
 }
 
 // The shared collapsible header used by every sidebar section and section

@@ -86,7 +86,11 @@ from omnigent.debug_logging import debug_event, set_current_session_id
 from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.slack_manager_fire import manager_fire_problem, skip_disabled_manager_fire
+from omnigent.factory.slack_manager_fire import (
+    manager_fire_problem,
+    manager_poll_held,
+    skip_disabled_manager_fire,
+)
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
@@ -135,7 +139,9 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.dispatch_scheduler import (
+    TRIGGER_POLL_SECONDS,
     FireIdentity,
     FireIdentityRevoked,
     RecoveryResult,
@@ -163,6 +169,7 @@ from omnigent.server.scheduled.schedule import (
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
+    is_event_trigger_key,
     is_trigger_automation,
     joins_session_sandbox,
     manual_session_id,
@@ -818,6 +825,9 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
     """
 
     async def busy_until(task: ScheduledTask, now: int) -> int | None:
+        if manager_poll_held(deps.app_state, task):
+            # Factory is off: move the poll on without recording a skipped run.
+            return now + TRIGGER_POLL_SECONDS
         session = await _continued_session_activity(deps, task)
         if session is None:
             return None
@@ -1734,7 +1744,7 @@ async def _run_fire_for_task(
         # A connected-host session pins its host, so every later run routes there.
         start_fire_stage("session_record", session_id=conv.id)
         await _keep_first_session(
-            deps, stored, conv, host_id=None if managed else effective.host_id
+            deps, stored, conv.id, host_id=None if managed else effective.host_id
         )
     except _SessionTaken as exc:
         await _discard_session(deps, conv)
@@ -1762,6 +1772,7 @@ async def _run_fire_for_task(
     _announce_session_added(
         effective.user_id if effective.user_id is not None else deps.single_user_owner, conv.id
     )
+    session_triggers.notify("session.created", conv.id, occurrence="created")
 
     # Default-public access is optional decoration on top of the owner
     # grant, so a failure here must not cancel an otherwise-ready run — the
@@ -2102,16 +2113,13 @@ async def _continue_session(
     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
     # Stamped before the prompt goes in, so the journal entries the session records
     # are attributed to this run on any replica, even after a restart. A task, so
-    # a cancelled fire can still learn whether the write landed. The same write
-    # marks the session as continued by an automation while idle retention runs,
-    # which also covers tasks saved before retention was enabled.
+    # a cancelled fire can still learn whether the write landed.
     stamp = asyncio.ensure_future(
         asyncio.to_thread(
             deps.conversation_store.update_scheduled_run_label,
             session_id,
             recorder.run_id,
             action="begin",
-            note_continuation=True,
         )
     )
     try:
@@ -2491,7 +2499,7 @@ class _SessionTaken(Exception):
 
 
 async def _keep_first_session(
-    deps: FireDeps, task: ScheduledTask, conv: Conversation, *, host_id: str | None
+    deps: FireDeps, task: ScheduledTask, session_id: str, *, host_id: str | None
 ) -> bool:
     """Record the session a continue task's first firing created as the one it continues.
 
@@ -2505,7 +2513,6 @@ async def _keep_first_session(
     :raises _SessionNotRecorded: The write failed, and re-reading the task did
         not show it landed.
     """
-    session_id = conv.id
     if task.session_mode != "continue":
         return False
     try:
@@ -2527,7 +2534,7 @@ async def _keep_first_session(
             _logger.exception("scheduled fire: could not re-read task %s", task.id)
             raise _SessionNotRecorded(certain=False) from None
         if stored is not None and stored.session_id == session_id:
-            return await _mark_continued(deps, conv)
+            return True
         raise _SessionNotRecorded(certain=True) from None
     if outcome == "taken":
         try:
@@ -2545,25 +2552,7 @@ async def _keep_first_session(
             task.id,
         )
         return False
-    return await _mark_continued(deps, conv)
-
-
-async def _mark_continued(deps: FireDeps, conv: Conversation) -> bool:
-    """Mark a session an automation continues, exempting it from idle retention.
-
-    Best-effort like the rest of the adoption path: a failed marker write is
-    logged and the run continues — the session was recorded regardless.
-    """
-    try:
-        return await asyncio.to_thread(
-            deps.conversation_store.note_continuation_target, conv.id, conv
-        )
-    except OmnigentError:
-        _logger.warning("scheduled fire: session %s was archived as it was recorded", conv.id)
-        return True
-    except Exception:
-        _logger.exception("scheduled fire: could not mark session %s as continued", conv.id)
-        return True
+    return True
 
 
 async def _discard_session(deps: FireDeps, conv: Conversation) -> bool:
@@ -4698,6 +4687,34 @@ class ClaimedRunExecutor:
                     error_code="owner_identity_unavailable",
                 )
                 return
+            if is_event_trigger_key(lease.run.trigger_key):
+                if not session_triggers.enabled():
+                    await recorder.finish(
+                        "skipped",
+                        error="Omnigent event triggers are off on this server, so the "
+                        "event was not delivered.",
+                        error_code="session_triggers_off",
+                    )
+                    return
+                # The run's key names its event; details are read now, as the owner,
+                # once the event is checked to still be within the task's projects.
+                try:
+                    prompt = await asyncio.to_thread(
+                        session_triggers.render_event_prompt,
+                        task.prompt,
+                        lease.run.trigger_key,
+                        owner_user_id=task.user_id,
+                        status_lookup=_session_status_from_cache,
+                        task=task,
+                    )
+                except session_triggers.EventOutOfScope as exc:
+                    await recorder.finish(
+                        "skipped",
+                        error=f"The event was not delivered: {exc}.",
+                        error_code="event_out_of_scope",
+                    )
+                    return
+                task = replace(task, prompt=prompt)
             if task.kind == "timer":
                 await _fire_timer(
                     self._deps,

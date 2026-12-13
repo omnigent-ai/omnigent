@@ -48,6 +48,7 @@ class Feature(StrEnum):
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
+    SESSION_TRIGGERS = "session_triggers"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
@@ -55,7 +56,6 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     TRIGGER_MCP_CHECK = "trigger_mcp_check"
-    AUTOMATION_IDLE_ARCHIVE = "automation_idle_archive"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
@@ -316,17 +316,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
-        feature=Feature.AUTOMATION_IDLE_ARCHIVE,
-        description=(
-            "Idle-retention sweep that archives automation-created sessions once "
-            "automation_idle_archive_seconds is also set to a positive window"
-        ),
-        owner="server",
-        review_by_release="0.27.0",
-        frontend_visible=False,
-        default_enabled=False,
-    ),
-    FeatureDefinition(
         feature=Feature.SESSION_LOOPS,
         description="Create repeating composer prompts after all schedulers support loop timers",
         owner="server",
@@ -340,6 +329,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "only once every server sharing the database runs a release that reads them; an "
             "older one fails to decode the rows. Turning it off stops new timers, not "
             "existing ones"
+        ),
+        owner="server",
+        review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_TRIGGERS,
+        description=(
+            "Automations that run on Omnigent session and project events; needs "
+            "automations_v2. Turn it on only once every server on the database runs a "
+            "release with it, and off, with the event automations paused, before a rollback"
         ),
         owner="server",
         review_by_release="0.26.0",
