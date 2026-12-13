@@ -1619,37 +1619,17 @@ def _codex_record_ordinal(record: dict[str, object], position: int) -> int:
     return position
 
 
-# The model-input keys a compaction carries per replacement_history entry type;
-# anything else (Codex ids and metadata) stays out of the resumed context.
-_CODEX_COMPACTED_MESSAGE_KEYS: dict[object, tuple[str, ...]] = {
-    "message": ("type", "role", "content"),
-    "function_call": ("type", "name", "arguments", "call_id", "namespace"),
-    "custom_tool_call": ("type", "name", "input", "call_id"),
-    "function_call_output": ("type", "call_id", "output"),
-    "custom_tool_call_output": ("type", "call_id", "output"),
-}
-
-
 def _codex_compaction_item(payload: dict[str, object]) -> NewConversationItem | None:
     """A ``compacted`` record as a compaction item, the shape a live session stores.
 
-    ``replacement_history`` is the
-    context Codex resumes from. Entries the import can't map (reasoning,
-    encrypted content) are dropped. ``None`` when nothing usable remains.
+    ``replacement_history`` is the context Codex resumes from. Every entry is kept as
+    Codex wrote it, including the opaque reasoning and compaction entries a cold
+    resume replays. ``None`` when the record has no entries.
     """
     history = payload.get("replacement_history")
     if not isinstance(history, list):
         return None
-    messages: list[dict[str, object]] = []
-    for entry in history:
-        if (
-            not isinstance(entry, dict)
-            or _codex_response_item(entry, response_id="codex:compaction") is None
-        ):
-            continue
-        keys = _CODEX_COMPACTED_MESSAGE_KEYS.get(entry.get("type"))
-        if keys is not None:
-            messages.append({key: entry[key] for key in keys if key in entry})
+    messages = [entry for entry in history if isinstance(entry, dict)]
     if not messages:
         return None
     summary = payload.get("message")

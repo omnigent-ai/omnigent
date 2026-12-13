@@ -19,6 +19,7 @@ from unittest import mock
 
 from omnigent.entities import CompactionData, MessageData, NewConversationItem
 from omnigent.harnesses.codex_native import bridge as codex_bridge
+from omnigent.harnesses.codex_native.main import _codex_rollout_records_from_session_items
 from omnigent.session_import import local as local_module
 from omnigent.session_import.local import load_codex_session
 from omnigent.session_import.models import SessionImportEmptyError, SessionImportNotFoundError
@@ -362,43 +363,47 @@ class CodexHistoryTest(unittest.TestCase):
         self.assertEqual(_texts(session.items), ["<compaction>"])
         self.assertEqual(session.native_title, "A long thread")
 
-    def test_compacted_messages_keep_only_model_input_entries_and_keys(self) -> None:
-        rollout = self._rollout(
-            THREAD,
-            [
-                _meta(THREAD),
-                _compacted(
-                    1,
-                    _user_entry(
-                        "kept", id="codex-1", internal_chat_message_metadata_passthrough={"x": 1}
-                    ),
-                    {"type": "reasoning", "summary": [], "encrypted_content": "opaque"},
-                    {
-                        "type": "function_call",
-                        "name": "shell",
-                        "arguments": "{}",
-                        "call_id": "c1",
-                        "id": "fc-1",
-                    },
-                    {"type": "function_call_output", "call_id": "c1", "output": "ok"},
-                ),
-            ],
-        )
+    def test_compacted_messages_keep_every_replacement_entry_for_cold_resume(self) -> None:
+        # Opaque entries (reasoning, encrypted compaction) and the ids Codex wrote stay as
+        # they were: the cold resume writes this list back as the replacement history.
+        entries = [
+            _user_entry("kept", id="codex-1", internal_chat_message_metadata_passthrough={"x": 1}),
+            {"type": "reasoning", "summary": [], "encrypted_content": "opaque"},
+            {
+                "type": "function_call",
+                "name": "shell",
+                "arguments": "{}",
+                "call_id": "c1",
+                "id": "fc-1",
+            },
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"type": "compaction", "encrypted_content": "opaque-compaction"},
+        ]
+        rollout = self._rollout(THREAD, [_meta(THREAD), _compacted(1, *entries)])
         self._thread_row(THREAD, rollout)
         (compaction,) = load_codex_session(THREAD, codex_home=self.home).items
         assert isinstance(compaction.data, CompactionData)
-        self.assertEqual(
-            compaction.data.compacted_messages,
+        self.assertEqual(compaction.data.compacted_messages, entries)
+
+        records = _codex_rollout_records_from_session_items(
             [
                 {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "kept"}],
-                },
-                {"type": "function_call", "name": "shell", "arguments": "{}", "call_id": "c1"},
-                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                    "type": "compaction",
+                    "message": "summary",
+                    "compacted_messages": compaction.data.compacted_messages,
+                }
             ],
+            session_id="resumed",
+            external_session_id=THREAD,
+            cwd=self.home,
+            model_provider="openai",
+            cli_version="0.136.0",
         )
+        (compacted,) = [record for record in records if record.get("type") == "compacted"]
+        replayed = compacted["payload"]["replacement_history"]
+        self.assertIn(entries[0], replayed)
+        self.assertIn(entries[1], replayed)
+        self.assertIn(entries[4], replayed)
 
     def test_archived_from_the_thread_store_or_archived_sessions(self) -> None:
         stored = self._rollout(THREAD, [_meta(THREAD), _message("user", "hi", 1)])
