@@ -4339,7 +4339,7 @@
             "type": "boolean"
           },
           "level": {
-            "description": "Numeric permission level: `1` = read, `2` = edit, `3` = manage.",
+            "description": "Numeric permission level: `1` = read, `2` = edit, `3` = manage, `5` = comment.",
             "enum": [
               1,
               2,

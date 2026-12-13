@@ -4464,7 +4464,7 @@ class GrantPermissionRequest(BaseModel):
         ``"alice@example.com"`` or ``"__public__"`` for public
         access subject to the server's public permission ceiling.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage.
+        ``2`` = edit, ``3`` = manage, ``5`` = comment.
     :param ensure_minimum: Preserve a stronger existing grant atomically.
     """
 
