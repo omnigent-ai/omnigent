@@ -390,6 +390,19 @@ class ReadBudgetTest(HomeTestCase):
     def test_kimi(self) -> None:
         self._assert_budgeted("kimi", "session_1", self.kimi("session_1", 200), "kimi")
 
+    def test_an_all_corrupt_budgeted_transcript_is_unreadable_not_empty(self) -> None:
+        # A transcript over the budget whose lines all fail to decode is unreadable: the
+        # budgeted readers must raise the decode error, not an empty-session skip.
+        claude = self.home / ".claude" / "projects" / "-w" / "c-bad.jsonl"
+        claude.parent.mkdir(parents=True)
+        claude.write_bytes(b"not-json\n" * 200)
+        self.codex(_CODEX_IDS[2], [b"not-json"] * 200)
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", 100):
+            with self.assertRaises(json.JSONDecodeError):
+                load_local_session("claude", "c-bad")
+            with self.assertRaises(json.JSONDecodeError):
+                load_local_session("codex", _CODEX_IDS[2])
+
     def test_a_malformed_first_line_does_not_make_a_budgeted_session_empty(self) -> None:
         # A junk first line must not start the budget, or the first importable record past
         # it reads as an empty session. Each loader reads on from the junk to its first item.

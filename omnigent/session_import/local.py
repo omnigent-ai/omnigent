@@ -1102,6 +1102,7 @@ def _load_claude_budgeted(session_id: str, transcript_path: Path, size: int) -> 
     source_items = _items_from_last_compaction(parsed, transcript_path) if compacted else parsed
     items = tuple(_claude_import_item(item) for item in source_items)
     if not items:
+        _raise_if_unreadable_transcript(transcript_path)
         raise SessionImportEmptyError(
             f"Claude Code session {session_id!r} has no importable history"
         )
@@ -1526,6 +1527,7 @@ def _load_codex_budgeted(
     if not _codex_has_visible_history(items) and not (
         stopped_early and _codex_remainder_has_visible_history(rollout_path, resume)
     ):
+        _raise_if_unreadable_transcript(rollout_path)
         raise SessionImportEmptyError(f"Codex session {session_id!r} has no importable history")
     session = LocalSessionImport(
         source="codex",
