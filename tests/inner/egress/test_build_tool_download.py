@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import http.client
 import io
@@ -97,6 +96,8 @@ def test_provisioning_deadline_bounds_framing(
             releases=(release,),
         )
     assert now[0] == 600
+    import fcntl  # POSIX-only; a module-level import breaks collection on Windows
+
     with (root / ".lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     assert {entry.name for entry in root.iterdir()} == {".lock"}
