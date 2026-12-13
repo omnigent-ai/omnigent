@@ -1707,6 +1707,8 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
         ("429", False, "2", "queued"),
         ("429", True, "2", "refused"),
         ("storage_unavailable", False, None, "unconfirmed"),
+        ("upstream_unavailable", False, None, "unconfirmed"),
+        ("upstream_cancelled", False, None, "unconfirmed"),
         ("runner_unavailable", False, None, "unconfirmed"),
         ("malformed_503", False, None, "unconfirmed"),
         ("timeout", False, None, "unconfirmed"),
@@ -1793,9 +1795,11 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
                 "host_offline",
                 "runner_capability_mismatch",
                 "storage_unavailable",
+                "upstream_unavailable",
+                "upstream_cancelled",
                 "runner_unavailable",
             ):
-                status = 503
+                status = 499 if fault == "upstream_cancelled" else 503
                 response_body = json.dumps(
                     {"error": {"code": fault, "message": "Unavailable"}}
                 ).encode()

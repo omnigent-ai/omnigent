@@ -234,6 +234,11 @@ class ErrorCode:
         access there or the service dropped its auth context is decided
         upstream, so it must not read as our own authorization layer
         rejecting the request.
+    :cvar UPSTREAM_UNAVAILABLE: A backing upstream call (e.g. a gRPC
+        session store) failed with ``UNAVAILABLE`` — the dependency is
+        throttling or briefly unreachable. HTTP 503: a retry with backoff
+        is expected to succeed, but the request may have changed state
+        before the failing call, so it does not prove nothing was written.
     :cvar STALE_CURSOR: A pagination cursor (``after``/``before``)
         references a row that no longer exists — typically deleted
         between two page fetches (HTTP 400). Without a distinct signal
@@ -268,6 +273,7 @@ class ErrorCode:
     SESSION_AGENT_MISSING = "session_agent_missing"
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
+    UPSTREAM_UNAVAILABLE = "upstream_unavailable"
     STALE_CURSOR = "stale_cursor"
 
 
@@ -329,6 +335,9 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # a server fault; the distinct code keeps it separable from our own authz
     # FORBIDDEN in dashboards and client handling.
     ErrorCode.UPSTREAM_PERMISSION_DENIED: 403,
+    # 503: the dependency is throttling or restarting; a retry with backoff
+    # outlives it.
+    ErrorCode.UPSTREAM_UNAVAILABLE: 503,
     # 400: the referenced cursor row is gone, so this exact request can never
     # succeed — the fix is to restart the enumeration without the cursor. The
     # distinct code is what a paging client keys that restart off.
@@ -378,6 +387,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # A dependency refused the call; whether the user lacks access there or
     # the service lost its auth context is decided upstream, not here.
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorCategory.UPSTREAM,
+    ErrorCode.UPSTREAM_UNAVAILABLE: ErrorCategory.UPSTREAM,
     # A stale reference: the cursor row was deleted (often by the same user
     # in another client) between two page fetches.
     ErrorCode.STALE_CURSOR: ErrorCategory.USER,
@@ -419,6 +429,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.HOST_OFFLINE: ErrorImpact.TRANSIENT,
     ErrorCode.WRONG_REPLICA: ErrorImpact.TRANSIENT,
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
+    ErrorCode.UPSTREAM_UNAVAILABLE: ErrorImpact.TRANSIENT,
     # A single rejected request; the session stays healthy and usable.
     ErrorCode.FORBIDDEN: ErrorImpact.BENIGN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorImpact.BENIGN,
@@ -472,10 +483,11 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.STORED_CONTENT_UNREADABLE: ErrorPhase.REQUEST,
-    # Context-driven: a backing call can be cancelled or denied while serving
-    # any stage.
+    # Context-driven: a backing call can be cancelled, denied or unavailable
+    # while serving any stage.
     ErrorCode.UPSTREAM_CANCELLED: ErrorPhase.UNKNOWN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorPhase.UNKNOWN,
+    ErrorCode.UPSTREAM_UNAVAILABLE: ErrorPhase.UNKNOWN,
     ErrorCode.STALE_CURSOR: ErrorPhase.REQUEST,
 }
 
@@ -809,6 +821,19 @@ def is_permission_denied_rpc_error(exc: BaseException) -> bool:
     return _rpc_error_status_name(exc) == "PERMISSION_DENIED"
 
 
+def is_unavailable_rpc_error(exc: BaseException) -> bool:
+    """Whether *exc* is a gRPC call that failed with ``UNAVAILABLE``.
+
+    E.g. a throttling backing store (``details = "TEMPORARILY_UNAVAILABLE: Too
+    many requests"``) or a dependency that is restarting.
+
+    :param exc: The exception to inspect.
+    :returns: ``True`` only for an unavailable RPC error (matched
+        structurally, see :func:`_rpc_error_status_name`).
+    """
+    return _rpc_error_status_name(exc) == "UNAVAILABLE"
+
+
 # EDQUOT is POSIX-only; Windows reports a full disk as ENOSPC.
 _DISK_FULL_ERRNOS = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
 
@@ -823,8 +848,10 @@ def classify_exception(exc: BaseException) -> tuple[ErrorCategory, ErrorImpact]:
     - :class:`OmnigentError` (and its subclasses) keep their own axes.
     - Transport failures (connection/timeout, plus httpx / WebSocket disconnects
       matched by type name) read as a transient upstream blip.
-    - A peer-cancelled gRPC call (see :func:`is_cancelled_rpc_error`) reads the
-      same way: the dependency tore down the in-flight call, not our fault.
+    - A peer-cancelled or unavailable gRPC call (see
+      :func:`is_cancelled_rpc_error` and :func:`is_unavailable_rpc_error`) reads
+      the same way: the dependency tore down the call or is throttling, not our
+      fault.
     - A permission-denied gRPC call (see :func:`is_permission_denied_rpc_error`)
       is upstream-owned too, but benign rather than transient: the dependency
       refused one call, and a bare retry does not self-heal a denial.
@@ -848,7 +875,7 @@ def classify_exception(exc: BaseException) -> tuple[ErrorCategory, ErrorImpact]:
         return ErrorCategory.UPSTREAM, ErrorImpact.TRANSIENT
     if _TRANSPORT_EXC_NAMES.intersection(klass.__name__ for klass in type(exc).__mro__):
         return ErrorCategory.UPSTREAM, ErrorImpact.TRANSIENT
-    if is_cancelled_rpc_error(exc):
+    if is_cancelled_rpc_error(exc) or is_unavailable_rpc_error(exc):
         return ErrorCategory.UPSTREAM, ErrorImpact.TRANSIENT
     if is_permission_denied_rpc_error(exc):
         return ErrorCategory.UPSTREAM, ErrorImpact.BENIGN
