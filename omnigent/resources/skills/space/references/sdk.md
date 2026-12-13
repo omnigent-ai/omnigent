@@ -480,3 +480,69 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
   unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep
   `error.requestId` out of messages shown to people.
+
+### Showing a write before it is saved
+
+`create` and `replace` resolve only once the server has saved the record, and a watch's `items` change on its
+next read, so a page that renders only `items` shows nothing for the second or so a write takes. Keep each
+write the page has started in its own state — a map from a key the page chooses to the value, plus the error
+once it fails — and render the watched `items` plus the pending entries, marked as saving (`omni-working`,
+per `references/design.md`):
+
+```js
+const pending = new Map(); // key -> { value, error }
+let latest = null;
+let nextKey = 0; // drawRows and showError are the page's own render helpers.
+
+function render() {
+  const rows = latest ? latest.items.map((doc) => ({ ...doc.value, id: doc.id })) : [];
+  for (const [key, entry] of pending) {
+    // The saved record takes over: once items holds this id, the pending copy is not shown again.
+    if (latest && latest.items.some((doc) => doc.id === key)) continue;
+    rows.push({ ...entry.value, id: key, saving: true });
+  }
+  drawRows(rows);
+}
+
+ideas.watch((snapshot) => {
+  latest = snapshot;
+  render();
+});
+
+async function addIdea(title) {
+  const key = "idea-" + String(nextKey++);
+  pending.set(key, { value: { title }, error: null });
+  render();
+  try {
+    await ideas.create({ title }, { id: key });
+    pending.delete(key); // The SDK re-reads the collection now; items shows the record.
+  } catch (error) {
+    pending.delete(key);
+    showError("Could not add “" + title + "”: " + error.message);
+  }
+  render();
+}
+```
+
+- Pass the key as `id` on `create` (a non-empty string of at most 64 characters) so the saved record can be
+  matched to its pending entry; without it the server derives the id from the operation id and the page cannot
+  know it in advance. The `render` above also de-duplicates on id, which covers a `replace`: key its entry by
+  the record's id and let the pending value stand in for the row until the call resolves — the re-read after
+  your own write brings the new value. Pass `ifVersion` from the record as you read it; a stale one fails with
+  `CONFLICT`, and the retry re-reads first.
+- Do not edit a record whose create has not resolved: `replace` needs its `version`, which the server has not
+  issued. Keep such a row marked as saving and without edit controls until the create resolves.
+- On resolve, drop the entry; the watch update or the resolved value takes over. On rejection, drop the entry
+  and show the error (with a retry), so the page never shows a write that was not saved. To retry a write whose
+  outcome is unknown (`DEADLINE_EXCEEDED`, or `UNAVAILABLE`), reuse `idempotencyKey: error.operationId`; the
+  server returns the original result instead of applying the change twice.
+- Do not seed records from the watch listener. A listener that calls `create` whenever `snapshot.items` is empty
+  creates over and over: the first snapshot can be empty (`loading`, or a `cached` page that was empty), and
+  while a create is unresolved the watch keeps showing an empty list until its next read. Seed once — after the
+  first snapshot that is neither `loading` nor `cached`, even when its `items` is empty — and never while a
+  create is pending.
+- A watch holds only its first page, at most 100 records. A pending write of a record outside that page cannot
+  be matched to an `items` entry by id, so keep it in page state only and drop it when the call resolves.
+- The client allows at most 8 calls in flight at once, reads and actions included, and refuses more with
+  `RESOURCE_EXHAUSTED`. One pending entry per in-flight write, dropped on resolve, keeps a burst of edits under
+  that limit; do not queue writes the page has not shown yet.
