@@ -184,11 +184,11 @@ export function MainSessionPage() {
   const [starting, setStarting] = useState(false);
 
   // An older server answered this visit's read: open New session, as the logo would there,
-  // unless this page started a session that Try again still has to name.
+  // unless a Start is under way or started a session that Try again still has to name.
   const unsupported = isMainSessionUnsupported(query.error);
   useEffect(() => {
-    if (unsupported && created === null) navigate("/", { replace: true });
-  }, [created, navigate, unsupported]);
+    if (unsupported && !starting && created === null) navigate("/", { replace: true });
+  }, [created, navigate, starting, unsupported]);
 
   useEffect(() => {
     if (sessionId === null) return;

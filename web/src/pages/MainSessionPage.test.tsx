@@ -472,6 +472,28 @@ describe("MainSessionPage", () => {
     expect(server.puts).toEqual(["conv_new"]);
   });
 
+  it("keeps a Start's session to name when the logo's read reaches an older server meanwhile", async () => {
+    // Naming the started session reaches an older server too.
+    const server = newServer({ putAnswers: [Response.json({}, { status: 404 })] });
+    const releaseCreate = holdCreate();
+    renderPage();
+    fireEvent.click(await screen.findByTestId("main-session-start"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+
+    // The logo opens this page again, and that read reaches an older server.
+    server.getAnswers.push(Response.json({}, { status: 404 }));
+    fireEvent.click(screen.getByRole("link", { name: "Main logo" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+    releaseCreate({ id: "conv_new" });
+
+    expect(await screen.findByRole("button", { name: "Try again" })).toBeEnabled();
+    expect(navigate).not.toHaveBeenCalledWith("/", { replace: true });
+    fireEvent.click(startButton());
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
+    expect(createSession).toHaveBeenCalledOnce();
+    expect(server.puts).toEqual(["conv_new", "conv_new"]);
+  });
+
   it("names a session it finishes after the user left, without taking them there", async () => {
     const server = newServer();
     const releaseCreate = holdCreate();

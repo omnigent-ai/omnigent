@@ -29,7 +29,7 @@ the header menu), and each place is a separate entry point.
   Ordinary forks remain standalone and may reuse the source host.
 
 - `main-session`: with `main_session` (off by default), the sidebar's logo opens
-  `/main` instead of New session. That page reads the viewer's Main session
+  `/main` instead of New session; visiting `/main` directly does the same. That page reads the viewer's Main session
   (`GET /v1/main-session`) and opens it, or, before they have one, shows setup:
   host, directory, agent and model start as New session's do (the last-used host
   and agent), and **Start** creates the session and makes it Main
