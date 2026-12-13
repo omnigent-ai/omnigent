@@ -46,6 +46,7 @@ from omnigent.server.scheduled.trigger_check import (
     parse_trigger_config,
     trigger_check_wanted,
     trigger_config_fingerprint,
+    trigger_prompt_certifiable,
 )
 from omnigent.stores.scheduled_task_store.dispatch import (
     DeletedTaskCursor,
@@ -833,7 +834,9 @@ class PersistentTaskScheduler:
 
         The check runs in the background, so a slow runner never holds up other tasks. The
         first poll due for an occurrence starts it and defers; a later poll reads the answer.
-        A check for an earlier occurrence or another configuration is discarded, never read.
+        A check for an earlier occurrence or another configuration is discarded, never
+        read — and so is one whose prompt is no longer a certifiable generated prompt:
+        a header or body edited outside the form must never have its old answer read.
         """
         assert self._trigger_check is not None and task.next_run_at is not None
         config = parse_trigger_config(task.prompt)
@@ -845,6 +848,7 @@ class PersistentTaskScheduler:
             or run.occurrence != task.next_run_at
             or run.fingerprint != fingerprint
             or run.session_id != task.session_id
+            or trigger_prompt_certifiable(task.prompt) is not None
         ):
             if run is not None:
                 run.check.cancel()

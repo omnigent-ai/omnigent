@@ -190,17 +190,9 @@ def spawn_http_stub(stub: StubMcpServer, port: int):
 
 def _terminate_and_reap(process) -> None:
     """Stop one stub process and wait for it, so no test leaves a child behind."""
-    import contextlib
-    import subprocess
+    from tests._helpers.live_server import terminate_process
 
-    with contextlib.suppress(OSError):
-        process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=5)
+    terminate_process(process, timeout_s=5)
 
 
 def reap_spawned_stubs() -> None:

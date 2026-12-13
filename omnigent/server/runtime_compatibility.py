@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
-from typing import TYPE_CHECKING
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
@@ -76,6 +78,33 @@ def require_registry_mcp_support(
         )
 
 
+_SCOPED_AGENT_ROWS: ContextVar[dict[str, Any] | None] = ContextVar(
+    "omnigent_scoped_agent_rows", default=None
+)
+
+
+@contextmanager
+def agent_read_scope() -> Iterator[dict[str, Any]]:
+    """Share one caller's agent-row reads, so a check reads each agent once."""
+    rows: dict[str, Any] = {}
+    token = _SCOPED_AGENT_ROWS.set(rows)
+    try:
+        yield rows
+    finally:
+        _SCOPED_AGENT_ROWS.reset(token)
+
+
+def scoped_agent_row(agent_store: Any, agent_id: str) -> Any:
+    """One agent row, memoized inside the active :func:`agent_read_scope` if any."""
+    rows = _SCOPED_AGENT_ROWS.get()
+    if rows is not None and agent_id in rows:
+        return rows[agent_id]
+    agent = agent_store.get(agent_id)
+    if rows is not None:
+        rows[agent_id] = agent
+    return agent
+
+
 def require_session_runtime_support(
     conversation: Conversation,
     capabilities: Collection[str],
@@ -87,7 +116,7 @@ def require_session_runtime_support(
     """Check a saved bundle before launching or initializing its runtime."""
     if {CAP_MCP_REGISTRY, CAP_TCP_EGRESS}.issubset(capabilities) or conversation.agent_id is None:
         return
-    agent = agent_store.get(conversation.agent_id)
+    agent = scoped_agent_row(agent_store, conversation.agent_id)
     if agent is None:
         return
     try:

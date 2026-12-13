@@ -71,6 +71,7 @@ from omnigent.server.scheduled.trigger_check import (
     register_trigger_check_adapter,
     seen_keys,
     seen_label_room,
+    trigger_body_fingerprint,
     trigger_check_accepted_key,
     trigger_check_label_keys,
     trigger_config_fingerprint,
@@ -89,15 +90,24 @@ from tests._helpers.statements import recorded_statements
 NOW = 1_800_000_000
 FAKE_CONFIG = {"source": "fake", "event": "new"}
 FAKE_FP = trigger_config_fingerprint(FAKE_CONFIG)
-TRIGGER_HEADER = f"<!-- omnigent-trigger v1 {json.dumps(FAKE_CONFIG)} -->\n"
 TRIGGER_BODY = "This automation watches Slack and starts one Omnigent session per message."
-TRIGGER_PROMPT = TRIGGER_HEADER + TRIGGER_BODY
+
+
+def _generated_prompt(config: dict, body: str = TRIGGER_BODY) -> str:
+    """A prompt the trigger form could have saved: a v1 header with a valid fingerprint."""
+    rendered = {**config, "fingerprint": trigger_body_fingerprint(config, body)}
+    header = json.dumps(rendered, separators=(",", ":"), ensure_ascii=False)
+    header = header.replace("<", "\\u003c").replace(">", "\\u003e")
+    return f"<!-- omnigent-trigger v1 {header} -->\n{body}"
+
+
+TRIGGER_PROMPT = _generated_prompt(FAKE_CONFIG)
 SESSION_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "trigger-check-session").hex
 AGENT_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "trigger-check-agent").hex
 TOOL = "fake_source__list_items"
 GITHUB_CONFIG = {"source": "github", "event": "issue", "scope": "owner/repo"}
 GITHUB_FP = trigger_config_fingerprint(GITHUB_CONFIG)
-GITHUB_PROMPT = f"<!-- omnigent-trigger v1 {json.dumps(GITHUB_CONFIG)} -->\n" + TRIGGER_BODY
+GITHUB_PROMPT = _generated_prompt(GITHUB_CONFIG)
 ITEM_A = "https://example.test/owner/repo/issues/1"
 ITEM_B = "https://example.test/owner/repo/issues/2"
 
@@ -171,14 +181,17 @@ class _Response:
         *,
         content: bytes | None = None,
         unparsable: bool = False,
+        json_reads: list | None = None,
     ) -> None:
         self.status_code = status_code
         self._body = body
         # Oversized replies never parse, so their body can be anything.
         self.content = content if content is not None else json.dumps(body).encode()
         self.unparsable = unparsable
+        self.json_reads = json_reads if json_reads is not None else []
 
     def json(self) -> dict:
+        self.json_reads.append(self)
         assert not self.unparsable, "this reply must never be parsed"
         return self._body
 
@@ -224,6 +237,7 @@ class _Runner:
     async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
         assert path == f"/v1/sessions/{self.session_id}/mcp/execute"
         self.calls.append(json)
+        self.json_reads = getattr(self, "json_reads", [])
         if self.delay:
             await asyncio.sleep(self.delay)
         if json["method"] == "tools/list":
@@ -243,7 +257,11 @@ class _Runner:
             }
             return _Response({"result": listed}, self.harness_status)
         return _Response(
-            self.reply, self.status, content=self.reply_content, unparsable=self.reply_unparsable
+            self.reply,
+            self.status,
+            content=self.reply_content,
+            unparsable=self.reply_unparsable,
+            json_reads=self.json_reads,
         )
 
 
@@ -398,7 +416,10 @@ def _github_runner(output: str, session_id: str = SESSION_ID) -> _Runner:
 
 
 def test_parse_trigger_config_reads_the_header_object_only() -> None:
-    assert parse_trigger_config(TRIGGER_PROMPT) == FAKE_CONFIG
+    assert parse_trigger_config(TRIGGER_PROMPT) == {
+        **FAKE_CONFIG,
+        "fingerprint": trigger_body_fingerprint(FAKE_CONFIG, TRIGGER_BODY),
+    }
     assert parse_trigger_config(TRIGGER_BODY) is None
     assert parse_trigger_config("<!-- omnigent-trigger v1 [1] -->\n" + TRIGGER_BODY) is None
     assert parse_trigger_config("<!-- omnigent-trigger v1 {not json} -->\n" + TRIGGER_BODY) is None
@@ -663,7 +684,8 @@ async def test_a_long_template_body_still_checks_but_an_oversized_header_does_no
     conversation_store, conversation_id = _real_conversation(db_uri)
     _connect(monkeypatch, _Runner(session_id=conversation_id))
     long_body = TRIGGER_BODY + "\n" + ("line of template body text\n" * 5000)
-    task = _task(store, session_id=conversation_id, prompt=TRIGGER_HEADER + long_body)
+    prompt = _generated_prompt(FAKE_CONFIG, long_body)
+    task = _task(store, session_id=conversation_id, prompt=prompt)
     register_trigger_check_adapter("fake", _FakeAdapter(False))
     check = build_trigger_check(_deps(conversation_store, task_store=store))
     assert parse_trigger_config(task.prompt) is not None
@@ -1360,7 +1382,7 @@ async def test_a_review_request_is_new_again_after_its_update_time_changes(
     store, monkeypatch, github_builtin
 ) -> None:
     review_config = {"source": "github", "event": "review", "scope": "owner/repo"}
-    prompt = f"<!-- omnigent-trigger v1 {json.dumps(review_config)} -->\n" + TRIGGER_BODY
+    prompt = _generated_prompt(review_config)
     task_id = _task(store, prompt=prompt).id
     conversations = _Conversations()
     first = {"html_url": ITEM_A, "updated_at": "2030-01-01T12:00:00Z"}
@@ -1902,7 +1924,16 @@ async def test_a_revoked_fire_identity_is_refused_before_any_runner_call(
 # Changes to a trigger while its check is pending: the answer is never read for the new state.
 
 
-@pytest.mark.parametrize("change", ["scope-edited", "session-rebound"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "scope-edited",
+        "session-rebound",
+        "version-unsupported",
+        "body-edited",
+        "fingerprint-missing",
+    ],
+)
 async def test_a_pending_check_is_never_read_for_a_changed_trigger(
     store, monkeypatch, no_adapters, change
 ) -> None:
@@ -1922,13 +1953,29 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
     clock["now"] = task.next_run_at
 
     await scheduler.poll_once()
+    expected_reason = None
     if change == "scope-edited":
         store.update(
             task.id,
-            prompt=f"<!-- omnigent-trigger v1 {json.dumps({**FAKE_CONFIG, 'scope': 'new'})} -->\n"
-            + TRIGGER_BODY,
+            prompt=_generated_prompt({**FAKE_CONFIG, "scope": "new"}),
         )
         expected_second = SESSION_ID
+    elif change == "version-unsupported":
+        # A header version this code does not read: the form's newer release.
+        store.update(task.id, prompt=TRIGGER_PROMPT.replace("v1 ", "v2 ", 1))
+        expected_second = SESSION_ID
+        expected_reason = "prompt_version_unsupported"
+    elif change == "body-edited":
+        # The body edited as free text: the stored fingerprint no longer matches.
+        store.update(task.id, prompt=TRIGGER_PROMPT + "\nhand-edited")
+        expected_second = SESSION_ID
+        expected_reason = "prompt_edited"
+    elif change == "fingerprint-missing":
+        # A header without the form's fingerprint: nothing to verify against.
+        header = json.dumps(FAKE_CONFIG, separators=(",", ":"))
+        store.update(task.id, prompt=f"<!-- omnigent-trigger v1 {header} -->\n" + TRIGGER_BODY)
+        expected_second = SESSION_ID
+        expected_reason = "prompt_unverifiable"
     else:
         expected_second = uuid.uuid5(uuid.NAMESPACE_DNS, "rebound-session").hex
         store.update(task.id, session_id=expected_second)
@@ -1942,6 +1989,18 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
     assert store.get(task.id).next_run_at == task.next_run_at
     await scheduler.stop()
 
+    if expected_reason is not None:
+        # A real check on the uncertifiable prompt answers nothing: it polls
+        # normally, with the reason logged, and never reaches the runner or
+        # the conversation's state.
+        conversations = _Conversations()
+        _connect(monkeypatch, _Runner(session_id=SESSION_ID))
+        edited = store.get(task.id)
+        assert (
+            await build_trigger_check(_deps(conversations, task_store=store))(edited, NOW) is False
+        )
+        assert conversations.labels == {}
+
     if change == "scope-edited":
         # The edit must also defeat a persisted, completed old-scope acceptance:
         # an old-scope run the runner accepted is no evidence and no anchor for
@@ -1954,10 +2013,7 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
         second = first[:-1] + "X"
         assert len(first) == len(second) and len(first) > 2048
         old_fp = trigger_config_fingerprint({**FAKE_CONFIG, "scope": first})
-        new_prompt = (
-            f"<!-- omnigent-trigger v1 {json.dumps({**FAKE_CONFIG, 'scope': second})} -->\n"
-            + TRIGGER_BODY
-        )
+        new_prompt = _generated_prompt({**FAKE_CONFIG, "scope": second})
         new_fp = trigger_config_fingerprint(parse_trigger_config(new_prompt))
         assert new_fp != old_fp
         run_id = uuid.uuid4().hex
@@ -2644,7 +2700,7 @@ async def test_admission_decides_the_same_on_the_projection_as_on_the_full_conve
 
 def _scoped_prompt(scopes: str) -> str:
     config = {"source": "fake", "event": "new", "scope": scopes}
-    return f"<!-- omnigent-trigger v1 {json.dumps(config)} -->\n" + TRIGGER_BODY
+    return _generated_prompt(config)
 
 
 class _ScopedAdapter:
@@ -2898,7 +2954,7 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
     _connect(monkeypatch, runner)
     task_id = _task(
         store,
-        prompt=f"<!-- omnigent-trigger v1 {json.dumps(SLACK_CONFIG)} -->\n" + TRIGGER_BODY,
+        prompt=_generated_prompt(SLACK_CONFIG),
     ).id
     conversations = _Conversations()
 
@@ -3422,6 +3478,7 @@ async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
     empty = {"result": {"output": '{"total_count": 0, "items": []}'}}
     oversized = (json.dumps(empty) + " " * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)).encode()
     runner = _github_runner("", conversation_id)
+    runner.json_reads = json_reads = []
     runner.reply = empty  # parsed, this reply would answer "nothing new" and skip
     runner.reply_unparsable = True  # the parse-failure sentinel: json() must never run
     runner.reply_content = oversized
@@ -3430,6 +3487,9 @@ async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
     check = build_trigger_check(_deps(conversation_store, task_store=store))
 
     assert await check(store.get(task_id), NOW) is False
+    # Parsing was never entered — observed outside the check, where the
+    # inconclusive fallback cannot swallow the proof — and no state moved.
+    assert json_reads == []
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL, ACCEPTED_LABEL)
     ).labels
@@ -3509,3 +3569,47 @@ async def test_a_long_safety_net_never_certifies_an_unsearched_gap(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL, ACCEPTED_LABEL)
     ).labels
     assert SINCE_LABEL not in saved
+
+
+def test_one_check_reads_the_agent_row_once() -> None:
+    # Admission and runtime-compatibility routing share one agent-row read inside
+    # a check's read scope: the store's get is called once for both.
+    from omnigent.server.runtime_compatibility import (
+        agent_read_scope,
+        require_session_runtime_support,
+        scoped_agent_row,
+    )
+
+    reads: list[str] = []
+
+    class _Store:
+        def get(self, agent_id):
+            reads.append(agent_id)
+            return SimpleNamespace(id=agent_id, bundle_location=None, operator_authored=False)
+
+    class _Cache:
+        def load(self, *args, **kwargs):
+            # The capabilities here need no registry or egress decision, so the
+            # load result never matters; it is reached only after the row read.
+            spec = SimpleNamespace(mcp_servers={}, sub_agents=[], os_env=None, terminals={})
+            return SimpleNamespace(spec=spec)
+
+    class _Conv:
+        agent_id = "agent-1"
+        labels: dict = {}
+
+    store, conv = _Store(), _Conv()
+    with agent_read_scope():
+        # Admission reads the task's agent; compatibility reads the
+        # conversation's — the same row, read once.
+        scoped_agent_row(store, "agent-1")
+        require_session_runtime_support(
+            conv, capabilities=(), component="runner", agent_store=store, agent_cache=_Cache()
+        )
+    assert reads == ["agent-1"]
+    # Outside a scope each read is its own, as before.
+    scoped_agent_row(store, "agent-1")
+    require_session_runtime_support(
+        conv, capabilities=(), component="runner", agent_store=store, agent_cache=_Cache()
+    )
+    assert reads == ["agent-1", "agent-1", "agent-1"]

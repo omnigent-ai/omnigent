@@ -73,7 +73,7 @@ TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS = 10
 TRIGGER_CHECK_MAX_IN_FLIGHT = 8
 # Fields of a trigger header that decide what is searched; a change to any restarts the check.
 TRIGGER_CONFIG_FINGERPRINT_FIELDS = ("source", "event", "scope", "scopeOperator")
-_TRIGGER_HEADER = re.compile(r"^<!-- omnigent-trigger v\d+ ([^\n]*) -->\n")
+_TRIGGER_HEADER = re.compile(r"^<!-- omnigent-trigger v(\d+) ([^\n]*) -->\n")
 _HASH = re.compile(rf"[0-9a-f]{{{TRIGGER_CHECK_HASH_CHARS}}}")
 _FINGERPRINT = re.compile(rf"[0-9a-f]{{{TRIGGER_CHECK_FINGERPRINT_CHARS}}}")
 
@@ -296,10 +296,12 @@ TRIGGER_HEADER_MAX_BYTES = 8 * 1024
 # The fingerprint's inputs are bounded by the same byte bound, applied to their
 # serialized form.
 TRIGGER_FINGERPRINT_MAX_BYTES = 2 * 1024
+#: The only trigger header version the form and the check both understand.
+TRIGGER_HEADER_VERSION = 1
 
 
-def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
-    """The trigger header's JSON object in ``prompt``, or ``None`` if missing or malformed.
+def _match_trigger_header(prompt: str) -> tuple[int, str, str] | None:
+    """The prompt's trigger header as (version, payload, body), or ``None``.
 
     Only the opening header line is bounded, not the prompt: rendered template bodies
     run long, so a prompt longer than ``TRIGGER_HEADER_MAX_BYTES`` still parses while
@@ -315,11 +317,68 @@ def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
     match = _TRIGGER_HEADER.match(prompt)
     if match is None:
         return None
+    return int(match[1]), match[2], prompt[match.end() :]
+
+
+def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
+    """The trigger header's JSON object in ``prompt``, or ``None`` if missing or malformed."""
+    match = _match_trigger_header(prompt)
+    if match is None:
+        return None
     try:
         config = json.loads(match[1])
     except ValueError:
         return None
     return config if isinstance(config, dict) else None
+
+
+def trigger_body_fingerprint(config: Mapping[str, Any], body: str) -> str:
+    """The trigger form's edit-detection hash of a configuration and the body it rendered.
+
+    Matches the form's cyrb53 over UTF-16 code units, so the server certifies exactly
+    the prompts the form generated. Change detection only, not a security boundary.
+    """
+    text = (json.dumps(config, separators=(",", ":"), ensure_ascii=False) + "\n" + body).encode(
+        "utf-16-le"
+    )
+    h1, h2 = 0xDEADBEEF, 0x41C6CE57
+    for offset in range(0, len(text), 2):
+        code = int.from_bytes(text[offset : offset + 2], "little")
+        h1 = ((h1 ^ code) * 2654435761) & 0xFFFFFFFF
+        h2 = ((h2 ^ code) * 1597334677) & 0xFFFFFFFF
+    h1 = (((h1 ^ (h1 >> 16)) * 2246822507) ^ ((h2 ^ (h2 >> 13)) * 3266489909)) & 0xFFFFFFFF
+    h2 = (((h2 ^ (h2 >> 16)) * 2246822507) ^ ((h1 ^ (h1 >> 13)) * 3266489909)) & 0xFFFFFFFF
+    return f"{((h2 & 2097151) << 32) + h1:014x}"
+
+
+def trigger_prompt_certifiable(prompt: str) -> str | None:
+    """Why a check may not certify ``prompt``, or ``None`` when it is a generated prompt.
+
+    A check answers for the configuration the trigger form saved, so it certifies
+    only supported header versions whose stored fingerprint still matches the
+    configuration and the body it rendered — the same integrity the form's edit
+    detection applies. Anything else — a newer version, a body edited as free
+    text, a missing or unverifiable fingerprint — is a reason to poll normally.
+    """
+    match = _match_trigger_header(prompt)
+    if match is None:
+        return "prompt_unreadable"
+    version, payload, body = match
+    if version != TRIGGER_HEADER_VERSION:
+        return "prompt_version_unsupported"
+    try:
+        config = json.loads(payload)
+    except ValueError:
+        return "prompt_unreadable"
+    if not isinstance(config, dict):
+        return "prompt_unreadable"
+    stored = config.get("fingerprint")
+    if not isinstance(stored, str):
+        return "prompt_unverifiable"
+    rendered = {key: value for key, value in config.items() if key != "fingerprint"}
+    if trigger_body_fingerprint(rendered, body) != stored:
+        return "prompt_edited"
+    return None
 
 
 def trigger_config_fingerprint(config: Mapping[str, Any]) -> str:
@@ -454,12 +513,8 @@ def query_since(
     start = max(starts) - TRIGGER_CHECK_OVERLAP
     pending = parse_seen(seen_label, fingerprint)
     if pending is not None and seen is None:
-        # A still-uncovered debt holds keys the search that recorded them covered:
-        # the window may not start after that search's own lower bound, or those
-        # unhandled items would fall out of a later, narrower search and an empty
-        # answer could skip them. A state that carries no trustworthy bound —
-        # one written before the bound was recorded — cannot keep the window
-        # conservative, so there is no window and the caller polls.
+        # Pending debt keeps the window at the bound its search covered; without
+        # a recorded bound there is no trustworthy window, and the caller polls.
         searched_from = pending[4]
         if searched_from is None:
             return None

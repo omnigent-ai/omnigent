@@ -139,6 +139,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
+from omnigent.server.runtime_compatibility import agent_read_scope, scoped_agent_row
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.dispatch_scheduler import (
     TRIGGER_POLL_SECONDS,
@@ -228,6 +229,7 @@ from omnigent.server.scheduled.trigger_check import (
     trigger_check_label_keys,
     trigger_check_wanted,
     trigger_config_fingerprint,
+    trigger_prompt_certifiable,
 )
 from omnigent.server.scheduled.workflow_automations import task_workflow_id
 from omnigent.server.schemas import SessionEventInput
@@ -1123,7 +1125,17 @@ async def _run_trigger_check(
     "new" answer stores its keys as seen when the poll goes out, so the next check does
     not report them again. Labels written under another trigger configuration are ignored.
     The runner is read without being woken; with no live runner the poll is sent as usual.
+
+    The check runs inside one agent-read scope, so the admission read and the
+    runtime-compatibility read of the same agent row are one read.
     """
+    with agent_read_scope():
+        return await _run_trigger_check_once(deps, task, now, resolver)
+
+
+async def _run_trigger_check_once(
+    deps: FireDeps, task: ScheduledTask, now: int, resolver: TriggerPollResolver
+) -> bool:
     from omnigent.server.routes.sessions import _get_runner_client
 
     if not _live_check_enabled(resolver, task, now):
@@ -1135,6 +1147,12 @@ async def _run_trigger_check(
     adapter = trigger_check_adapter(config.get("source")) if config is not None else None
     if config is None or adapter is None or task.session_id is None:
         return False
+    reason = trigger_prompt_certifiable(task.prompt)
+    if reason is not None:
+        # The check answers for the configuration the trigger form saved; a
+        # prompt it cannot certify — a newer header version, a body edited as
+        # free text, an unverifiable fingerprint — polls normally instead.
+        return _inconclusive(task, reason)
     # The owner registration is checked first, as a fire checks it before anything else.
     if await _owner_is_deleted(deps, task):
         return _inconclusive(task, "not_authorized")
@@ -1259,10 +1277,8 @@ async def _run_trigger_check(
     handled = seen_keys(labels.get(seen_key), accepted_label, fingerprint)
     prior = parse_seen(labels.get(seen_key), fingerprint)
     if prior is not None and prior[1] - handled:
-        # An uncovered debt keeps its keys, polls needed, base and searched
-        # bound until covered, and no answer — empty or not — may skip its poll:
-        # a rewrite could let a later acceptance earn credit it never delivered,
-        # and a later, narrower search could drop the items it still holds.
+        # Keep pending debt unchanged until enough matching polls are accepted;
+        # no answer may skip its poll.
         return False
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
@@ -1287,12 +1303,8 @@ async def _run_trigger_check(
         return False
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
-    # The poll is sent with these items, so the next check must not report them
-    # again — once the manager has been polled often enough to handle them. One
-    # poll handles at most ``TRIGGER_CHECK_MAX_HANDLED_PER_POLL``; a larger burst
-    # records the deficit and keeps answering "new" until it is covered. The
-    # label records the bound this check searched from, so while the debt is
-    # outstanding a later search cannot start after it.
+    # The label records the poll debt and the bound this check searched from,
+    # so a later search cannot start after items the debt still holds.
     await asyncio.to_thread(
         deps.conversation_store.set_labels,
         conversation.id,
@@ -2301,7 +2313,7 @@ async def continued_fire_admission_problem(
     if problem is not None:
         return ContinuedAdmissionProblem("session", *problem)
     assert conv is not None  # a missing session is refused by continued_session_problem
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    agent = await asyncio.to_thread(scoped_agent_row, deps.agent_store, task.agent_id)
     inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
     if inherited is not None:
         return ContinuedAdmissionProblem("permission", *inherited)

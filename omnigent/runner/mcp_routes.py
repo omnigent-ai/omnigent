@@ -148,7 +148,12 @@ def _claude_cli_pid(pane_pid: int | None) -> int | None:
                 raw = handle.read(_LAUNCH_VALUE_MAX_BYTES)
         except OSError:
             return []
-        return [part for part in raw.split(b"\0") if part]
+        parts = raw.split(b"\0")
+        if parts and parts[-1] == b"":
+            # Only the terminating NUL is dropped: an empty argument —
+            # ``--setting-sources ""`` — stays a flag with an empty value.
+            parts.pop()
+        return parts
 
     def children_of(pid: int) -> list[int]:
         # A wrapper may be multithreaded and fork the CLI from a non-leader
@@ -203,11 +208,11 @@ def _claude_cli_context(pid: int) -> ClaudeSessionLaunch | None:
         with open(f"/proc/{pid}/environ", "rb") as handle:
             env_raw = handle.read(8 * _LAUNCH_VALUE_MAX_BYTES)
         with open(f"/proc/{pid}/cmdline", "rb") as handle:
-            argv = [
-                part.decode("utf-8", "replace")
-                for part in handle.read(_LAUNCH_VALUE_MAX_BYTES).split(b"\0")
-                if part
-            ]
+            parts = handle.read(_LAUNCH_VALUE_MAX_BYTES).split(b"\0")
+        if parts and parts[-1] == b"":
+            # Only the terminating NUL is dropped; empty values stay empty.
+            parts.pop()
+        argv = [part.decode("utf-8", "replace") for part in parts]
         cwd = Path(os.readlink(f"/proc/{pid}/cwd"))
     except OSError:
         return None

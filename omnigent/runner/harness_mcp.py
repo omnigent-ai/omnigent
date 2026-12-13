@@ -453,6 +453,12 @@ class HarnessMcpPool:
         try:
             async with gate.lock:
                 entry = self._entries.get(key)
+                task = getattr(entry.connection, "_lifecycle_task", None) if entry else None
+                if task is not None and task.done():
+                    # A connection whose lifecycle ended cannot serve: evict it
+                    # instead of refreshing its idle clock, and connect afresh.
+                    del self._entries[key]
+                    entry = None
                 if entry is None:
                     connection = McpServerConnection(
                         resolved.config,
@@ -568,8 +574,17 @@ class HarnessMcpPool:
             raise LookupError(f"no single harness MCP server serving tool {tool_name!r}")
         server = matches[0]
         entry = await self._connection(server)
-        async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
-            return await entry.connection.call_tool(bare_name, dict(arguments))
+        try:
+            async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
+                return await entry.connection.call_tool(bare_name, dict(arguments))
+        except BaseException:
+            # A failed or timed-out call leaves the connection unusable: evict it
+            # so the next check reconnects instead of reusing it forever.
+            key = server.cache_key
+            if self._entries.get(key) is entry:
+                del self._entries[key]
+            await _close_quietly(entry.connection)
+            raise
 
     async def shutdown(self) -> None:
         """Cancel retirement and close every warm connection, on runner shutdown."""

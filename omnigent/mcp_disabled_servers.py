@@ -756,10 +756,16 @@ def codex_foreign_layer_servers(codex_home: Path, cwd: Path, unreadable: list[Pa
     session's effective servers unresolvable from the private table.
     """
     names: set[str] = set()
+    discovery: dict[str, Any] = {}
     if os.name == "posix":
         for path in (CODEX_SYSTEM_CONFIG_PATH, CODEX_MANAGED_CONFIG_PATH):
-            names |= _codex_server_names_in(_read_codex_config(path, unreadable))
-    discovery: dict[str, Any] = {}
+            config = _read_codex_config(path, unreadable)
+            names |= _codex_server_names_in(config)
+            # Project trust is discovered from the same merged configuration the
+            # launch reads: a system layer can establish trust for a project
+            # without naming any server of its own.
+            if path == CODEX_SYSTEM_CONFIG_PATH:
+                _merge_tables(discovery, config)
     _merge_tables(discovery, _read_codex_config(codex_home / "config.toml", unreadable))
     for layer in _codex_trusted_project_layers(codex_home, cwd, discovery, unreadable):
         names |= _codex_server_names_in(layer)

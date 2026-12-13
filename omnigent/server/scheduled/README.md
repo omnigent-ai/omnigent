@@ -543,6 +543,10 @@ edited:
   whose prompt the runner last accepted for this configuration and how many accepted polls of it
   have been counted. It is written only while the task's checks run and a seen label is pending,
   so an ordinary poll adds no write.
+  One scheduler runs a trigger's checks one at a time, and the acceptance write happens only
+  for a run this server claimed, so in ordinary operation no two checks of one trigger
+  interleave; every label carries the trigger's fingerprint, so a rebound or replaced manager
+  never inherits another configuration's answers.
 
 The search window starts at the later of the since time and a valid seen time, less a 5-minute
 overlap, the same overlap the manager's own search uses, so an item indexed a few minutes late is

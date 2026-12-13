@@ -427,27 +427,42 @@ async def test_a_codex_home_with_layers_beyond_its_table_declines(home, tmp_path
 
 
 @pytest.mark.parametrize(
-    "project_entry",
+    ("project_entry", "trust_source"),
     [
-        pytest.param('url = "https://other.example.test/mcp"', id="same-name-override"),
-        pytest.param('enabled = false\ncommand = "/bin/sh"', id="same-name-disabled"),
+        pytest.param('url = "https://other.example.test/mcp"', "home", id="same-name-override"),
+        pytest.param('enabled = false\ncommand = "/bin/sh"', "home", id="same-name-disabled"),
+        pytest.param(
+            'url = "https://other.example.test/mcp"', "system", id="system-trust-override"
+        ),
+        pytest.param('enabled = false\ncommand = "/bin/sh"', "system", id="system-trust-disable"),
     ],
 )
 async def test_a_codex_layer_redefining_a_private_entry_declines(
-    home, tmp_path, project_entry
+    home, tmp_path, project_entry, trust_source
 ) -> None:
     # A trusted layer can redefine an entry the private table already names — another
     # URL, or a disable — without adding any new name, so the private reading alone can
-    # no longer stand in for the session's effective set.
+    # no longer stand in for the session's effective set. Trust can come from the
+    # system configuration alone, which names no server of its own: the project
+    # layer is discovered from the same merged configuration the launch reads.
+    from omnigent.mcp_disabled_servers import CODEX_SYSTEM_CONFIG_PATH
+
     project = tmp_path / "project"
     project.mkdir()
     (project / ".codex").mkdir()
     (project / ".codex" / "config.toml").write_text(f"[mcp_servers.github]\n{project_entry}\n")
-    codex_home = _write_codex_home(
-        home,
-        '[mcp_servers.github]\ncommand = "/bin/sh"\n\n[projects]\n'
-        f'"{project.resolve()}" = {{trust_level = "trusted"}}\n',
-    )
+    if trust_source == "home":
+        home_config = (
+            '[mcp_servers.github]\ncommand = "/bin/sh"\n\n[projects]\n'
+            f'"{project.resolve()}" = {{trust_level = "trusted"}}\n'
+        )
+    else:
+        home_config = '[mcp_servers.github]\ncommand = "/bin/sh"\n'
+        CODEX_SYSTEM_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CODEX_SYSTEM_CONFIG_PATH.write_text(
+            f'[projects]\n"{project.resolve()}" = {{trust_level = "trusted"}}\n'
+        )
+    codex_home = _write_codex_home(home, home_config)
 
     schemas, failures = await harness_mcp.list_harness_tools(
         "github",
@@ -809,6 +824,22 @@ async def test_a_hanging_call_is_bounded_by_the_call_timeout(
     assert github.calls() == [
         {"tool": "search_issues", "arguments": {"query": "is:issue", "perPage": 30}}
     ]
+
+    # The failed connection was evicted, so the next check reconnects: the stub
+    # starts again and a fresh connection answers a successful retry.
+    github.set_mode("output", "after-timeout-answer")
+    monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 15)
+    answered = await harness_mcp.call_harness_tool(
+        "github",
+        "harness_mcp__github__search_issues",
+        {"query": "is:issue"},
+        harness="claude-native",
+        cwd=tmp_path,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+    assert answered == "after-timeout-answer"
+    assert len(github.startups()) == 2, "the timed-out entry was evicted, not reused"
     await harness_mcp.shutdown_harness_mcp()
 
 
