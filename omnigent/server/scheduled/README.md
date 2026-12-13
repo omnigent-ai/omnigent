@@ -683,7 +683,14 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   `build_session_busy` reads it), at most `EVENT_HOLD_MAX_SECONDS` (5 minutes)
   from when each was recorded. Typed into a busy native CLI, the prompt would
   queue ahead of what the user types next. The scheduler reads the session once
-  per task per poll. When a session goes idle or fails, a replica whose cached
+  per task per poll. A group on its way into the session counts as busy too: from
+  its claim until the session shows the turn, or for at most
+  `EVENT_HANDOFF_SECONDS` (30 s) after the prompt reached it, the task's other
+  events wait, under the same 5-minute limit. A startup that fails or stops without
+  an outcome ends that wait at once. The scheduler keeps this in memory
+  (`_delivering`): the replica that owns the session's host (`owned_hosts`) makes
+  every claim of the task's events, so no other replica can start a second group,
+  and stopping forgets it. When a session goes idle or fails, a replica whose cached
   task list has a task continuing it wakes its scheduler
   (`notify_session_idle`). That reads one set of continued sessions, built from
   the first 256 tasks of the cached list and dropped when it is invalidated: no

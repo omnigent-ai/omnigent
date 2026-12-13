@@ -3528,6 +3528,137 @@ async def test_events_wait_while_the_continued_session_is_busy_then_go_out_toget
     fire.assert_awaited_once()
 
 
+def _delivering_scheduler(store, clock, monkeypatch, busy, fire):
+    from omnigent.server.scheduled import session_triggers
+
+    monkeypatch.setattr(session_triggers, "enabled", lambda: True)
+    return PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(),
+        session_busy=AsyncMock(side_effect=lambda _task: busy()),
+        groups_events=True,
+        now=clock.now,
+    )
+
+
+async def test_a_second_group_waits_for_the_first_to_show_in_its_session(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.dispatch_scheduler import (
+        EVENT_GROUP_LIMIT,
+        EVENT_HANDOFF_SECONDS,
+        EVENT_HOLD_MAX_SECONDS,
+    )
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    busy = False
+    sent: list[int] = []
+
+    async def deliver(_task, lease) -> None:
+        sent.append(len([lease.run, *lease.followers]))
+        await lease.finish("succeeded", conversation_id=task.session_id)
+
+    scheduler = _delivering_scheduler(store, clock, monkeypatch, lambda: busy, deliver)
+    _record_events(store, task, [f"s{i}" for i in range(EVENT_GROUP_LIMIT + 1)], int(clock.now()))
+
+    # Idle: the first 50 go out in one prompt, and the last waits for that turn.
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT]
+    assert len(store.list_pending_runs()) == 1
+    # The session doesn't show the turn yet: the prompt may still be on its way in.
+    clock.advance(EVENT_HANDOFF_SECONDS - 1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT]
+    # Then it does, and the last waits as for any busy session.
+    busy = True
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT]
+    # The turn ends: it goes out.
+    busy = False
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT, 1]
+
+    # A session that never shows the turn holds the next event no longer than the
+    # handoff, and a busy one no longer than the limit.
+    _record_events(store, task, ["t1"], int(clock.now()))
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT, 1, 1]
+    busy = True
+    _record_events(store, task, ["t2"], int(clock.now()))
+    clock.advance(EVENT_HOLD_MAX_SECONDS)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT, 1, 1, 1]
+
+
+async def test_no_second_prompt_while_a_group_is_starting(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.dispatch_scheduler import EVENT_HANDOFF_SECONDS
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    outcome = "succeeded"
+    released = asyncio.Event()
+    sent: list[int] = []
+
+    async def slow_deliver(_task, lease) -> None:
+        sent.append(len([lease.run, *lease.followers]))
+        await released.wait()
+        if outcome == "succeeded":
+            await lease.finish("succeeded", conversation_id=task.session_id)
+        else:
+            await lease.finish("failed", error="host offline", error_code="host_offline")
+
+    scheduler = _delivering_scheduler(store, clock, monkeypatch, lambda: False, slow_deliver)
+    _record_events(store, task, ["s1"], int(clock.now()))
+    await scheduler.poll_once()
+    await poll_until_async(lambda: sent == [1])
+    # More events arrive while the first is still starting: neither a wake's pass nor a
+    # poll sends them.
+    _record_events(store, task, ["s2"], int(clock.now()))
+    await scheduler._claim_pending_once()
+    await scheduler.poll_once()
+    assert sent == [1]
+    # Delivered, but the session doesn't show the turn yet: still not.
+    released.set()
+    await _drain(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [1]
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [1, 1]
+
+    # A startup that fails sent nothing: the next event goes at once.
+    outcome = "failed"
+    released = asyncio.Event()
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    _record_events(store, task, ["s3"], int(clock.now()))
+    await scheduler.poll_once()
+    await poll_until_async(lambda: sent == [1, 1, 1])
+    released.set()
+    await _drain(scheduler)
+    outcome = "succeeded"
+    _record_events(store, task, ["s4"], int(clock.now()))
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [1, 1, 1, 1]
+    # Stopping forgets a handoff still under way.
+    assert scheduler._delivering
+    await scheduler.stop()
+    assert scheduler._delivering == {}
+
+
 async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unread(
     store, db_uri
 ) -> None:
