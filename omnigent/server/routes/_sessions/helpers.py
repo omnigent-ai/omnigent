@@ -7905,6 +7905,10 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+# The longest launcher refusal a session's sandbox status shows.
+_LAUNCH_REASON_LIMIT = 500
+
+
 async def _provision_managed_sandbox(
     *,
     session_id: str,
@@ -7999,8 +8003,10 @@ async def _provision_managed_sandbox(
         return None
     except click.ClickException as exc:
         # A launcher's own refusal outside the guarded provision step names its reason too.
-        reason = " ".join("".join(c if c.isprintable() else " " for c in exc.message).split())
-        detail = f"managed sandbox launch failed: {reason}"[:500]
+        # Only the first part is shown, so only that much is cleaned.
+        shown = exc.message[:_LAUNCH_REASON_LIMIT]
+        reason = " ".join("".join(c if c.isprintable() else " " for c in shown).split())
+        detail = f"managed sandbox launch failed: {reason}"[:_LAUNCH_REASON_LIMIT]
         _logger.warning(
             "Managed sandbox launch failed for session %s: %s",
             session_id,
