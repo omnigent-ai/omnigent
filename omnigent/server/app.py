@@ -6273,6 +6273,8 @@ def create_app(
 
         if tunnel_registry.get(runner_id) is not connection:
             return
+        # Status edges applied after this point come from work on this connection.
+        connect_intake = _next_status_intake()
         _logger.info(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
@@ -6530,7 +6532,6 @@ def create_app(
                             ),
                         )
                     if initialize_runtime:
-                        init_intake = _next_status_intake()
                         response = await runner_session_initializer.initialize(
                             conv,
                             client,
@@ -6554,11 +6555,11 @@ def create_app(
                             return
                         response.raise_for_status()
                         # A fresh runner under the same id doesn't run the dead one's turn.
-                        # A status edge applied since init began is newer evidence; keep it.
+                        # A status edge applied since it connected is newer work; keep it.
                         if (
                             _runner_runs_no_turn(response)
                             and _session_status_cache.get(conv.id, conv.live_status) == "running"
-                            and _session_last_applied_intake.get(conv.id, 0) <= init_intake
+                            and _session_last_applied_intake.get(conv.id, 0) <= connect_intake
                         ):
                             await _fail_turn_lost_with_runner(
                                 conv.id, conversation_store, runner_id
