@@ -542,6 +542,12 @@ async def _refuse_role_project_move(
         await _require_access(
             user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
         )
+    # Deleting a project archives and unfiles each family: a role session archived by this
+    # request may leave, but unfiling moves the whole family, so no other live role may.
+    if body.archived is True and not body.project_id:
+        others = [member for member in members if member.id != session_id and not member.archived]
+        await _require_role_sessions_stay(factory, project_store, others, None)
+        return members
     await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
     return members
 
