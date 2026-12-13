@@ -40,7 +40,7 @@ import {
   type IdentityPage,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
-import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { grantCovers, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { getCliServerUrl } from "@/lib/host";
@@ -135,7 +135,8 @@ export interface TeamAccess {
 }
 
 export function teamAccess(owner: boolean, level: number): TeamAccess {
-  return { owner, canManage: owner || level >= LEVEL_MANAGE };
+  // Ranked, so a Comment grant (raw value 5) does not count as manage.
+  return { owner, canManage: owner || grantCovers(level, LEVEL_MANAGE) };
 }
 
 export function FactoryTeamDialog({

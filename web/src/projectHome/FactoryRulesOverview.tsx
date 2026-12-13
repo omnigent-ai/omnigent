@@ -10,7 +10,7 @@ import {
   type FactorySettings,
   type FactoryLandingProfile,
 } from "@/lib/factoryApi";
-import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { grantCovers, LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { BadgeCheckIcon, FileTextIcon, LinkIcon, Settings2Icon } from "lucide-react";
 import { toast } from "sonner";
@@ -110,7 +110,8 @@ export function FactoryRulesOverview({
     gcTime: Infinity,
   });
   const identitiesKey = [...factoryKeys.identities(projectId), "rules"] as const;
-  const manage = settings.permission_level >= LEVEL_MANAGE;
+  // A Comment grant's raw level is above Manage's, so rank levels rather than compare them.
+  const manage = grantCovers(settings.permission_level, LEVEL_MANAGE);
   const pendingProposals = usePendingMandateProposals(
     projectId,
     active && manage && !refusal.data,
@@ -237,7 +238,7 @@ export function FactoryRulesOverview({
         <Section
           title="Stages"
           edit={
-            settings.permission_level >= LEVEL_EDIT && onStages
+            grantCovers(settings.permission_level, LEVEL_EDIT) && onStages
               ? { label: "Edit stages", open: onStages }
               : undefined
           }

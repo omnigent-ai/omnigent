@@ -5,7 +5,7 @@ import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
-import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
+import { grantCovers, LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
 import { observeFactoryRoleResource } from "./factoryRoleAccess";
@@ -15,7 +15,8 @@ import { observeFactoryRoleResource } from "./factoryRoleAccess";
  * Editors and Managers, including the project owner, may edit the board.
  */
 export function canEditBoard(level: number): boolean {
-  return level >= LEVEL_EDIT;
+  // Ranked, so a Comment grant (raw value 5) does not count as edit.
+  return grantCovers(level, LEVEL_EDIT);
 }
 
 /** An end stage's outcome: done counts as delivered, cancelled is finished without delivering. */
@@ -1335,7 +1336,8 @@ export interface FactoryShare {
 
 /** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
 export function canManageShares(level: number): boolean {
-  return level >= LEVEL_MANAGE;
+  // Ranked, so a Comment grant (raw value 5) does not count as Manager.
+  return grantCovers(level, LEVEL_MANAGE);
 }
 
 /** A project's shares, apart from `factoryKeys` so a share change refreshes only them. */
