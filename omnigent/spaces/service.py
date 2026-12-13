@@ -891,6 +891,14 @@ class SpaceService:
         that covers its publication, revisions and bookkeeping as well as its data."""
         return self._cached(space, self.store.space_files(space.id), "shared")
 
+    def _delete_store(self, space_id: str) -> None:
+        """Delete the space from the store. A delete can commit and then raise, so the owner
+        cache forgets the space either way."""
+        try:
+            self.store.delete(space_id)
+        finally:
+            self._forget_deleted(space_id)
+
     def _forget_deleted(self, space_id: str) -> None:
         """Drop the owner cache's state for a space this request deleted."""
         if self._cache is not None:
@@ -1479,8 +1487,7 @@ class SpaceService:
             if self._publication(space) is not None or adopted:
                 return {"id": app_id, "deleted": False}
             self.access.forget(space.id)
-            self.store.delete(space.id)
-            self._forget_deleted(space.id)
+            self._delete_store(space.id)
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
 
@@ -1491,8 +1498,7 @@ class SpaceService:
         # Grants first: a failed cleanup leaves the space there to delete again, rather
         # than grant rows for a space that's already gone.
         self.access.forget(space.id)
-        self.store.delete(space.id)
-        self._forget_deleted(space.id)
+        self._delete_store(space.id)
         # The deleter's own folder for it now; everyone else's the next time they ask for it.
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}

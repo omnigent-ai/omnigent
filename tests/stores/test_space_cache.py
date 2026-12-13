@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -412,14 +413,6 @@ def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
 
 def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together() -> None:
     commit = GroupCommit(linger_seconds=0.2)
-    batch_sizes: list[int] = []
-    execute = commit._execute
-
-    def recording(batch):  # type: ignore[no-untyped-def]
-        batch_sizes.append(len(batch))
-        execute(batch)
-
-    commit._execute = recording  # type: ignore[method-assign]
     started = threading.Event()
     release = threading.Event()
 
@@ -432,27 +425,32 @@ def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together()
     holder.start()
     assert started.wait(10)
 
-    # Both operations pass the barrier only if the batch runs them at the same time.
+    # Both followers must run at the same time: the barrier times out (and their writes fail)
+    # unless they share one batch.
     arrived = threading.Barrier(2, timeout=10)
     results: list[str] = []
+    errors: list[BaseException] = []
 
     def write(name: str) -> None:
         def operation() -> str:
             arrived.wait()
             return name
 
-        results.append(commit.run(operation))
+        try:
+            results.append(commit.run(operation))
+        except BaseException as error:  # the outcome under test is the error, not a hang
+            errors.append(error)
 
     writers = [threading.Thread(target=write, args=(name,)) for name in ("a", "b")]
     for writer in writers:
         writer.start()
+    time.sleep(0.05)  # both followers are queued behind the held flush before it is released
     release.set()
     for thread in [holder, *writers]:
         thread.join(timeout=10)
 
+    assert errors == []
     assert sorted(results) == ["a", "b"]
-    # The two writers that arrived during the flush ran in one batch, after the held one.
-    assert batch_sizes == [1, 2]
 
 
 def test_an_insert_after_evicting_a_spaces_last_entry_stays_reachable(

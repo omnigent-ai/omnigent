@@ -32,6 +32,7 @@ from starlette.responses import JSONResponse, Response
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
@@ -307,7 +308,8 @@ class _SpaceRoute(APIRoute):
                         raise _ownership_unknown()
                 cache_for_request = decision.cache
                 if decision.catch_up is not None and space_id is not None:
-                    if not await asyncio.to_thread(decision.catch_up, space_id):
+                    # Joined: the job clears the catch-up reservation, even if cancelled.
+                    if not await to_thread_joined(decision.catch_up, space_id):
                         # Ownership changed during the catch-up: read the store this time.
                         cache_for_request = None
                 if decision.drop is not None and space_id is not None:
@@ -541,6 +543,8 @@ def create_spaces_router(
     flag_on_since: list[float | None] = [None]
     # When the drain that follows turning the cache off ends (None when not draining).
     drain_until: list[float | None] = [None]
+    # Set when a drain has ended but epoch zero is not yet observed; no new drain starts meanwhile.
+    drain_completing: list[bool] = [False]
     # The last attestation seen from the provider (see ``SpaceOwnership.writers_fenced``).
     attested_seen: list[bool] = [False]
     # One generation per acquisition: a catch-up clears only the one it started for.
@@ -632,10 +636,11 @@ def create_spaces_router(
         """
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
-        if enabled and drain_until[0] is not None:
+        if enabled and (drain_until[0] is not None or drain_completing[0]):
             # The feature came back during a drain: nothing cached before it may be served, and
             # ownership is decided as for any uncached request.
             drain_until[0] = None
+            drain_completing[0] = False
             flag_on_since[0] = clock()
             return replace(
                 _uncached_decision(space_id),
@@ -644,21 +649,28 @@ def create_spaces_router(
                 warming=True,
             )
         if not enabled:
-            if owner_cache.epoch_value > 0 and drain_until[0] is None:
+            if drain_completing[0] and owner_cache.epoch_value == 0:
+                drain_completing[0] = False
+            if owner_cache.epoch_value > 0 and drain_until[0] is None and not drain_completing[0]:
                 drain_until[0] = clock() + drain_seconds
             if drain_until[0] is not None and clock() < drain_until[0]:
                 # Draining: owner routing and write refusals stay on, nothing is served or filled.
                 return _uncached_decision(space_id)
-            drain_until[0] = None
+            if drain_until[0] is not None:
+                # The drain is over. The epoch reset runs on a thread below, so the marker stays
+                # until epoch zero is observed: no request starts another drain meanwhile.
+                drain_until[0] = None
+                drain_completing[0] = True
         current = _effective_epoch(enabled)
         if current is None:
             return _uncached_decision(space_id)
         if current != owner_cache.epoch_value:
             if current == 0:
                 flag_on_since[0] = None
-                return _OwnerDecision(
-                    drop=lambda _space_id: owner_cache.set_epoch(0), watched=owner_cache
-                )
+                reset = lambda _space_id: owner_cache.set_epoch(0)  # noqa: E731
+                if not enabled:
+                    return _OwnerDecision(drop=reset, watched=owner_cache)
+                return replace(_uncached_decision(space_id), drop=reset, watched=owner_cache)
             # A new positive epoch: like turning the cache on, its state is dropped before anything
             # is served, since other replicas may have written while it was off here.
             flag_on_since[0] = clock()
@@ -675,10 +687,11 @@ def create_spaces_router(
                 unknown=owns is None,
             )
         if current == 0:
-            return _OwnerDecision(
-                drop=owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None,
-                watched=owner_cache,
-            )
+            if not enabled:
+                drop = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
+                return _OwnerDecision(drop=drop, watched=owner_cache)
+            # Epoch zero stops caching only; routing and unknown-owner refusals still apply.
+            return replace(_uncached_decision(space_id), watched=owner_cache)
         dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
         owns = ownership.owns(space_id)
         if owns is False:
@@ -712,7 +725,9 @@ def create_spaces_router(
             # A write's deadline and ownership are those of its admission, not its worker's start.
             request.state.admitted_at = write_clock_now()
             request.state.admitted_generation = held_generation.get(space_id)
-        if enabled and decision.cache is None and decision.routing_key is None and space_id:
+        # Counted even with the feature off: a write still running when the feature turns on must
+        # bar cached serving until it ends. The count is an in-memory dictionary entry.
+        if decision.cache is None and decision.routing_key is None and space_id:
             return replace(decision, track=_track_uncached)
         return decision
 

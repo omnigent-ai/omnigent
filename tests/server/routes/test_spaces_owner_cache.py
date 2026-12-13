@@ -176,11 +176,19 @@ REFUSAL_GRID = [
 ]
 
 
+@pytest.mark.parametrize("epoch", [1, 0], ids=["epoch-one", "epoch-zero"])
 @pytest.mark.parametrize(("answer", "kind", "status", "refusal"), REFUSAL_GRID)
 async def test_each_request_kind_meets_its_ownership_answer_with_its_refusal(
-    stores: SimpleNamespace, tmp_path: Path, answer, kind: str, status: int, refusal: str | None
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    answer,
+    kind: str,
+    status: int,
+    refusal: str | None,
+    epoch: int,
 ) -> None:
-    owner = _Ownership(True)
+    # A zero epoch stops caching, but ownership routing and unknown-owner refusals still apply.
+    owner = _Ownership(True, epoch=epoch)
     transport = httpx.ASGITransport(
         app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     )
@@ -456,6 +464,246 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
         assert after.json()["result"]["value"] == {"title": "v2"}
+
+
+@pytest.mark.parametrize(
+    ("path_suffix", "publish"),
+    [("", True), ("?if_unbuilt=true", False)],
+    ids=["unconditional", "conditional"],
+)
+async def test_a_delete_that_commits_then_raises_leaves_no_cached_space(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path_suffix: str,
+    publish: bool,
+) -> None:
+    # The directory move commits the delete; the owner-index unlink then fails with an error the
+    # store does not suppress, so the request raises after the commit.
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    original_unlink = Path.unlink
+    space_ids: list[str] = []
+
+    def failing_unlink(self: Path, *args: Any, **keywords: Any) -> None:
+        if space_ids and str(self).endswith(space_ids[0]):
+            raise PermissionError("synthetic failure unlinking the owner index")
+        return original_unlink(self, *args, **keywords)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        if publish:
+            space = await _published(client)
+        else:
+            created = await client.post("/v1/spaces", json={"name": "Draft"}, headers=_as(ALICE))
+            space = {"id": created.json()["id"]}
+        space_ids.append(space["id"])
+        base = f"/v1/spaces/{space['id']}"
+        assert (await client.get(base, headers=_as(ALICE))).status_code == 200  # warm
+        monkeypatch.setattr(Path, "unlink", failing_unlink)
+        with pytest.raises(PermissionError):
+            await client.delete(f"{base}{path_suffix}", headers=_as(ALICE))
+        monkeypatch.setattr(Path, "unlink", original_unlink)
+        after = await client.get(base, headers=_as(ALICE))
+
+    assert after.status_code == 404
+
+
+async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_reservation(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    owner = _Ownership(True)
+    owner_app = _app(
+        stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
+    )
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    # One worker, occupied: the catch-up's job queues behind the blocker and is cancelled first.
+    executor = ThreadPoolExecutor(max_workers=1)
+    release_blocker = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(executor)
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+            ) as owned,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+            ) as other,
+        ):
+            space = await _published(owned)
+            base = f"/v1/spaces/{space['id']}/rpc"
+            created = await owned.post(
+                base,
+                json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+                headers=_as(ALICE),
+            )
+            record = created.json()["result"]
+            owner.notify_acquired(space["id"])
+            offset[0] += 46  # grace is over; the next read starts the catch-up
+
+            executor.submit(release_blocker.wait, 10)
+            queued = asyncio.create_task(
+                owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+            )
+            await asyncio.sleep(0.1)
+            queued.cancel()
+            release_blocker.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await queued
+            await asyncio.sleep(0.1)
+
+            await owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+            await other.post(
+                base,
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version=record["version"],
+                    value={"title": "v2"},
+                    operation_id="r2",
+                ),
+                headers=_as(ALICE),
+            )
+            cached = await owned.post(
+                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+            )
+    finally:
+        release_blocker.set()
+        executor.shutdown(wait=True)  # the loop is per-test, so its default executor goes with it
+
+    # Cached serving resumed: the owner answers from the value it cached before the external write.
+    assert cached.json()["result"]["value"] == {"title": "v1"}
+
+
+async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it_turns_on(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The write is held before its record commit, the feature turns on, and a read runs. The
+    # commit then lands and the write is held again, after it, before the request finishes.
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces", ownership=owner)
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
+    real_link = os.link
+    armed = {"on": False}
+    entered = threading.Event()
+    resume_commit = threading.Event()
+    committed = threading.Event()
+    resume_after_commit = threading.Event()
+
+    def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if (
+            armed["on"]
+            and "/data/cards/" in os.fspath(target)
+            and "/.creates/" not in os.fspath(target)
+        ):
+            armed["on"] = False
+            entered.set()
+            resume_commit.wait(10)
+            result = real_link(source, target, *args, **kwargs)
+            committed.set()
+            resume_after_commit.wait(10)
+            return result
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", held_link)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+
+        armed["on"] = True
+        write = asyncio.create_task(
+            client.post(
+                base,
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version=record["version"],
+                    value={"title": "v2"},
+                    operation_id="r2",
+                ),
+                headers=_as(ALICE),
+            )
+        )
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        app.state.feature_flags = on
+        # The first read after the feature is on warms up; the second may cache the old value.
+        await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        before_commit = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        resume_commit.set()
+        while not committed.is_set():
+            await asyncio.sleep(0.01)
+        after_commit = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        resume_after_commit.set()
+        assert (await write).status_code == 200
+
+    assert before_commit.json()["result"]["value"] == {"title": "v1"}
+    assert after_commit.json()["result"]["value"] == {"title": "v2"}
+
+
+async def test_requests_overlapping_a_drain_completion_do_not_start_another_drain(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import spaces as spaces_routes
+
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    monkeypatch.setattr(
+        spaces_routes, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + offset[0])
+    )
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+    real_set_epoch = SpaceCache.set_epoch
+
+    def slow_set_epoch(self: SpaceCache, value: int) -> None:
+        # Widens the window in which the completing request has not yet reset the epoch.
+        time.sleep(0.2)
+        real_set_epoch(self, value)
+
+    monkeypatch.setattr(SpaceCache, "set_epoch", slow_set_epoch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}"
+        assert (await client.get(base, headers=_as(ALICE))).status_code == 200  # warm
+        app.state.feature_flags = off
+        await client.get(base, headers=_as(ALICE))  # starts the drain
+        offset[0] += 301  # the drain is over; several requests finish it together
+        results = await asyncio.gather(*(client.get(base, headers=_as(ALICE)) for _ in range(4)))
+        assert all(result.status_code == 200 for result in results)
+
+        # Feature off: an unknown owner's write is accepted; a second drain would refuse it.
+        owner.answer = None
+        write = await client.post(
+            f"/v1/spaces/{space['id']}/rpc",
+            json=_rpc(space, "create", value={"title": "late"}, operation_id="late"),
+            headers=_as(ALICE),
+        )
+
+    assert write.status_code == 200, write.text
 
 
 async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
@@ -1632,8 +1880,9 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
 async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_serving_resume(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # An uncached read stalls in the store and is cancelled twice while it settles. Its count must
+    # An uncached write stalls in the store and is cancelled twice while it settles. Its count must
     # still be released, so once the grace period is over the owner serves from its cache again.
+    # Its version is stale, so once it settles it fails without committing anything.
     from omnigent.server import spaces as spaces_routes
     from omnigent.stores.space_store import local as local_module
 
@@ -1682,7 +1931,18 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
 
         stalling["on"] = True
         reading = asyncio.create_task(
-            client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+            client.post(
+                base,
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version="stale-version",
+                    value={"title": "never committed"},
+                    operation_id="stale",
+                ),
+                headers=_as(ALICE),
+            )
         )
         await asyncio.to_thread(stalled.wait, 10)
         reading.cancel()
