@@ -876,7 +876,11 @@ describe("WorkspacePanel surface presentation", () => {
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) =>
       frames.push(callback),
     );
-    renderWorkspace({ showContentSearch: true, rightRailTab: "content-search", open: true });
+    const { view } = renderWorkspace({
+      showContentSearch: true,
+      rightRailTab: "content-search",
+      open: true,
+    });
     const input = screen.getByTestId("content-search-stub");
     const chord = { code: "KeyF", ctrlKey: true, shiftKey: true };
     // A rail that is still laying out ignores focus, as a hidden input does.
@@ -888,18 +892,36 @@ describe("WorkspacePanel surface presentation", () => {
     expect(input).toHaveFocus();
     expect(frames).toEqual([]);
 
-    // Focus the user moves elsewhere before the next frame stays where they put it.
-    input.blur();
+    // Whatever the user does before the next frame wins: focusing elsewhere, pressing on the
+    // page, or moving focus away and back.
     const other = document.createElement("input");
-    document.body.append(other);
-    const refuseOnce = vi.spyOn(input, "focus").mockImplementationOnce(() => {});
-    fireEvent.keyDown(window, chord);
-    other.focus();
-    act(() => frames.shift()?.(0));
-    expect(other).toHaveFocus();
-    expect(frames).toEqual([]);
-    refuseOnce.mockRestore();
+    const back = document.createElement("input");
+    document.body.append(other, back);
+    const interventions: [string, () => void, () => void][] = [
+      ["focus elsewhere", () => input.blur(), () => other.focus()],
+      ["press on the page", () => input.blur(), () => fireEvent.pointerDown(document.body)],
+      [
+        "away and back",
+        () => back.focus(),
+        () => {
+          other.focus();
+          back.focus();
+        },
+      ],
+    ];
+    for (const [name, before, intervene] of interventions) {
+      before();
+      const refuseOnce = vi.spyOn(input, "focus").mockImplementationOnce(() => {});
+      fireEvent.keyDown(window, chord);
+      intervene();
+      const kept = document.activeElement;
+      act(() => frames.shift()?.(0));
+      expect(document.activeElement, name).toBe(kept);
+      expect(frames, name).toEqual([]);
+      refuseOnce.mockRestore();
+    }
     other.remove();
+    back.remove();
 
     // An input that never takes focus stops retrying after a bounded number of frames.
     input.blur();
@@ -912,6 +934,12 @@ describe("WorkspacePanel surface presentation", () => {
     }
     expect(frames).toEqual([]);
     expect(retries).toBeLessThan(20);
+
+    // Unmounting with a retry queued cancels it.
+    const cancel = vi.spyOn(window, "cancelAnimationFrame");
+    fireEvent.keyDown(window, chord);
+    view.unmount();
+    expect(cancel).toHaveBeenCalledWith(frames.length);
   });
 
   it.each([

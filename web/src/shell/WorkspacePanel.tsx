@@ -215,6 +215,8 @@ interface OpenTabCloseActions {
 const NO_CLOSING_TERMINALS: readonly string[] = [];
 /** Frames a content-search focus request keeps trying before it gives up. */
 const SEARCH_FOCUS_FRAMES = 10;
+/** User actions that cancel a pending content-search focus request. */
+const SEARCH_FOCUS_ABANDON_EVENTS = ["pointerdown", "keydown", "focusin"] as const;
 
 const OPEN_TAB_ACTIVE_CLASS =
   "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground";
@@ -1797,12 +1799,19 @@ function WorkspacePanelImpl({
     // A reopening rail may not take focus on its first frame, so retry for a few frames.
     let frame = 0;
     let attempts = 0;
-    const origin = document.activeElement;
+    // A press, key or focus move by the user while the request waits wins over the retry.
+    let abandoned = false;
+    const abandon = (event: Event) => {
+      if (event.type !== "focusin" || event.target !== contentSearchInputRef.current) {
+        abandoned = true;
+      }
+    };
+    for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
+      document.addEventListener(type, abandon, true);
+    }
     const focusSearch = () => {
       const input = contentSearchInputRef.current;
-      const active = document.activeElement;
-      // A click or Tab since the last try moved focus on purpose; don't pull it back.
-      if (attempts > 0 && active !== origin && active !== document.body && active !== input) {
+      if (abandoned) {
         setContentSearchFocusSession(null);
         return;
       }
@@ -1815,7 +1824,12 @@ function WorkspacePanelImpl({
       frame = requestAnimationFrame(focusSearch);
     };
     focusSearch();
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(frame);
+      for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
+        document.removeEventListener(type, abandon, true);
+      }
+    };
   }, [
     contentSearchFocusSession,
     conversationId,
