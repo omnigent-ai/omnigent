@@ -165,14 +165,9 @@ def space_failure(error: Exception, request_id: str | None = None) -> JSONRespon
         code, message, status = "CONSTRAINT_VIOLATION", str(error), 409
     elif isinstance(error, NotFound):
         code, message, status = "NOT_FOUND", str(error), 404
-    elif isinstance(error, Busy):
-        # Another writer held the store's coordination lock; nothing changed.
-        code, message, status = "UNAVAILABLE", str(error), 503
-        details = {**(details or {}), "reason": "busy", "retryable": True}
-        headers["Retry-After"] = "1"
-    elif isinstance(error, Conflict) and error.reason == "busy":
-        # Other writers held the space's rule guard; the write changed nothing and is safe
-        # to retry with the same operation ID.
+    elif isinstance(error, Busy) or (isinstance(error, Conflict) and error.reason == "busy"):
+        # Other writers held the store's lock or the space's rule guard; the write changed
+        # nothing and is safe to retry with the same operation ID.
         code, message, status = "UNAVAILABLE", str(error), 503
         details = {**(details or {}), "reason": "busy", "retryable": True}
         headers["Retry-After"] = "1"
