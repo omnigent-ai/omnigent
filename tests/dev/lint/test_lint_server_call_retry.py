@@ -1,0 +1,200 @@
+"""Tests for ``dev/lint/lint_server_call_retry.py``."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+import dev.lint.custom_lint as custom_lint
+import dev.lint.lint_server_call_retry as lint
+
+_RUNNER = "omnigent/runner/example.py"
+_SDK = "sdks/python-client/omnigent_client/_example.py"
+
+
+def _flagged(source: str, path: str = _RUNNER) -> list[int]:
+    return lint.unretried_server_calls(source, path)
+
+
+_RAW_CALLS = """\
+import httpx
+import websockets
+
+
+async def post_event(client, session_id, event):
+    return await client.post(f"/v1/sessions/{session_id}/events", json=event)
+
+
+def import_chat(base_url, payload):
+    return httpx.post(f"{base_url}/v1/imports", json=payload)
+
+
+async def stamp(client, session_id):
+    await client.request("PATCH", f"/v1/sessions/{session_id}", json={})
+
+
+async def open_tunnel(server, runner_id):
+    return await websockets.connect(f"{server}/v1/runners/{runner_id}/tunnel")
+
+
+async def info(client):
+    return await client.get(url="/v1/info")
+"""
+
+
+def test_flags_each_kind_of_server_call_sent_once() -> None:
+    assert _flagged(_RAW_CALLS) == [6, 10, 14, 18, 22]
+
+
+def test_ignores_route_definitions_and_other_hosts() -> None:
+    source = """\
+@app.get("/v1/sessions/{session_id}/resources")
+async def resources(session_id): ...
+
+
+async def other(client):
+    await client.get("/internal/v1/turns")
+    await client.get("https://api.github.com/repos/v1/x")
+    await client.get("/v1beta/models")
+    await client.get(path)
+"""
+    assert _flagged(source) == []
+
+
+def test_calls_through_the_canonical_modules_pass() -> None:
+    source = """\
+from omnigent.util.http_retry import retry_wait_seconds, wait_out_rate_limits
+from omnigent.util import http_retry
+from omnigent.server_rejection import send_waiting_out_rate_limits
+import omnigent.sdk_rate_limit as sdk_limits
+
+
+async def wrapped(client):
+    return await wait_out_rate_limits(lambda: client.get("/v1/info"))
+
+
+async def send(client):
+    return await client.post("/v1/sessions", json={})
+
+
+async def caller(client):
+    return await wait_out_rate_limits(lambda: send(client))
+
+
+async def by_name(client):
+    async def once():
+        return await client.get("/v1/hosts")
+
+    return await wait_out_rate_limits(once)
+
+
+async def paced_loop(client, backoff):
+    while True:
+        resp = await client.post("/v1/sessions/x/events")
+        if resp.status_code != 429:
+            return resp
+        await asyncio.sleep(retry_wait_seconds(resp, backoff=backoff))
+
+
+async def module_alias(client):
+    return await http_retry.wait_out_rate_limits(lambda: client.get("/v1/usage"))
+
+
+def sync_cli(base_url):
+    return send_waiting_out_rate_limits(lambda: httpx.post(f"{base_url}/v1/imports"))
+
+
+def transport(base_url):
+    client = httpx.AsyncClient(transport=sdk_limits.RateLimitRetryTransport(inner))
+    return client.get(f"{base_url}/v1/me")
+
+
+module_level = wait_out_rate_limits(lambda: client.get("/v1/agents"))
+"""
+    assert _flagged(source) == []
+
+
+def test_relative_imports_of_the_canonical_module_count() -> None:
+    source = """\
+from ..util.http_retry import wait_out_rate_limits
+
+
+async def fetch(client):
+    return await wait_out_rate_limits(lambda: client.get("/v1/info"))
+"""
+    assert _flagged(source) == []
+
+
+def test_an_opt_out_needs_a_reason() -> None:
+    source = """\
+async def probe(client):
+    await client.get("/v1/info")  # custom-lint: disable=server-call-retry -- liveness probe
+    # custom-lint: disable-next=server-call-retry -- must fail fast
+    await client.get("/v1/me")
+    await client.get("/v1/hosts")  # custom-lint: disable=server-call-retry
+"""
+    # The reasonless opt-out silences its call but is itself reported.
+    assert _flagged(source) == [5]
+
+
+def test_the_sdk_flags_only_calls_that_bypass_its_client() -> None:
+    source = """\
+import httpx
+
+
+class Client:
+    async def info(self):
+        return await self._http.get(f"{self._base_url}/v1/info")
+
+    def probe(self):
+        return httpx.get(f"{self._base_url}/v1/info")
+"""
+    assert _flagged(source, _SDK) == [9]
+
+
+@pytest.mark.parametrize(
+    ("path", "scanned"),
+    [
+        ("omnigent/runner/app.py", True),
+        ("omnigent/cli.py", True),
+        ("omnigent/harnesses/claude_native/forwarder.py", True),
+        ("sdks/python-client/omnigent_client/_client.py", True),
+        ("omnigent/server/routes/sessions.py", False),
+        ("omnigent/util/http_retry.py", False),
+        ("omnigent/runner/tests/test_app.py", False),
+        ("omnigent/runner/README.md", False),
+    ],
+)
+def test_scope(path: str, scanned: bool) -> None:
+    assert lint._scanned(path) is scanned
+
+
+def test_baseline_rejects_new_calls_and_asks_to_lower_fixed_ones() -> None:
+    found = {"omnigent/new.py": [3], "omnigent/kept.py": [5, 9], "omnigent/fixed.py": [2]}
+    baseline = {"omnigent/kept.py": 2, "omnigent/fixed.py": 3}
+    violations = lint.compare_with_baseline(found, baseline)
+    assert [message.split(":", 1)[0] for message in violations] == [
+        "omnigent/new.py",
+        "omnigent/fixed.py",
+    ]
+    assert "0 grandfathered" in violations[0]
+    assert "lower its count" in violations[1]
+
+
+def test_the_baseline_matches_the_tree() -> None:
+    assert lint.check() == []
+
+
+def test_the_rule_is_registered() -> None:
+    assert any(rule.name == lint.RULE_NAME for rule in custom_lint.RULES)
+
+
+def test_precommit_hook_runs_when_only_the_baseline_changes() -> None:
+    config = yaml.safe_load(Path(".pre-commit-config.yaml").read_text())
+    hook = next(
+        hook for repo in config["repos"] for hook in repo["hooks"] if hook["id"] == "custom-lint"
+    )
+    assert re.search(hook["files"], lint.BASELINE.relative_to(Path.cwd()).as_posix())
