@@ -754,6 +754,7 @@ class TriggerPollResolver:
         self._defaults = defaults if defaults is not None else TriggerPollSettings()
         self._hook = hook
         self._failure_logged_at: int | None = None
+        self._flag_failure_logged_at: int | None = None
 
     def default_poll_seconds(self) -> int:
         """The poll interval a trigger gets without a hook value, after clamping."""
@@ -764,6 +765,19 @@ class TriggerPollResolver:
 
     def resolve(self, task: ScheduledTask, now: int) -> ResolvedTriggerPoll:
         """The polling in force for ``task`` at ``now``; cheap, with no I/O."""
+        # The feature flag is read first, and a provider that raises means the
+        # feature is off for this call: a due poll is never stopped, and a
+        # delivered prompt is never failed, by the flag's own provider.
+        try:
+            enabled = self._feature_enabled()
+        except Exception:  # noqa: BLE001
+            enabled = False
+            if self._flag_failure_logged_at != now:
+                self._flag_failure_logged_at = now
+                _trigger_poll_logger.warning(
+                    "The trigger check feature provider raised; the feature is "
+                    "off for this poll pass"
+                )
         supplied = self._supplied(task, now)
         poll = _as_int(supplied.poll_seconds)
         if poll is None:
@@ -771,11 +785,29 @@ class TriggerPollResolver:
         poll_seconds = clamp_poll_seconds(
             poll if poll is not None else TRIGGER_POLL_DEFAULT_SECONDS
         )
+        if not enabled:
+            # Off: no check-related hook evaluation runs — the hook was called
+            # for its poll cadence only, which applies with the flag off by
+            # design — and the check fields take their inert values: the
+            # server default's safety net, never the hook's.
+            default_skip = _as_int(self._defaults.check_max_skip_seconds)
+            return ResolvedTriggerPoll(
+                poll_seconds=poll_seconds,
+                check_enabled=False,
+                check_max_skip_seconds=max(
+                    clamp_check_max_skip_seconds(
+                        default_skip
+                        if default_skip is not None
+                        else TRIGGER_CHECK_MAX_SKIP_SECONDS
+                    ),
+                    poll_seconds,
+                ),
+            )
         # The feature flag is a prerequisite: a setting can opt a trigger out, never in.
         restriction = _as_bool(supplied.check_enabled)
         if restriction is None:
             restriction = _as_bool(self._defaults.check_enabled)
-        check_enabled = self._feature_enabled() and restriction is not False
+        check_enabled = enabled and restriction is not False
         max_skip = _as_int(supplied.check_max_skip_seconds)
         if max_skip is None:
             max_skip = _as_int(self._defaults.check_max_skip_seconds)

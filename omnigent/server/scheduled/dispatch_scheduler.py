@@ -440,6 +440,11 @@ SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
 # following the trigger's saved schedule.
 TRIGGER_POLL_SECONDS = 2 * 60
 
+# How long a cancelled check's in-flight label write may hold the claim
+# loop before the successor starts anyway; the write is conditional, so a
+# late landing is a no-op and the poll is sent.
+TRIGGER_CHECK_JOIN_TIMEOUT_SECONDS = 2.0
+
 
 @dataclass(frozen=True)
 class _TriggerCheckRun:
@@ -818,15 +823,18 @@ class PersistentTaskScheduler:
                 self._trigger_checks.pop(key, None)
 
     async def _join_cancelled_check(self, run: _TriggerCheckRun) -> None:
-        """Wait out a cancelled check's in-flight label write.
+        """Wait out a cancelled check's in-flight label write, bounded.
 
-        A cancelled check joins its own writes before it ends, so awaiting its
-        task here bounds the wait to that write; without this, a successor's
-        state could be overtaken by a write delayed past the deadline.
+        A cancelled check joins its own writes before it ends, and every
+        write is conditional on the labels its check read, so a write that
+        outlives this bounded wait is a harmless no-op, not a state race: the
+        successor starts and the poll this outcome sends goes out. The wait
+        only cuts the window in which a retired check's write is still
+        running, and a slow store never holds up other tasks' dispatch.
         """
         run.check.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
-            await run.check
+            await asyncio.wait({run.check}, timeout=TRIGGER_CHECK_JOIN_TIMEOUT_SECONDS)
 
     def _forget_trigger_check(self, task: ScheduledTask) -> None:
         """Cancel and forget a task's pending check, if it has one."""

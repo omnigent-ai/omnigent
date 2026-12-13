@@ -2218,9 +2218,10 @@ def create_app(
         await _terminal_registry.shutdown()
         if mcp_manager is not None:
             await mcp_manager.shutdown()
-        from omnigent.runner import harness_mcp
-
+        # The import itself is guarded too: a shutdown must not fail on it.
         with contextlib.suppress(Exception):
+            from omnigent.runner import harness_mcp
+
             await harness_mcp.shutdown_harness_mcp()
         await server_client.aclose()
         # A cancelled resolver can still own a worker; retire and clean under its lock.

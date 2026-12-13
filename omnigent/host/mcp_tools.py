@@ -174,6 +174,11 @@ def effective_mcp_config(
     return config, cwd, transport
 
 
+# Kept as an alias of ``effective_mcp_config`` for existing importers of the
+# old private name.
+_effective_config = effective_mcp_config
+
+
 class HostMcpTools:
     def __init__(self) -> None:
         self._slots = asyncio.Semaphore(2)

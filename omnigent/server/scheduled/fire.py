@@ -256,6 +256,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    ConversationStore,
     muted_labels,
 )
 from omnigent.util.session_lifecycle import is_session_closed
@@ -1159,7 +1160,28 @@ def _accepted_anchor(accepted_label: str | None, fingerprint: str) -> int | None
 
 
 async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
-    """Count an accepted poll toward a seen state's outstanding debt, and only while it has one."""
+    """Count an accepted poll toward a seen state's outstanding debt, and only while it has one.
+
+    Evidence only: no failure here may touch the delivered prompt's run, so
+    the whole recording is guarded and an error is logged, not raised.
+    """
+    try:
+        await _record_prompt_accepted_once(deps, task, conv)
+    except Exception:  # noqa: BLE001 — evidence only; the delivered poll stands
+        _logger.warning(
+            "Trigger check acceptance bookkeeping failed for task %s; the poll stands",
+            task.id,
+            extra=debug_event(
+                "scheduled_trigger_check_acceptance_failed",
+                task_id=task.id,
+                task_workspace_id=task.workspace_id,
+            ),
+        )
+
+
+async def _record_prompt_accepted_once(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation
+) -> None:
     if not _checks_enabled_for(deps, task):
         return
     context = current_scheduled_run()
@@ -1352,7 +1374,13 @@ async def _run_trigger_check_once(
     # Every state write is conditional on the labels this check read, and a
     # store without that primitive gets no check at all: its polls could not
     # be recorded without racing a successor's.
-    if getattr(deps.conversation_store, "set_labels_if", None) is None:
+    if (
+        getattr(deps.conversation_store, "set_labels_if", None) is None
+        or type(deps.conversation_store).set_labels_if is ConversationStore.set_labels_if
+    ):
+        # The base class defines a raising default, so a subclass that never
+        # overrode it is caught here — before any runner I/O — and the
+        # NotImplementedError catch at the write itself is the backstop.
         return _inconclusive(task, "no_conditional_label_write")
 
     if not _live_check_enabled(resolver, task, now):

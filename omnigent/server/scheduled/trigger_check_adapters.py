@@ -574,9 +574,10 @@ class LinearIssueAdapter:
 
 
 def register_builtin_trigger_check_adapters() -> None:
-    """Register the GitHub and Jira adapters, leaving a source that is already registered alone.
+    """Register the built-in adapters, leaving a source that is already registered alone.
 
-    Safe to call more than once, so the server can call it from every wiring path.
+    GitHub, Jira, Slack and Linear. Safe to call more than once, so the server can call it from
+    every wiring path.
     """
     for source, adapter in (
         (GITHUB_SOURCE, GithubSearchAdapter()),

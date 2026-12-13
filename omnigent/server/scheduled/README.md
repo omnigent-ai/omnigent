@@ -465,9 +465,10 @@ most eight matching source servers for one source — a larger resolution is dec
 so subprocess growth cannot be proportional to configuration size — and holds one
 warm MCP connection per matching source server it has listed — one process for a stdio
 server, one HTTP connection for a remote one — under the bridge's own idle retirement,
-which drains idle connections about ten minutes after a session's checks stop reaching
-them, so a session's steady state is one live connection per source server its checks
-reach.
+so a session's steady state is one live connection per source server its checks reach.
+After a session's checks stop reaching them, warm connections can linger up to about
+eleven minutes: the ten-minute idle lifetime (600 s) plus the minute-long retirement
+sweep.
 A check runs in the background and defers its
 poll, so a slow runner holds up no other task; at most 8 checks are awaited at once per
 server process, and a poll beyond that is sent without a check. A check that times out is

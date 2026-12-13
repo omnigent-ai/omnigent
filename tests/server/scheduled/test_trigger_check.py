@@ -155,12 +155,13 @@ def _task(
     seed: str = "trigger-check",
     session_id: str = SESSION_ID,
     user_id: str | None = None,
+    rrule: str = "FREQ=MINUTELY;INTERVAL=10",
 ):
     task = store.create(
         uuid.uuid5(uuid.NAMESPACE_DNS, seed).hex,
         seed,
         prompt,
-        "FREQ=MINUTELY;INTERVAL=10",
+        rrule,
         user_id,
         AGENT_ID,
         "UTC",
@@ -4564,19 +4565,34 @@ async def test_an_incomplete_marker_is_retried_once_per_safety_window(
     assert seen_key not in saved, "the marker was resolved"
 
 
+@pytest.mark.parametrize("missing", ["no-method", "inherited-default"])
 async def test_a_store_without_conditional_writes_never_checks(
-    store, monkeypatch, github_builtin, db_uri: str
+    store, monkeypatch, github_builtin, db_uri: str, missing
 ) -> None:
     # A store without the conditional write primitive cannot record a check's
     # state without racing a successor's, so its checks are inconclusive: the
-    # poll is sent, no search runs, and nothing is written.
+    # poll is sent, no search runs, and nothing is written. Both shapes are
+    # caught before any runner I/O: a store with no method at all, and a
+    # store that inherits the base class's raising default — the base defines
+    # one, so a plain missing-attribute check never fires for a subclass.
+    from omnigent.stores.conversation_store import ConversationStore
+
     conversation_store, conversation_id = _real_conversation(db_uri)
-    monkeypatch.delattr(type(conversation_store), "set_labels_if", raising=False)
+    if missing == "no-method":
+        monkeypatch.delattr(type(conversation_store), "set_labels_if", raising=False)
+        target = conversation_store
+    else:
+
+        class inherited(conversation_store.__class__):
+            # The base default, un-overridden: the gate must catch it.
+            set_labels_if = ConversationStore.set_labels_if
+
+        target = inherited.__new__(inherited)
     try:
         task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
         _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
         store.update(task_id, last_run_at=NOW - 120)
-        outcome = await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+        outcome = await _build_trigger_check_real(_deps(target, task_store=store))(
             store.get(task_id), NOW
         )
         assert outcome is False
@@ -4588,3 +4604,131 @@ async def test_a_store_without_conditional_writes_never_checks(
         # The deleted attribute belongs to the class; restore it for the rest
         # of the suite.
         monkeypatch.undo()
+
+
+async def test_a_check_write_held_on_the_store_bounds_the_scheduler_join(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # A cancelled check whose label write is held on the store — the slow-
+    # write stand-in for a conversation-row lock — is joined for at most the
+    # scheduler's small bound, never until the write finishes: every write is
+    # conditional, so one that outlives the join is a harmless no-op, and a
+    # slow store cannot hold the claim loop, other tasks' dispatch, or
+    # shutdown behind it.
+    from omnigent.server.scheduled.dispatch_scheduler import (
+        TRIGGER_CHECK_JOIN_TIMEOUT_SECONDS,
+        _TriggerCheckRun,
+    )
+    from omnigent.server.scheduled.trigger_check import trigger_config_fingerprint
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    task = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id, seed="held-write")
+    since_key, seen_key = trigger_check_label_keys(task.id)
+    accepted_key = trigger_check_accepted_key(task.id)
+
+    write_started = threading.Event()
+    release = threading.Event()
+    real_write = conversation_store.set_labels_if
+
+    def gated_write(conversation_id_, expected, updates, deletes=()):
+        if not ({since_key, seen_key} & set(updates)):
+            return real_write(conversation_id_, expected, updates, deletes)
+        write_started.set()
+        release.wait(10)
+        return real_write(conversation_id_, expected, updates, deletes)
+
+    conversation_store.set_labels(
+        conversation_id,
+        {accepted_key: format_accepted(GITHUB_FP, "run-a", NOW - 180, 1)},
+    )
+    monkeypatch.setattr(conversation_store, "set_labels_if", gated_write)
+    _connect(monkeypatch, _github_runner(_search(), conversation_id))
+    store.update(task.id, last_run_at=NOW - 120)
+
+    scheduler, _clock = _scheduler(store, trigger_check=None)
+    check_task = asyncio.create_task(
+        _build_trigger_check_real(_deps(conversation_store, task_store=store))(
+            store.get(task.id), NOW
+        )
+    )
+    await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
+    run = _TriggerCheckRun(
+        occurrence=task.next_run_at,
+        fingerprint=trigger_config_fingerprint(parse_trigger_config(task.prompt)),
+        session_id=conversation_id,
+        check=check_task,
+        task=task,
+        started_at=NOW,
+    )
+
+    # The cancelled check is joined with the bounded wait: the join returns
+    # while the write is still held, so the outcome it gates — this poll and
+    # every other due task behind it — proceeds.
+    await asyncio.wait_for(
+        scheduler._join_cancelled_check(run),
+        timeout=TRIGGER_CHECK_JOIN_TIMEOUT_SECONDS + 3,
+    )
+    assert not release.is_set(), "the join returned before the write finished"
+    release.set()
+    try:
+        await check_task
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+async def test_a_raising_feature_provider_means_off_for_that_call(
+    store, monkeypatch, caplog
+) -> None:
+    # The feature provider is read first and guarded: one that raises means
+    # the feature is off for that call — a due poll is never stopped and a
+    # delivered prompt is never failed by the flag's own provider — and the
+    # failure is logged once per pass, not per trigger.
+    caplog.set_level(logging.WARNING)
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    first = _task(store, seed="raising-flag-a")
+    second = _task(store, seed="raising-flag-b")
+
+    def explode():
+        raise RuntimeError("provider exploded")
+
+    resolver = _resolver(enabled=explode)
+    assert resolver.resolve(first, NOW).check_enabled is False
+    assert resolver.resolve(second, NOW).check_enabled is False
+
+    def raised():
+        return [
+            record
+            for record in caplog.records
+            if record.getMessage().startswith("The trigger check feature provider raised")
+        ]
+
+    # One log per poll pass, not per trigger: two triggers in the same pass
+    # log once, and the next pass logs again.
+    assert len(raised()) == 1, "logged once per pass, not per trigger"
+    assert resolver.resolve(first, NOW + 60).check_enabled is False
+    assert len(raised()) == 2, "the next pass logs again"
+
+
+async def test_acceptance_bookkeeping_failure_never_fails_the_delivered_prompt(
+    store, monkeypatch, caplog
+) -> None:
+    # Evidence only: an error while recording an accepted poll is logged and
+    # swallowed, so the delivered prompt's run can never be marked failed by
+    # its own bookkeeping.
+    caplog.set_level(logging.WARNING)
+    task = _task(store, prompt=GITHUB_PROMPT)
+    conversations = _Conversations()
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError("bookkeeping exploded")
+
+    monkeypatch.setattr(fire_mod, "_checks_enabled_for", explode)
+    await fire_mod._record_prompt_accepted(
+        _deps(conversations, task_store=store), task, conversations
+    )  # no raise
+    [warning] = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("Trigger check acceptance bookkeeping failed")
+    ]
+    assert task.id in warning.getMessage()
