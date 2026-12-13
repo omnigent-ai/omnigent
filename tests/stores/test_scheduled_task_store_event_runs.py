@@ -620,6 +620,58 @@ def test_a_retryable_failure_returns_the_others_to_wait_for_the_retry(
     assert f"retry:3:{leader.trigger_key}" in _pending_by_occurrence(store)
 
 
+def test_pruning_reads_seek_the_index_on_a_long_history(
+    store: SqlAlchemyScheduledTaskStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlalchemy as sa
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    if not db_uri.startswith("sqlite"):
+        pytest.skip("reads SQLite's query plans")
+    monkeypatch.setattr(sqlalchemy_store, "EVENT_RUN_HISTORY_KEEP", 10)
+    task = _event_task(store)
+    # A long finished history for one task, with the statistics ANALYZE gives the planner.
+    for start in range(0, 3_000, 500):
+        _record_batch(store, task, [f"old{i}" for i in range(start, start + 500)], cap=10_000)
+    with store._session_immediate("finish_runs") as session:
+        session.execute(update(SqlScheduledTaskRun).values(status=4, finished_at=1_000))
+        session.commit()
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ANALYZE")
+
+    executed: list[tuple[str, object]] = []
+
+    def record(_conn, _cursor, statement, parameters, *_args) -> None:
+        executed.append((statement, parameters))
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        _record_batch(store, task, ["new"], now=2_000, cap=10_000)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    reads = [
+        (statement, parameters)
+        for statement, parameters in executed
+        if statement.lstrip().upper().startswith("SELECT") and "scheduled_task_runs" in statement
+    ]
+    # Pruning ran: it read the unfinished retries its page has to keep.
+    assert any("trigger_kind" in statement for statement, _ in reads)
+    with engine.connect() as connection:
+        for statement, parameters in reads:
+            plan = " ".join(
+                str(row[-1])
+                for row in connection.exec_driver_sql(
+                    f"EXPLAIN QUERY PLAN {statement}", parameters
+                )
+            )
+            assert not re.search(r"SCAN scheduled_task_runs(?! USING)", plan), (statement, plan)
+
+
 def test_a_run_now_retry_leaves_the_tasks_events_claimable(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:

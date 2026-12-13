@@ -571,19 +571,23 @@ def _prune_event_runs(
     ]
     # A retry still to start needs its occurrence's first run (its due time) and its
     # earlier tries (how many were deferred), so an occurrence with one keeps them all.
-    unfinished = (
-        session.scalars(
-            select(SqlScheduledTaskRun.trigger_key)
-            .where(
-                *task_runs,
-                SqlScheduledTaskRun.status.in_(_UNFINISHED_RETRY_STATUSES),
-                SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
-            )
-            .limit(_PRUNE_RETRY_READ_LIMIT + 1)
-        ).all()
-        if candidates
-        else []
-    )
+    unfinished: list[str | None] = []
+    if candidates:
+        # One ordered seek per status on the task-status index, so the read examines
+        # at most the limit however much finished history the task has.
+        for status in _UNFINISHED_RETRY_STATUSES:
+            unfinished += session.scalars(
+                select(SqlScheduledTaskRun.trigger_key)
+                .where(
+                    *task_runs,
+                    SqlScheduledTaskRun.status == status,
+                    SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
+                )
+                .order_by(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
+                .limit(_PRUNE_RETRY_READ_LIMIT + 1 - len(unfinished))
+            ).all()
+            if len(unfinished) > _PRUNE_RETRY_READ_LIMIT:
+                break
     if len(unfinished) > _PRUNE_RETRY_READ_LIMIT:
         # Too many to tell which occurrences they keep: delete nothing this time.
         candidates = []
