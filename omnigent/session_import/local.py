@@ -97,9 +97,9 @@ IMPORT_MAX_ITEMS = 100_000
 IMPORT_TRIMMED_NOTICE_CODE = "import_history_trimmed"
 _IMPORT_TRIMMED_NOTICE_RESPONSE_ID = "import:trimmed"
 
-# Read budget for a Claude or Codex transcript: parsing stops once the kept
-# records reach this many bytes. ``None`` reads every transcript whole; a
-# deployment that bounds import time sets it at startup.
+# Read budget for a Claude or Codex transcript: parsing stops once the kept records
+# reach this many bytes; ``None`` reads every transcript whole. A Codex fork without a
+# compaction baseline reads whole, keeping its inherited history.
 IMPORT_READ_BUDGET_BYTES: int | None = None
 
 
@@ -1365,13 +1365,14 @@ def _scan_codex_rollout(rollout_path: Path) -> tuple[int, str, str | None]:
 
 def _read_codex_head(
     rollout_path: Path, start: int, *, turn_id: str, trim_at_compaction: bool
-) -> tuple[list[NewConversationItem], bool, str | None]:
+) -> tuple[list[NewConversationItem], bool, str | None, int]:
     """Parse a rollout from byte ``start`` until the cap or the byte budget.
 
-    Returns ``(items, stopped_early, workspace)`` with the record handling of
+    Returns ``(items, stopped_early, workspace, resume)`` with the record handling of
     :func:`load_codex_session`: at most ``IMPORT_MAX_ITEMS - 1`` items (room
     for the notice), whether reading stopped with importable history (or
-    unread bytes) still ahead, and the last ``session_meta`` cwd read.
+    unread bytes) still ahead, the last ``session_meta`` cwd read, and the byte
+    offset ``resume`` where history not in ``items`` starts.
     """
     limit = IMPORT_MAX_ITEMS - 1
     items: list[NewConversationItem] = []
@@ -1382,9 +1383,9 @@ def _read_codex_head(
         while True:
             raw = _next_budgeted_line(handle, used=used, have_items=bool(items))
             if raw is None:
-                return items, True, workspace
+                return items, True, workspace, start + used
             if not raw:
-                return items, False, workspace
+                return items, False, workspace, start + used
             used += len(raw)
             try:
                 record = json.loads(raw.decode("utf-8", errors="replace"))
@@ -1414,22 +1415,46 @@ def _read_codex_head(
                 if item is None:
                     continue
                 if len(items) >= limit:
-                    return items, True, workspace
+                    # The line past the cap is not kept, so a remainder check resumes at it.
+                    return items, True, workspace, start + used - len(raw)
                 items.append(item)
 
 
-def _load_codex_budgeted(session_id: str, home: Path, rollout_path: Path) -> LocalSessionImport:
+def _codex_remainder_has_visible_history(rollout_path: Path, offset: int) -> bool:
+    """Whether the rollout from byte ``offset`` on holds visible history, keeping no items.
+
+    Only response items and compactions can be visible, so other records are not parsed.
+    """
+    with rollout_path.open("rb") as handle:
+        handle.seek(offset)
+        for raw in handle:
+            if b'"response_item"' not in raw and b'"compacted"' not in raw:
+                continue
+            items, _ = _codex_items_from_lines(
+                [raw.decode("utf-8", errors="replace")], trim_at_compaction=False
+            )
+            if _codex_has_visible_history(items):
+                return True
+    return False
+
+
+def _load_codex_budgeted(
+    session_id: str, home: Path, rollout_path: Path, scan: tuple[int, str, str | None]
+) -> LocalSessionImport:
     """:func:`load_codex_session` for a rollout past the read budget.
 
     Such a rollout cannot import whole, so it starts at the last compaction
     boundary, as a thread past the import caps does, then keeps the first items
-    that fit.
+    that fit. ``scan`` is :func:`_scan_codex_rollout`'s result for ``rollout_path``.
     """
-    start, turn_id, scanned_workspace = _scan_codex_rollout(rollout_path)
-    items, stopped_early, read_workspace = _read_codex_head(
+    start, turn_id, scanned_workspace = scan
+    items, stopped_early, read_workspace, resume = _read_codex_head(
         rollout_path, start, turn_id=turn_id, trim_at_compaction=True
     )
-    if not _codex_has_visible_history(items):
+    # Hidden context can use up the budget before the first prompt, so the unread rest decides.
+    if not _codex_has_visible_history(items) and not (
+        stopped_early and _codex_remainder_has_visible_history(rollout_path, resume)
+    ):
         raise SessionImportEmptyError(f"Codex session {session_id!r} has no importable history")
     session = LocalSessionImport(
         source="codex",
@@ -1865,13 +1890,16 @@ def load_codex_session(
     archived = _codex_thread_archived(home, thread_row, rollout_path)
     budgeted_size = _size_over_read_budget(rollout_path)
     if budgeted_size is not None:
-        # The baseline at the last compaction stands in for inherited history.
-        session = _load_codex_budgeted(thread_id, home, rollout_path)
-        return dataclasses.replace(
-            session,
-            archived=archived,
-            native_title=_codex_import_title(home, thread_id, thread_row, session.items),
-        )
+        scan = _scan_codex_rollout(rollout_path)
+        # A compaction baseline stands in for inherited history. A fork without one takes
+        # the full read below, which keeps that history; the full read is not byte-budgeted.
+        if scan[0] > 0 or _codex_history_base(_codex_rollout_meta(rollout_path)) is None:
+            session = _load_codex_budgeted(thread_id, home, rollout_path, scan)
+            return dataclasses.replace(
+                session,
+                archived=archived,
+                native_title=_codex_import_title(home, thread_id, thread_row, session.items),
+            )
 
     with rollout_path.open(encoding="utf-8", errors="replace") as handle:
         own_lines = list(handle)

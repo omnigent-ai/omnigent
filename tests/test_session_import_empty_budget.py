@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from omnigent.entities import MessageData
 from omnigent.harnesses.codex_native import bridge as codex_bridge
 from omnigent.session_import import local as local_module
 from omnigent.session_import.local import load_local_session
@@ -138,6 +139,31 @@ class LoaderEmptyTest(HomeTestCase):
         with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", path.stat().st_size - 1):
             with self.assertRaises(SessionImportEmptyError):
                 load_local_session("codex", _CONTEXT_ONLY)
+
+    def test_codex_budget_ending_before_a_real_prompt_is_not_empty(self) -> None:
+        # The budget ends right after the hidden context, so the prompt is unread.
+        hidden = [
+            _meta(_CONTEXT_ONLY),
+            _msg("user", "# AGENTS.md instructions for /repo\n\n" + "be brief. " * 500),
+        ]
+        write_rollout(
+            self.home,
+            _CONTEXT_ONLY,
+            [*hidden, _msg("user", "real prompt"), _msg("assistant", "real answer")],
+            mtime=1_000,
+        )
+        prefix_bytes = sum(len(line.encode()) + 1 for line in hidden)
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", prefix_bytes):
+            session = load_local_session("codex", _CONTEXT_ONLY)
+        assert session.later_history_omitted is True
+        texts = [
+            block["text"]
+            for item in session.items
+            if isinstance(item.data, MessageData)
+            for block in item.data.content
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ]
+        assert "real prompt" not in texts
 
     def test_codex_compaction_baseline_counts_as_history(self) -> None:
         # A hidden compaction summary is the session's history, not injected context.
