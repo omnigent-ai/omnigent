@@ -2323,13 +2323,69 @@ def _raising_linger() -> float:
 
 @pytest.mark.parametrize(
     "provider",
-    [_raising_linger, lambda: float("nan"), lambda: float("inf")],
-    ids=["raises", "nan", "inf"],
+    [_raising_linger, lambda: float("nan"), lambda: float("inf"), lambda: float("-inf")],
+    ids=["raises", "nan", "inf", "-inf"],
 )
 def test_a_broken_linger_provider_falls_back_to_the_default(provider: object) -> None:
     """A provider that raises or returns a non-finite value leaves the default in place."""
     dl.set_debug_log_linger_provider(provider)  # type: ignore[arg-type]
     assert dl._batch_linger() == dl._BATCH_LINGER_S
+
+
+def test_an_oversized_linger_provider_is_clamped_and_still_delivers() -> None:
+    """A huge finite linger is clamped, so a waiting batch is never lost to a timeout error."""
+    dl.set_debug_log_linger_provider(lambda: 1e10)
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.linger_provider_huge", sink)
+    try:
+        logger.info("row")
+        time.sleep(0.2)
+        sink.close(timeout=5.0)
+    finally:
+        logger.removeHandler(sink)
+
+    assert recorder.messages() == ["row"], "the row waiting on an oversized linger was lost"
+    assert dl._batch_linger() == dl._MAX_BATCH_LINGER_S
+
+
+def test_server_shutdown_ends_the_linger_off_the_event_loop_before_marking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ShutdownSignalingServer ends the linger in a worker thread, then marks the shutdown."""
+    import uvicorn
+    import uvicorn.server
+
+    from omnigent.runtime import session_stream
+    from omnigent.server import shutdown_state
+    from omnigent.server.graceful_shutdown import ShutdownSignalingServer
+
+    calls: list[tuple[str, int]] = []
+
+    async def _app(scope: object, receive: object, send: object) -> None:
+        pass
+
+    async def _base_shutdown(self: uvicorn.server.Server, sockets: object = None) -> None:
+        pass
+
+    monkeypatch.setattr(
+        dl, "end_debug_log_linger", lambda: calls.append(("end", threading.get_ident()))
+    )
+    monkeypatch.setattr(
+        shutdown_state,
+        "mark_server_shutting_down",
+        lambda: calls.append(("mark", threading.get_ident())),
+    )
+    monkeypatch.setattr(session_stream, "shutdown_all", lambda: None)
+    monkeypatch.setattr(uvicorn.server.Server, "shutdown", _base_shutdown)
+
+    async def run() -> int:
+        await ShutdownSignalingServer(uvicorn.Config(_app)).shutdown()
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(run())
+    assert [name for name, _ in calls] == ["end", "mark"]
+    assert calls[0][1] != loop_thread, "end_debug_log_linger ran on the event loop"
 
 
 def test_a_changed_linger_takes_effect_from_the_next_batch() -> None:

@@ -118,6 +118,8 @@ _FLUSH_INTERVAL_S = 2.0
 # the shutdown drain never wait. An integration can choose another value at
 # runtime with set_debug_log_linger_provider().
 _BATCH_LINGER_S = 0.25
+# The longest linger a provider may set; larger values are clamped to it.
+_MAX_BATCH_LINGER_S = 10.0
 _QUEUE_MAX_RECORDS = 10_000
 _TOKEN_REFRESH_SKEW_S = 300.0
 _HTTP_TIMEOUT_S = 10.0
@@ -1015,7 +1017,8 @@ def _batch_linger() -> float:
     """Seconds a new batch may wait for more rows: the provider's, else the default.
 
     No wait once end_debug_log_linger() has run. A provider that raises or returns
-    a non-finite value leaves the default in place; 0 or less means no wait.
+    a non-finite value leaves the default in place; 0 or less means no wait, and a
+    value above ``_MAX_BATCH_LINGER_S`` is clamped to it.
     """
     if _linger_ended:
         return 0.0
@@ -1028,7 +1031,7 @@ def _batch_linger() -> float:
         return _BATCH_LINGER_S
     if not math.isfinite(linger):
         return _BATCH_LINGER_S
-    return max(linger, 0.0)
+    return min(max(linger, 0.0), _MAX_BATCH_LINGER_S)
 
 
 def _bounded_sleep(seconds: float, deadline: float | None) -> None:

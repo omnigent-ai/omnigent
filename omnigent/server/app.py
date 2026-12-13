@@ -92,6 +92,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runner.chrome_browser_profile import (
@@ -3316,7 +3317,8 @@ def create_app(
         finally:
             # Ship queued debug-log rows now: a launcher with no shutdown mark (a bare
             # uvicorn.run) re-raises SIGTERM after this, which skips the sink's drain.
-            end_debug_log_linger()
+            # It takes locks the uploader threads share, so it runs off the loop.
+            await to_thread_joined(end_debug_log_linger)
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()

@@ -3676,3 +3676,20 @@ async def test_lifespan_shutdown_ships_debug_log_rows_waiting_for_a_batch(
         sink.close(timeout=5.0)
 
     assert sent == ["row"]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_ends_the_debug_log_linger_off_the_event_loop(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lifespan shutdown ends the linger in a worker thread, not on the loop."""
+    import threading
+
+    callers: list[int] = []
+    monkeypatch.setattr(
+        server_app, "end_debug_log_linger", lambda: callers.append(threading.get_ident())
+    )
+    async with app.router.lifespan_context(app):
+        loop_thread = threading.get_ident()
+    assert len(callers) == 1, callers
+    assert callers[0] != loop_thread, "end_debug_log_linger ran on the event loop"
