@@ -36,6 +36,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.permissions import (
     check_session_access,
+    project_level,
     resolved_allows,
     resolved_level,
 )
@@ -137,7 +138,9 @@ def _require_access_sync(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
-) -> None:
+    *,
+    read_conversation: bool = False,
+) -> Conversation | None:
     """Synchronous core of :func:`require_access`.
 
     Lives in its own function so the async wrapper below can
@@ -151,24 +154,35 @@ def _require_access_sync(
     :param required_level: Minimum numeric level needed.
     :param permission_store: Permission store, or ``None`` to skip.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param read_conversation: Read the session's row here, just before the
+        check that would otherwise read it, and return it for the caller to
+        reuse. The caller's grants are read live either way.
+    :returns: The session's row when *read_conversation* is set and the
+        server has permissions, else ``None``.
     :raises OmnigentError: 403 if insufficient level, 404 if no
         access at all.
     """
     _require_persisted_session_id(conversation_id)
     if permission_store is None:
-        return
+        return None
     if user_id is None:
         raise OmnigentError(
             "Authentication required",
             code=ErrorCode.UNAUTHORIZED,
         )
+    conversation = (
+        conversation_store.get_conversation(conversation_id) if read_conversation else None
+    )
+    # A row found under a different spelling of the id is still the caller's,
+    # but the check reads its own by the spelling it was given.
+    checked = conversation if conversation is None or conversation.id == conversation_id else None
     if check_session_access(
-        user_id, conversation_id, required_level, permission_store, conversation_store
+        user_id, conversation_id, required_level, permission_store, conversation_store, checked
     ):
-        return
+        return conversation
     # Distinguish "has some access but not enough" from "no access at all".
     has_any = check_session_access(
-        user_id, conversation_id, 1, permission_store, conversation_store
+        user_id, conversation_id, 1, permission_store, conversation_store, checked
     )
     if has_any:
         level_name = _LEVEL_NAMES.get(required_level, str(required_level))
@@ -188,7 +202,9 @@ async def require_access(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
-) -> None:
+    *,
+    read_conversation: bool = False,
+) -> Conversation | None:
     """Check permission, raising 403 or 404 on failure.
 
     Async wrapper over :func:`_require_access_sync` that routes
@@ -205,16 +221,21 @@ async def require_access(
     :param required_level: Minimum numeric level needed.
     :param permission_store: Permission store, or ``None`` to skip.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param read_conversation: Also return the session's row the check
+        authorized on, for the caller to reuse.
+    :returns: The session's row when *read_conversation* is set and the
+        server has permissions, else ``None``.
     :raises OmnigentError: 403 if insufficient level, 404 if no
         access at all.
     """
-    await asyncio.to_thread(
+    return await asyncio.to_thread(
         _require_access_sync,
         user_id,
         conversation_id,
         required_level,
         permission_store,
         conversation_store,
+        read_conversation=read_conversation,
     )
 
 
@@ -294,6 +315,8 @@ def require_access_and_level_sync(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
 ) -> SessionAccess:
     """Synchronous core of :func:`require_access_and_level`.
 
@@ -351,17 +374,27 @@ def require_access_and_level_sync(
         if effective_admin(access.is_admin):
             return SessionAccess(level=level, conversation=None)
 
-        conv = conversation_store.get_conversation(conversation_id)
+        conv = (
+            conversation_store.get_conversation(conversation_id)
+            if label_keys is None
+            else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+        )
         if conv is None:
             raise OmnigentError(
                 "Conversation not found",
                 code=ErrorCode.NOT_FOUND,
             )
 
+        via_project: int | None = None
         if conv.parent_conversation_id is None:
             # Top-level session: the access-governing grant lives on this same
-            # conversation, so reuse the rows already fetched — no extra reads.
-            allowed = resolved_allows(access, required_level)
+            # conversation, so reuse the rows already fetched, then add its project's.
+            via_project = project_level(user_id, conv, level)
+            if via_project is not None:
+                level = via_project if level is None else max(level, via_project)
+            allowed = resolved_allows(access, required_level) or (
+                via_project is not None and via_project >= required_level
+            )
         else:
             # Sub-agent: access delegates to the parent chain. Defer to the
             # canonical recursive checker (its own reads); sub-agents are rare
@@ -372,6 +405,7 @@ def require_access_and_level_sync(
                 required_level,
                 permission_store,
                 conversation_store,
+                label_keys=label_keys,
             )
         if allowed:
             return SessionAccess(level=level, conversation=conv)
@@ -379,10 +413,15 @@ def require_access_and_level_sync(
         # Denied — distinguish "has some access but not enough" (403) from
         # "no access at all" (404, to avoid leaking session existence).
         if conv.parent_conversation_id is None:
-            has_any = resolved_allows(access, 1)
+            has_any = resolved_allows(access, 1) or via_project is not None
         else:
             has_any = check_session_access(
-                user_id, conv.parent_conversation_id, 1, permission_store, conversation_store
+                user_id,
+                conv.parent_conversation_id,
+                1,
+                permission_store,
+                conversation_store,
+                label_keys=label_keys,
             )
     if has_any:
         level_name = _LEVEL_NAMES.get(required_level, str(required_level))
@@ -402,6 +441,8 @@ async def require_access_and_level(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
 ) -> SessionAccess:
     """Authorize a caller and resolve their display level in one threaded pass.
 
@@ -429,6 +470,7 @@ async def require_access_and_level(
         required_level,
         permission_store,
         conversation_store,
+        label_keys=label_keys,
     )
 
 

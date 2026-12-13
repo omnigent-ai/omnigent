@@ -15,18 +15,26 @@ projects share that scope.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._session_create_validation import (
+    factory_project_runtime_target,
+    validate_factory_project_runtime_config,
+)
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
+    ProjectList,
     ProjectOrderRequest,
     ProjectOrderResponse,
     UpdateProjectRequest,
@@ -34,16 +42,27 @@ from omnigent.server.schemas import (
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
+from omnigent.stores.project_store import (
+    FACTORY_CONFIG_KEY,
+    ProjectOrderPreference,
+    ProjectStore,
+    apply_project_order,
+)
+from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
 
+_logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
 _MAX_PROJECT_PAGE = 200
 
 
-def _to_response(project: Project) -> dict[str, Any]:
+def _to_response(
+    project: Project, config: dict[str, Any] | None = None, *, open_settings: bool = True
+) -> dict[str, Any]:
     """Convert a :class:`Project` entity to a ``ProjectObject`` response dict.
 
     :param project: The entity to convert.
+    :param config: The config to return, or ``None`` for the project's own.
+    :param open_settings: Whether a sealed Factory part is opened, see ``project_config_view``.
     :returns: Dict matching the :class:`ProjectObject` shape.
     """
     return {
@@ -52,8 +71,92 @@ def _to_response(project: Project) -> dict[str, Any]:
         "name": project.name,
         "created_at": project.created_at,
         "updated_at": project.updated_at,
-        "config": project.config,
+        "config": (
+            project_config_view(project.config, open_settings=open_settings)
+            if config is None
+            else config
+        ),
     }
+
+
+def _to_response_or_plain(project: Project, open_settings: bool) -> dict[str, Any]:
+    """Convert a project; if its sealed Factory settings cannot be opened, keep only its plain
+    Factory flags, so a key failure does not fail an ordinary project read or edit."""
+    try:
+        return _to_response(project, open_settings=open_settings)
+    except (EnvelopeCipherUnavailableError, EnvelopeDecodeError) as exc:
+        _logger.warning(
+            "Returned project %s without its Factory settings: %s",
+            project.id,
+            type(exc).__name__,
+        )
+        return _to_response(project, open_settings=False)
+
+
+def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str, Any]]:
+    """Convert several projects; run in a thread, since opening a seal may call a key service.
+
+    The sealed settings open in chunks of at most ``OPEN_BATCH_MAX_ENTRIES`` per key call, and
+    each project renders from its own result. A project whose settings could not be opened, or
+    whose own Factory is off, is listed with its plain Factory flags.
+    """
+    if not open_settings:
+        return [_to_response(project, open_settings=False) for project in projects]
+    opened = open_factory_settings_batch(
+        [
+            project.config.get(FACTORY_CONFIG_KEY) if factory_enabled(project.config) else None
+            for project in projects
+        ]
+    )
+    listed: list[dict[str, Any]] = []
+    for index, project in enumerate(projects):
+        result = opened.get(index)
+        if result is None:
+            listed.append(_to_response(project, open_settings=False))
+        elif isinstance(result, Exception):
+            _logger.warning(
+                "Returned project %s without its Factory settings: %s",
+                project.id,
+                type(result).__name__,
+            )
+            listed.append(_to_response(project, open_settings=False))
+        else:
+            config = {**project.config, FACTORY_CONFIG_KEY: result}
+            listed.append(_to_response(project, config=config))
+    return listed
+
+
+def _opens_settings(request: Request, user_id: str | None) -> bool:
+    """Whether the owner's Factory is on, so their sealed settings may be opened."""
+    enabled_for = getattr(request.app.state, "factory_enabled_for", None)
+    return bool(callable(enabled_for) and enabled_for(user_id))
+
+
+def shared_project_response(project: Project, level: int) -> dict[str, Any]:
+    """A project shared with the caller, without its owner's session defaults."""
+    return {**_to_response(project, config={}), "shared": True, "permission_level": level}
+
+
+async def _shared_projects(
+    request: Request, user_id: str | None, project_ids: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """Factory projects shared with the caller, gated by each project owner."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return []
+    shared = await asyncio.to_thread(factory.shared_projects, user_id, project_ids)
+    return [shared_project_response(project, level) for project, level in shared]
+
+
+async def _shared_page(
+    request: Request, user_id: str | None
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The first page of Factory projects shared with the caller, and the next page's cursor."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return None, None
+    shared, cursor = await asyncio.to_thread(factory.shared_projects_page, user_id)
+    return [shared_project_response(project, level) for project, level in shared], cursor
 
 
 def create_projects_router(
@@ -84,6 +187,17 @@ def create_projects_router(
                 permission_store,
             )
 
+    async def _validate_factory_runtime(
+        request: Request,
+        user_id: str | None,
+        config: dict[str, Any],
+    ) -> None:
+        await validate_factory_project_runtime_config(
+            config,
+            user_id=user_id,
+            host_store=getattr(request.app.state, "host_store", None),
+        )
+
     @router.post("/projects")
     async def create_project(
         request: Request,
@@ -99,6 +213,8 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
+        if body.factory_enabled:
+            await _validate_factory_runtime(request, user_id, body.config)
         project = await asyncio.to_thread(
             project_store.create,
             uuid.uuid4().hex,
@@ -109,9 +225,10 @@ def create_projects_router(
         # Push the change to the owner's other connected clients so their
         # sidebars pick up the new folder without a reload.
         announce_projects_changed(user_id)
-        return _to_response(project)
+        open_settings = _opens_settings(request, user_id)
+        return await asyncio.to_thread(_to_response, project, open_settings=open_settings)
 
-    @router.get("/projects")
+    @router.get("/projects", response_model=None, responses={200: {"model": ProjectList}})
     async def list_projects(
         request: Request,
         limit: int | None = Query(default=None, ge=1, le=_MAX_PROJECT_PAGE),
@@ -120,8 +237,11 @@ def create_projects_router(
         """List the caller's projects.
 
         Without ``limit`` or ``after`` this returns every project in the
-        caller's display order, as the sidebar needs. With either, it returns
-        one creation-ordered page.
+        caller's display order, as the sidebar needs. When Factory is available,
+        ``shared_projects`` holds the first shared page by name. When more are shared,
+        ``shared_next_cursor`` continues them through
+        ``GET /v1/factory/shared-projects``. With ``limit`` or ``after``, it
+        returns one creation-ordered page of their own.
 
         :param request: The incoming request, used to identify the user.
         :param limit: Page size, e.g. ``50``.
@@ -144,7 +264,9 @@ def create_projects_router(
                 raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
             return {
                 "object": "list",
-                "data": [_to_response(p) for p in page],
+                "data": await asyncio.to_thread(
+                    _to_responses, page, _opens_settings(request, user_id)
+                ),
                 "first_id": page[0].id if page else None,
                 "last_id": page[-1].id if page else None,
                 "has_more": has_more,
@@ -159,7 +281,20 @@ def create_projects_router(
             )
 
         projects = await asyncio.to_thread(read_projects)
-        return {"object": "list", "data": [_to_response(p) for p in projects]}
+        shared, shared_cursor = await _shared_page(request, user_id)
+        listing: dict[str, Any] = {
+            "object": "list",
+            "data": await asyncio.to_thread(
+                _to_responses, projects, _opens_settings(request, user_id)
+            ),
+        }
+        if shared is not None:
+            listing["shared_projects"] = sorted(
+                shared, key=lambda entry: (entry["name"].casefold(), entry["id"])
+            )
+        if shared_cursor is not None:
+            listing["shared_next_cursor"] = shared_cursor
+        return listing
 
     @router.get(
         "/projects/order", response_model=None, responses={200: {"model": ProjectOrderResponse}}
@@ -185,19 +320,25 @@ def create_projects_router(
 
     @router.get("/projects/{project_id}")
     async def get_project(request: Request, project_id: str) -> dict[str, Any]:
-        """Return one of the caller's projects.
+        """Return one of the caller's projects, or a Factory project shared with them.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to fetch.
         :returns: The project as a serialized dict.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned by the caller.
+            owned by or shared with the caller.
         """
         user_id = require_user(request, auth_provider)
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-        if project is None:
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        return _to_response(project)
+        if project is not None:
+            open_settings = _opens_settings(request, user_id)
+            return await asyncio.to_thread(
+                _to_response_or_plain, project, open_settings=open_settings
+            )
+        shared = await _shared_projects(request, user_id, [project_id])
+        if shared:
+            return shared[0]
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
     @router.patch("/projects/{project_id}")
     async def update_project(
@@ -217,41 +358,99 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
-        project = await asyncio.to_thread(
-            project_store.update,
-            project_id,
-            user_id=user_id,
-            name=body.name,
-            config=body.config,
-        )
+        expected_runtime_config: dict[str, Any] | None = None
+        if body.config is not None:
+            factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
+            if callable(factory_enabled_for) and factory_enabled_for(user_id):
+                current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                if current is None:
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                settings = current.config.get("factory")
+                runtime_changed = factory_project_runtime_target(
+                    body.config
+                ) != factory_project_runtime_target(current.config)
+                if (
+                    runtime_changed
+                    and isinstance(settings, dict)
+                    and settings.get("enabled") is True
+                ):
+                    await _validate_factory_runtime(request, user_id, body.config)
+                expected_runtime_config = current.config
+        update_kwargs: dict[str, Any] = {
+            "user_id": user_id,
+            "name": body.name,
+            "config": body.config,
+        }
+        if expected_runtime_config is not None:
+            update_kwargs["expected_runtime_config"] = expected_runtime_config
+        project = await asyncio.to_thread(project_store.update, project_id, **update_kwargs)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         # A rename/config change is only ever seen by other connected clients
         # (another tab, the mobile app) if it is pushed; nothing else refreshes
         # their projects cache until a full reload.
         announce_projects_changed(user_id)
-        return _to_response(project)
+        open_settings = _opens_settings(request, user_id)
+        return await asyncio.to_thread(_to_response_or_plain, project, open_settings)
 
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
         """Delete one of the caller's projects.
 
         Member sessions are not deleted; they are left for the caller to
-        unfile (clearing their ``project_id``).
+        unfile (clearing their ``project_id``). Factory tickets must first be
+        explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
+        until its ``remaining`` count is zero; this DELETE never removes tickets.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to delete.
         :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned by the caller.
+            owned by the caller; 409 if tickets remain or another bounded
+            share-cleanup batch requires retrying DELETE.
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
-        deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
-        if not deleted:
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        # Drop the folder from the owner's other connected clients live.
-        announce_projects_changed(user_id)
-        return {"id": project_id, "object": "project.deleted", "deleted": True}
+        with project_store.project_deletion_scope():
+            factory = getattr(request.app.state, "factory", None)
+            project = None
+            cleanup_users = None
+            if factory is not None:
+                project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                if factory.tables_ready() and project is not None and "factory" in project.config:
+                    remaining = await asyncio.to_thread(
+                        factory.tickets.count_project_tickets, project.id, limit=1
+                    )
+                    if remaining:
+                        raise OmnigentError(
+                            "Delete this project's tickets first",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
+                    if not await asyncio.to_thread(factory.prepare_project_deletion, project):
+                        raise OmnigentError(
+                            "Project cleanup is incomplete; retry deletion",
+                            code=ErrorCode.CONFLICT,
+                        )
+            deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
+            if not deleted:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if factory is not None and project is not None:
+                # The project is committed; collect cleanup failures without leaking their content.
+                (cleanup,) = await asyncio.gather(
+                    asyncio.to_thread(
+                        factory.delete_project_data, project, user_ids=cleanup_users
+                    ),
+                    return_exceptions=True,
+                )
+                if isinstance(cleanup, Exception):
+                    _logger.warning(
+                        "Post-delete Factory cleanup failed for project %s (%s)",
+                        project_id,
+                        type(cleanup).__name__,
+                    )
+            # Drop the folder from the owner's other connected clients live.
+            announce_projects_changed(user_id)
+            return {"id": project_id, "object": "project.deleted", "deleted": True}
 
     return router

@@ -1849,18 +1849,30 @@ class TestPiExecutorConstructor(unittest.TestCase):
         self.assertEqual(executor._databricks_token, "tok")
 
     def test_constructor_databricks_with_host_override_requires_auth_command(self):
-        with (
-            patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"),
-            patch("omnigent.inner.pi_executor._read_databrickscfg") as read_cfg,
-        ):
-            with self.assertRaisesRegex(OSError, "requires a gateway auth command"):
-                PiExecutor(
-                    gateway=True,
-                    databricks_profile="missing-profile",
-                    gateway_host="https://example.databricks.com/",
-                )
+        from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 
-        read_cfg.assert_not_called()
+        for requested in (False, True):
+            with self.subTest(sandbox=requested):
+                with (
+                    patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"),
+                    patch("omnigent.inner.pi_executor._read_databrickscfg") as read_cfg,
+                    patch("omnigent.inner.pi_executor._try_sandbox_pi") as prepare,
+                    patch(
+                        "omnigent.harnesses.pi_native.main.pi_version", return_value=(0, 80, 4)
+                    ) as probe,
+                ):
+                    with self.assertRaisesRegex(OSError, "requires a gateway auth command"):
+                        PiExecutor(
+                            gateway=True,
+                            databricks_profile="missing-profile",
+                            gateway_host="https://gateway.example.test/",
+                            os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap"))
+                            if requested
+                            else None,
+                        )
+                read_cfg.assert_not_called()
+                prepare.assert_not_called()
+                probe.assert_not_called()
 
     def test_constructor_databricks_with_auth_command(self):
         with (
@@ -5485,6 +5497,7 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
     from omnigent.inner.sandbox import SandboxPolicy
 
     monkeypatch.setenv("FAKE_HOST_SECRET", "PWNED")
+    monkeypatch.delenv("TMPDIR", raising=False)
     captured: dict[str, SandboxPolicy] = {}
     if layout == "standalone":
         executable = tmp_path / "install/bin/pi"
@@ -5499,7 +5512,9 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
     executable.parent.mkdir(parents=True, exist_ok=True)
     executable.touch()
 
-    def _fake_create_exec_launcher(target_path: str, sandbox: SandboxPolicy) -> str:
+    def _fake_create_exec_launcher(
+        target_path: str, sandbox: SandboxPolicy, **_kwargs: object
+    ) -> str:
         assert target_path == str(executable.resolve())
         captured["policy"] = sandbox
         return "/fake/launcher"
@@ -5520,12 +5535,31 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
     monkeypatch.setattr(sandbox_mod, "resolve_sandbox", _fake_resolve_sandbox)
     monkeypatch.setattr(sandbox_mod, "create_exec_launcher", _fake_create_exec_launcher)
 
-    with patch("omnigent.inner.pi_executor._find_pi_cli", return_value=str(pi_binary)):
+    with (
+        patch("omnigent.inner.pi_executor._find_pi_cli", return_value=str(pi_binary)),
+        patch(
+            "omnigent.inner._proc.run_isolated",
+            return_value=SimpleNamespace(stdout="0.80.4\n", stderr=""),
+        ) as probe,
+    ):
         executor = PiExecutor(
             cwd=str(tmp_path),
             os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
         )
 
+    probe_env = probe.call_args.kwargs["env"]
+    probe.assert_called_once_with(
+        ["/fake/launcher", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        env=probe_env,
+        cwd=str(tmp_path),
+    )
+    assert {key: value for key, value in probe_env.items() if key != "TMPDIR"} == executor._env
+    assert not Path(probe_env["TMPDIR"]).exists()
+    assert "FAKE_HOST_SECRET" not in probe.call_args.kwargs["env"]
+    assert executor._settled_turn_boundary is True
     # The launcher wrap actually engaged (not the silent no-sandbox
     # fallback in ``_try_sandbox_pi``'s except clause).
     assert executor._sandboxed is True
@@ -5536,12 +5570,40 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
     # Per-spawn gateway var must be pruneproof even though it is not in
     # the clean base env yet at construction time.
     assert "PI_CODING_AGENT_DIR" in allowlist
+    assert "TMPDIR" in allowlist
     # A clean-env staple proves the executor's deliberate env names got
     # baked in (an empty allowlist would prune PATH and break node).
     assert "PATH" in allowlist
     # The host secret is not in the clean env, so it must not be in the
     # launcher's keep-set either.
     assert "FAKE_HOST_SECRET" not in allowlist
+
+
+@pytest.mark.parametrize(
+    "failure,error_type,message",
+    [
+        ("policy", ValueError, "Pi does not support os_env.start_in_scratch"),
+        ("setup", OSError, "sandbox unavailable"),
+    ],
+)
+def test_pi_rejects_sandbox_before_version_probe(
+    failure: str, error_type: type[Exception], message: str, tmp_path: Path
+) -> None:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+
+    spec = OSEnvSpec(
+        start_in_scratch=failure == "policy",
+        sandbox=OSEnvSandboxSpec(type="linux_bwrap"),
+    )
+    with (
+        patch("omnigent.inner._proc.run_isolated") as probe,
+        patch(
+            "omnigent.inner.sandbox.resolve_sandbox", side_effect=OSError("sandbox unavailable")
+        ),
+        pytest.raises(error_type, match=message),
+    ):
+        PiExecutor(pi_path="/usr/bin/pi", cwd=str(tmp_path), os_env=spec)
+    probe.assert_not_called()
 
 
 def test_pi_bundle_resource_roots_follow_passed_args(tmp_path: Path) -> None:
@@ -5575,7 +5637,9 @@ def test_pi_sandbox_grants_bundle_resource_dirs_as_read_roots(monkeypatch, tmp_p
 
     captured: dict[str, SandboxPolicy] = {}
 
-    def _fake_create_exec_launcher(target_path: str, sandbox: SandboxPolicy) -> str:
+    def _fake_create_exec_launcher(
+        target_path: str, sandbox: SandboxPolicy, **_kwargs: object
+    ) -> str:
         captured["policy"] = sandbox
         return "/fake/launcher"
 
@@ -6493,7 +6557,7 @@ def test_constructor_probes_pi_version_once() -> None:
         ) as probe,
     ):
         executor = PiExecutor()
-    assert probe.call_count == 1
+    probe.assert_called_once_with(executor._pi_launch_path, env=executor._env, cwd=executor._cwd)
     assert "--approve" in executor._extra_args
 
 
@@ -7175,6 +7239,126 @@ def test_prompt_that_never_reaches_pi_keeps_interruption_marker_pending() -> Non
     _run(_test())
 
 
+class _ParkedDrainWriter(_FakeStreamWriter):
+    """Stdin whose first ``drain()`` parks until the test releases it (a full pipe)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parked = asyncio.Event()
+        self.release = asyncio.Event()
+        self._parked_once = False
+
+    async def drain(self) -> None:
+        if not self._parked_once:
+            self._parked_once = True
+            self.parked.set()
+            await self.release.wait()
+
+
+@pytest.mark.parametrize("aborted_message_end", [True, False])
+def test_interrupt_during_stalled_prompt_write_is_kept(aborted_message_end: bool) -> None:
+    """An interrupt that lands while the prompt write is parked must survive it (#15084).
+
+    (a) With an aborted ``message_end``, the abort is the one the user requested:
+        the turn completes and the session is kept.
+    (b) Settled between model calls, the follow-up prompt still carries the
+        interruption marker.
+    """
+
+    async def _test() -> None:
+        aborted = _assistant_message(stop_reason="aborted", error_message="aborted")
+        executor, rpc = _session_executor([])
+        writer = _ParkedDrainWriter()
+        rpc.process.stdin = writer
+        first_message = {
+            "role": "user",
+            "content": "Write a long essay.",
+            "session_id": _SESSION_KEY,
+        }
+
+        async def _consume() -> list:
+            return [event async for event in executor.run_turn([first_message], [], "system")]
+
+        turn = asyncio.create_task(_consume())
+        await asyncio.wait_for(writer.parked.wait(), timeout=5)
+
+        assert await executor.interrupt_session(_SESSION_KEY)
+        writer.release.set()
+        settlement = [
+            _rpc_frame(type="response", success=True),
+            _rpc_frame(type="response", command="abort", success=True),
+        ]
+        if aborted_message_end:
+            settlement += [
+                _rpc_frame(type="message_start", message={"role": "assistant"}),
+                _rpc_frame(type="message_end", message=aborted),
+                _rpc_frame(type="agent_end", messages=[aborted], willRetry=False),
+            ]
+        else:
+            settlement.append(_rpc_frame(type="agent_end", messages=[], willRetry=False))
+        settlement += [_rpc_frame(type="agent_settled", aborted=True), *_plain_answer_frames("OK")]
+        for frame in settlement:
+            rpc._line_queue.put_nowait(frame)
+        first = await asyncio.wait_for(turn, timeout=5)
+
+        history = [
+            first_message,
+            {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+            {"role": "user", "content": "Summarize instead.", "session_id": _SESSION_KEY},
+        ]
+        follow_up = [event async for event in executor.run_turn(history, [], "system")]
+
+        assert [type(e) for e in first] == [TurnComplete]
+        assert _SESSION_KEY in executor._session_states
+        assert [e.response for e in follow_up if isinstance(e, TurnComplete)] == ["OK"]
+        commands = [json.loads(line) for line in writer.data]
+        assert [command["type"] for command in commands] == ["prompt", "abort", "prompt"]
+        assert commands[2]["message"] == f"{INTERRUPTION_MARKER_TEXT}\n\nSummarize instead."
+
+    _run(_test())
+
+
+def test_prompt_write_failure_keeps_interruption_marker_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prompt whose write fails never reached Pi, so its marker stays for the next turn."""
+
+    async def _test() -> None:
+        executor, rpc = _session_executor(_plain_answer_frames("OK"))
+        state = executor._session_states[_SESSION_KEY]
+        state._has_sent_prompt = True
+        state.abort_requested = True
+        send = rpc.send_command
+        failures = [BrokenPipeError("test prompt write failed")]
+
+        async def fail_once(command: dict) -> None:
+            if failures:
+                raise failures.pop()
+            await send(command)
+
+        monkeypatch.setattr(rpc, "send_command", fail_once)
+        history = [
+            {"role": "user", "content": "Write a long essay."},
+            {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+            {"role": "user", "content": "Summarize instead.", "session_id": _SESSION_KEY},
+        ]
+        rejected = [event async for event in executor.run_turn(list(history), [], "system")]
+
+        assert [type(e) for e in rejected] == [ExecutorError]
+        assert state.abort_requested
+
+        answered = [event async for event in executor.run_turn(list(history), [], "system")]
+
+        assert [e.response for e in answered if isinstance(e, TurnComplete)] == ["OK"]
+        commands = [json.loads(line) for line in rpc.process.stdin.data]
+        assert [command["message"] for command in commands] == [
+            f"{INTERRUPTION_MARKER_TEXT}\n\nSummarize instead."
+        ]
+        assert not state.abort_requested
+
+    _run(_test())
+
+
 def test_settled_rejected_prompt_evicts_session() -> None:
     """A prompt pi refuses leaves the session in an unknown state; drop it."""
 
@@ -7395,3 +7579,21 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
         await executor.close()
+
+
+def test_models_json_uncatalogued_gpt_without_none_effort_maps_levels() -> None:
+    """A fallback-registered GPT-6 Astra still declares the levels its endpoint rejects."""
+    models = _build_models_json(
+        "https://host.example.com",
+        "tok",
+        model="databricks-gpt-6-2-astra",
+    )
+
+    [entry] = models["providers"]["databricks-openai"]["models"]
+    assert entry["reasoning"] is True
+    assert entry["thinkingLevelMap"] == {
+        "off": None,
+        "minimal": None,
+        "xhigh": "xhigh",
+        "max": "max",
+    }

@@ -1,0 +1,116 @@
+"""An identity's session overrides as session-create fields.
+
+The overrides use the ``projects.config`` vocabulary; this maps them onto the
+create request's fields, so the server's usual create-time validators check
+every value. A field the request sets itself always wins.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from collections.abc import Collection, Mapping
+from typing import Any
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+
+_FIELD_FOR_KEY = {
+    "model": "model_override",
+    "effort": "reasoning_effort",
+    "harness": "harness_override",
+    "host_id": "host_id",
+    "workspace": "workspace",
+    "permission_mode": "permission_mode",
+    "cost_control": "cost_control_mode_override",
+    "subagent_routing": "subagent_routing_override",
+    "mcp_services": "mcp_registry_services",
+}
+_PERMISSION_FIELDS = frozenset({"permission_mode", "terminal_launch_args"})
+# The host a web client saves for a project that runs on sandboxes
+# (``SANDBOX_HOST_CHOICE`` in web/src/lib/hostPreferences.ts). It names no host.
+SANDBOX_HOST_CHOICE = "__sandbox__"
+# The project settings that place a session on a connected host.
+_PLACEMENT_KEYS = frozenset({"host_id", "workspace", "use_worktree", "base_branch"})
+
+
+def _invalid(message: str) -> OmnigentError:
+    return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def with_project_defaults(
+    overrides: Mapping[str, Any], config: Mapping[str, Any], *, managed: bool = False
+) -> dict[str, Any]:
+    """An identity's *overrides* over its project's saved launch settings in *config*.
+
+    A sandbox project's saved host names no host, so it isn't inherited. A worktree is
+    made on a host, so the project's worktree default applies only when there is one.
+    A *managed* create makes its own host, so it inherits none of the project's
+    placement.
+    """
+    if managed:
+        config = {key: value for key, value in config.items() if key not in _PLACEMENT_KEYS}
+    merged = {**config, **overrides}
+    if merged.get("host_id") == SANDBOX_HOST_CHOICE:
+        del merged["host_id"]
+    if merged.get("host_id") is None and "use_worktree" not in overrides:
+        merged.pop("use_worktree", None)
+    return merged
+
+
+def identity_create_fields(
+    overrides: Mapping[str, Any], *, explicit: Collection[str]
+) -> dict[str, Any]:
+    """The create-request values *overrides* supplies for fields not in *explicit*.
+
+    An identity chooses how its sessions run only through ``permission_mode``, and
+    never a mode that skips approval; launch args can't be checked for that, so an
+    identity that sets them is refused. A request that sets its own permission mode
+    or launch args decides how the session runs, so the identity's mode doesn't apply.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for identity launch args or a mode that
+        skips approval.
+    """
+    if overrides.get("terminal_launch_args"):
+        raise _invalid(
+            "An identity's sessions can't take launch args; set its permission_mode instead"
+        )
+    fields = {
+        field: overrides[key]
+        for key, field in _FIELD_FOR_KEY.items()
+        if key in overrides and field not in explicit
+    }
+    if _PERMISSION_FIELDS & set(explicit):
+        fields.pop("permission_mode", None)
+    if overrides.get("use_worktree") is True and "git" not in explicit:
+        base_branch = overrides.get("base_branch")
+        fields["git"] = {"branch_name": f"worktree-{uuid.uuid4().hex[:12]}"}
+        if base_branch:
+            fields["git"]["base_branch"] = base_branch
+    mode = fields.get("permission_mode")
+    if mode is not None and not isinstance(mode, str):
+        raise _invalid("An identity session permission_mode must be a string or null")
+    if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        raise _invalid("An identity's sessions can't use a mode that skips approval")
+    return fields
+
+
+def identity_start_key(
+    identity_id: str,
+    active_session_id: str | None,
+    fields: Mapping[str, Any],
+    *,
+    generated_worktree: bool = False,
+) -> str:
+    """Join only starts with the same binding and resolved launch settings."""
+    stable = dict(fields)
+    if generated_worktree and isinstance(stable.get("git"), dict):
+        stable["git"] = {
+            key: value for key, value in stable["git"].items() if key != "branch_name"
+        }
+    encoded = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(encoded).hexdigest()[:16]
+    return (
+        f"{identity_id}:{active_session_id if active_session_id is not None else 'none'}:{digest}"
+    )

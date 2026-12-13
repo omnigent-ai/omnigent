@@ -219,6 +219,25 @@ def test_invalid_public_callback_url_is_rejected(url):
         McpRegistryConfig(public_url=url, services=[])
 
 
+def test_env_catalog_uses_the_credential_cipher(db_uri, tmp_path, monkeypatch):
+    from omnigent.server import mcp_registry
+
+    monkeypatch.delenv("OMNIGENT_MCP_REGISTRY", raising=False)
+    assert mcp_registry.build_mcp_registry_from_env(db_uri) is None
+
+    catalog = tmp_path / "mcp-registry.yaml"
+    catalog.write_text(json.dumps({"services": [service().model_dump()]}))
+    monkeypatch.setenv("OMNIGENT_MCP_REGISTRY", str(catalog))
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda: None)
+    with pytest.raises(ValueError, match="cipher"):
+        mcp_registry.build_mcp_registry_from_env(db_uri)
+
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", _FakeCipher)
+    registry = mcp_registry.build_mcp_registry_from_env(db_uri)
+    assert isinstance(registry.store, CredentialStore)
+    assert list(registry.services) == ["tracker"]
+
+
 @pytest.mark.asyncio
 async def test_existing_provider_resolver_is_reused(registry):
     from omnigent.connections.github import GithubConnectionStore
@@ -791,3 +810,27 @@ async def test_refresh_locks_release_after_waiters_finish_or_cancel(registry, mo
     await asyncio.sleep(0)
     gc.collect()
     assert not registry._locks
+
+
+async def test_tls_context_reuses_the_bundle_and_rereads_an_operator_ca(monkeypatch):
+    from omnigent.server import mcp_registry
+
+    built: list[object] = []
+
+    def build(**_kwargs):
+        built.append(object())
+        return built[-1]
+
+    monkeypatch.setattr(mcp_registry.httpx, "create_ssl_context", build)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    mcp_registry._bundled_tls_context.cache_clear()
+    try:
+        assert await mcp_registry._tls_context() is await mcp_registry._tls_context()
+        assert len(built) == 1
+        monkeypatch.setenv("SSL_CERT_DIR", "/opt/work/operator-ca")
+        first, second = await mcp_registry._tls_context(), await mcp_registry._tls_context()
+        assert first is not second
+        assert len(built) == 3
+    finally:
+        mcp_registry._bundled_tls_context.cache_clear()

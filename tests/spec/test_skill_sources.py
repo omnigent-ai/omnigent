@@ -9,8 +9,10 @@ import pytest
 from omnigent.spec.skill_sources import (
     SkillSourceContext,
     _harness_family,
+    framework_skills,
     resolve_harness_skills,
 )
+from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 
 
 def _write_skill(skills_dir: Path, name: str, *, user_invocable: bool | None = None) -> None:
@@ -675,6 +677,14 @@ def test_codex_provider_surfaces_home_codex_skills(tmp_path: Path) -> None:
     assert "using-superpowers" in [s.name for s in out]
 
 
+def test_codex_provider_surfaces_nested_home_codex_skills(tmp_path: Path) -> None:
+    """A skill grouped under a host directory is listed in the Codex skill menu."""
+    home = tmp_path / "home"
+    _write_skill(home / ".codex" / "skills" / "shared", "example-skill")
+    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "codex-native")
+    assert "example-skill" in [s.name for s in out]
+
+
 def test_codex_provider_respects_none_filter(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _write_skill(home / ".codex" / "skills", "using-superpowers")
@@ -713,17 +723,41 @@ def test_cursor_provider_respects_none_filter(tmp_path: Path) -> None:
     assert resolve_harness_skills(ctx, "cursor") == []
 
 
-def test_pi_provider_is_bundle_only_noop(tmp_path: Path) -> None:
-    """
-    Pi loads skills from the bundle (already carried by ``spec.skills``,
-    the base layer) and auto-discovers host skills internally — but
-    omnigent can't enumerate Pi's host-skill layout to name/resolve them,
-    so the provider surfaces nothing extra (under-report rather than list
-    a command that won't resolve).
-    """
+def test_pi_provider_discovers_host_skills_and_honors_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pi delegates host skill discovery to ``discover_pi_host_skills`` and honors filters."""
+    from omnigent.spec import pi_skill_sources
+    from omnigent.spec.types import SkillSpec
+
     home = tmp_path / "home"
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
-    assert out == []
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    discovered = [
+        SkillSpec(
+            name="skill:review",
+            description="Review code",
+            content="Review body",
+            user_invocable=True,
+        ),
+        SkillSpec(
+            name="skill:internal",
+            description="Hidden skill",
+            content="Hidden body",
+            user_invocable=False,
+        ),
+    ]
+    monkeypatch.setattr(
+        pi_skill_sources,
+        "discover_pi_host_skills",
+        lambda ctx: discovered if ctx.skills_filter == "all" else [],
+    )
+    out = resolve_harness_skills(_ctx(workspace, home), "pi-native")
+    assert [s.name for s in out] == ["skill:review"]
+    assert resolve_harness_skills(_ctx(workspace, home, skills_filter="none"), "pi-native") == []
+    assert (
+        resolve_harness_skills(_ctx(workspace, home, skills_filter=["review"]), "pi-native") == []
+    )
 
 
 def test_pi_session_does_not_inherit_generic_claude_host_walk(
@@ -734,10 +768,15 @@ def test_pi_session_does_not_inherit_generic_claude_host_walk(
     belong to Claude). Proves Pi has an explicit provider rather than
     falling through to the generic host walk.
     """
+    from omnigent.spec import pi_skill_sources
+
     home = tmp_path / "home"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
     _write_skill(home / ".claude" / "skills", "claude-only-skill")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
+    monkeypatch.setattr(pi_skill_sources, "resolve_cli_binary", lambda _: None)
+    out = resolve_harness_skills(_ctx(workspace, home), "pi-native")
     assert "claude-only-skill" not in [s.name for s in out]
 
 
@@ -1087,8 +1126,10 @@ def test_claude_provider_symlinked_cache_does_not_trust_its_siblings(
     )
     assert out == []
     rejection = next(m for m in caplog.messages if "outside the trusted roots" in m)
-    assert str((cfg / "plugins").resolve()) in rejection
-    assert str((tmp_path / "shared-cache").resolve()) in rejection
+    assert "sp@mkt" in rejection
+    assert str(install) not in rejection
+    assert str((cfg / "plugins").resolve()) not in rejection
+    assert str((tmp_path / "shared-cache").resolve()) not in rejection
 
 
 @pytest.mark.parametrize("cache_link", ["loop", "dangling", "loop_then_parent"])
@@ -1333,20 +1374,15 @@ def test_antigravity_provider_tolerates_missing_and_unreadable_dirs(
     assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "antigravity-native") == []
 
 
-def test_antigravity_provider_surfaces_all_five_agy_sources(
+def test_antigravity_provider_surfaces_agy_skill_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every source agy's own /skills panel lists is surfaced.
-
-    Live-verified against agy 1.1.9, whose panel names them: Workspace
-    (``<ws>/.agents/skills``), Global (``antigravity-cli/skills``), Shared
-    (``.gemini/skills``), plus imported plugins and shipped builtins.
-    """
     home = tmp_path / "home"
     ws = tmp_path / "ws"
     _write_skill(ws / ".agents" / "skills", "ws-skill")
     _write_skill(home / ".gemini" / "antigravity-cli" / "skills", "global-skill")
     _write_skill(home / ".gemini" / "skills", "shared-skill")
+    _write_skill(home / ".gemini" / "config" / "skills", "config-skill")
     _write_agy_plugin(home, "superpowers", "brainstorming")
     _write_skill(home / ".gemini" / "antigravity-cli" / "builtin" / "skills", "antigravity-guide")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
@@ -1354,10 +1390,34 @@ def test_antigravity_provider_surfaces_all_five_agy_sources(
     names = sorted(s.name for s in resolve_harness_skills(_ctx(ws, home), "antigravity-native"))
     assert names == [
         "antigravity-guide",
+        "config-skill",
         "global-skill",
         "shared-skill",
         "superpowers:brainstorming",
         "ws-skill",
+    ]
+
+
+def test_antigravity_config_skills_keep_existing_precedence(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    workspace = ws / ".agents" / "skills"
+    cli = home / ".gemini" / "antigravity-cli" / "skills"
+    shared = home / ".gemini" / "skills"
+    config = home / ".gemini" / "config" / "skills"
+    for name, preferred in (("workspace", workspace), ("cli", cli), ("shared", shared)):
+        _write_skill(preferred, name)
+        _write_skill(config, name)
+    _write_skill(cli, "workspace")
+    _write_skill(shared, "workspace")
+    _write_skill(shared, "cli")
+
+    skills = resolve_harness_skills(_ctx(ws, home), "antigravity-native")
+
+    assert [(skill.name, skill.skill_dir) for skill in skills] == [
+        ("workspace", workspace / "workspace"),
+        ("cli", cli / "cli"),
+        ("shared", shared / "shared"),
     ]
 
 
@@ -1371,6 +1431,7 @@ def test_antigravity_provider_reads_agents_skills_not_claude_skills(
     """
     home = tmp_path / "home"
     ws = tmp_path / "ws"
+    _write_skill(home / ".agents" / "skills", "user-global-skill")
     _write_skill(ws / ".agents" / "skills", "neutral-skill")
     _write_skill(ws / ".claude" / "skills", "claude-ws-skill")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
@@ -1949,6 +2010,57 @@ def test_claude_personal_commands_follow_config_dir_and_skip_home(
 
     assert names(_ctx(workspace, home)) == {"home-cmd", "scratch-cmd"}
     assert names(_ctx(workspace, home, claude_config_dir=config)) == {"config-cmd", "scratch-cmd"}
+
+
+@pytest.mark.parametrize("memory_on", [False, True])
+@pytest.mark.parametrize("workflows_enabled", [False, True])
+def test_framework_skills_gate_each_on_its_own_tool_group(
+    memory_on: bool, workflows_enabled: bool
+) -> None:
+    """Workflow skills need the workflows flag; the memory skill needs only its tool group."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False))
+
+    names = {s.name for s in framework_skills(spec, workflows_enabled=workflows_enabled)}
+
+    expected = ({"workflow", "save-workflow"} if workflows_enabled else set()) | (
+        {"import-memory"} if memory_on else set()
+    )
+    assert names == expected
+
+
+@pytest.mark.parametrize("scheduled_tasks_on", [False, True])
+@pytest.mark.parametrize("session_triggers_enabled", [False, True])
+def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
+    scheduled_tasks_on: bool, session_triggers_enabled: bool
+) -> None:
+    """``orchestrator`` needs both the session_triggers feature and scheduled_tasks tools."""
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(
+            memory=False, spaces=False, scheduled_tasks=scheduled_tasks_on
+        ),
+    )
+
+    skills = framework_skills(
+        spec,
+        workflows_enabled=False,
+        session_triggers_enabled=session_triggers_enabled,
+    )
+    names = {s.name for s in skills}
+    want = scheduled_tasks_on and session_triggers_enabled
+    assert ("orchestrator" in names) is want
+    if want:
+        [skill] = [s for s in skills if s.name == "orchestrator"]
+        assert skill.user_invocable is True
+        for tool_name in (
+            "sys_scheduled_task_create",
+            "sys_trigger_subscription_update",
+            "sys_user_inbox_post",
+            "sys_journal_write_note",
+            "memory_write",
+            "sys_session_message",
+        ):
+            assert tool_name in skill.content
 
 
 def test_claude_commands_follow_symlinks_and_load_each_file_once(

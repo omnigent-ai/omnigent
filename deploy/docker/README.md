@@ -467,6 +467,7 @@ trusts whatever value reaches it.
 | `OMNIGENT_OIDC_*` | unset | OIDC config — required in oidc mode (issuer set, or `AUTH_PROVIDER=oidc`). See `.env.example`. |
 | `OMNIGENT_BUILTIN_AGENT_DIRS` | unset | Colon-separated paths (in-container) to extra always-available built-in agents, seeded once at startup. See [Extra built-in agents](#extra-built-in-agents). |
 | `OMNIGENT_SEEDED_AGENTS` | unset (keep all) | Comma-separated allowlist of packaged built-in agent names to keep. Empty value keeps none. Never filters `OMNIGENT_BUILTIN_AGENT_DIRS` agents. See [Trimming the packaged built-in agents](#trimming-the-packaged-built-in-agents). |
+| `OMNIGENT_HIDE_COST` | unset (show cost) | `1` reports sessions as unpriced in the session view (agent-info popover, per-model breakdown): token counts stay, USD cost is hidden. For deployments where neither the model catalog nor the harness cost is authoritative. Cost-budget policies still enforce against the recorded cost, and the `omnigent usage` / `/v1/usage` spend report is unchanged. |
 | `PYPI_INDEX_URL` | `https://pypi.org/simple` | Build-time PyPI index — override only behind a corporate proxy. |
 
 `DATABASE_URL` and `ARTIFACT_DIR` are computed by compose and
@@ -548,17 +549,17 @@ Two environment variables tune the pull:
 
 ### Using it with the Daytona sandbox provider
 
-The same host image backs Daytona-managed sessions (server config
-`sandbox.provider: daytona`; Daytona is managed-only — there is no
-`omnigent sandbox create --provider daytona` CLI flow). Daytona ingests
+The same host image backs Daytona sandboxes, both CLI-launched
+(`omnigent sandbox create --provider daytona --server https://omnigent.example.com`) and server-managed
+(server config `sandbox.provider: daytona`). Daytona ingests
 the registry image into an internal snapshot on first use (the first
 launch from a given image takes minutes; later launches reuse the
 snapshot and take seconds). Override the ref with
 `OMNIGENT_DAYTONA_HOST_IMAGE` or the server config's
 `sandbox.daytona.image`. See
 [`deploy/daytona/README.md`](../daytona/README.md) for the
-full provider guide (credentials, the free-tier egress relay, and
-security considerations).
+full provider guide (credentials, egress limits on Tier 1/2
+organizations, and security considerations).
 
 ## Related design docs
 
