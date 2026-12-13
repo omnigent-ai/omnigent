@@ -14,9 +14,15 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApprovePage } from "./ApprovePage";
 import * as identity from "@/lib/identity";
 import { resetRateLimitWindowForTests, runRateLimitRecoveries } from "@/lib/throttleWindow";
+import * as sessionsApi from "@/lib/sessionsApi";
+import { ApiError } from "@/lib/apiError";
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
+}));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof sessionsApi>()),
+  getSessionSlim: vi.fn(),
 }));
 
 /** A Response-like stub: only `ok`, `status`, and `json()` are read. */
@@ -45,6 +51,12 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   resetRateLimitWindowForTests();
+});
+
+beforeEach(() => {
+  vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+    labels: {},
+  } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
 });
 
 describe("ApprovePage states", () => {
@@ -107,6 +119,40 @@ describe("ApprovePage states", () => {
     expect(await screen.findByTestId("approval-card-command")).toHaveTextContent(
       "git push origin release",
     );
+  });
+
+  it("reads the session again once a rate limit lets it", async () => {
+    // WHY: a rate-limited session read isn't its answer, so the page mustn't stay read-only.
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({ status: "pending", message: "Run the migration?" }),
+    );
+    vi.mocked(sessionsApi.getSessionSlim)
+      .mockRejectedValueOnce(new ApiError("Too many requests", 429, null))
+      .mockResolvedValueOnce({
+        labels: {},
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage();
+    expect(await screen.findByText("This session is read-only.")).toBeInTheDocument();
+
+    await act(async () => {
+      await runRateLimitRecoveries();
+    });
+    expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a structural read-only approval visible without actions", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({ status: "pending", message: "Run the migration?" }),
+    );
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage();
+
+    expect(await screen.findByText("This session is read-only.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
   });
 
   it.each([

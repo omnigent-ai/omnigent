@@ -142,8 +142,15 @@ import {
 } from "@/lib/proactiveInbox";
 import { relativeTime } from "@/lib/relativeTime";
 import { Link, useNavigate } from "@/lib/routing";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useOmnigentAnalytics } from "@/lib/analytics";
-import { ApiError, HOST_OFFLINE_CODE, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
+import {
+  ApiError,
+  HOST_OFFLINE_CODE,
+  fetchSessionItemsPage,
+  getSessionSlim,
+  postEvent,
+} from "@/lib/sessionsApi";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
@@ -316,6 +323,32 @@ export function InboxPage() {
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
   // persistent failures surface in the error banner below.
   const { items, snapshotQueries } = usePendingApprovalItems(allRows);
+  const targetSessionQueries = useQueries({
+    queries: items.map((item) => ({
+      queryKey: ["session", item.resolveSessionId],
+      queryFn: () => getSessionSlim(item.resolveSessionId, { refreshState: true }),
+      enabled: item.resolveSessionId !== item.row.id,
+      staleTime: Infinity,
+      retry: false,
+    })),
+  });
+  const approvalReadOnly = items.map((item, index) => {
+    if (item.resolveSessionId === item.row.id) {
+      return (
+        readOnlyReasonForSessionLabels(null, item.row) !== null ||
+        !isEditorLevel(item.row.permission_level)
+      );
+    }
+    const target = targetSessionQueries[index]?.data;
+    return (
+      target == null ||
+      readOnlyReasonForSessionLabels(target, null) !== null ||
+      !isEditorLevel(target?.permissionLevel ?? item.row.permission_level)
+    );
+  });
+  const approvalReadOnlyById = new Map<string, boolean>(
+    items.map((item, index) => [item.elicitation.elicitationId, approvalReadOnly[index] ?? true]),
+  );
 
   // Subscribed to the read-state mirror so "Mark as read" (here or in the
   // sidebar) drops the row immediately instead of on the next list poll.
@@ -682,12 +715,15 @@ export function InboxPage() {
   const replyAwaitsAnswer = (sessionId: string) =>
     replyStatuses[sessionId]?.state === "sent" && !settledReplyIds.includes(sessionId);
   /** Whether an unread card shows its reply field: the card body and ⌘K's Reply both ask. */
-  const showsReplyField = (sessionId: string, permissionLevel: number | null) =>
-    // The server refuses user messages below edit access.
-    isEditorLevel(permissionLevel) && !replyAwaitsAnswer(sessionId);
+  const showsReplyField = (sessionId: string, row: Conversation) =>
+    // The server refuses user messages below edit access. Closed sessions and
+    // native children cannot produce turns.
+    isEditorLevel(row.permission_level) &&
+    readOnlyReasonForSessionLabels(null, row) === null &&
+    !replyAwaitsAnswer(sessionId);
   const canReplyTo = (sessionId: string) => {
     const row = rowsById.get(sessionId);
-    return row !== undefined && showsReplyField(sessionId, row.permission_level);
+    return row !== undefined && showsReplyField(sessionId, row);
   };
   const renderEntry = (entry: InboxEntry) => {
     const expanded = expandedOverrides[entry.key] ?? entry.key === defaultExpandedKey;
@@ -918,6 +954,7 @@ export function InboxPage() {
     if (entry.kind === "approval") {
       const { item } = entry;
       const verdict = verdictFor(item);
+      const readOnly = approvalReadOnlyById.get(item.elicitation.elicitationId) ?? true;
       // Same display mapping the sidebar uses: native-wrapper sessions read
       // "Claude Code" / "Codex", never the internal agent name. Hidden when
       // it would just repeat the title (untitled native sessions).
@@ -945,7 +982,8 @@ export function InboxPage() {
             item={item}
             verdict={verdict}
             sendFailure={failureFor(item)}
-            onSubmit={makeSubmit(item)}
+            onSubmit={readOnly ? () => {} : makeSubmit(item)}
+            readOnly={readOnly}
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>
@@ -1039,7 +1077,7 @@ export function InboxPage() {
     // A send records the current output to tell the agent's answer from it, so
     // only a loaded preview will do; a failed fetch leaves no baseline.
     const previewReady = previewQuery?.isSuccess === true;
-    const showReplyField = showsReplyField(sessionId, item.row.permission_level);
+    const showReplyField = showsReplyField(sessionId, item.row);
     const sendIsPrimary = showReplyField && replyDraft.trim() !== "";
     const sendReply = () => {
       if (!replyDraft.trim() || replySending || !previewReady) return;

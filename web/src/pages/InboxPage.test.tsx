@@ -49,6 +49,7 @@ import {
 } from "@/lib/askUserQuestionDrafts";
 import type { CommentInbox } from "@/hooks/useCommentInbox";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+import { LEVEL_READ } from "@/lib/permissionsApi";
 import {
   isConversationUnseen,
   isExplicitlyUnread,
@@ -65,9 +66,10 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
     ApprovalCard: (props: ComponentProps<typeof actual.ApprovalCard>) => {
       if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion || props.cwd)
         return <actual.ApprovalCard {...props} />;
-      const { elicitationId, message, status, allowAutoMode, onSubmit, requester } = props;
+      const { elicitationId, message, status, allowAutoMode, onSubmit, readOnly, requester } =
+        props;
       return (
-        <div data-testid="approval-card" data-status={status}>
+        <div data-testid="approval-card" data-status={status} data-read-only={readOnly}>
           <span>{message}</span>
           {requester && (
             <span data-testid="approval-card-requester">
@@ -138,6 +140,7 @@ vi.mock("@/lib/proactiveInbox", async (importActual) => ({
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
+  getSessionSlim: vi.fn(),
   approve: vi.fn(),
   fetchSessionItemsPage: vi.fn(),
   postEvent: vi.fn(),
@@ -278,6 +281,9 @@ beforeEach(() => {
   vi.mocked(sessionsApi.getSession).mockResolvedValue({
     pendingElicitations: [],
   } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+  vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+    labels: {},
+  } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
   vi.mocked(sessionsApi.approve).mockResolvedValue(
     {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
   );
@@ -545,6 +551,21 @@ describe("InboxPage approval items", () => {
     expect(getAskUserQuestionDraft("eli_1", draftSignature)).toBeUndefined();
   });
 
+  it("keeps read-only approval cards visible but prevents verdict submission", async () => {
+    const row = conversation({ id: "sess_read", permission_level: LEVEL_READ });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_read", "Approve this?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    const card = await screen.findByTestId("approval-card");
+    expect(card).toHaveAttribute("data-read-only", "true");
+    fireEvent.click(within(card).getByRole("button", { name: "Stub Accept" }));
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(card).toHaveAttribute("data-status", "pending");
+  });
+
   it("keeps an answered approval of an unseen idle session out of the unread list", async () => {
     // WHY: answering lowers the sidebar's count at once, but the card stays listed
     // until the server drops the prompt, so the session must not also read as unread.
@@ -577,6 +598,9 @@ describe("InboxPage approval items", () => {
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
 
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-read-only", "false"),
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Stub Auto Mode" }));
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith("child", "eli_auto", {
@@ -791,6 +815,9 @@ describe("InboxPage approval items", () => {
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
 
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-read-only", "false"),
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Stub Accept" }));
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith("child", "eli_child", { action: "accept" }),
@@ -811,6 +838,26 @@ describe("InboxPage approval items", () => {
 
     expect(await screen.findByRole("button", { name: "Stub Accept" })).toBeInTheDocument();
     expect(screen.queryByTestId("approval-card-requester")).toBeNull();
+  });
+
+  it("keeps a mirrored Claude subagent approval visible but non-actionable", async () => {
+    const row = conversation({ id: "parent" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("eli_child", "Child approval?", { target_session_id: "child" }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage();
+
+    const card = await screen.findByTestId("approval-card");
+    await waitFor(() => expect(card).toHaveAttribute("data-read-only", "true"));
+    fireEvent.click(screen.getByRole("button", { name: "Stub Accept" }));
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(card).toHaveAttribute("data-status", "pending");
   });
 });
 
@@ -1686,6 +1733,22 @@ describe("InboxPage replies", () => {
   it("offers no reply box on a session shared read-only", async () => {
     // WHY: the server refuses user messages below edit access.
     const row = unreadConversation({ permission_level: 1 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    await screen.findByTestId("inbox-unread");
+    const item = expandUnread();
+    expect(within(item).queryByRole("textbox")).not.toBeInTheDocument();
+    expect(within(item).queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+    expect(within(item).getByRole("link", { name: /Open session/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["a closed sub-agent", { "omnigent.closed": "true" }],
+    ["a Claude Code sub-agent", { "omnigent.wrapper": "claude-code-native-ui-subagent" }],
+  ])("offers no reply box on %s", async (_name, labels) => {
+    // WHY: a structurally read-only session takes no new messages, even at edit access.
+    const row = unreadConversation({ labels });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     renderPage();
 

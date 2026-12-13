@@ -496,6 +496,14 @@ interface ApprovalCardProps {
    * sessions other than the chat store's active one.
    */
   onSubmit?: SubmitApprovalFn;
+  /**
+   * Renders the pending card without its verdict actions. Set when the session
+   * is structurally read-only: answering an approval resumes the turn, so leaving the
+   * buttons live would be a way around that gate. The request itself stays
+   * visible — hiding the card would lose the explanation of why the session is
+   * parked.
+   */
+  readOnly?: boolean;
   /** Set when the prompt was mirrored up from a sub-agent session. */
   requester?: SubagentRequester | null;
   /** Extra classes for the card container, e.g. to drop its border when embedded. */
@@ -530,6 +538,7 @@ export function ApprovalCard({
   codexPersistModes = EMPTY_CODEX_PERSIST_MODES,
   agyPermission,
   onSubmit,
+  readOnly: structurallyReadOnly = false,
   requester,
   className,
 }: ApprovalCardProps) {
@@ -545,7 +554,7 @@ export function ApprovalCard({
   const answerableFromContext = useContext(ApprovalAnswerableContext);
   const answerable = answerableProp ?? answerableFromContext;
   // A send the server refused as forbidden means the viewer can't answer either.
-  const readOnly = !answerable || sendFailure?.reason === "forbidden";
+  const readOnly = structurallyReadOnly || !answerable || sendFailure?.reason === "forbidden";
   const submitVerdict: SubmitApprovalFn =
     onSubmit ??
     ((id, action, content, meta) => {
@@ -898,7 +907,12 @@ export function ApprovalCard({
   const retrySend = sendFailure
     ? () => submit(elicitationId, sendFailure.action, sendFailure.content, sendFailure.meta)
     : undefined;
-  const waitingForEditor = (
+  // No editor can answer in a structurally read-only session.
+  const waitingForEditor = structurallyReadOnly ? (
+    <span className="text-xs italic">
+      This session is read only, so this request can't be answered here.
+    </span>
+  ) : (
     <span className="text-sm text-muted-foreground">Waiting for an editor.</span>
   );
   const sendFailureText =
@@ -1362,9 +1376,12 @@ export function ApprovalCard({
 export function ElicitationCard({
   item,
   onSubmit,
+  readOnly,
 }: {
   item: Extract<RenderItem, { kind: "elicitation" }>;
   onSubmit?: SubmitApprovalFn;
+  /** Hides the verdict actions. See ``ApprovalCardProps.readOnly``. */
+  readOnly?: boolean;
 }) {
   // A sub-agent's prompt is mirrored into its ancestors' streams with
   // ``targetSessionId`` naming the sub-agent that asked.
@@ -1398,6 +1415,7 @@ export function ElicitationCard({
       codexPersistModes={item.codexPersistModes}
       agyPermission={item.agyPermission}
       onSubmit={onSubmit}
+      readOnly={readOnly}
       requester={requester}
       sendFailure={item.sendFailure ?? null}
     />

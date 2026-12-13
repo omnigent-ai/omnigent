@@ -69,6 +69,71 @@ describe("ApprovalCard — binary approve/reject", () => {
     expect(screen.queryByTestId("approval-card-options")).toBeNull();
   });
 
+  it("keeps pending approvals visible but non-actionable in read-only sessions", () => {
+    const onSubmit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_read_only"
+        message="Approve running rm -rf /tmp/cache?"
+        phase="tool_call"
+        policyName="approve_shell_commands"
+        contentPreview="rm -rf /tmp/cache"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        readOnly
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(screen.getByText("Approve running rm -rf /tmp/cache?")).toBeInTheDocument();
+    expect(
+      screen.getByText("This session is read only, so this request can't be answered here."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("does not let Esc decline a read-only card's prompt", () => {
+    // Inbox renders read-only cards with no chat route, so the shell's hotkey stays bound
+    // while the chat store still holds the last chat's pending prompt.
+    const { submitApproval: originalSubmitApproval } = useChatStore.getState();
+    const submitApproval = vi.fn();
+    useChatStore.setState({
+      blocks: [
+        {
+          type: "elicitation",
+          elicitationId: "elic_read_only",
+          status: "pending",
+          requestedSchema: {},
+        },
+      ] as AnyBlock[],
+      submitApproval,
+    });
+    try {
+      renderHook(() => useApproveHotkey());
+      render(
+        <ApprovalCard
+          elicitationId="elic_read_only"
+          message="Approve running rm -rf /tmp/cache?"
+          phase="tool_call"
+          policyName="approve_shell_commands"
+          contentPreview="rm -rf /tmp/cache"
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+          readOnly
+        />,
+      );
+
+      fireEvent.keyDown(document.body, { key: "Escape" });
+
+      expect(submitApproval).not.toHaveBeenCalled();
+    } finally {
+      useChatStore.setState({ blocks: [], submitApproval: originalSubmitApproval });
+    }
+  });
+
   describe("the approve chord in the Approve button tooltip", () => {
     const pending = (elicitationId: string, requestedSchema: object = {}) => ({
       type: "elicitation",
@@ -3080,6 +3145,24 @@ describe("Kiro approval delivery", () => {
     expect(submit).toHaveBeenCalledExactlyOnceWith("kiro-request", "decline", undefined, {
       native_delivery_attempt: "reject-attempt",
     });
+  });
+
+  it("offers no retry in a read-only session", () => {
+    render(
+      <MemoryRouter>
+        <TooltipProvider>
+          <ApprovalCard
+            {...props}
+            onSubmit={vi.fn()}
+            readOnly
+            nativeDelivery={{ state: "unconfirmed", attempt: "second", action: "accept" }}
+          />
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText(/previous attempt may still be pending/)).toBeVisible();
+    expect(screen.getByText(/this request can't be answered here/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /retry/i })).not.toBeInTheDocument();
   });
 });
 

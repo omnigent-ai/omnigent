@@ -30,6 +30,8 @@ import { Button } from "@/components/ui/button";
 import { authenticatedFetch } from "@/lib/identity";
 import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { formatPreview } from "@/lib/previewFormat";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
+import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
 
 interface ElicitationData {
@@ -59,6 +61,43 @@ export function ApprovePage() {
     elicitationId: string;
   }>();
   const [state, setState] = useState<PageState>({ kind: "loading" });
+  const [structurallyReadOnly, setStructurallyReadOnly] = useState(true);
+
+  useEffect(() => {
+    setStructurallyReadOnly(true);
+    if (!sessionId) return;
+    let cancelled = false;
+    let stopRecovery: (() => void) | null = null;
+    const read = async () => {
+      try {
+        const session = await getSessionSlim(sessionId, { refreshState: true });
+        stopRecovery?.();
+        stopRecovery = null;
+        if (!cancelled) {
+          setStructurallyReadOnly(readOnlyReasonForSessionLabels(session, null) !== null);
+        }
+      } catch (err) {
+        // Unknown target state stays fail-closed. A rate-limited read is read again
+        // through the page's recovery, as the request's own load is.
+        const rateLimited = err instanceof ApiError && err.status === 429;
+        if (!rateLimited) {
+          stopRecovery?.();
+          stopRecovery = null;
+        }
+        if (cancelled || !rateLimited) return;
+        stopRecovery ??= registerRateLimitRecovery(async () => {
+          const refusalsBefore = rateLimitRefusalCount();
+          await read();
+          return rateLimitRefusalCount() > refusalsBefore;
+        });
+      }
+    };
+    void read();
+    return () => {
+      cancelled = true;
+      stopRecovery?.();
+    };
+  }, [sessionId]);
   const submission = useRef<{ revision: number; pending: boolean; attempt?: string }>({
     revision: 0,
     pending: false,
@@ -143,7 +182,9 @@ export function ApprovePage() {
       content?: Record<string, unknown>,
       meta?: Record<string, unknown>,
     ) => {
-      if (!sessionId || !elicitationId || submission.current.pending) return;
+      if (!sessionId || !elicitationId || structurallyReadOnly || submission.current.pending) {
+        return;
+      }
       const submitted = {
         revision: submission.current.revision + 1,
         pending: true,
@@ -193,7 +234,7 @@ export function ApprovePage() {
         submitted.pending = false;
       }
     },
-    [sessionId, elicitationId, state],
+    [sessionId, elicitationId, state, structurallyReadOnly],
   );
 
   const fileEdit = state.kind === "pending" ? fileEditRequestFromWire(state.data.file_edit) : null;
@@ -273,6 +314,7 @@ export function ApprovePage() {
           nativeDelivery={state.data.native_delivery}
           permissionDirectories={state.data.permission_directories}
           fileEdit={fileEdit}
+          readOnly={structurallyReadOnly}
           onSubmit={(_id, action, content, meta) => void submit(action, content, meta)}
         />
       )}
@@ -295,21 +337,29 @@ export function ApprovePage() {
                 {formatPreview(state.data.content_preview)}
               </pre>
             )}
-            <div className="flex flex-wrap gap-2 pt-1">
-              <Button size="sm" onClick={() => void submit("accept")} componentId="approve.approve">
-                <CheckIcon className="mr-1 size-3.5" />
-                Approve
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void submit("decline")}
-                componentId="approve.reject"
-              >
-                <XIcon className="mr-1 size-3.5" />
-                Reject
-              </Button>
-            </div>
+            {structurallyReadOnly ? (
+              <span className="text-sm text-muted-foreground">This session is read-only.</span>
+            ) : (
+              <div className="flex flex-wrap gap-2 pt-1">
+                <Button
+                  size="sm"
+                  onClick={() => void submit("accept")}
+                  componentId="approve.approve"
+                >
+                  <CheckIcon className="mr-1 size-3.5" />
+                  Approve
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void submit("decline")}
+                  componentId="approve.reject"
+                >
+                  <XIcon className="mr-1 size-3.5" />
+                  Reject
+                </Button>
+              </div>
+            )}
           </AlertDescription>
         </Alert>
       )}

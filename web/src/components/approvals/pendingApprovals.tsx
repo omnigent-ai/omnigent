@@ -277,6 +277,7 @@ export function PendingApprovalCard({
   sendFailure = null,
   onSubmit,
   className,
+  readOnly = false,
 }: {
   item: InboxItem;
   verdict: ApprovalVerdict | undefined;
@@ -284,9 +285,12 @@ export function PendingApprovalCard({
   sendFailure?: ApprovalSendFailure | null;
   onSubmit: SubmitApprovalFn;
   className?: string;
+  // A session the viewer can only read shows its prompt without answer controls.
+  readOnly?: boolean;
 }) {
   return (
     <ApprovalCard
+      readOnly={readOnly}
       elicitationId={item.elicitation.elicitationId}
       message={item.elicitation.message}
       phase={item.elicitation.phase}

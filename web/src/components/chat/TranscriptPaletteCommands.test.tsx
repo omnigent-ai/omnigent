@@ -17,7 +17,7 @@ import {
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 
-import type { UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import type * as HotkeysModule from "@/lib/hotkeys";
 import { writePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import { useChatStore } from "@/store/chatStore";
@@ -360,7 +360,7 @@ describe("useStopResponsePaletteCommand", () => {
 });
 
 /** The real transcript of conversation c1, holding whatever `useChatStore` holds. */
-function renderTranscript(quickPick: boolean) {
+function renderTranscript(quickPick: boolean, readOnly = false) {
   const Flag = withFlag(quickPick);
   render(
     <QueryClientProvider client={new QueryClient()}>
@@ -379,6 +379,7 @@ function renderTranscript(quickPick: boolean) {
             agentsError={null}
             sandboxLaunching={false}
             spacerMeasureRef={{ current: null }}
+            readOnly={readOnly}
           />
         </Flag>
       </MemoryRouter>
@@ -440,5 +441,32 @@ describe("Transcript message steps", () => {
     });
     act(() => command("Go to next message").run());
     expect(landedOn).toEqual(["u2", "u1", "u2"]);
+  });
+});
+
+describe("Transcript pending approvals", () => {
+  it("shows a read-only session's pending approval without its verdict actions", () => {
+    // WHY: the chat surface reaches the card only through Transcript's own prop.
+    const pending: ElicitationBlock = {
+      type: "elicitation",
+      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r1", itemId: null },
+      elicitationId: "elic_1",
+      targetSessionId: null,
+      message: "Allow shell command?",
+      phase: "tool_call",
+      policyName: "ask-before-shell",
+      contentPreview: "{}",
+      requestedSchema: {},
+      url: null,
+      status: "pending",
+      response: null,
+    };
+    useChatStore.setState({ conversationId: "c1", blocks: [pending] });
+    renderTranscript(false, true);
+
+    expect(
+      screen.getByText("This session is read only, so this request can't be answered here."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
   });
 });

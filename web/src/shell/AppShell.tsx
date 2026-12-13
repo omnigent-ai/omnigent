@@ -99,7 +99,7 @@ import {
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { derivePermissionLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { derivePermissionLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import {
   closeDesktopWindow,
   confirmDesktopQuit,
@@ -175,6 +175,7 @@ import {
   nativeCodingAgentForSubagentWrapper,
   WRAPPER_LABEL_KEY,
 } from "@/lib/nativeCodingAgents";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
@@ -618,9 +619,6 @@ function GridSessionMain(props: ComponentProps<"main">) {
 
 function AppShellImpl() {
   const shellDrafts = useContext(ShellCommandDraftContext);
-  // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Bound once
-  // here so it works on every chat route, regardless of where focus sits.
-  useApproveHotkey();
   // On macOS desktop with floating_composer on, ⇧⌘Space opens the New Agent panel.
   useFloatingComposerSupport();
 
@@ -1164,6 +1162,11 @@ function AppShellImpl() {
     () => ({ ...activeConv?.labels, ...activeSession?.labels }),
     [activeConv?.labels, activeSession?.labels],
   );
+  const structurallyReadOnly = readOnlyReasonForSessionLabels(activeSession, activeConv) !== null;
+  // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Disable the
+  // global handler for sessions whose structure or permission level makes
+  // approval resolution unavailable.
+  useApproveHotkey(undefined, structurallyReadOnly || !isEditorLevel(permissionLevel));
   const terminalFirst = sessionLabels["omnigent.ui"] === "terminal";
   const {
     terminals,

@@ -129,6 +129,13 @@ describe("useApproveHotkey", () => {
     expect(submitApproval).toHaveBeenCalledWith("e1", "accept");
   });
 
+  it("does not accept a pending approval when disabled", () => {
+    blocks = [pending];
+    renderHook(() => useApproveHotkey(true, true));
+    press();
+    expect(submitApproval).not.toHaveBeenCalled();
+  });
+
   it("Cmd+Enter accepts the pending approval (macOS)", () => {
     blocks = [pending];
     renderHook(() => useApproveHotkey(true));

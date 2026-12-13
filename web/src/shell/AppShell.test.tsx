@@ -439,6 +439,7 @@ const useHostsMock = vi.mocked(useHosts);
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { Agent } from "@/hooks/useAgents";
 import { forkSession, getSessionSlim } from "@/lib/sessionsApi";
+import type { AnyBlock } from "@/lib/blocks";
 import type { Session, SessionStatus } from "@/lib/types";
 import type { Conversation } from "@/hooks/useConversations";
 import { toast } from "sonner";
@@ -8677,5 +8678,46 @@ describe("desktop recent-session switcher", () => {
       expect.stringContaining("Newer session"),
       expect.stringContaining("Older session"),
     ]);
+  });
+});
+
+describe("AppShell approve hotkey", () => {
+  it.each([
+    ["an editor's session", true, {}, 4],
+    ["a Claude Code sub-agent", false, { "omnigent.wrapper": "claude-code-native-ui-subagent" }, 4],
+    ["a closed sub-agent", false, { "omnigent.closed": "true" }, 4],
+    ["a read-only grant", false, {}, 1],
+  ])("Ctrl+Enter in %s answers the pending approval: %s", (_case, answers, labels, level) => {
+    // WHY: the shell decides whether the hotkey may answer the open session's prompt.
+    const { submitApproval: originalSubmitApproval } = useChatStore.getState();
+    const submitApproval = vi.fn();
+    onTestFinished(() => {
+      useChatStore.setState({ blocks: [], submitApproval: originalSubmitApproval });
+    });
+    mockConversations([]);
+    useSessionMock.mockReturnValue({
+      session: sessionSnapshot({ id: "conv_hotkey", labels, permissionLevel: level }),
+      isLoading: false,
+      error: null,
+    });
+    renderShell("/c/conv_hotkey");
+    act(() => {
+      useChatStore.setState({
+        blocks: [
+          {
+            type: "elicitation",
+            elicitationId: "elic_hotkey",
+            status: "pending",
+            requestedSchema: {},
+          },
+        ] as unknown as AnyBlock[],
+        submitApproval,
+      });
+    });
+
+    fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+    if (answers) expect(submitApproval).toHaveBeenCalledWith("elic_hotkey", "accept");
+    else expect(submitApproval).not.toHaveBeenCalled();
   });
 });
