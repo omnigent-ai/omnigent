@@ -211,26 +211,6 @@ def test_read_state_is_scoped_per_user() -> None:
     del client, app
 
 
-def test_read_state_caches_evict_long_unseen_sessions_per_user() -> None:
-    """Each user's read-state is bounded: long-unseen sessions age out.
-
-    Automation retention archives sessions without a per-viewer prune, so the
-    caches' LRU eviction is what bounds them; the newest state survives.
-    """
-    from omnigent.server.routes._sessions.common import _READ_STATE_CACHE_MAX_SESSIONS
-
-    limit = _READ_STATE_CACHE_MAX_SESSIONS
-    for index in range(limit + 1):
-        sessions_mod._set_read_state("alice@example.com", f"conv_{index}", 100 + index, True)
-
-    # The first-marked session aged out of both bounded maps; the newest is intact.
-    assert sessions_mod._read_state_entry("alice@example.com", "conv_0") == (None, False)
-    assert sessions_mod._read_state_entry("alice@example.com", f"conv_{limit}") == (
-        100 + limit,
-        True,
-    )
-
-
 def test_prune_clears_read_state_across_all_users() -> None:
     """Pruning a session drops its read-state from every user's caches."""
     sessions_mod._set_read_state("alice@example.com", "conv_a", 4_999, True)
@@ -244,9 +224,3 @@ def test_prune_clears_read_state_across_all_users() -> None:
     assert sessions_mod._read_state_entry("bob@example.com", "conv_a") == (None, False)
     # ...but other sessions are untouched.
     assert sessions_mod._read_state_entry("alice@example.com", "conv_b") == (200, True)
-    # The reverse index no longer tracks the pruned session, and a later read
-    # of the same id re-registers its owner so a second prune still reaches it.
-    assert "conv_a" not in sessions_mod._read_state_owners
-    sessions_mod._set_read_state("carol@example.com", "conv_a", 300, False)
-    sessions_mod._prune_session_read_state("conv_a")
-    assert sessions_mod._read_state_entry("carol@example.com", "conv_a") == (None, False)

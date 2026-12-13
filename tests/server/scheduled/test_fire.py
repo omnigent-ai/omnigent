@@ -6483,7 +6483,7 @@ async def test_a_trigger_firing_archives_only_its_own_idle_launched_family_membe
     )
     stopped = []
     monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
         lambda session_id, *args, **kwargs: stopped.append(session_id),
     )
     deps = _idle_archive_deps(store, window=window)
@@ -6538,7 +6538,7 @@ async def test_idle_archive_gates_run_no_statements_until_all_three_are_on(
 
     stopped = []
     monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
         lambda session_id, *args, **kwargs: stopped.append(session_id),
     )
     deps = _idle_archive_deps(store, window=window, toggle=toggled_on, flag=flag_on)
@@ -6577,7 +6577,7 @@ async def test_archiving_idle_members_frees_the_family_slots(tmp_path, monkeypat
         store.add_new_sibling(monitor.id, rejected.id, user_id="alice")
 
     monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
         lambda session_id, *args, **kwargs: None,
     )
     deps = _idle_archive_deps(store, window=window)
@@ -6649,7 +6649,7 @@ async def test_a_firing_archives_the_idle_workers_its_previous_runs_created(
         )
 
     monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
         lambda session_id, *args, **kwargs: stopped.append(session_id),
     )
     stopped = []
@@ -6712,7 +6712,7 @@ async def test_an_ordinary_continued_automation_firing_archives_its_idle_workers
     _set_read_state("alice@example.com", worker.id, 123, True)
 
     monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
         lambda session_id, *args, **kwargs: None,
     )
     task = _continuing_task(
@@ -6762,7 +6762,7 @@ async def test_a_firing_keeps_idle_workers_with_sub_agents(tmp_path, monkeypatch
     uri = f"sqlite:///{tmp_path / 'chat.db'}"
     store = SqlAlchemyConversationStore(uri)
     monitor = store.create_conversation(title="Slack trigger")
-    names = ("childless", "running_child", "finished_child", "raced_child")
+    names = ("childless", "running_child", "finished_child", "raced_child", "side_chat")
     workers = {name: store.create_conversation(title=name) for name in names}
     for worker in workers.values():
         store.add_new_sibling(monitor.id, worker.id, user_id="alice")
@@ -6779,13 +6779,18 @@ async def test_a_firing_keeps_idle_workers_with_sub_agents(tmp_path, monkeypatch
     raced_child = store.create_conversation(
         parent_conversation_id=workers["raced_child"].id, title="late child"
     )
-    for child in (running_child, raced_child):
+    # An active generic side chat: it shares its source's runner, so the source
+    # is never a candidate even though it is idle itself.
+    side_chat = store.create_conversation(
+        side_chat_parent_id=workers["side_chat"].id, title="running side chat"
+    )
+    for child in (running_child, raced_child, side_chat):
         _age_session(store, child.id, int(time.time()) - window - 60, live_status="running")
-    del running_child, raced_child
+    del running_child, raced_child, side_chat
 
     stopped = []
     monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
         lambda session_id, *args, **kwargs: stopped.append(session_id),
     )
     # The snapshot's child check misses the raced child; the write must not.
@@ -6810,7 +6815,7 @@ async def test_a_firing_keeps_idle_workers_with_sub_agents(tmp_path, monkeypatch
     archived = {
         name for name, worker in workers.items() if store.get_conversation(worker.id).archived
     }
-    assert archived == {"childless"}
+    assert archived == {"childless"}  # the side-chat source stays too
     # The child check is one bounded existence read: an indexed parent lookup
     # capped at one row, not a descendant walk.
     child_reads = [
@@ -6820,3 +6825,50 @@ async def test_a_firing_keeps_idle_workers_with_sub_agents(tmp_path, monkeypatch
     ]
     assert child_reads, statements
     assert all("LIMIT" in statement for statement in child_reads)
+
+
+@pytest.mark.asyncio
+async def test_a_child_landing_after_the_write_undoes_the_archive(tmp_path, monkeypatch) -> None:
+    """A dependent that lands after the archive write restores the session.
+
+    The write's locked recheck and this post-write check bracket the archive;
+    in the vanishing window where one slips through anyway, the archive is
+    undone — never a protected parent left archived — and the runner teardown
+    never starts, so the runner is untouched.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    window = 60
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    monitor = store.create_conversation(title="Slack trigger")
+    worker = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, worker.id, user_id="alice")
+    store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    _age_session(store, worker.id, int(time.time()) - window - 60)
+
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    # The snapshot's child check misses the dependent; the post-write check —
+    # the one after the archive write — sees it, so the archive is undone.
+    checks = {"count": 0}
+
+    def late_child(conversation_id):
+        checks["count"] += 1
+        return checks["count"] > 1
+
+    monkeypatch.setattr(store, "has_child_conversation", late_child)
+
+    deps = _idle_archive_deps(store, window=window)
+    await fire_mod.archive_idle_launched_sessions(
+        deps,
+        SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
+    )
+
+    assert checks["count"] == 2
+    assert not store.get_conversation(worker.id).archived
+    assert stopped == []

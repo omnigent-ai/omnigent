@@ -6303,6 +6303,16 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
+    def has_side_chat_dependent(self, conversation_id: str) -> bool:
+        """Whether any generic side chat names *conversation_id* as its source.
+
+        One row over the side-chat listing index
+        (``ix_conversation_metadata_side_chat_parent_id``); never hydrates the
+        side chats.
+        """
+        with self._session("has_side_chat_dependent") as session:
+            return self._has_side_chat(session, conversation_id)
+
     def has_child_conversation(self, conversation_id: str) -> bool:
         """Whether any conversation names *conversation_id* as its parent.
 
@@ -6321,6 +6331,21 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         gate = self.idle_archive_gate
         return gate is not None and gate()
+
+    @staticmethod
+    def _has_side_chat(session: Session, conversation_id: str) -> bool:
+        """One bounded, indexed read: does this session source any side chat?"""
+        return (
+            session.scalars(
+                select(SqlConversationMetadata.id)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.side_chat_parent_id == conversation_id,
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
 
     @staticmethod
     def _has_child(session: Session, conversation_id: str) -> bool:
@@ -6342,8 +6367,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         Archive a session only if nothing has kept it alive since ``idle_before``.
 
         The idle check and the archive share one write: a session that gained
-        activity, a pin, a child or in-flight work after the caller read it
-        stays open.
+        activity, a pin, a child, a side chat or in-flight work after the
+        caller read it stays open.
         Busy state is re-read under the metadata row lock, and — while
         retention runs — the conversation row lock that pin writers also take,
         so a pin committing beside the protection read refuses the archive
@@ -6373,6 +6398,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     or metadata.background_work_running is True
                 ):
                     raise _IdleArchiveRefused(conversation_id)
+            # A side chat shares this session's runner, so archiving it would
+            # interrupt the side chat's turn: refuse under these locks, so one
+            # created after the caller's snapshot also refuses the archive.
+            if self._has_side_chat(metadata_session, conversation_id):
+                raise _IdleArchiveRefused(conversation_id)
             # Same-DB deployments use one transaction. Separate AP storage
             # commits its archive while the metadata lock still holds.
             archive_session = (

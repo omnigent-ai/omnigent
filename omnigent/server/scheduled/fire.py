@@ -1532,10 +1532,11 @@ async def archive_idle_launched_sessions(
     this automation's launch label are archived, never the run or polling
     sessions themselves, members other automations or the owner started, or a
     person's fork (a fork drops the launch label). Pinned or busy members are
-    kept, and so is any member with children — running or finished — so
-    retention never stops work beneath a session and its teardown never walks
-    a descendant tree; each archive is one conditional write, so a member
-    that resumed, gained a child or was pinned after the read stays open.
+    kept, and so is any member with children — running or finished — or with a
+    side chat, which shares its runner: retention never stops work beneath a
+    session, and its teardown stops only the session's own runner. Each
+    archive is one conditional write, so a member that resumed, gained a
+    child, sourced a side chat or was pinned after the read stays open.
     Failures are logged and never fail the run.
     Off entirely — no statements — unless the live automation_idle_archive
     flag is on, the idle window is set, and the automation opted in with
@@ -1555,7 +1556,9 @@ async def archive_idle_launched_sessions(
         return
     from omnigent.inner._subprocess_lifecycle import await_joined
     from omnigent.server.routes._sessions.helpers import archive_teardown_is_elsewhere
-    from omnigent.server.routes._sessions.orchestration import _spawn_archive_stop
+    from omnigent.server.routes._sessions.orchestration import (
+        _spawn_retention_archive_stop,
+    )
 
     store = deps.conversation_store
     cutoff = int(time.time()) - deps.automation_idle_archive_s
@@ -1607,6 +1610,10 @@ async def archive_idle_launched_sessions(
                 # archive re-checks this under its locks.
                 if await asyncio.to_thread(store.has_child_conversation, member.id):
                     continue
+                # A side chat shares this session's runner, so archiving the
+                # source would interrupt its turn; re-checked under the locks.
+                if await asyncio.to_thread(store.has_side_chat_dependent, member.id):
+                    continue
                 # Only the replica holding the session's host tunnel can stop its runner.
                 if await asyncio.to_thread(
                     archive_teardown_is_elsewhere,
@@ -1618,34 +1625,27 @@ async def archive_idle_launched_sessions(
                     continue
 
                 async def archive_and_stop(member_id: str = member.id) -> None:
-                    """Archive one member, then schedule its teardown.
-
-                    One settled unit (event-loop rule 4): a cancelled firing
-                    waits for the archive write to finish and its teardown to
-                    be scheduled before the cancellation propagates, so a
-                    session is never left archived with its runner alive.
-
-                    Read-state is not pruned here: a firing can retire many
-                    sessions, and stale entries are harmless — archived
-                    sessions never surface in a list — and age out of the
-                    per-user caches' LRU eviction.
-
-                    The archive refused any session with children, so the
-                    teardown collects no descendants; this re-check guards the
-                    vanishing window where one lands anyway, keeping the
-                    retention path off the descendant walk.
-                    """
+                    """Persist the archive and enqueue its teardown as one joined operation."""
 
                     if not await asyncio.to_thread(store.archive_if_idle, member_id, cutoff):
                         return
-                    if await asyncio.to_thread(store.has_child_conversation, member_id):
+                    # Undo, never a partial archive: a child or side chat that
+                    # lands in the vanishing window after the write is back on
+                    # the session, and its runner was never stopped — the next
+                    # firing re-evaluates it.
+                    if await asyncio.to_thread(store.has_child_conversation, member_id) or (
+                        await asyncio.to_thread(store.has_side_chat_dependent, member_id)
+                    ):
+                        await asyncio.to_thread(
+                            store.update_conversation, member_id, archived=False
+                        )
                         _logger.warning(
-                            "scheduled fire: archived session %s gained a child; skipping its "
-                            "runner teardown",
+                            "scheduled fire: session %s gained a dependent after its archive; "
+                            "restoring it",
                             member_id,
                         )
                         return
-                    _spawn_archive_stop(
+                    _spawn_retention_archive_stop(
                         member_id,
                         store,
                         deps.runner_router,

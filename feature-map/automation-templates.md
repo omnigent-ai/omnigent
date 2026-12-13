@@ -130,6 +130,15 @@ to customize.
 - `default-project`: new automations select Omnigent Automation. Saving reuses or
   creates that project; canceling creates nothing. The project picker can choose
   another project or remove the default. Editing preserves the saved project.
+- `idle-archive`: Advanced settings has an Archive idle sessions switch, off by
+  default and hidden from older servers (`/v1/info` must report
+  `scheduled_task_options`). On, it archives the sessions the automation
+  started once they have been idle for the server's configured window
+  (`scheduled_task_scheduler.automation_idle_archive_seconds`); nothing archives
+  while the window is unset or the automation's switch is off, and a session
+  with sub-agents or side chats is never auto-archived. The setting is saved
+  with the automation and preserved by an edit; each firing does the archiving,
+  so there is no server background job.
 - `notifications`: Advanced settings has a Notifications switch, on by default and
   hidden from older servers. When off, the session each run starts, and each session
   a run launches on its own (such as a Slack trigger's per-match session), starts muted

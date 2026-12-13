@@ -1562,6 +1562,16 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def has_side_chat_dependent(self, conversation_id: str) -> bool:
+        """
+        Whether any generic side chat names *conversation_id* as its source.
+
+        Side chats share their source's runner, so a source with one is not a
+        retention candidate. One bounded existence read over the side-chat
+        index; never hydrates the side chats.
+        """
+        raise NotImplementedError
+
     def has_child_conversation(self, conversation_id: str) -> bool:
         """
         Whether any conversation names *conversation_id* as its parent.
