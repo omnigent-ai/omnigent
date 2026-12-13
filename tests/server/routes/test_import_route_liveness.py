@@ -13,6 +13,7 @@ from typing import Any, cast
 from unittest import mock
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host import connect as host_connect
 from omnigent.host import frames as host_frames
 from omnigent.host.frames import (
     HostHelloFrame,
@@ -319,6 +320,48 @@ class HostLivenessTest(ImportPatchTestCase):
         # The host sends no progress frames; the server's own per-session tally
         # still streams, and costs the host nothing.
         assert not [f for f in pair.host_frames() if isinstance(f, HostImportLocalProgressFrame)]
+        # Nothing to stop, and the gate is not read again per frame while off.
+        assert not [
+            f for f in pair.to_host if isinstance(f, host_frames.HostImportLocalProgressStopFrame)
+        ]
+        assert events[-1]["imported"] == 3
+
+    def test_turning_progress_off_mid_import_stops_the_host_heartbeats(self) -> None:
+        # The gate is read per request and again on each frame the server gets back.
+        # Off from the first such frame, the host is asked to stop its heartbeats and
+        # per-session progress, and the import still finishes on the server's tally.
+        self.setattr(host_connect, "_IMPORT_PROGRESS_INTERVAL_S", 0.02)
+        reads: list[bool] = []
+
+        def flag() -> bool:
+            reads.append(True)
+            return len(reads) == 1
+
+        self.setattr(imports_module, "import_progress_enabled", flag)
+        sessions = {f"s{i}": local_session(f"s{i}") for i in range(3)}
+        pair = TunnelPair()
+        app = imports_app(FakeConversationStore(), host_registry=pair.registry, host=host_record())
+
+        def host_progress_frames() -> int:
+            return sum(isinstance(f, HostImportLocalProgressFrame) for f in pair.host_frames())
+
+        async def scenario() -> tuple[int, int, list[dict[str, Any]]]:
+            with patch_local_sessions(sessions, load_delay_s=0.5):
+                async with pair:
+                    running = asyncio.ensure_future(_stream(app))
+                    await asyncio.sleep(0.6)
+                    stopped_by = host_progress_frames()
+                    await asyncio.sleep(0.3)  # the import is still reading its sessions
+                    events = await running
+                    return stopped_by, host_progress_frames(), events
+
+        stopped_by, final, events = asyncio.run(scenario())
+        assert final == stopped_by
+        assert len(reads) >= 2
+        stops = [
+            f for f in pair.to_host if isinstance(f, host_frames.HostImportLocalProgressStopFrame)
+        ]
+        assert len(stops) == 1
         assert events[-1]["imported"] == 3
 
     async def _progress_scenario(self, legacy_host: bool) -> None:

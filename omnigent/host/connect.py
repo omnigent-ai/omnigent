@@ -129,6 +129,7 @@ from omnigent.host.frames import (
     HostImportLocalDoneFrame,
     HostImportLocalFrame,
     HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostInstallHarnessFrame,
     HostInstallHarnessResultFrame,
     HostLaunchRunnerFrame,
@@ -1723,6 +1724,8 @@ class HostProcess:
         # In-flight import handlers by request id, so a server cancel frame can
         # stop the one it names.
         self._import_tasks: dict[str, asyncio.Task[object]] = {}
+        # Heartbeat task per import that is still sending progress; a stop frame removes it.
+        self._import_heartbeats: dict[str, asyncio.Task[None]] = {}
         # Background watcher that force-drops a stale tunnel on wake from system
         # suspend (laptop sleep) so the reconnect loop reattaches at once
         # instead of waiting out the ~90s keepalive timeout. See run() /
@@ -3496,9 +3499,9 @@ class HostProcess:
         )
 
         async def _send_progress() -> None:
-            # Only a server that asked for heartbeats gets them; an older one
-            # would log every unknown frame as malformed.
-            if frame.progress:
+            # Only a server that asked for heartbeats gets them, until it asks for
+            # them to stop; an older one would log every unknown frame as malformed.
+            if frame.request_id in self._import_heartbeats:
                 await self._send_text(
                     ws,
                     encode_host_frame(
@@ -3525,7 +3528,8 @@ class HostProcess:
         current = asyncio.current_task()
         if current is not None:
             self._import_tasks[frame.request_id] = current
-        heartbeat = asyncio.create_task(_heartbeat()) if frame.progress else None
+        if frame.progress:
+            self._import_heartbeats[frame.request_id] = asyncio.create_task(_heartbeat())
         # Summary for the import_local_finished event (the server only sees
         # what arrives, not why the host stopped).
         outcome = "failed"
@@ -3669,6 +3673,7 @@ class HostProcess:
                     ),
                 )
         finally:
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
             if heartbeat is not None:
                 heartbeat.cancel()
             if self._import_tasks.get(frame.request_id) is current:
@@ -7515,6 +7520,11 @@ class HostProcess:
             import_task = self._import_tasks.get(frame.request_id)
             if import_task is not None:
                 import_task.cancel()
+        elif isinstance(frame, HostImportLocalProgressStopFrame):
+            # The import keeps reading; only its heartbeat and progress frames stop.
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
 
 
 def _generate_ucode_configs() -> None:

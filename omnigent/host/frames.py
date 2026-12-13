@@ -349,6 +349,7 @@ class HostFrameKind(str, Enum):
     IMPORT_LOCAL_DONE = "host.import_local_done"
     IMPORT_LOCAL_PROGRESS = "host.import_local_progress"
     IMPORT_LOCAL_CANCEL = "host.import_local_cancel"
+    IMPORT_LOCAL_PROGRESS_STOP = "host.import_local_progress_stop"
     CHROME_PROFILE_SETUP_SETTINGS = "host.chrome_profile_setup_settings"
     CHROME_PROFILE_SETUP = "host.chrome_profile_setup"
     CHROME_PROFILE_SETUP_RESULT = "host.chrome_profile_setup_result"
@@ -1853,6 +1854,21 @@ class HostImportLocalCancelFrame:
 
 
 @dataclass
+class HostImportLocalProgressStopFrame:
+    """Server → host: stop an in-flight import's heartbeats and progress frames.
+
+    Sent once, when the server's progress gate turns off during an import that
+    asked for progress. The import keeps reading; only the progress frames stop.
+    Hosts that predate it drop the unknown kind, and keep sending progress that the
+    server ignores.
+
+    :param request_id: The import whose progress frames to stop.
+    """
+
+    request_id: str
+
+
+@dataclass
 class HostChromeProfileSetupSettingsFrame:
     """Server → host, once on connect: the deployment's Chrome browser profile setup.
 
@@ -2167,6 +2183,7 @@ HostFrame = (
     | HostImportLocalDoneFrame
     | HostImportLocalProgressFrame
     | HostImportLocalCancelFrame
+    | HostImportLocalProgressStopFrame
     | HostChromeProfileSetupSettingsFrame
     | HostChromeProfileSetupFrame
     | HostChromeProfileSetupResultFrame
@@ -3030,6 +3047,13 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
             }
         )
+    if isinstance(frame, HostImportLocalProgressStopFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.IMPORT_LOCAL_PROGRESS_STOP.value,
+                "request_id": frame.request_id,
+            }
+        )
     if isinstance(frame, HostChromeProfileSetupSettingsFrame):
         return _encode_payload(
             {
@@ -3732,6 +3756,8 @@ def _decode_known_host_frame(
             )
         case HostFrameKind.IMPORT_LOCAL_CANCEL:
             return HostImportLocalCancelFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.IMPORT_LOCAL_PROGRESS_STOP:
+            return HostImportLocalProgressStopFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
             profile_setup = msg.get("profile_setup")
             if not isinstance(profile_setup, dict):

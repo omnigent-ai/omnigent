@@ -30,6 +30,7 @@ from omnigent.host.frames import (
     HostImportLocalByIdFrame,
     HostImportLocalCancelFrame,
     HostImportLocalFrame,
+    HostImportLocalProgressStopFrame,
     encode_host_frame,
 )
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -628,7 +629,7 @@ async def _stream_local_sessions_from_host(
                 )
     request_id = secrets.token_hex(8)
     # The one place every import request reaches its host: the host's heartbeat
-    # task and per-session frames run only when this live flag asks for them.
+    # task and per-session frames run only while this live flag asks for them.
     progress = import_progress_enabled()
     request_frame = (
         HostImportLocalByIdFrame(
@@ -690,6 +691,15 @@ async def _stream_local_sessions_from_host(
                     f"host '{host_conn.host_id}' disconnected mid-import",
                     import_code=ImportErrorCode.HOST_DISCONNECTED,
                 )
+            if progress and kind in ("progress", "session") and not import_progress_enabled():
+                # Checked as the host's frames arrive, so a flag turned off mid-import
+                # stops its heartbeats and per-session progress within one heartbeat.
+                progress = False
+                with contextlib.suppress(ConnectionError):
+                    host_registry.send_text(
+                        host_conn,
+                        encode_host_frame(HostImportLocalProgressStopFrame(request_id=request_id)),
+                    )
             if kind == "progress":
                 # A chunk slice ({}) only proves the host is alive; a heartbeat
                 # also carries the host's count.
