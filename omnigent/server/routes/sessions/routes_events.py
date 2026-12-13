@@ -36,6 +36,7 @@ from omnigent.debug_logging import (
     mark_request_audit_suppressed,
 )
 from omnigent.entities import (
+    Agent,
     Conversation,
     ErrorData,
     NewConversationItem,
@@ -1671,6 +1672,8 @@ def register_events_routes(
     async def _admit_event_under_allowlist(
         request: Request | _RunnerEventContext | StartupInputContext,
         conv: Conversation,
+        *,
+        agent: Agent | None = None,
     ) -> str | None:
         """Refuse an event for a harness the deployment's ``allowed_harnesses`` excludes.
 
@@ -1680,7 +1683,9 @@ def register_events_routes(
         initialization launches the declared one before routing runs. A Codex side
         chat is also checked against the parent whose runtime a resume relaunches.
         Returns the session's declared harness (ignoring an ``auto`` override) so
-        later checks reuse it, or ``None`` when no allowlist is active.
+        later checks reuse it, or ``None`` when no allowlist is active. *agent* is
+        the session's agent row when the caller already read it, so resolving the
+        session's harness reads no row again.
         """
         from omnigent.server.server_config import (
             _normalize_harness_id,
@@ -1694,7 +1699,7 @@ def register_events_routes(
         if allowed is None:
             return None
 
-        async def _check(target: Conversation) -> str | None:
+        async def _check(target: Conversation, target_agent: Agent | None = None) -> str | None:
             import dataclasses
 
             require_wrapper_label_allowed(allowed, target.labels)
@@ -1711,11 +1716,12 @@ def register_events_routes(
                 dataclasses.replace(target, harness_override=None) if routes_auto else target,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
+                agent=target_agent,
             )
             require_harness_in_allowlist(allowed, harness)
             return harness
 
-        declared = await _check(conv)
+        declared = await _check(conv, agent)
         if (
             _codex_side_chat_thread_id(conv) is not None
             and is_side_chat_child(conv.labels)
@@ -1868,7 +1874,7 @@ def register_events_routes(
             else None
         )
         admitted_harness = (
-            await _admit_event_under_allowlist(request, conv)
+            await _admit_event_under_allowlist(request, conv, agent=message_agent)
             if body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
             else None
         )

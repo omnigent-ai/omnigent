@@ -4797,6 +4797,44 @@ def register_core_routes(
             )
 
             require_wrapper_label_allowed(resolve_allowed_harnesses(request), body.labels)
+        # Binding a runner initializes the session on it, and a live model change can
+        # wake a sleeping native session; both launch the session's harness. Admit
+        # them against the deployment's allowlist before anything is written.
+        # Clearing the runner and metadata-only edits stay available.
+        launches_harness = (bool(body.runner_id and body.runner_id.strip())) or (
+            not body.silent and body.model_override is not None
+        )
+        if launches_harness and pre_write_conv is not None:
+            from omnigent.server.server_config import (
+                filter_allowed_harnesses,
+                require_harness_in_allowlist,
+                require_wrapper_label_allowed,
+                resolve_allowed_harnesses,
+            )
+
+            allowed_launch = resolve_allowed_harnesses(request)
+            if allowed_launch is not None:
+                require_wrapper_label_allowed(allowed_launch, pre_write_conv.labels)
+                routes_auto = pre_write_conv.harness_override == "auto"
+                if routes_auto:
+                    from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+                    if not filter_allowed_harnesses(request, _AUTO_ROUTING_HARNESSES):
+                        raise OmnigentError(
+                            "No harness allowed on this server is available for auto harness "
+                            "selection",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                # An ``auto`` session launches its declared harness until routing picks one.
+                launch_harness = await asyncio.to_thread(
+                    _resolve_harness,
+                    dataclasses.replace(pre_write_conv, harness_override=None)
+                    if routes_auto
+                    else pre_write_conv,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+                require_harness_in_allowlist(allowed_launch, launch_harness)
         if set_launch_args:
             await _validate_factory_role_edit(
                 session_id,

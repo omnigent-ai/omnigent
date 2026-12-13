@@ -2282,3 +2282,125 @@ async def test_patch_checks_continuation_scope_before_reading_its_harness(
         )
         assert patched.status_code == 404, patched.text
         assert "cursor" not in patched.text
+
+
+async def test_message_admission_reads_the_agent_row_no_extra_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An active allowlist adds no agent-row read to an ordinary message."""
+    from omnigent.server.routes.sessions import routes_events
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(202, json={})),
+        base_url="http://runner",
+    )
+
+    async def _fake_get_runner_client(*_a: Any, **_kw: Any) -> httpx.AsyncClient:
+        return runner_client
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", _fake_get_runner_client)
+    reads: list[str] = []
+    real_get = SqlAlchemyAgentStore.get
+
+    def _counting_get(self: SqlAlchemyAgentStore, agent_id: str) -> Any:
+        reads.append(agent_id)
+        return real_get(self, agent_id)
+
+    monkeypatch.setattr(SqlAlchemyAgentStore, "get", _counting_get)
+    transport = httpx.ASGITransport(app=app)
+    message = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            created = await client.post(
+                "/v1/sessions", json={"agent_id": agents["polly"], "title": "reads"}
+            )
+            assert created.status_code == 201, created.text
+            sid = created.json()["id"]
+
+            async def _reads_for_one_message() -> tuple[int, int]:
+                before = len(reads)
+                resp = await client.post(f"/v1/sessions/{sid}/events", json=message)
+                return len(reads) - before, resp.status_code
+
+            await _reads_for_one_message()  # first message seeds the title
+            unrestricted = await _reads_for_one_message()
+            state["allowed"] = ["claude-sdk"]
+            restricted = await _reads_for_one_message()
+    finally:
+        await runner_client.aclose()
+
+    assert restricted[1] == unrestricted[1], (unrestricted, restricted)
+    assert restricted[0] == unrestricted[0], (unrestricted, restricted)
+
+
+async def test_tightened_policy_refuses_runner_bind_and_model_wake_before_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PATCH that would launch the session's harness is refused before any runner init.
+
+    Binding a runner and a live model change both reach runner initialization.
+    Clearing the runner and metadata edits stay available.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_module
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    init_posts: list[str] = []
+
+    def _record(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/sessions":
+            init_posts.append(req.url.path)
+        return httpx.Response(201, json={"status": "initialized"})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(_record), base_url="http://runner")
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+    monkeypatch.setattr(
+        sessions_module, "_registered_runner_id", lambda _router, raw, *, user_id=None: raw
+    )
+    monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            created = await client.post(
+                "/v1/sessions", json={"agent_id": agents["polly"], "title": "bind"}
+            )
+            assert created.status_code == 201, created.text
+            sid = created.json()["id"]
+            store = get_conversation_store()
+            before = store.get_conversation(sid)
+            assert before is not None
+            init_posts.clear()
+
+            state["allowed"] = ["codex"]
+            bound = await client.patch(f"/v1/sessions/{sid}", json={"runner_id": "runner_bound"})
+            assert bound.status_code == 400, bound.text
+            assert "claude-sdk" in bound.text
+            model = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "default"})
+            assert model.status_code == 400, model.text
+            assert "claude-sdk" in model.text
+            assert init_posts == []
+            after = store.get_conversation(sid)
+            assert after is not None and after.runner_id == before.runner_id
+
+            renamed = await client.patch(f"/v1/sessions/{sid}", json={"title": "renamed"})
+            assert renamed.status_code == 200, renamed.text
+            cleared = await client.patch(f"/v1/sessions/{sid}", json={"runner_id": ""})
+            assert "not allowed on this server" not in cleared.text, cleared.text
+
+            # With the session's harness allowed again, the bind initializes the runner.
+            state["allowed"] = ["claude-sdk", "codex"]
+            rebound = await client.patch(f"/v1/sessions/{sid}", json={"runner_id": "runner_bound"})
+            assert rebound.status_code == 200, rebound.text
+            assert init_posts, "an allowed bind still initializes the runner"
+    finally:
+        await runner.aclose()
