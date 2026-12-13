@@ -195,7 +195,7 @@ _DRAIN_PIGGYBACK_REMOVALS = 8
 _DRAIN_PIGGYBACK_READS = 16
 _DRAIN_PIGGYBACK_NOTES = 2
 # Concurrent Files API calls inside one read or drain wave.
-_DRAIN_CONCURRENCY = 8
+_WAVE_CONCURRENCY = 8
 
 _LOCK_NS = "lock"
 _PATH_NS = "path"
@@ -208,10 +208,8 @@ _METADATA_FILE = "space.json"
 _HEAD_FILE = "head.json"
 # The scope-root directory holding generation pointers, mirrored by logical path.
 _POINTER_TREE = ".p"
-# The pointer file inside a directory's slot of the mirror tree, so a
-# directory's pointer never collides with a child directory's slot. It lives
-# inside the reserved ``.p`` namespace, so an accepted logical path — which
-# cannot name it — can never poison a later ancestor's pointer slot.
+# The pointer file inside a directory's slot of the mirror tree. It is a
+# reserved name, so no accepted child directory can take an ancestor's slot.
 _POINTER_LEAF = ".ptr"
 # A live detached directory: <name>.g<generation>.
 _GEN_SUFFIX = re.compile(r"\.g[0-9]+$")
@@ -237,7 +235,7 @@ def _errors():
 
 def _reserved_segment(segment: str) -> bool:
     """Whether a logical name collides with the store's internal encoding."""
-    return segment == _POINTER_TREE or _GEN_SUFFIX.search(segment) is not None
+    return segment in (_POINTER_TREE, _POINTER_LEAF) or _GEN_SUFFIX.search(segment) is not None
 
 
 def _validate_segments(path: str) -> tuple[str, ...]:
@@ -683,7 +681,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             with self._executor_lock:
                 if self._executor is None:
                     self._executor = ThreadPoolExecutor(
-                        max_workers=_DRAIN_CONCURRENCY, thread_name_prefix="space-store"
+                        max_workers=_WAVE_CONCURRENCY, thread_name_prefix="space-store"
                     )
         futures = [self._executor.submit(self._pooled, call) for call in calls]
         try:

@@ -788,8 +788,26 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(
         # Hold the admitted drains' note downloads until every writer has
         # released its lock: at most the admission cap park here, and the
         # rest of the pool stays open to foreground work.
+        # Hold them in their second session: the check of a doomed space's
+        # metadata runs under the fresh lease opened beside the note's.
         admitted = volume_module._DRAIN_CONCURRENCY
-        arrived, resume = files_api.gate_calls("/.trash/", count=admitted)
+        held = threading.Event()
+        resume = threading.Event()
+        parked = {"count": 0}
+        parked_lock = threading.Lock()
+        ungated = files_api._gated
+
+        def gate_validation(path: str) -> None:
+            if path.endswith("/space.json") and any(f"/{sid}/" in path for sid in doomed):
+                with parked_lock:
+                    parked["count"] += 1
+                    if parked["count"] >= admitted:
+                        held.set()
+                resume.wait(30)
+            ungated(path)
+
+        files_api._gated = gate_validation  # type: ignore[method-assign]
+        arrived = held
 
         def writer(number: int) -> None:
             with files.exclusive(f"records/r{number}") as got:
@@ -1149,11 +1167,15 @@ def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone() -
 
 
 def test_an_accepted_pointer_leaf_path_never_poisons_an_ancestor() -> None:
-    # A logical path may name the pointer leaf's old spelling; the pointer
-    # file lives inside the reserved ``.p`` tree, so deleting such a path —
-    # or its ancestor, or the whole user scope — still works.
+    # The pointer leaf's own name is reserved, so no accepted path can take an
+    # ancestor's pointer slot; a lookalike name still deletes cleanly.
     store, _, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
+    for reserved in ("a/.ptr", "a/.ptr/x.json", ".ptr"):
+        with pytest.raises(InvalidInput):
+            handle.mkdirs(reserved)
+    with pytest.raises(InvalidInput):
+        store.user_files("other@example.com").mkdirs(".ptr")
     handle.mkdirs("a/@ptr")
     handle.create_json("a/@ptr/x.json", {"n": 1})
     handle.delete_tree("a/@ptr")
