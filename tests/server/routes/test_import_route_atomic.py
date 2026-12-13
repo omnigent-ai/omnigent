@@ -7,6 +7,7 @@ back on cancellation, and a row a dead request left is never replaced.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 import unittest
@@ -14,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import imports as imports_module
 from omnigent.stores.conversation_store import ConversationAlreadyExistsError
@@ -68,6 +70,16 @@ async def _post_cli(
     )
     async with client(app) as http:
         return await http.post("/v1/imports", json=_cli_body(**overrides))
+
+
+def _text_items(text: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "message",
+            "response_id": f"r-{text}",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+        }
+    ]
 
 
 async def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
@@ -142,6 +154,109 @@ class AtomicImportTest(ImportPatchTestCase):
             again = await _post_cli(store)
             assert again.status_code == 201, again.text
             assert store.find_conversation_by_external_session_id(_EXT) is not None
+
+        asyncio.run(scenario())
+
+    def test_forced_retry_waits_for_a_cancelled_attempt_to_settle(self) -> None:
+        # The cancelled attempt's append is still held when the forced retry starts.
+        # The retry must wait for that write and its cleanup, or the cleanup would
+        # delete the row the retry creates under the same deterministic id.
+        async def scenario() -> None:
+            store = FakeConversationStore()
+            permissions = FakePermissionStore()
+            entered = threading.Event()
+            release = threading.Event()
+
+            def slow_append(_conversation_id: str, _items: list[Any]) -> None:
+                entered.set()
+                release.wait(timeout=10)
+
+            store.on_append = slow_append
+            first = asyncio.create_task(
+                _post_cli(
+                    store,
+                    permissions=permissions,
+                    user_id="alice",
+                    items=_text_items("first"),
+                )
+            )
+            await _wait_until(entered.is_set)
+            first.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await first
+            store.on_append = None
+            retry = asyncio.create_task(
+                _post_cli(
+                    store,
+                    permissions=permissions,
+                    user_id="alice",
+                    force=True,
+                    items=_text_items("second"),
+                )
+            )
+            await asyncio.sleep(0.2)
+            assert not retry.done()
+            release.set()
+            response = await retry
+            assert response.status_code == 201, response.text
+            kept = store.find_conversation_by_external_session_id(_EXT)
+            assert kept is not None
+            assert kept.id == response.json()["session_id"]
+            assert [item.data.content[0]["text"] for item in store.items[kept.id]] == ["second"]
+            assert permissions.check_access("alice", kept.id, LEVEL_OWNER)
+
+        asyncio.run(scenario())
+
+    def test_forced_retry_waits_for_a_cancelled_host_save_to_settle(self) -> None:
+        # The same holds when the cancelled attempt was a host-mediated save.
+        async def scenario() -> None:
+            store = FakeConversationStore()
+            permissions = FakePermissionStore()
+            entered = threading.Event()
+            release = threading.Event()
+            s1 = imports_module._import_conversation_id("claude", "s1")
+
+            def on_append(conversation_id: str, _items: list[Any]) -> None:
+                if conversation_id == s1:
+                    entered.set()
+                    release.wait(timeout=10)
+
+            store.on_append = on_append
+            pair = TunnelPair()
+            app = imports_app(store, host_registry=pair.registry, host=host_record())
+            app.state.import_save_concurrency = lambda: 1
+            with patch_local_sessions({"s1": local_session("s1")}):
+                async with pair:
+                    async with client(app) as http:
+                        request = asyncio.create_task(
+                            http.post(
+                                "/v1/imports/local/stream",
+                                json={"host_id": HOST_ID, "source": "all", "limit": 10},
+                            )
+                        )
+                        await _wait_until(entered.is_set)
+                        request.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await request
+                    retry = asyncio.create_task(
+                        _post_cli(
+                            store,
+                            permissions=permissions,
+                            user_id="alice",
+                            external_session_id="s1",
+                            force=True,
+                            items=_text_items("second"),
+                        )
+                    )
+                    await asyncio.sleep(0.2)
+                    assert not retry.done()
+                    release.set()
+                    response = await retry
+            assert response.status_code == 201, response.text
+            kept = store.find_conversation_by_external_session_id("s1")
+            assert kept is not None and kept.id == s1
+            assert [item.data.content[0]["text"] for item in store.items[s1]] == ["second"]
+            assert permissions.check_access("alice", s1, LEVEL_OWNER)
 
         asyncio.run(scenario())
 
