@@ -184,7 +184,7 @@ def test_managed_native_session_routes_and_switches_only_allowed_models(
         httpx.Client(base_url=_setting(gateway_setting), timeout=10) as gateway,
         httpx.Client(base_url=_setting(other_gateway_setting), timeout=10) as other_gateway,
     ):
-        agents_response = client.get("/v1/agents")
+        agents_response = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
         agents_response.raise_for_status()
         agent = next(
             row for row in agents_response.json()["data"] if row["name"] == f"{harness}-ui"
