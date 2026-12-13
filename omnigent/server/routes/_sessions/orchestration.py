@@ -491,6 +491,7 @@ from omnigent.stores.conversation_store import (
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
@@ -910,6 +911,16 @@ _pending_archive_stops: dict[str, asyncio.Task[None]] = {}
 _ARCHIVE_STOP_LOOKUP_ATTEMPTS = 3
 _ARCHIVE_STOP_LOOKUP_RETRY_S = 0.2
 _ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S = 30.0
+# The only label keys the retention teardown reads: routing (side chats) for
+# client resolution, and the sandbox provenance pair for the sandbox stop.
+# Pins are NOT read here — they stay in the bounded pin query — so the
+# teardown's row read stays projected however many labels the session has.
+_RETENTION_TEARDOWN_LABEL_KEYS = (
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+)
 # A session that archives itself keeps its runner until the turn that asked
 # ends. The wait is bounded so a turn that never settles still gets torn down.
 _SELF_ARCHIVE_TURN_POLL_S = 2.0
@@ -1356,7 +1367,11 @@ async def _retention_archive_stop(
     from omnigent.server.routes import sessions as _facade
 
     try:
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        conv = await asyncio.to_thread(
+            conversation_store.get_conversation,
+            session_id,
+            label_keys=_RETENTION_TEARDOWN_LABEL_KEYS,
+        )
     except Exception:  # noqa: BLE001
         _logger.warning(
             "Retention teardown could not re-read session %s; leaving its runner",

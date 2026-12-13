@@ -6985,6 +6985,58 @@ async def test_retention_teardown_stops_only_the_sessions_own_runner(
     # host runner and sandbox stay untouched.
     store.delete_label(worker.id, pinned_label_key("alice"))
     await orchestration._retention_archive_stop(worker.id, store, None)
-    assert calls["stopped"] == [(worker.id, store.get_conversation(worker.id))]
+    stopped_id, stopped_conv = calls["stopped"][0]
+    assert stopped_id == worker.id
+    # The loaded row is the projected one the teardown read.
+    assert stopped_conv.labels == {}
     assert calls["host"] == []
     assert calls["sandbox"] == []
+
+
+@pytest.mark.asyncio
+async def test_retention_teardown_reads_a_projected_row(tmp_path, monkeypatch) -> None:
+    """The teardown's row read stays projected, however many labels pile up.
+
+    Labels written after the archive (a session's label history is unbounded)
+    must not widen the teardown's read: only the routing and sandbox keys load,
+    and pin detection stays in the bounded pin query.
+    """
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    store = SqlAlchemyConversationStore(uri)
+    worker = store.create_conversation(title="launched")
+    store.update_conversation(worker.id, archived=True)
+    # Labels land after the archive, on keys teardown never reads.
+    for index in range(40):
+        store.set_labels(worker.id, {f"omnigent.unrelated.{index}": "x"})
+
+    reads = []
+    real_get_conversation = store.get_conversation
+
+    def spy_get_conversation(conversation_id, label_keys=None):
+        reads.append(label_keys)
+        return real_get_conversation(conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(store, "get_conversation", spy_get_conversation)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._stop_session_via_runner",
+        lambda session_id, runner_router, *, conversation=None: True,
+    )
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", lambda *a, **k: None)
+    import omnigent.server.routes._sessions.orchestration as orchestration
+
+    await orchestration._retention_archive_stop(worker.id, store, None)
+
+    assert reads == [orchestration._RETENTION_TEARDOWN_LABEL_KEYS]
+    # The same read, seen through its SQL: the label query projects its keys.
+    with recorded_statements(db_uri=uri) as statements:
+        await orchestration._retention_archive_stop(worker.id, store, None)
+    label_reads = [
+        statement
+        for statement in statements
+        if "FROM conversation_labels" in statement and '"key" IN' in statement
+    ]
+    assert label_reads, statements
+    assert all("omnigent.unrelated" not in statement for statement in label_reads)
