@@ -9,8 +9,9 @@ Deploy this revision only with a build whose permission checks rank levels
 build that compares level integers directly would treat a comment grant as
 owner access. Builds without this revision refuse to start against it, so
 rolling the application back past it requires downgrading this revision first.
-Turn off the ``comment_sharing`` feature before downgrading: a comment grant
-written after the demotion pass makes restoring the old constraint fail.
+Turn off the ``comment_sharing`` feature and pause identity migrations before
+downgrading: a comment grant written after the demotion pass makes restoring the
+old constraint fail.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ _PERMISSIONS = sa.table(
     _TABLE,
     sa.column("workspace_id", sa.BigInteger()),
     sa.column("user_id", sa.String()),
-    sa.column("conversation_id"),
+    sa.column("conversation_id", sa.LargeBinary(16)),
     sa.column("level", sa.Integer()),
 )
 # Primary-key order, so each batch is a contiguous range of the PK index.
@@ -58,6 +59,7 @@ def _commit_batch(bind: sa.Connection) -> None:
     if bind.dialect.name == "cockroachdb":
         _publish(bind)
     else:
+        # Entering autocommit_block commits the batch; the block body is unused.
         with op.get_context().autocommit_block():
             pass
 
