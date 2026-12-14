@@ -3803,6 +3803,9 @@ class PinnedTranscriptRoot(Path):
 _SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
 _TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], PinnedTranscriptRoot]] = {}
 _SANDBOXED_TRANSCRIPT_ROOTS_LOCK = threading.Lock()
+_TRANSCRIPT_READ_CYCLE_ROOTS: ContextVar[Mapping[str, Path | None] | None] = ContextVar(
+    "claude_transcript_read_cycle_roots", default=None
+)
 
 
 def _transcript_root_key(bridge_dir: Path) -> str:
@@ -4016,6 +4019,20 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
     return pinned
 
 
+@contextlib.contextmanager
+def transcript_read_cycle(bridge_dir: Path) -> Iterator[None]:
+    """Share one trusted root snapshot with this cycle's readers and child scans."""
+    key = _transcript_root_key(bridge_dir)
+    root = sandboxed_transcript_root(bridge_dir)
+    token = _TRANSCRIPT_READ_CYCLE_ROOTS.set(
+        {**(_TRANSCRIPT_READ_CYCLE_ROOTS.get() or {}), key: root}
+    )
+    try:
+        yield
+    finally:
+        _TRANSCRIPT_READ_CYCLE_ROOTS.reset(token)
+
+
 def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
     """
     Return the transcript root recorded for a sandboxed session.
@@ -4026,6 +4043,9 @@ def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
         session whose record can't be read gets a root that refuses every read.
     """
     key = _transcript_root_key(bridge_dir)
+    cycle_roots = _TRANSCRIPT_READ_CYCLE_ROOTS.get()
+    if cycle_roots is not None and key in cycle_roots:
+        return cycle_roots[key]
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
         if key in _SANDBOXED_TRANSCRIPT_ROOTS:
             return _SANDBOXED_TRANSCRIPT_ROOTS[key]

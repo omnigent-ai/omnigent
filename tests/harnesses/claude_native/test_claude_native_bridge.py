@@ -19752,6 +19752,28 @@ def test_hook_transcript_root_lookup_requires_sandboxed_launch(
         assert root_record_calls == []
 
 
+def test_transcript_read_cycle_does_not_keep_a_missing_root_for_the_next_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    _start_session(bridge_dir, outside)
+    _forget_transcript_roots(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="interrupted cycle"):
+        with claude_native_bridge.transcript_read_cycle(bridge_dir):
+            assert read_transcript_path(bridge_dir) == outside
+            claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+            _forget_transcript_roots(monkeypatch)
+            assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+            raise RuntimeError("interrupted cycle")
+
+    with claude_native_bridge.transcript_read_cycle(bridge_dir):
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert found == root
+        assert read_transcript_path(bridge_dir) is None
+        assert _read_items(outside, found) == []
+
+
 def test_sandboxed_root_holds_in_a_process_without_runner_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

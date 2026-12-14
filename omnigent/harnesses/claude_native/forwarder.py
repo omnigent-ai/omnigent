@@ -59,10 +59,11 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
-    stop_hook_feedback_cancels,
     sandboxed_transcript_root,
+    stop_hook_feedback_cancels,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
+    transcript_read_cycle,
     url_component,
     write_active_session_id,
     write_resume_cost_baseline,
@@ -1681,7 +1682,11 @@ async def forward_claude_transcript_to_session(
                             _read_subagent_forward_state, bridge_dir
                         )
                     subagent_task = None
-                async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
+                async with (
+                    contextlib.AsyncExitStack() as read_cycle,
+                    _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S),
+                ):
+                    read_cycle.enter_context(transcript_read_cycle(bridge_dir))
                     current_session_id = read_active_session_id(bridge_dir) or session_id
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
