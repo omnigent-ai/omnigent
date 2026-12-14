@@ -7630,7 +7630,7 @@ async def _ensure_runner_session_initialized(
     *,
     suppress_recovery_turn: bool = False,
     require_success: bool = False,
-    raise_on_failure: bool = False,
+    readiness_only: bool = False,
     trigger: str = "session_ensure",
 ) -> bool:
     """
@@ -7682,8 +7682,9 @@ async def _ensure_runner_session_initialized(
         finishes.
     :param require_success: Raise ``runner_unavailable`` when the handshake
         fails instead of using the message path's best-effort fallback.
-    :param raise_on_failure: Raise as *require_success* does, but leave descendant
-        restoration scheduled, for a sender that retries instead of waiting.
+    :param readiness_only: Raise as *require_success* does, and leave descendant
+        restoration to the next message or runner connect, for a sender that
+        retries instead of waiting.
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
@@ -7722,7 +7723,7 @@ async def _ensure_runner_session_initialized(
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.
-            if require_success or raise_on_failure or conv.inference_snapshot is not None:
+            if require_success or readiness_only or conv.inference_snapshot is not None:
                 raise _agent_removed()
             return False
         if not runner_inference_verified(conv, resp):
@@ -7743,7 +7744,7 @@ async def _ensure_runner_session_initialized(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        if require_success or raise_on_failure or conv.inference_snapshot is not None:
+        if require_success or readiness_only or conv.inference_snapshot is not None:
             raise OmnigentError(
                 "The recovered runner did not finish session initialization.",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -7757,7 +7758,7 @@ async def _ensure_runner_session_initialized(
     )
 
     # Legacy callers leave descendant restoration to the runner-connect hook.
-    if initializer is not None:
+    if initializer is not None and not readiness_only:
         if suppress_recovery_turn and not require_success:
             schedule_child_restoration(conv, runner_client, conversation_store, initializer)
         else:

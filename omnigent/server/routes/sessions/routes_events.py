@@ -4163,7 +4163,10 @@ def register_events_routes(
                         conversation_store=conversation_store,
                         # A live runner gets a replacement's budget: relaunching one
                         # whose tunnel is throttled stops it and fails waiting messages.
-                        alive_timeout_s=_relaunch_connect_timeout_s(acknowledged=True),
+                        # A forward doesn't wait past the grace: the watcher retries it.
+                        alive_timeout_s=None
+                        if forwarding_source_id is not None
+                        else _relaunch_connect_timeout_s(acknowledged=True),
                     )
                 else:
                     # Host tunnel absent: no one to query, so this is the
@@ -4306,6 +4309,8 @@ def register_events_routes(
                 and relaunched_runner_id is not None
                 and not relaunched_launch_refused
             ):
+                # The new runner is starting: the watcher's next poll delivers the forward.
+                await refuse_forwarding_unavailable()
                 relaunch_connect_timeout_s = _relaunch_connect_timeout_s(
                     acknowledged=relaunched_launch_acknowledged
                 )
@@ -4649,7 +4654,7 @@ def register_events_routes(
                     initializer=initializer,
                     suppress_recovery_turn=True,
                     # A forward is refused for a retry, not saved as a failed turn.
-                    raise_on_failure=forwarding_source_id is not None,
+                    readiness_only=forwarding_source_id is not None,
                     trigger="web_message",
                 )
             )
