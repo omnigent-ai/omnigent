@@ -174,8 +174,7 @@ def effective_mcp_config(
     return config, cwd, transport
 
 
-# Kept as an alias of ``effective_mcp_config`` for existing importers of the
-# old private name.
+# An alias of ``effective_mcp_config`` for callers that import the private name.
 _effective_config = effective_mcp_config
 
 

@@ -1208,3 +1208,28 @@ async def test_a_codex_server_sees_the_private_home_not_the_runners(
     assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
     assert github.pid() is not None
     assert observed.read_text() == str(codex_home), "the server saw the private home"
+
+
+async def test_a_listing_larger_than_a_check_reads_is_declined(
+    home, tmp_path, stubs, monkeypatch
+) -> None:
+    # The server reads only so much of a reply, so the runner declines a listing
+    # whose rendered schemas exceed that bound instead of rendering it.
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
+    project = tmp_path / "project"
+    project.mkdir()
+    listing = {
+        "harness": "claude-native",
+        "cwd": project,
+        "codex_home": None,
+        "claude_launch_env": _launch_env(home),
+    }
+
+    schemas, failures = await harness_mcp.list_harness_tools("github", **listing)
+    assert failures == {} and schemas
+
+    monkeypatch.setattr(harness_mcp, "MAX_LISTING_BYTES", 16)
+    schemas, failures = await harness_mcp.list_harness_tools("github", **listing)
+    assert schemas == []
+    assert failures == {"session": "the harness listing is larger than a check reads"}

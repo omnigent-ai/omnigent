@@ -1307,6 +1307,58 @@ async def test_an_mcp_server_restriction_excludes_its_server(
 
 
 @pytestmark_procfs
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"deny": ["mcp__github__search_issues"]},
+        {"ask": ["mcp__github"]},
+        {"deny": ["Bash", "mcp__other__search"], "ask": ["mcp__*"]},
+    ],
+)
+async def test_claude_permission_rules_on_a_server_decline_the_listing(
+    harness_home, harness_stub, tmp_path, rule
+) -> None:
+    # Claude denies or asks before calling a tool its permission rules name, an
+    # answer an unattended check cannot give: the listing declines that server
+    # and never starts it.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    settings = harness_home / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"permissions": rule}))
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home, tmp_path, [], cwd=tmp_path
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert "github" in listed["result"]["failures"]
+    assert harness_stub.server.pid() is None
+
+
+@pytestmark_procfs
+async def test_a_permission_rule_for_another_server_leaves_the_listing(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    settings = harness_home / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"permissions": {"deny": ["mcp__linear__search"]}}))
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home, tmp_path, [], cwd=tmp_path
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["failures"] == {}
+    assert listed["result"]["tool_names"]
+
+
+@pytestmark_procfs
 async def test_an_allowlist_admits_only_its_servers(harness_home, harness_stub, tmp_path) -> None:
     # With allowedMcpServers defined, only its members are admitted; nothing
     # starts when the session's server is not among them.

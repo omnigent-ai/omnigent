@@ -228,9 +228,8 @@ def _claude_servers(
                 data = _read_json(managed)
                 managed_keys = data.get("managed_plugins") if isinstance(data, dict) else None
                 if not isinstance(managed_keys, list):
-                    # The managed tier force-enables plugins; a file that exists
-                    # but cannot be read into that shape could hold any of them,
-                    # so the session listing refuses rather than omit them.
+                    # An unreadable managed registry could force-enable unknown
+                    # plugins; decline the session listing.
                     unreadable.append(managed)
             skipped: set[str] | None = set()
         else:

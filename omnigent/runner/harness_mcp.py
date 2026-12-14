@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,9 @@ MAX_TOOLS_PER_SERVER = 500
 # subprocess growth cannot be proportional to configuration size; a larger
 # resolution is declined whole.
 MAX_SERVERS_PER_SOURCE = 8
+# Rendered size of one harness listing's schemas; the server reads no more of a reply
+# than this, so a larger listing is declined here instead of rendered.
+MAX_LISTING_BYTES = 2 * 1024 * 1024
 # A trigger source may also be served by harness servers named for its vendor.
 _SOURCE_NAME_ALIASES = {"jira": ("jira", "atlassian")}
 
@@ -177,10 +181,10 @@ def _resolve_source(
         # without the launch environment the whole listing declines.
         return [], {"session": "launch environment of the session is unknown"}
     try:
-        allow_entries, deny_entries = (
+        allow_entries, deny_entries, gated_rules = (
             _claude_mcp_admission(cwd, claude_launch_env, claude_selection)
             if SESSION_MCP_HARNESSES.get(harness or "", "") == "claude"
-            else ([], [])
+            else ([], [], [])
         )
     except ValueError as exc:
         # An unevaluable restriction cannot be guessed; the whole listing declines.
@@ -223,6 +227,11 @@ def _resolve_source(
             continue
         if allow_entries and not _admitted_by_allowlist(allow_entries, server):
             continue
+        if _claude_permission_gates(gated_rules, server):
+            # Claude would deny or ask before calling this server's tools; a
+            # check cannot answer that, so the listing declines.
+            skipped[name] = "has tools Claude's permission rules deny or ask about"
+            continue
         if _needs_interactive_auth(server, effective_launch_env):
             skipped[name] = "needs an interactive sign-in"
             continue
@@ -263,8 +272,9 @@ def _claude_mcp_admission(
     cwd: Path | None,
     launch_env: Mapping[str, str] | None,
     selection: ClaudeLaunchSelection | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """The (allow, deny) MCP entries the session's Claude launch applies, merged.
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """The (allow, deny) MCP entries the session's Claude launch applies, merged, and its
+    ``permissions.deny``/``permissions.ask`` rules that name MCP tools.
 
     ``allowedMcpServers`` and ``deniedMcpServers`` are read from the user, project and
     managed settings files that launch reads. A file that exists but is malformed, or an
@@ -274,7 +284,7 @@ def _claude_mcp_admission(
     :raises ValueError: When a restriction cannot be evaluated.
     """
     if cwd is None or launch_env is None:
-        return [], []
+        return [], [], []
     from omnigent.mcp_disabled_servers import _claude_inherited_settings_paths
 
     # The launch's own traversal: user, project, local and managed settings, including
@@ -284,8 +294,20 @@ def _claude_mcp_admission(
     candidates = _claude_inherited_settings_paths(cwd, "claude-native", launch_env, sources)
     allow: list[dict[str, Any]] = []
     deny: list[dict[str, Any]] = []
+    gated: list[str] = []
 
     def collect(layer: Mapping[str, Any], origin: object) -> None:
+        permissions = layer.get("permissions")
+        if permissions is not None:
+            if not isinstance(permissions, dict):
+                raise ValueError(f"malformed permissions in {origin}")
+            for key in ("deny", "ask"):
+                rules = permissions.get(key)
+                if rules is None:
+                    continue
+                if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+                    raise ValueError(f"malformed permissions.{key} in {origin}")
+                gated.extend(rule for rule in rules if rule.startswith("mcp__"))
         for key, collected in (("allowedMcpServers", allow), ("deniedMcpServers", deny)):
             entries = layer.get(key)
             if entries is None:
@@ -318,7 +340,27 @@ def _claude_mcp_admission(
         # The launch's effective inline --settings value applies after the files.
         for layer in selection.settings_layers:
             collect(layer, "an inline --settings value")
-    return allow, deny
+    return allow, deny, gated
+
+
+def _claude_tool_server_name(name: str) -> str:
+    """A server name as Claude writes it in ``mcp__<server>__<tool>`` tool names."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+def _claude_permission_gates(rules: list[str], server: ConfiguredMcpServer) -> bool:
+    """Whether a deny or ask rule could name one of ``server``'s tools.
+
+    Matched on the rule's server part, normalized as Claude names tools; a plugin
+    server's name may carry a plugin prefix, so a suffix match counts too, and a
+    wildcard server part is assumed to match.
+    """
+    wanted = _claude_tool_server_name(server.summary["name"])
+    for rule in rules:
+        server_part = rule[len("mcp__") :].split("__", 1)[0]
+        if "*" in server_part or server_part == wanted or server_part.endswith("_" + wanted):
+            return True
+    return False
 
 
 def _managed_settings_roots() -> set[Path]:
@@ -608,7 +650,20 @@ async def list_harness_tools(
         # exhausted one declines with its reason.
         skipped["session"] = "harness discovery timed out"
         return [], skipped
+    if not await asyncio.to_thread(_within_listing_bytes, schemas):
+        skipped["session"] = "the harness listing is larger than a check reads"
+        return [], skipped
     return schemas, skipped
+
+
+def _within_listing_bytes(schemas: list[dict[str, Any]]) -> bool:
+    """Whether the schemas render within ``MAX_LISTING_BYTES``, stopping at the bound."""
+    total = 0
+    for schema in schemas:
+        total += len(json.dumps(schema, default=str).encode("utf-8"))
+        if total > MAX_LISTING_BYTES:
+            return False
+    return True
 
 
 async def call_harness_tool(

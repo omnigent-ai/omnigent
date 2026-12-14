@@ -48,8 +48,7 @@ TRIGGER_CHECK_MAX_HANDLED_PER_POLL = 10
 # A poll is sent when the last recorded poll is at least this old, so a quiet source never stalls.
 # These are the defaults; a deployment can change them, within the bounds below.
 TRIGGER_CHECK_MAX_SKIP_SECONDS = 60 * 60
-# The base poll interval main already gives a due trigger; the safety net is
-# never shorter than it.
+# The base poll interval of a due trigger; the safety net is never shorter than it.
 TRIGGER_POLL_SECONDS = 2 * 60
 
 # A deployment's per-trigger check cadence, clamped: a check may run at most
