@@ -4130,6 +4130,22 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
+        elif exc.code == ErrorCode.HOST_OFFLINE:
+            # Same reasoning as RUNNER_UNAVAILABLE: the user's own host is
+            # offline and the client holds the message until it reconnects.
+            _logger.warning(
+                "Host offline: %s",
+                exc.message,
+                extra=_error_audit_extra(
+                    request,
+                    phase="unavailable",
+                    code=str(exc.code),
+                    http_status=str(exc.http_status),
+                    error_category=exc.category.value,
+                    error_impact=exc.impact.value,
+                    error_phase=exc.phase.value,
+                ),
+            )
         elif exc.http_status >= 500:
             _logger.error(
                 "Internal error: %s",
