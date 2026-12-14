@@ -141,6 +141,9 @@ function locate(
   return null;
 }
 
+// An opening code fence with its info string, through the line break.
+const FENCE_LINE = /^[ \t>]*(?:`{3,}|~{3,})[^\n]*\n/;
+
 function holdsInlineWhitespace(parent: HastParent): boolean {
   return parent.type === "element" && !CONTAINER_TAGS.has((parent as HastElement).tagName);
 }
@@ -161,13 +164,32 @@ export function rehypeSourceOffsets() {
       inCode: boolean,
     ): number => {
       let cursor = parentRange?.[0] ?? 0;
+      // A fenced block's body starts after its opening fence and info string,
+      // which can repeat the body's text.
+      const parentTag = parent.type === "element" ? (parent as HastElement).tagName : "";
+      if (parentRange && source && (parentTag === "code" || parentTag === "pre")) {
+        const fence = FENCE_LINE.exec(source.slice(parentRange[0], parentRange[1]));
+        if (fence) cursor = parentRange[0] + fence[0].length;
+      }
       // Unplaced text waiting for the next placed sibling to bound its range.
       let unplaced: { index: number; start: number }[] = [];
       const place = (end: number) => {
+        // Several rebuilt nodes share one gap (`:rocket::fire:` renders two
+        // glyph nodes), so each takes its own shortcode from the front of it.
+        let at = unplaced[0]?.start ?? 0;
         for (const { index, start } of unplaced) {
           if (end > start) {
             const text = parent.children[index] as HastText;
-            parent.children[index] = wrap(text, [start, end], block, inCode);
+            let range: [number, number] = [start, end];
+            if (unplaced.length > 1) {
+              SHORTCODE_PATTERN.lastIndex = at;
+              const shortcode = SHORTCODE_PATTERN.exec(source)?.[0];
+              if (shortcode && at + shortcode.length <= end) {
+                range = [at, at + shortcode.length];
+                at += shortcode.length;
+              }
+            }
+            parent.children[index] = wrap(text, range, block, inCode);
           }
         }
         unplaced = [];
@@ -231,6 +253,12 @@ const SHORTCODE_PATTERN = /:\+1:|:-1:|:[\w-]+:/y;
 const EMOJI_PATTERN =
   /(?:[#*0-9]\ufe0f?\u20e3|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\p{Regional_Indicator}|\u200d|\ufe0f|[\u{e0020}-\u{e007f}])+/uy;
 const ESCAPABLE = /[!-/:-@[-`{-~]/;
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function firstGrapheme(text: string): string {
+  return graphemes.segment(text)[Symbol.iterator]().next().value?.segment ?? "";
+}
 
 let entityDecoder: HTMLTextAreaElement | null = null;
 
@@ -319,9 +347,14 @@ export function alignTextToSource(
     if (!verbatim && char === ":") {
       SHORTCODE_PATTERN.lastIndex = position;
       const shortcode = SHORTCODE_PATTERN.exec(source)?.[0];
-      EMOJI_PATTERN.lastIndex = index;
+      // One shortcode renders one emoji sequence, even when several are adjacent.
+      const first = text.slice(index).length > 0 ? firstGrapheme(text.slice(index)) : "";
+      EMOJI_PATTERN.lastIndex = 0;
       const glyph =
-        shortcode && position + shortcode.length <= end && EMOJI_PATTERN.exec(text)?.[0];
+        shortcode &&
+        position + shortcode.length <= end &&
+        EMOJI_PATTERN.exec(first)?.[0] === first &&
+        first;
       if (shortcode && glyph) return [glyph.length, shortcode.length];
     }
     return char === text[index] ? [1, 1] : null;

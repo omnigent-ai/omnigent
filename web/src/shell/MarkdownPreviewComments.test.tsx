@@ -194,6 +194,9 @@ describe("commenting on a selection in the Markdown preview", () => {
     ["a decoded entity", "Tom &amp; Jerry\n", "Tom & Jerry", "Tom & Jerry", "Tom &amp; Jerry"],
     ["text after an emoji shortcode", "Ship it :rocket: now\n", "now", "now", "now"],
     ["indented code in a quote", "> ```\n> a\n>  b\n> ```\n", "a\n b", "a\n b", "a\n>  b"],
+    ["a fenced body repeating its language", "```echo\necho\n```\n", "echo", "echo", "echo"],
+    ["adjacent emoji", "Done :rocket::fire: ok\n", "\u{1F525} ok", "\u{1F525} ok", ":fire: ok"],
+    ["adjacent emoji before the first", "Done :rocket::fire:\n", "\u{1F680}", "\u{1F680}", ":rocket:"],
     ["a quote's continuation line", "> alpha\n> beta\n", "pha\nbe", "pha\nbe", "pha\n> be"],
     [
       "two paragraphs",
@@ -257,6 +260,17 @@ describe("commenting on a selection in the Markdown preview", () => {
     const anchor = onSetActiveSelection.mock.calls[0][0] as ActiveSelection;
     expect(anchor.anchor_content).toBe(quote);
     expect(content.slice(anchor.start_index, anchor.end_index)).toBe(sourceSlice);
+  });
+
+  it("anchors a fenced body to the body, not a repeated info string", () => {
+    const onSetActiveSelection = vi.fn();
+    renderPreview("```echo\necho\n```\n", { onSetActiveSelection });
+
+    selectRendered("echo");
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+
+    const anchor = onSetActiveSelection.mock.calls[0][0] as ActiveSelection;
+    expect([anchor.start_index, anchor.end_index]).toEqual([8, 12]);
   });
 
   it("anchors text after an entity past the whole reference", () => {
