@@ -1,4 +1,4 @@
-import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { renderSidebar, setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { conversation as conv, conversationPage } from "@/test/sidebarMockHelpers";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -109,6 +109,7 @@ async function dropOnto(
 }
 
 beforeEach(() => {
+  setSidebarWidth(400);
   mocks.projects = [];
   mocks.projectRows = [];
   mocks.filterHonored = true;

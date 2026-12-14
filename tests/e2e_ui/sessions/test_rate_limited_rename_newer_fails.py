@@ -16,6 +16,8 @@ import pytest
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Locator, Page, Request, Route, expect
 
+from tests._helpers.sidebar import session_actions_panel
+
 _TIMEOUT_MS = 30_000
 _PLATFORM_LIMIT = {
     "headers": {"Retry-After": "1"},
@@ -82,7 +84,7 @@ def _rename_from_header(page: Page, title: str) -> None:
 def _rename_from_row(page: Page, row: Locator, title: str) -> None:
     """Rename a session inline from its sidebar row's menu."""
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    session_actions_panel(page).get_by_test_id("conversation-actions").click()
     page.get_by_test_id("rename-conversation").click()
     edit = page.get_by_test_id("rename-conversation-input")
     edit.fill(title)

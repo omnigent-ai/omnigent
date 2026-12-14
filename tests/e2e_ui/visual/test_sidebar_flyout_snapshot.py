@@ -146,6 +146,15 @@ def test_pinned_project_flyout_matches_baseline(
     """
     page = snapshot_page
 
+    # Keep the existing inline flyout baseline at its original sidebar width.
+    page.add_init_script("""(() => {
+        const matchMedia = window.matchMedia.bind(window);
+        window.matchMedia = query => query === '(pointer: coarse)'
+            ? { ...matchMedia(query), matches: true,
+                addEventListener: () => {}, removeEventListener: () => {} }
+            : matchMedia(query);
+    })();""")
+
     # Pin the clock so the row's relative-time pill renders a constant string;
     # only Date.now is frozen, so the flyout's openDelay timer still fires.
     page.clock.set_fixed_time(datetime.fromtimestamp(_NOW_S, tz=UTC))

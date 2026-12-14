@@ -18,6 +18,8 @@ from uuid import uuid4
 import httpx
 from playwright.sync_api import APIResponse, Page, Route, expect
 
+from tests._helpers.sidebar import session_actions_panel
+
 _TIMEOUT_MS = 30_000
 
 
@@ -35,7 +37,7 @@ def _rename_from_sidebar(page: Page, session_id: str, title: str) -> None:
     row = page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]'))
     # Hover first so the desktop hover-revealed kebab trigger is interactable.
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    session_actions_panel(page).get_by_test_id("conversation-actions").click()
     page.get_by_test_id("rename-conversation").click()
     edit = page.get_by_test_id("rename-conversation-input")
     expect(edit).to_be_visible()

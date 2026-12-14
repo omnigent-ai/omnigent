@@ -16,6 +16,7 @@ import pytest
 from playwright.sync_api import Browser, Locator, Page, expect
 
 from tests._helpers.browser import user_page
+from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.collaboration._multi_user_server import (
     ADMIN_EMAIL,
     MultiUserServer,
@@ -98,12 +99,13 @@ def _pin_row(page: Page, session_id: str) -> None:
     row = _row(page, session_id)
     expect(row).to_be_visible(timeout=30_000)
     row.hover()
-    pin_button = row.get_by_test_id("quick-pin-conversation")
+    pin_button = session_actions_panel(page).get_by_test_id("quick-pin-conversation")
     expect(pin_button).to_have_attribute("aria-label", "Pin conversation")
     pin_button.click()
     # The toggle flips to unpin once the pin lands — proves it went through the
     # sidebar's pin state, not a local no-op.
-    expect(_row(page, session_id).get_by_test_id("quick-pin-conversation")).to_have_attribute(
+    _row(page, session_id).hover()
+    expect(session_actions_panel(page).get_by_test_id("quick-pin-conversation")).to_have_attribute(
         "aria-label", "Unpin conversation", timeout=15_000
     )
 
