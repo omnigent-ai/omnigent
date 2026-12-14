@@ -58,6 +58,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
+from urllib.parse import quote
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
@@ -91,6 +92,7 @@ from omnigent.inner.os_env import OSEnvironment, create_os_environment
 from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.native.native_policy_hook import decode_json_object_arguments
 from omnigent.process_logging import current_process_log_path, display_log_path
+from omnigent.runtime.telemetry import current_session_id
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -637,6 +639,8 @@ class AcpExecutor(Executor):
         self._session_id: str | None = None
         self._initialized: bool = False
         self._image_supported: bool = False
+        # Whether ``initialize`` accepted embedded resources in a prompt.
+        self._embedded_context_supported: bool = False
         # Set from the initialize result when the extension says the agent steers a
         # running turn with the next prompt; cleared with the handshake state.
         self._steering_supported: bool = False
@@ -718,6 +722,7 @@ class AcpExecutor(Executor):
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
         self._image_supported = False
+        self._embedded_context_supported = False
         self._steering_supported = False
         self._authenticated = False
         self._auth_advertisement = {}
@@ -1013,6 +1018,7 @@ class AcpExecutor(Executor):
             else {}
         )
         self._image_supported = bool(prompt_caps.get("image"))
+        self._embedded_context_supported = bool(prompt_caps.get("embeddedContext"))
         # Stash the advertised auth methods but do NOT authenticate here:
         # sending an unsolicited ``authenticate`` would change the handshake
         # for every agent that advertises methods informationally (or is
@@ -1705,9 +1711,44 @@ class AcpExecutor(Executor):
         )
         return "\n".join(lines)
 
+    def _replayed_history(
+        self, prior: Sequence[Message], user_text: str
+    ) -> tuple[list[_AcpJsonObject], str]:
+        """Give a fresh session the earlier turns: blocks sent before the prompt, and its text.
+
+        A vendor handoff goes in an embedded resource when the agent accepts one, so the
+        new message stays its own block; otherwise the history prefixes the message text.
+        """
+        render = self._extension.history_handoff
+        if render is None:
+            history = self._history_prefix(prior)
+        else:
+            tool_names = frozenset(str(tool.get("name")) for tool in self._omnigent_tools)
+            history = render(prior, tool_names)
+            if self._embedded_context_supported:
+                return [self._handoff_resource(history)], user_text
+        return [], f"{history}\n\nuser: {user_text}" if user_text else history
+
+    def _handoff_resource(self, document: str) -> _AcpJsonObject:
+        """An embedded Markdown resource carrying *document*, named for the Omnigent session."""
+        # The Omnigent id is bound only while telemetry is on; else the agent's id is closest.
+        session_id = current_session_id() or self._session_id or "unknown"
+        return {
+            "type": "resource",
+            "resource": {
+                "uri": f"omnigent://session/{quote(session_id, safe='')}/handoff.md",
+                "mimeType": "text/markdown",
+                "text": document,
+            },
+        }
+
     # ------------------------------------------------------------------
     # Executor interface
     # ------------------------------------------------------------------
+
+    def replays_tool_history(self) -> bool:
+        """Keep tool calls and results in history when the vendor renders a handoff."""
+        return self._extension.history_handoff is not None
 
     def handles_tools_internally(self) -> bool:
         """True — the ACP agent runs its own tool loop.
@@ -2249,9 +2290,11 @@ class AcpExecutor(Executor):
         # (after the agent process exits) or a session reset doesn't drop the
         # thread. A ``/model`` switch no longer respawns — it reconfigures the
         # live session (see ``_apply_model_override``) — so it never reaches here.
+        context_blocks: list[_AcpJsonObject] = []
         if fresh_session and latest_user_idx is not None and latest_user_idx > 0:
-            history_prefix = self._history_prefix(messages[:latest_user_idx])
-            user_text = f"{history_prefix}\n\nuser: {user_text}" if user_text else history_prefix
+            context_blocks, user_text = self._replayed_history(
+                messages[:latest_user_idx], user_text
+            )
 
         # ACP has no system-prompt field. When inject_system_prompt is enabled
         # (the default), fold the Omnigent system prompt into the first turn so
@@ -2265,7 +2308,11 @@ class AcpExecutor(Executor):
                 and self._config.inject_system_prompt
                 and not self._system_prompt_in_session
             ):
-                user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
+                if context_blocks:
+                    # Instructions lead, as when the history is prompt text.
+                    context_blocks.insert(0, {"type": "text", "text": system_prompt})
+                else:
+                    user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
             self._system_prompt_sent = True
 
         # Drain stale items from a prior turn, plus anything the switch above queued.
@@ -2274,7 +2321,7 @@ class AcpExecutor(Executor):
         loop = asyncio.get_event_loop()
         turns: dict[int, _PromptTurn] = {}
         first = self._start_prompt(
-            turns, self._prompt_blocks(user_text, image_blocks), input_item_id
+            turns, [*context_blocks, *self._prompt_blocks(user_text, image_blocks)], input_item_id
         )
         self._active_prompt_request_id = first.request_id
         self._cancel_grace_deadline = None
