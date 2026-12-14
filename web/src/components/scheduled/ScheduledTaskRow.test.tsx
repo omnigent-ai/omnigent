@@ -6,6 +6,10 @@
 // uses pointerDown on the trigger (matching the TasksPage tests).
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { factoryKeys } from "@/lib/factoryApi";
+import factorySlackManager from "./__fixtures__/factorySlackManager.json";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ScheduledTaskRow } from "./ScheduledTaskRow";
@@ -62,7 +66,7 @@ const NOW = new Date("2026-03-10T12:00:00Z");
 function renderRow(
   t: ScheduledTask,
   handlers: Partial<Parameters<typeof ScheduledTaskRow>[0]> = {},
-  { detailPage = false }: { detailPage?: boolean } = {},
+  { detailPage = false, factory = false }: { detailPage?: boolean; factory?: boolean } = {},
 ) {
   const props = {
     task: t,
@@ -74,19 +78,26 @@ function renderRow(
     busy: false,
     ...handlers,
   };
+  const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  queryClient.setQueryData(
+    [...factoryKeys.slackLinks("1".repeat(32)), "watchers"],
+    [{ id: "2".repeat(32), manager_task_id: t.id, desired_state: "active" }],
+  );
   render(
-    <CapabilitiesProvider
-      info={{
-        ...FALLBACK_SERVER_INFO,
-        features: { automations_v2: detailPage },
-      }}
-    >
-      <MemoryRouter>
-        <TooltipProvider>
-          <ScheduledTaskRow {...props} />
-        </TooltipProvider>
-      </MemoryRouter>
-    </CapabilitiesProvider>,
+    <QueryClientProvider client={queryClient}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { automations_v2: detailPage, factory },
+        }}
+      >
+        <MemoryRouter>
+          <TooltipProvider>
+            <ScheduledTaskRow {...props} />
+          </TooltipProvider>
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
   );
   return props;
 }
@@ -377,4 +388,79 @@ describe("right-click context menu", () => {
     fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
     expect(screen.queryByTestId("task-run-now")).toBeNull();
   });
+});
+
+describe("Factory watcher restrictions", () => {
+  it.each(
+    (["active", "paused"] as const).flatMap((state) =>
+      (["dropdown", "context"] as const).flatMap((menu) =>
+        (
+          [
+            ["task-edit", 2],
+            ["task-delete", 4],
+            ["task-pause-toggle", 3],
+          ] as const
+        ).flatMap(([control, arrowSteps]) =>
+          (["hover", "focus", "click"] as const).map((interaction) => ({
+            state,
+            menu,
+            control,
+            interaction,
+            arrowSteps,
+          })),
+        ),
+      ),
+    ),
+  )(
+    "explains $control by $interaction in the $menu menu when $state",
+    async ({ state, menu, control, interaction, arrowSteps }) => {
+      const user = userEvent.setup({ skipHover: true });
+      const props = renderRow(
+        task({ prompt: factorySlackManager.prompt, state }),
+        {},
+        { factory: true },
+      );
+      if (menu === "dropdown")
+        fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+      else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+      const item = screen.getByTestId(control);
+      if (interaction === "hover") await user.hover(item.parentElement!);
+      else if (interaction === "click") await user.click(item);
+      else {
+        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
+        expect(item).toHaveFocus();
+        expect(screen.getByRole("tooltip")).toBeVisible();
+        await user.keyboard(state === "active" ? "{Enter}" : " ");
+      }
+      expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
+        "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
+      );
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(item);
+      expect(props.onEdit).not.toHaveBeenCalled();
+      expect(props.onDelete).not.toHaveBeenCalled();
+      expect(props.onPauseToggle).not.toHaveBeenCalled();
+      if (interaction === "focus") {
+        cleanup();
+        const ordinary = renderRow(task({ state }), {}, { factory: true });
+        if (menu === "dropdown")
+          fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+        else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+        const enabled = screen.getByTestId(control);
+        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps - 1));
+        expect(enabled).toHaveFocus();
+        expect(enabled).not.toHaveAttribute("aria-disabled", "true");
+        await user.hover(enabled);
+        expect(screen.queryByRole("tooltip")).toBeNull();
+        fireEvent.click(enabled);
+        const handler =
+          control === "task-edit"
+            ? ordinary.onEdit
+            : control === "task-delete"
+              ? ordinary.onDelete
+              : ordinary.onPauseToggle;
+        expect(handler).toHaveBeenCalled();
+      }
+    },
+  );
 });

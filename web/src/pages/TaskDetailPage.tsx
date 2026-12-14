@@ -619,7 +619,12 @@ function TaskDetailContent({
               </Button>
             ))
           )}
-          <OwnerOnly readOnly={readOnly} label="Edit automation" reason={OWNER_ONLY_REASONS.edit}>
+          <OwnerOnly
+            readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
+            label="Edit automation"
+            reason={OWNER_ONLY_REASONS.edit}
+          >
             <Button
               variant="ghost"
               size="icon-sm"
@@ -633,6 +638,7 @@ function TaskDetailContent({
           </OwnerOnly>
           <OwnerOnly
             readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
             label="Delete automation"
             reason={OWNER_ONLY_REASONS.delete}
           >
@@ -682,6 +688,7 @@ function TaskDetailContent({
         {/* ON = active. handlePauseToggle derives the next state from `paused`. */}
         <OwnerOnly
           readOnly={readOnly}
+          watcherRestricted={watcher.restricted}
           label={paused ? "Resume automation" : "Pause automation"}
           reason={paused ? OWNER_ONLY_REASONS.resume : OWNER_ONLY_REASONS.pause}
         >
@@ -911,21 +918,27 @@ function TaskDetailContent({
   );
 }
 
-/** Shows an owner-only control disabled, with a tooltip saying why, to a viewer. */
+/** Explains owner-only and Slack link restrictions beside a disabled control. */
 function OwnerOnly({
   readOnly,
+  watcherRestricted = false,
   label,
   reason,
   children,
 }: {
   readOnly: boolean;
+  watcherRestricted?: boolean;
   label: string;
   reason: string;
   children: ReactNode;
 }) {
-  if (!readOnly) return children;
+  if (!readOnly && !watcherRestricted) return children;
   return (
-    <DisabledActionTooltip reason={reason} label={label}>
+    <DisabledActionTooltip
+      reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : reason}
+      label={label}
+      openOnClick={watcherRestricted}
+    >
       {children}
     </DisabledActionTooltip>
   );

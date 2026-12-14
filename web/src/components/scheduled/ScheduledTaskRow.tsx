@@ -296,33 +296,65 @@ interface TaskMenuItemProps {
   children?: ReactNode;
   variant?: "default" | "destructive";
   disabled?: boolean;
+  "aria-disabled"?: boolean;
+  "aria-describedby"?: string;
+  className?: string;
   onSelect?: (event: Event) => void;
   "data-testid"?: string;
 }
 
-// A menu action shown but disabled, with a tooltip saying why. Disabled items
-// take no pointer events, so the wrapper owns the hover.
+// The wrapper owns hover for disabled controls. Restricted watcher actions stay
+// in the menu's focus order with aria-disabled so keyboard users can read why.
 function DisabledTaskMenuItem({
   Item,
   reason,
   testId,
+  explainOnActivation = false,
   children,
 }: {
   Item: ComponentType<TaskMenuItemProps>;
   reason: string;
   testId: string;
+  explainOnActivation?: boolean;
   children: ReactNode;
 }) {
+  const [open, setOpen] = useState(false);
+  const reasonId = useId();
   return (
-    <Tooltip>
+    <Tooltip open={explainOnActivation ? open : undefined} onOpenChange={setOpen}>
       <TooltipTrigger asChild>
-        <div>
-          <Item disabled data-testid={testId}>
+        <div
+          onClick={
+            explainOnActivation
+              ? (event) => {
+                  event.preventDefault();
+                  setOpen(true);
+                }
+              : undefined
+          }
+        >
+          <Item
+            disabled={!explainOnActivation}
+            {...(explainOnActivation ? { "aria-disabled": true } : {})}
+            aria-describedby={explainOnActivation && open ? reasonId : undefined}
+            className={explainOnActivation ? "cursor-default opacity-50" : undefined}
+            onSelect={
+              explainOnActivation
+                ? (event) => {
+                    event.preventDefault();
+                    setOpen(true);
+                  }
+                : undefined
+            }
+            data-testid={testId}
+          >
             {children}
           </Item>
         </div>
       </TooltipTrigger>
-      <TooltipContent side="left">{reason}</TooltipContent>
+      <TooltipContent id={reasonId} side="left">
+        {reason}
+      </TooltipContent>
     </Tooltip>
   );
 }
@@ -379,6 +411,9 @@ function TaskMenuItems({
           Item={Item}
           reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : ownerOnlyReason}
           testId={testId}
+          explainOnActivation={
+            watcherRestricted && ["task-edit", "task-delete", "task-pause-toggle"].includes(testId)
+          }
         >
           {children}
         </DisabledTaskMenuItem>
