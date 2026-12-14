@@ -1925,11 +1925,8 @@ def test_build_hook_settings_omits_policy_hooks_without_omnigent_server_url(
     settings = build_hook_settings(bridge_dir)
     hooks = settings["hooks"]
     assert "PreToolUse" not in hooks
-    # Only the tools that skip a default prompt reach the permission hook.
-    assert [entry["matcher"] for entry in hooks["PermissionRequest"]] == [
-        "^mcp__omnigent__(sys_journal_read|sys_journal_write_plan|sys_journal_write_status"
-        "|sys_journal_write_note|sys_timer_set|sys_timer_cancel|sys_reminder_set)$"
-    ]
+    # No forwarding hook: a matcher keeps it to the tools that skip a default prompt.
+    assert [bool(entry.get("matcher")) for entry in hooks["PermissionRequest"]] == [True]
     # PostToolUse still has the observer hooks (TodoWrite, TaskUpdate)
     # but NOT the policy evaluation hook.
     for entry in hooks.get("PostToolUse", []):

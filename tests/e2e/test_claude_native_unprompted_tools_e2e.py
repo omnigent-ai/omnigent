@@ -17,6 +17,7 @@ nor stand in for the managed-settings scenario. Run with::
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -34,7 +35,10 @@ from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from tests._helpers.native_session import create_native_session
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, send_user_text
-from tests._helpers.system_config import system_config_runner_bootstrap
+from tests._helpers.system_config import (
+    system_config_isolation_unavailable,
+    system_config_runner_bootstrap,
+)
 from tests.e2e._native_tool_prompts import (
     FAMILY_CALLS,
     NOTE_BODY,
@@ -48,8 +52,17 @@ from tests.e2e._native_tool_prompts import (
 )
 from tests.e2e.conftest import configure_mock_llm, set_fallback_mock_llm
 
+# CI provides the namespaces and overlay, so a missing one fails there instead of skipping.
+_ISOLATION_UNAVAILABLE = (
+    None if os.environ.get("GITHUB_ACTIONS") == "true" else system_config_isolation_unavailable()
+)
+
 pytestmark = [
     pytest.mark.posix_only,
+    pytest.mark.skipif(
+        _ISOLATION_UNAVAILABLE is not None,
+        reason=f"cannot give the runner test-owned /etc config: {_ISOLATION_UNAVAILABLE}",
+    ),
     pytest.mark.skipif(
         sys.platform != "linux" or shutil.which("claude") is None or shutil.which("tmux") is None,
         reason="requires Linux, Claude Code and tmux",
@@ -123,8 +136,14 @@ class _ClaudeStack:
             )
         )
 
-    def run(self, mode: str, calls: tuple[tuple[str, dict[str, Any]], ...]) -> ToolRun:
-        """Run *calls* in one new session in *mode*; stop at a prompt or once all return."""
+    def run(
+        self, mode: str, calls: tuple[tuple[str, dict[str, Any]], ...], *, approve: bool = False
+    ) -> ToolRun:
+        """Run *calls* in one new session in *mode*; stop at a prompt or once all return.
+
+        With *approve*, answer the prompt the way a person would and record in
+        ``extra["approved"]`` what the turn showed afterwards.
+        """
         marker = f"UNPROMPTED_{uuid.uuid4().hex[:10]}"
         session_id = str(
             create_native_session(
@@ -179,27 +198,33 @@ class _ClaudeStack:
             )
             send_user_text(self.client, session_id=session_id, text=f"Use the tools. {run_token}")
             run = observe_calls(self.client, self.mock_url, session_id, call_ids)
-            run.pane = self._pane(session_id)
+            run.pane = self._tmux(session_id, "capture-pane", "-p")
+            if approve:
+                if run.cards:
+                    elicitation_id = json.loads(run.cards[0])["elicitation_id"]
+                    self.client.post(
+                        f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+                        json={"action": "accept"},
+                    ).raise_for_status()
+                else:
+                    # Claude's own dialog, answered in the terminal: its first choice is Yes.
+                    self._tmux(session_id, "send-keys", "Enter")
+                run.extra["approved"] = observe_calls(
+                    self.client, self.mock_url, session_id, call_ids
+                )
             return run
         finally:
             self.client.delete(f"/v1/sessions/{session_id}")
 
-    def _pane(self, session_id: str) -> str:
-        """The Claude pane as the person sees it, for a terminal-only dialog and diagnostics."""
+    def _tmux(self, session_id: str, *command: str) -> str:
+        """Run a tmux command on the session's Claude pane, as the person's terminal would."""
         labels = session_snapshot(self.client, session_id).get("labels") or {}
         bridge_dir = bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id)
         try:
             pane = json.loads((bridge_dir / "tmux.json").read_text())
+            socket, target = pane["socket_path"], pane["tmux_target"]
             return subprocess.run(
-                [
-                    "tmux",
-                    "-S",
-                    pane["socket_path"],
-                    "capture-pane",
-                    "-p",
-                    "-t",
-                    pane["tmux_target"],
-                ],
+                ["tmux", "-S", socket, command[0], "-t", target, *command[1:]],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -271,10 +296,14 @@ def test_a_tool_outside_the_families_still_prompts(
 def test_explicit_rules_still_apply(
     stacks: Callable[[str], _ClaudeStack], profile: str, mode: str
 ) -> None:
-    """A deny rule still refuses its tool, and an ask rule still prompts for its own."""
+    """A deny rule still refuses its tool, and an ask rule still prompts for its own.
+
+    The prompt is a real approval: answering it, on the web card or in Claude's own
+    dialog, runs the tool.
+    """
     denied = next(call for call in FAMILY_CALLS if call[0] == _DENIED)
     asked = next(call for call in FAMILY_CALLS if call[0] == _ASKED)
-    run = stacks(profile).run(mode, (denied, asked))
+    run = stacks(profile).run(mode, (denied, asked), approve=True)
     report = run.report()
     print(report)
     denied_result, asked_result = run.results.values()
@@ -284,3 +313,8 @@ def test_explicit_rules_still_apply(
     assert asked_result is None, f"the asked tool ran without approval\n{report}"
     assert NOTE_BODY not in run.journal, f"the asked note was written\n{report}"
     assert '"started"' not in run.journal, f"the denied status was written\n{report}"
+    approved: ToolRun = run.extra["approved"]
+    after = approved.results[list(approved.results)[1]]
+    assert after is not None, f"the approved call never returned\n{approved.report()}"
+    assert not after.startswith("is_error=True"), approved.report()
+    assert NOTE_BODY in approved.journal, f"the approved note is missing\n{approved.report()}"

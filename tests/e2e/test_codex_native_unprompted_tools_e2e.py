@@ -18,6 +18,7 @@ model traffic nor stand in for the managed-config scenario. Run with::
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -37,7 +38,10 @@ from tests._helpers.mock_llm import advertised_tool_names
 from tests._helpers.native_session import create_native_session
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, send_user_text
-from tests._helpers.system_config import system_config_runner_bootstrap
+from tests._helpers.system_config import (
+    system_config_isolation_unavailable,
+    system_config_runner_bootstrap,
+)
 from tests.e2e._native_tool_prompts import (
     FAMILY_CALLS,
     NOTE_BODY,
@@ -50,8 +54,17 @@ from tests.e2e._native_tool_prompts import (
 )
 from tests.e2e.conftest import configure_mock_llm, get_mock_requests, set_fallback_mock_llm
 
+# CI provides the namespaces and overlay, so a missing one fails there instead of skipping.
+_ISOLATION_UNAVAILABLE = (
+    None if os.environ.get("GITHUB_ACTIONS") == "true" else system_config_isolation_unavailable()
+)
+
 pytestmark = [
     pytest.mark.posix_only,
+    pytest.mark.skipif(
+        _ISOLATION_UNAVAILABLE is not None,
+        reason=f"cannot give the runner test-owned /etc config: {_ISOLATION_UNAVAILABLE}",
+    ),
     pytest.mark.skipif(
         sys.platform != "linux" or shutil.which("codex") is None or shutil.which("tmux") is None,
         reason="requires Linux, the Codex CLI and tmux",

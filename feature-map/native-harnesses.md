@@ -138,9 +138,13 @@ implements them separately, so a fix for one harness does not reach the others.
   approval waits from the five-minute execution budget. A pending approval
   stays pending past five minutes; rejection or expiry does not run the tool.
   Cancellation or a disconnected caller releases that call's pending approval.
-  Claude runs Omnigent's timer and journal tools, and scheduled-task create and
-  update, without its own prompt or auto-mode check; Omnigent's policies still
-  apply to them. In a session a person started in auto or in a mode that skips
+  Claude runs Omnigent's journal, timer and reminder tools, and scheduled-task
+  create and update, without its own prompt or auto-mode check; Omnigent's policies
+  still apply to them, and so do explicit ask and deny rules. In plan mode, an
+  explicit ask rule for a journal, timer or reminder tool shows Claude's own dialog
+  in the terminal rather than a chat card; the sidebar marks the session as needing
+  input. Codex pre-approves the same tools unless its launch arguments or managed
+  config set their `approval_mode` to `prompt`. In a session a person started in auto or in a mode that skips
   approval, the scheduled-task review allows some changes without asking (see
   `docs/AUTOMATIONS.md`).
 - `questions`: Claude's questions show an answer form in chat. An answer

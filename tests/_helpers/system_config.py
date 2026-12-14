@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 #: The ``/etc`` directories Claude Code (managed settings) and Codex (system,
@@ -30,13 +32,36 @@ for source, target, kind, flags, data in (
 ):
     if libc.mount(source, target, kind, flags, data) != 0:
         raise OSError(ctypes.get_errno(), f"cannot mount {{target!r}} for test system config")
-sys.argv = ["omnigent.runner._entry"]
-runpy.run_module("omnigent.runner._entry", run_name="__main__", alter_sys=True)
+{run}
 """
+_RUN_RUNNER = """sys.argv = ["omnigent.runner._entry"]
+runpy.run_module("omnigent.runner._entry", run_name="__main__", alter_sys=True)"""
 
 
-@contextmanager
-def system_config_runner_bootstrap(files: Mapping[str, str]) -> Iterator[str]:
+def system_config_isolation_unavailable() -> str | None:
+    """
+    Why this host cannot run :func:`system_config_runner_bootstrap`, if it cannot.
+
+    It needs Linux, unprivileged user namespaces, ``user.*`` xattrs where the overlay's
+    upper layer lives and an overlay mounted with ``userxattr``.
+
+    :returns: The reason, e.g. ``"[Errno 1] Operation not permitted"``, or ``None``.
+    """
+    if sys.platform != "linux":
+        return "requires Linux"
+    try:
+        with _bootstrap({}, "pass") as code:
+            probe = subprocess.run(
+                [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+            )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return str(error)
+    if probe.returncode != 0:
+        return probe.stderr.strip().splitlines()[-1] if probe.stderr.strip() else "probe failed"
+    return None
+
+
+def system_config_runner_bootstrap(files: Mapping[str, str]) -> AbstractContextManager[str]:
     """
     Yield ``ServerRunner.start_runner(bootstrap=...)`` code over test-owned system config.
 
@@ -47,8 +72,13 @@ def system_config_runner_bootstrap(files: Mapping[str, str]) -> Iterator[str]:
 
     :param files: Contents by path under ``/etc``, e.g.
         ``{"claude-code/managed-settings.json": '{"permissions": {}}'}``.
-    :returns: Python source for ``python -c``.
+    :returns: A context whose value is Python source for ``python -c``.
     """
+    return _bootstrap(files, _RUN_RUNNER)
+
+
+@contextmanager
+def _bootstrap(files: Mapping[str, str], run: str) -> Iterator[str]:
     # An overlay's upper layer cannot live on overlayfs, which /tmp can be.
     parent = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None
     root = Path(tempfile.mkdtemp(prefix="omnigent-etc-", dir=parent))
@@ -65,6 +95,6 @@ def system_config_runner_bootstrap(files: Mapping[str, str]) -> Iterator[str]:
                 raise ValueError(f"{relative!r} is not directly in {SYSTEM_CONFIG_DIRS}")
             path.write_text(content, encoding="utf-8")
         options = f"lowerdir=/etc,upperdir={upper},workdir={work},userxattr".encode()
-        yield _BOOTSTRAP.format(options=options)
+        yield _BOOTSTRAP.format(options=options, run=run)
     finally:
         shutil.rmtree(root, ignore_errors=True)
