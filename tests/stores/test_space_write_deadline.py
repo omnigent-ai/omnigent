@@ -4,6 +4,7 @@ ownership has moved."""
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -160,3 +161,48 @@ def test_an_expired_fence_stops_a_storage_delete_before_anything_moves(
     assert store.get(space.id) is not None
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
     assert user.read_json("shelf/pins.json") == {"pins": []}
+
+
+def test_a_fence_that_expires_while_a_delete_waits_for_the_metadata_lock_moves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The fence is valid when the delete starts and expires while it waits for the metadata lock:
+    # the check made under the lock must still refuse it before the directory moves.
+    clock = [1000.0]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    files = store.space_files(space.id)
+    files.mkdirs("data/cards")
+    files.create_json("data/cards/one.json", {"title": "Ship"})
+    real_lock = store._metadata_lock
+    waiting = threading.Event()
+
+    class _SignalsItsWait:
+        def __enter__(self) -> bool:
+            waiting.set()
+            return real_lock.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            real_lock.__exit__(*exc)
+
+    store._metadata_lock = _SignalsItsWait()  # type: ignore[assignment]
+    outcome: list[object] = []
+
+    def delete() -> None:
+        try:
+            with write_fence(5.0):
+                outcome.append(store.delete(space.id))
+        except Exception as error:  # the test asserts on it below
+            outcome.append(error)
+
+    with real_lock:
+        worker = threading.Thread(target=delete)
+        worker.start()
+        assert waiting.wait(10)
+        clock[0] += 10  # the deadline passes while the delete waits for the lock
+    worker.join(10)
+
+    assert len(outcome) == 1 and isinstance(outcome[0], WriteDeadlineExceeded), outcome
+    assert store.get(space.id) is not None
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}
