@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import functools
 import importlib.resources
+import io
 import json
 import logging
 import math
@@ -112,11 +113,13 @@ from omnigent.harnesses.claude_native.bridge import (
     decline_project_mcp_servers_in_settings,
     env_wrapper_hides_launch_cwd,
     escape_name_for_display,
+    open_transcript,
     prepare_bridge_dir,
     project_mcp_declined_warning,
     read_active_session_id,
     record_resume_cost_baseline,
     resolve_launch_effort_level,
+    sandboxed_transcript_root,
     url_component,
     validate_claude_hook_interpreter_compatibility,
 )
@@ -6356,7 +6359,7 @@ async def _ensure_local_claude_resume_transcript(
     except _ResumeHistoryUnavailableError:
         # After bounded read retries, an intact local transcript can recover
         # unavailable history. Permanent rejections bypass this fallback.
-        if _is_resumable_claude_transcript(target):
+        if _is_resumable_claude_transcript(target, sandboxed_transcript_root(resolved_bridge_dir)):
             if resume_copy:
                 target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
             _logger.warning(
@@ -6423,7 +6426,7 @@ async def _ensure_local_claude_resume_transcript(
     return target
 
 
-def _is_resumable_claude_transcript(path: Path) -> bool:
+def _is_resumable_claude_transcript(path: Path, transcript_root: Path | None = None) -> bool:
     """
     Whether *path* holds a transcript ``claude --resume`` can start from.
 
@@ -6433,10 +6436,16 @@ def _is_resumable_claude_transcript(path: Path) -> bool:
     the minimum Claude Code accepts as a conversation record.
 
     :param path: Candidate ``<sid>.jsonl`` transcript path.
+    :param transcript_root: The session's trusted transcript root when sandboxed, so the
+        read stays inside it; ``None`` when unsandboxed.
     :returns: ``True`` when the file exists and holds a JSON-object line.
     """
     try:
-        with path.open("r", encoding="utf-8") as handle:
+        with (
+            path.open("r", encoding="utf-8")
+            if transcript_root is None
+            else io.TextIOWrapper(open_transcript(path, transcript_root), encoding="utf-8")
+        ) as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
