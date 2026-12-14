@@ -13,7 +13,6 @@ import posixpath
 import re
 import tarfile
 import time
-import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -266,6 +265,7 @@ from omnigent.stores.user_settings_store import (
 )
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.event_loop_watchdog import monitor_event_loop
+from omnigent.util.uuid import nonsecret_uuid4_hex
 
 if TYPE_CHECKING:
     from omnigent.db.utils import SchemaOptions
@@ -1166,7 +1166,7 @@ class _HttpMetricsMiddleware:
         :param send: ASGI send callable.
         """
         request = Request(scope, receive)
-        request_id = uuid.uuid4().hex
+        request_id = nonsecret_uuid4_hex()
         request.state.audit_request_id = request_id
         set_request_id_for_access_log(request_id)
         set_current_request_id(request_id)
@@ -1826,6 +1826,7 @@ def _ensure_default_agents(
         | _ensure_default_acp_agents(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_debby_agent(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_polly_agent(agent_store, artifact_store, agent_cache, allowlist)
+        | _ensure_default_genie_agent(agent_store, artifact_store, agent_cache, allowlist)
     )
     extras = _ensure_extra_builtin_agents(agent_store, artifact_store, agent_cache)
     # Outside the allowlist: only hidden tasks run it, and GET /v1/agents never lists it.
@@ -2397,6 +2398,51 @@ def _freeze_startup_heap() -> bool:
     gc.collect()
     gc.freeze()
     return True
+
+
+def _ensure_default_genie_agent(
+    agent_store: AgentStore,
+    artifact_store: ArtifactStore,
+    agent_cache: Any,
+    allowlist: frozenset[str] | None = None,
+) -> frozenset[str]:
+    """
+    Register the headless Genie agent.
+
+    Genie is the headless Databricks Genie Code CLI harness.
+    Seeding it lets the Web UI's new-session picker offer Genie as a
+    host-launchable card next to Claude Code and Codex. Unlike polly and debby,
+    Genie's spec is materialized on-the-fly since it's a built-in harness with
+    no external bundle.
+
+    :param agent_store: Store for agent metadata.
+    :param artifact_store: Store for agent bundles.
+    :param agent_cache: Cache for loaded agent specs.
+    :param allowlist: Packaged names to seed, or ``None`` to seed all.
+    :returns: ``{"genie"}`` — the packaged name this helper owns.
+    """
+    import tempfile
+
+    from omnigent.inner.genie_harness import _materialize_genie_agent_spec
+
+    owned = frozenset({"genie"})
+    if not seeded_agent_allowed("genie", allowlist):
+        return owned
+    from omnigent.spec import materialize_bundle
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        spec_path = _materialize_genie_agent_spec(Path(tmpdir))
+        bundle_dir = materialize_bundle(spec_path, Path(tmpdir) / "bundle")
+        bundle_bytes = _tar_gz_dir(bundle_dir)
+
+    _ensure_builtin_agent(
+        agent_store,
+        artifact_store,
+        agent_cache,
+        name="genie",
+        bundle_bytes=bundle_bytes,
+    )
+    return owned
 
 
 def create_app(
@@ -6121,6 +6167,8 @@ def create_app(
 
     async def _relay_turn_held_for_host(runner_id: str, session_id: str) -> bool:
         """Whether host recovery owns the lost relay's outcome."""
+        from omnigent.server.routes._sessions.orchestration import _host_recovery_owns_turn
+
         task = _disconnect_grace_tasks.get(runner_id)
         if (task is None or task.done()) and host_session_recoverer is None:
             return False
@@ -6134,12 +6182,7 @@ def create_app(
                 recovery = await asyncio.to_thread(
                     conversation_store.get_session_recovery, session_id
                 )
-                if (
-                    recovery is not None
-                    and recovery.host_id == conv.host_id
-                    and recovery.runner_id == conv.runner_id
-                    and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
-                ):
+                if _host_recovery_owns_turn(recovery, conv):
                     return True
         except Exception:  # noqa: BLE001 — unreadable: the relay fails the turn as before
             return False
@@ -6338,6 +6381,19 @@ def create_app(
             interrupted_at=int(time.time()),
         )
 
+    def _runner_runs_no_turn(response: httpx.Response) -> bool:
+        """Whether a session-init reply says a fresh runtime has no turn running for it.
+
+        Only runners that report ``turn_running`` count; an older one's ``status``
+        misses a turn typed into the native terminal. A runner that already had the
+        session (``runtime_restarted`` false) reports its own turn's outcome.
+        """
+        try:
+            reply = response.json()
+            return reply.get("turn_running") is False and reply.get("runtime_restarted") is True
+        except (ValueError, AttributeError):
+            return False
+
     async def _on_runner_connect(runner_id: str, connection: RunnerSession) -> None:
         """Attach bound streams, then recover independent session trees concurrently."""
         from omnigent.entities import Conversation
@@ -6350,10 +6406,16 @@ def create_app(
             restore_active_children,
         )
         from omnigent.server.routes._sessions.common import (
+            _next_status_intake,
             _session_sandbox_status_cache,
             _session_status_cache,
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
+        from omnigent.server.routes._sessions.orchestration import (
+            _host_recovery_owns_turn,
+            _publish_turn_lost_with_runner,
+            _record_turn_lost_with_runner,
+        )
         from omnigent.server.routes.sessions import (
             _ensure_runner_relay,
             _publish_runner_recovered_status,
@@ -6363,6 +6425,8 @@ def create_app(
 
         if tunnel_registry.get(runner_id) is not connection:
             return
+        # Status edges applied after this point come from work on this connection.
+        connect_intake = _next_status_intake()
         _logger.info(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
@@ -6620,6 +6684,16 @@ def create_app(
                             ),
                         )
                     if initialize_runtime:
+                        recovery = (
+                            await asyncio.to_thread(
+                                conversation_store.get_session_recovery, conv.id
+                            )
+                            if host_session_recoverer is not None
+                            and await asyncio.to_thread(
+                                host_session_recoverer.enabled, conv.host_id
+                            )
+                            else None
+                        )
                         response = await runner_session_initializer.initialize(
                             conv,
                             client,
@@ -6627,27 +6701,51 @@ def create_app(
                             generation=connection.generation,
                             store_slots=store_slots,
                             trigger="runner_connect",
-                            suppress_recovery_turn=bool(
-                                host_session_recoverer is not None
-                                and await asyncio.to_thread(
-                                    host_session_recoverer.enabled, conv.host_id
-                                )
-                                and await asyncio.to_thread(
-                                    conversation_store.get_session_recovery, conv.id
-                                )
-                                is not None
-                            ),
+                            suppress_recovery_turn=recovery is not None,
                         )
                         # A removed agent was already logged as expected.
                         if is_session_agent_removed(response):
                             return
                         response.raise_for_status()
+                        # A fresh runner under the same id doesn't run the dead one's turn,
+                        # unless host recovery is resuming it. The publish skips an edge
+                        # newer than the connect.
+                        owner = None
+                        if _runner_runs_no_turn(response) and not _host_recovery_owns_turn(
+                            recovery, conv
+                        ):
+                            # The session may have moved to another runner during the init.
+                            async with store_slots:
+                                owner = await asyncio.to_thread(
+                                    conversation_store.get_conversation, conv.id
+                                )
+                        # No await from here to the publish.
+                        failure = (
+                            _publish_turn_lost_with_runner(conv.id, status_intake=connect_intake)
+                            if owner is not None
+                            and owner.runner_id == runner_id
+                            and owner.host_id == conv.host_id
+                            and _session_status_cache.get(conv.id, conv.live_status) == "running"
+                            else None
+                        )
+                        if failure is not None:
+                            async with store_slots:
+                                await _record_turn_lost_with_runner(
+                                    conv.id,
+                                    conversation_store,
+                                    runner_id,
+                                    failure,
+                                    conversation=conv,
+                                )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
                     # Children retain interruption evidence until continuation runs.
                     async with store_slots:
                         await _publish_runner_recovered_status(
-                            conv.id, conversation_store, require_disconnect_code=True
+                            conv.id,
+                            conversation_store,
+                            require_disconnect_code=True,
+                            status_intake=connect_intake,
                         )
                     if initialize_runtime:
                         await restore_active_children(

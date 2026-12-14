@@ -1,10 +1,12 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentType, MouseEvent, ReactNode } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentCosts } from "@/hooks/useAgentCosts";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
-import type { ChildSessionInfo } from "@/hooks/useChildSessions";
+import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
 import { SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { SubagentsGraphView } from "./SubagentsGraphView";
@@ -63,14 +65,22 @@ const child: ChildSessionInfo = {
 // Stable arrays: the view compares child lists by identity across renders.
 const rootChildren = [child];
 const noChildren: ChildSessionInfo[] = [];
-vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
-  ...(await importOriginal<typeof UseChildSessionsModule>()),
-  useChildSessions: (id: string | null) => ({
-    children: id === "conv_root" ? rootChildren : noChildren,
-    isLoading: false,
-    error: null,
-  }),
-}));
+// The poll test reads child lists through the real hook instead.
+const childSessions = vi.hoisted(() => ({ real: false }));
+vi.mock("@/hooks/useChildSessions", async (importOriginal) => {
+  const actual = await importOriginal<typeof UseChildSessionsModule>();
+  return {
+    ...actual,
+    useChildSessions: (id: string | null, ...poll: [] | [number]) =>
+      childSessions.real
+        ? actual.useChildSessions(id, ...poll)
+        : {
+            children: id === "conv_root" ? rootChildren : noChildren,
+            isLoading: false,
+            error: null,
+          },
+  };
+});
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
   sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
     .sessionQueryOptions,
@@ -96,6 +106,8 @@ function renderGraph(opener: (id: string) => boolean, initialEntry = "/c/conv_ro
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  childSessions.real = false;
+  setOmnigentHostConfig({});
 });
 
 describe("SubagentsGraphView node clicks", () => {
@@ -154,5 +166,40 @@ describe("SubagentsGraphView node clicks", () => {
     // A later poll updates the same graph in place.
     rerender(graph(new Map([["conv_root", { costUsd: 2, estimated: false }]])));
     expect([costOf("conv_root"), costOf("conv_child")]).toEqual(["$2.00", null]);
+  });
+
+  it("polls each descendant list at a host-supplied interval", async () => {
+    // The graph replaces the list rows, so its own lists must poll, or a
+    // grandchild whose push was missed never appears.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    setOmnigentHostConfig({ pollIntervals: { childSessions: 30 } });
+    childSessions.real = true;
+    // Lists the panel has already loaded, so the view starts from cached rows.
+    const client = new QueryClient();
+    client.setQueryData(childSessionsQueryKey("conv_root"), [{ ...child, id: "c1" }]);
+    client.setQueryData(childSessionsQueryKey("c1"), []);
+    client.setQueryData(childSessionsQueryKey("g1"), []);
+    // Each list's next poll answers with the server's current children.
+    const lists: Record<string, string[]> = { conv_root: ["c1"], c1: ["g1"] };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const data = (lists[url.split("/")[3]] ?? []).map((id) => ({ id, busy: false }));
+      return new Response(JSON.stringify({ object: "list", data }));
+    });
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <SubagentsGraphView conversationId="conv_root" rootSessionId="conv_root" />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      await screen.findByRole("button", { name: "c1" });
+
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      await waitFor(() => expect(screen.getByRole("button", { name: "g1" })).toBeTruthy());
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });

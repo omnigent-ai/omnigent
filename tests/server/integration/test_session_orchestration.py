@@ -2895,15 +2895,25 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     assert worker.terminal_launch_args == expected
 
 
-@pytest.mark.parametrize("placement", ["same_host", "own-host"])
+@pytest.mark.parametrize(
+    ("placement", "filed"),
+    [
+        ("same_host", "own"),
+        ("own-host", "own"),
+        # A creator can be filed only through its parent.
+        ("same_host", "parent"),
+    ],
+)
 async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
     factory_client_for,  # noqa: F811
     db_uri,
     monkeypatch,
     placement,
+    filed,
 ):
     """In a Factory project a child on the creator's host can't take its approval-skipping mode."""
     from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.statements import recorded_statements
     from tests.server.routes.test_factory_identity_sessions import _project_with_identity
 
     client = factory_client_for("factory")
@@ -2917,6 +2927,20 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
     )
     creator_row = SqlAlchemyConversationStore(db_uri).get_conversation(creator["session_id"])
     assert creator_row is not None and creator_row.project_id == project_id
+    caller_id = creator["session_id"]
+    if filed == "parent":
+        # A child session with no project of its own, on its own runner, in full-access.
+        store = SqlAlchemyConversationStore(db_uri)
+        caller_id = store.create_conversation(
+            agent_id=creator["agent_id"],
+            parent_conversation_id=caller_id,
+            host_id=creator["host_id"],
+            workspace="/tmp",
+            terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+        ).id
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE_EMAIL, caller_id, LEVEL_OWNER)
+        store.set_labels(caller_id, {"omnigent.codex_native.approval_mode": "full-access"})
+        client.headers.update(_bind_runner(db_uri, caller_id))
 
     async def launch(**kwargs):
         pass
@@ -2928,14 +2952,23 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
             {FEATURES_ENV_VAR: "factory,scripted_sessions"}
         )
         arguments.update(placement="host", host_id=creator["host_id"], workspace="/tmp")
-    raw = await execute_tool(
-        tool_name="sys_session_create",
-        arguments=json.dumps(arguments),
-        server_client=client,
-        conversation_id=creator["session_id"],
-    )
+    with recorded_statements(db_uri) as statements:
+        raw = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(arguments),
+            server_client=client,
+            conversation_id=caller_id,
+        )
     assert "skips approval" in raw, raw
     assert "conversation_id" not in raw
+    if filed == "parent":
+        lead_reads = [
+            sql
+            for sql in statements
+            if "select project_identities.id from project_identities"
+            in " ".join(sql.lower().split())
+        ]
+        assert len(lead_reads) == 1, lead_reads
 
 
 async def test_factory_worker_reuses_activity_for_creator_permission_inheritance(

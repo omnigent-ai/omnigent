@@ -16,6 +16,7 @@ import re
 import secrets
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -280,8 +281,12 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_error_label_intake,
+    _session_forwarded_input_ids,
     _session_last_applied_intake,
+    _session_last_running_intake,
     _session_mcp_startup_cache,
+    _session_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
@@ -296,6 +301,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 # Lower-layer helpers (SSE builders, publishers, persistence, runner-forward
 # primitives) live in _sessions.helpers.
 from omnigent.server.routes._sessions.helpers import (
+    _PER_PROMPT_ELICITATION_ID_RE,
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
@@ -543,6 +549,7 @@ if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.session_recovery import SessionRecovery
 
 
 def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -> str:
@@ -3188,6 +3195,17 @@ async def _resolve_elicitation(
         session_id, elicitation_id, data, conversation_store
     ):
         return
+    # Claude's hook IDs are unique per prompt. A late duplicate must not
+    # replace the verdict a severed poll will recover on its next retry.
+    if isinstance(elicitation_id, str) and _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id):
+        _prune_pre_resolved_harness_elicitations()
+        previous = _harness_pre_resolved_elicitations.get(elicitation_id)
+        if previous is not None:
+            if previous.session_id == session_id and previous.expired_on_runner_crash:
+                raise OmnigentError(
+                    "This prompt expired when the runner stopped.", code=ErrorCode.CONFLICT
+                )
+            return
     harness_future = _harness_elicitation_registry.get(elicitation_id)
     if harness_future is not None and not harness_future.done():
         # Only the session that owns this elicitation
@@ -5154,6 +5172,7 @@ async def _publish_runner_recovered_status_impl(
     conversation_store: ConversationStore,
     *,
     require_disconnect_code: bool = False,
+    status_intake: int | None = None,
 ) -> None:
     """
     Clear a stale failed session status after runner recovery.
@@ -5192,9 +5211,12 @@ async def _publish_runner_recovered_status_impl(
         rebind/handshake), clear any stale ``failed`` state. Error labels are
         cleared in both cases; a passive reconnect keeps the run-interruption
         marker so the Inbox can still offer to resume the lost turn.
+    :param status_intake: The recovery's observation intake, so newer edges still win;
+        a fresh intake when omitted.
     :returns: None.
     """
-    status_intake = _next_status_intake()
+    if status_intake is None:
+        status_intake = _next_status_intake()
     if _session_status_cache.get(session_id) != "failed":
         return
     # A passive reconnect must distinguish a benign runner disconnect
@@ -5338,6 +5360,52 @@ def _clear_departed_runner_background_work(conv: Conversation, swept_at: int) ->
     )
 
 
+def _cancel_crashed_claude_mcp_elicitations(session_id: str) -> list[str]:
+    """Fence all prompts from the failed runner before yielding to another request."""
+    _prune_pre_resolved_harness_elicitations()
+    cancelled: list[str] = []
+    for event in pending_elicitations.snapshot_for(session_id):
+        elicitation_id = event.get("elicitation_id")
+        params = event.get("params")
+        if (
+            not isinstance(elicitation_id, str)
+            or not isinstance(params, dict)
+            or params.get("policy_name") != "claude_native_mcp_elicitation"
+        ):
+            continue
+        future = _harness_elicitation_registry.get(elicitation_id)
+        owner = _harness_elicitation_owners.get(elicitation_id)
+        if (
+            elicitation_id in _harness_pre_resolved_elicitations
+            or (owner is not None and owner != session_id)
+            or (future is not None and future.done())
+        ):
+            continue
+        result = ElicitationResult(action="cancel")
+        parked = _harness_parked_elicitations.get(elicitation_id)
+        fingerprint = parked.request_fingerprint if parked is not None else None
+        if fingerprint is None:
+            with contextlib.suppress(ValidationError):
+                fingerprint = _harness_elicitation_request_fingerprint(
+                    ElicitationRequestParams.model_validate(params)
+                )
+        _harness_pre_resolved_elicitations[elicitation_id] = _PreResolvedHarnessElicitation(
+            session_id=session_id,
+            created_at=time.time(),
+            result=result,
+            request_fingerprint=fingerprint,
+            expired_on_runner_crash=True,
+        )
+        if future is not None:
+            future.set_result(result)
+        if parked is not None:
+            parked.resolved_elsewhere.set()
+        _publish_elicitation_resolved(session_id, elicitation_id, action="cancel")
+        cancelled.append(elicitation_id)
+    _prune_pre_resolved_harness_elicitations()
+    return cancelled
+
+
 async def _mark_runner_sessions_offline_once(
     convs: list[Conversation],
     error: ErrorDetail,
@@ -5466,12 +5534,7 @@ async def _mark_runner_sessions_offline_once(
                 conv.id,
             )
             continue
-        if (
-            recovery is not None
-            and recovery.host_id == conv.host_id
-            and recovery.runner_id == conv.runner_id
-            and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
-        ):
+        if _host_recovery_owns_turn(recovery, conv):
             continue
         _publish_status(
             conv.id,
@@ -5480,6 +5543,15 @@ async def _mark_runner_sessions_offline_once(
             failure_origin="runner_offline_sweep",
             disconnect_evidence=disconnect_evidence,
         )
+        if error.code == RUNNER_PROCESS_CRASH:
+            for elicitation_id in _cancel_crashed_claude_mcp_elicitations(conv.id):
+                await asyncio.to_thread(
+                    _publish_elicitation_resolved_to_ancestors,
+                    conversation_store,
+                    conv.id,
+                    elicitation_id,
+                    "cancel",
+                )
         await record_subagent_activity(
             conv.id, "returned", conversation_store, turn_id=turn_id, status="failed"
         )
@@ -9543,9 +9615,11 @@ async def _forward_event_to_runner(
         _parent_routing_on = _parent_conv is not None and subagent_routing_enabled(
             _parent_conv.subagent_routing_override
         )
+    # Genie picks its own model, so a routed pick would never be what it runs.
     _routing_enabled = (
-        conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
-    ) or _parent_routing_on
+        (conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None)
+        or _parent_routing_on
+    ) and _resolve_harness(conv) != "genie"
     _routed_model: str | None = None
     _routed_harness: str | None = None
     _verdict: dict[str, Any] | None = None
@@ -9808,6 +9882,9 @@ async def _forward_event_to_runner(
         runner_body["content"] = runner_message_content(
             runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
         )
+    forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
+    if persisted_items[0].id not in forwarded_ids:
+        forwarded_ids.append(persisted_items[0].id)
     try:
         _forward_resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
@@ -11022,8 +11099,12 @@ def _relinquish_session_live_state(session_id: str) -> None:
     """Drop local live state for a session now owned by another replica."""
     _session_status_cache.pop(session_id, None)
     _session_last_applied_intake.pop(session_id, None)
+    _session_last_running_intake.pop(session_id, None)
+    _session_error_label_intake.pop(session_id, None)
     _session_turn_end_notifications.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
+    _session_response_opener_cache.pop(session_id, None)
+    _session_forwarded_input_ids.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
 
@@ -11381,6 +11462,9 @@ async def _relay_runner_stream(
     outage_turn_id: str | None = None
     # Whether the session was already bound to another runner when the outage began.
     outage_bound_elsewhere = False
+    # Intake and tunnel connection here when the outage began; see the failure below.
+    outage_intake: int | None = None
+    outage_generation: int | None = None
     retries = 0
 
     def _on_stream_ready() -> None:
@@ -11442,6 +11526,8 @@ async def _relay_runner_stream(
                 outage_id = uuid.uuid4().hex
                 outage_runner_id = runner_id
                 outage_turn_id = _session_active_response_cache.get(session_id)
+                outage_intake = _next_status_intake()
+                outage_generation = _relay_connection_generation(runner_client)
                 _logger.info(
                     "Relay: runner transport lost for session=%s (intentional=%s, grace=%.1fs)",
                     session_id,
@@ -11577,6 +11663,7 @@ async def _relay_runner_stream(
             elif decision == "held_host_offline":
                 # The disconnect task holds the turn; the reconnect restarts the relay.
                 pass
+
             elif decision == "idle_no_failure":
                 # No evidence of an interrupted turn. Liveness drives the
                 # reconnect affordance; preserve status and prior error labels.
@@ -11587,38 +11674,120 @@ async def _relay_runner_stream(
                     extra={"session_id": session_id},
                 )
             else:
-                # Publish a failed status so the client's SSE stream sees a
-                # clean error event instead of silent truncation (#1114).
-                disconnect_error = ErrorDetail(
-                    code="runner_disconnected",
-                    message="Runner disconnected unexpectedly.",
-                )
-                turn_id = _session_active_response_cache.get(session_id)
-                _publish_status(
+                # Once the runner has reconnected here, order the failure as of the outage's
+                # start, so the reconnect's clear and a new turn's edge win while a reconnect
+                # that settles nothing still leaves it failed. Otherwise a fresh intake, so the
+                # dead turn's own late edge can't outlast its failure.
+                generation = _relay_connection_generation(runner_client)
+                reconnected = generation is not None and generation != outage_generation
+                await _fail_turn_lost_with_runner(
                     session_id,
-                    "failed",
-                    disconnect_error,
-                    failure_origin="runner_disconnected_mid_turn",
-                )
-                await record_subagent_activity(
-                    session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
-                )
-                # Persist the disconnect cause as durable labels so the
-                # distinction survives into snapshots and child-session
-                # summaries. Without this the relay-fed cache only carries a
-                # generic ``failed`` and ``last_task_error`` is dropped,
-                # leaving the UI unable to tell a benign runner disconnect
-                # from a real task failure (Option B: render a "Disconnected"
-                # pill, not the red "Failed" pill). Cleared on the next
-                # ``running`` edge by the session.status handler, exactly
-                # like other failure labels.
-                await _persist_session_status_error_labels(
-                    session_id,
-                    disconnect_error,
                     conversation_store,
-                    owner_runner_id=runner_id,
+                    runner_id,
+                    status_intake=outage_intake if reconnected else None,
                 )
             return
+
+
+_RUNNER_DISCONNECT_ERROR = ErrorDetail(
+    code="runner_disconnected",
+    message="Runner disconnected unexpectedly.",
+)
+
+
+def _host_recovery_owns_turn(recovery: SessionRecovery | None, conv: Conversation) -> bool:
+    """Whether host recovery is still resuming this session's turn on its runner."""
+    return (
+        recovery is not None
+        and recovery.host_id == conv.host_id
+        and recovery.runner_id == conv.runner_id
+        and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
+    )
+
+
+def _publish_turn_lost_with_runner(
+    session_id: str, *, status_intake: int | None = None
+) -> tuple[int, str | None] | None:
+    """
+    Publish a failed status for a turn whose runner is gone, as a runner disconnect.
+
+    The client's SSE stream then sees a clean error event instead of silent
+    truncation.
+
+    :param status_intake: The observation's intake, so newer edges still win.
+    :returns: The failure's intake and the turn it ended, or ``None`` if it didn't apply.
+    """
+    if status_intake is None:
+        status_intake = _next_status_intake()
+    elif status_intake < max(
+        _session_last_applied_intake.get(session_id, 0),
+        _session_last_running_intake.get(session_id, 0),
+    ):
+        # Newer status or activity supersedes this observation; it ends no turn.
+        return None
+    turn_id = _session_active_response_cache.get(session_id)
+    _publish_status(
+        session_id,
+        "failed",
+        _RUNNER_DISCONNECT_ERROR,
+        failure_origin="runner_disconnected_mid_turn",
+        status_intake=status_intake,
+    )
+    if _session_status_cache.get(session_id) != "failed":
+        return None
+    return status_intake, turn_id
+
+
+async def _record_turn_lost_with_runner(
+    session_id: str,
+    conversation_store: ConversationStore,
+    runner_id: str | None,
+    failure: tuple[int, str | None],
+    *,
+    conversation: Conversation | None = None,
+) -> None:
+    """
+    Record a published disconnect failure for the parent and in durable labels.
+
+    The labels let snapshots and child summaries tell a benign disconnect from a
+    real task failure; the next ``running`` edge clears them like other failures.
+
+    :param failure: The published failure's intake and turn, so a newer edge's
+        label write wins over this delayed one.
+    :param conversation: The session, when loaded; a root has no parent to tell.
+    """
+    status_intake, turn_id = failure
+    if conversation is None or conversation.parent_conversation_id is not None:
+        await record_subagent_activity(
+            session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
+        )
+    await _persist_session_status_error_labels(
+        session_id,
+        _RUNNER_DISCONNECT_ERROR,
+        conversation_store,
+        owner_runner_id=runner_id,
+        status_intake=status_intake,
+    )
+
+
+def _relay_connection_generation(runner_client: httpx.AsyncClient) -> int | None:
+    """The relay runner's tunnel connection generation here; ``None`` without a tunnel."""
+    generation = getattr(getattr(runner_client, "_transport", None), "connection_generation", None)
+    current = generation() if callable(generation) else None
+    return current if isinstance(current, int) else None
+
+
+async def _fail_turn_lost_with_runner(
+    session_id: str,
+    conversation_store: ConversationStore,
+    runner_id: str | None,
+    *,
+    status_intake: int | None = None,
+) -> None:
+    """Fail a turn whose runner is gone, as a runner disconnect, recording it if it applied."""
+    failure = _publish_turn_lost_with_runner(session_id, status_intake=status_intake)
+    if failure is not None:
+        await _record_turn_lost_with_runner(session_id, conversation_store, runner_id, failure)
 
 
 async def _relay_runner_stream_once(
@@ -12043,6 +12212,22 @@ async def _relay_runner_stream_once(
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             _session_active_response_cache[session_id] = _rid
+                            opener = _session_response_opener_cache.get(session_id)
+                            if opener is None or opener[0] != _rid:
+                                echoed_item = input_attributes(event).get("persisted_item_id")
+                                forwarded_ids = _session_forwarded_input_ids.get(session_id)
+                                if (
+                                    isinstance(echoed_item, str)
+                                    and forwarded_ids is not None
+                                    and echoed_item in forwarded_ids
+                                ):
+                                    forwarded_ids.remove(echoed_item)
+                                    if not forwarded_ids:
+                                        _session_forwarded_input_ids.pop(session_id, None)
+                                    opener_item_id = echoed_item
+                                else:
+                                    opener_item_id = None
+                                _session_response_opener_cache[session_id] = (_rid, opener_item_id)
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                         if isinstance(_model, str) and _model:
@@ -12480,6 +12665,11 @@ async def _relay_runner_stream_once(
                     # terminal event so it doesn't leak to the
                     # next turn.
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                        opener = _session_response_opener_cache.get(session_id)
+                        if opener is not None and opener[0] == (
+                            turn_response_id or current_response_id
+                        ):
+                            _session_response_opener_cache.pop(session_id, None)
                         current_response_id = None
 
                     # Patch the live event's response_id for
@@ -14274,8 +14464,22 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
     """Whether *project_id* is a project with Factory active, as the Factory routes check it."""
     if factory is None or project_id is None or not factory.may_be_enabled():
         return False
-    project = factory.project(project_id)
+    project = factory.project(project_id, refresh_gate=False)
     return project is not None and factory.project_active(project)
+
+
+def agent_home_factory_active(request: Request) -> bool:
+    """Whether the request's agent is filed, directly or through its parents, in a project
+    with Factory active; an origin that names no verified session counts as filed."""
+    source = request.app.state.agent_session_scope.source(request)
+    if source is None:
+        return False
+    factory = getattr(request.app.state, "factory", None)
+    return (
+        source.unresolved
+        or not source.sessions
+        or any(_factory_project_active(factory, project_id) for _, project_id in source.sessions)
+    )
 
 
 def _creator_permission_launch_options(
@@ -15259,16 +15463,37 @@ async def _create_session_from_existing_agent(
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
             # A creator's mode is refused to a child only in a Factory project, as roles are.
+            # A creator filed only through its parent counts as in that parent's project.
+            resolved, creator_project_id = True, created_by.project_id
+            if creator_project_id is None and factory is not None and factory.may_be_enabled():
+                # Create scoping usually resolved the calling agent's project already; reuse it.
+                scope = request.app.state.agent_session_scope
+                known = await asyncio.to_thread(scope.source, request, include_unfiled=True)
+                found = dict(known.sessions) if known is not None else {}
+                if known is not None and known.unresolved:
+                    resolved = False
+                elif created_by.id in found:
+                    creator_project_id = found[created_by.id]
+                else:
+                    resolved, creator_project_id = await asyncio.to_thread(
+                        scope.filed_project, created_by.id, loaded=created_by
+                    )
             if (
-                factory_admission
+                resolved
+                and factory_admission
                 and factory_active is not None
                 and launch_project is not None
-                and created_by.project_id == launch_project.id
+                and creator_project_id == launch_project.id
             ):
+                # The launch already checked this project's Factory activity; reuse it.
                 inherits_factory_mode = factory_active
             else:
-                inherits_factory_mode = await asyncio.to_thread(
-                    _factory_project_active, factory, created_by.project_id
+                inherits_factory_mode = (
+                    factory is not None and factory.may_be_enabled()
+                    if not resolved
+                    else await asyncio.to_thread(
+                        _factory_project_active, factory, creator_project_id
+                    )
                 )
 
     # A person's own top-level Smart Routing session starts in the routed harness's
@@ -15316,7 +15541,7 @@ async def _create_session_from_existing_agent(
 
         modes = {body.permission_mode, *automation_permission_labels.values()}
         modes |= set(creator_permission_labels.values())
-        if launch_args_skip_approval(validated_launch_args or []) or (
+        if launch_args_skip_approval(validated_launch_args or [], harness=selected_harness) or (
             modes & APPROVAL_SKIPPING_PERMISSION_MODES
         ):
             raise OmnigentError(
@@ -16371,6 +16596,14 @@ async def _handle_mcp_tools_call(
         *,
         step: str,
     ) -> dict[str, Any]:
+        from omnigent.tools.builtins.upload_file import upload_execution_name
+
+        execute_params = {
+            **execute_params,
+            "name": upload_execution_name(
+                execute_params.get("name", ""), execute_params.get("arguments") or {}
+            ),
+        }
         body: dict[str, Any] = {"method": "tools/call", "params": execute_params}
         if operation_id is not None:
             body["_omnigent_operation"] = {"id": operation_id, "step": step}
@@ -17327,20 +17560,6 @@ async def _get_session_snapshot(
         conv = await asyncio.to_thread(conv_store.get_conversation, session_id)
     if conv is None:
         raise _session_not_found()
-    # Return the most recent committed items while preserving the
-    # SessionResponse contract that ``items`` is chronological. The
-    # store's default page is the oldest 100 (``order="asc"``), which
-    # makes long-session reconnects appear stale in clients that use the
-    # snapshot directly.
-    items: list[ConversationItem] = []
-    if include_items:
-        items_page = await asyncio.to_thread(
-            conv_store.list_items,
-            conversation_id=session_id,
-            limit=100,
-            order="desc",
-        )
-        items = list(reversed(items_page.data))
     # Resolve the bound runner client once — used for live status (on a
     # status-cache miss) and for native model options below.
     #
@@ -17350,23 +17569,46 @@ async def _get_session_snapshot(
     # single-runner / in-process tests.
     from omnigent.runtime import get_runner_client, get_runner_router
 
-    runner_client: httpx.AsyncClient | None = None
     runner_router = get_runner_router()
-    if runner_router is not None:
-        try:
-            # Pass the authorized row: the router's own point read would be a
-            # second read of the conversation this snapshot already holds, and on
-            # a split-DB deployment that is one round trip per backend.
-            routed = await asyncio.to_thread(
-                runner_router.client_for_session_resources, session_id, conversation=conv
+
+    def _read_items_and_runner(
+        conv: Conversation,
+    ) -> tuple[list[ConversationItem], httpx.AsyncClient | None]:
+        # The reads before the live-status probe share one worker-thread hop.
+        # Return the most recent committed items while preserving the
+        # SessionResponse contract that ``items`` is chronological. The
+        # store's default page is the oldest 100 (``order="asc"``), which
+        # makes long-session reconnects appear stale in clients that use the
+        # snapshot directly.
+        read_items: list[ConversationItem] = []
+        if include_items:
+            items_page = conv_store.list_items(
+                conversation_id=session_id,
+                limit=100,
+                order="desc",
             )
-            runner_client = routed.client
-        except (LookupError, httpx.HTTPError, OmnigentError):
-            _logger.debug(
-                "No runner bound for session=%s on snapshot build",
-                session_id,
-                extra={"session_id": session_id},
-            )
+            read_items = list(reversed(items_page.data))
+        routed_client: httpx.AsyncClient | None = None
+        if runner_router is not None:
+            try:
+                # Pass the authorized row: the router's own point read would be a
+                # second read of the conversation this snapshot already holds, and
+                # on a split-DB deployment that is one round trip per backend.
+                routed_client = runner_router.client_for_session_resources(
+                    session_id, conversation=conv
+                ).client
+            except (LookupError, httpx.HTTPError, OmnigentError):
+                _logger.debug(
+                    "No runner bound for session=%s on snapshot build",
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+        return read_items, routed_client
+
+    items: list[ConversationItem] = []
+    runner_client: httpx.AsyncClient | None = None
+    if include_items or runner_router is not None:
+        items, runner_client = await asyncio.to_thread(_read_items_and_runner, conv)
     if runner_client is None:
         runner_client = get_runner_client()
 
@@ -17438,50 +17680,62 @@ async def _get_session_snapshot(
                 "message": exit_error,
             }
             status = "failed"
-    agent_name: str | None = None
-    resolved_spec: AgentSpec | None = None
-    if agent_store is not None and agent_cache is not None and conv.agent_id is not None:
-        try:
-            if agent is None or agent.id != conv.agent_id:
-                agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
-            if agent is not None:
-                agent_name = agent.name
-                if agent.bundle_location is not None:
-                    # Offload to a worker thread: on a cold cache this fetches
-                    # the bundle from the artifact store and parses the spec —
-                    # blocking IO that would otherwise stall the single-worker
-                    # event loop on every page-load snapshot.
-                    loaded = await asyncio.to_thread(
-                        agent_cache.load,
-                        agent.id,
-                        agent.bundle_location,
-                        expand_env=agent.operator_authored,
-                    )
-                    resolved_spec = loaded.spec
-                    if conv.sub_agent_name:
-                        _sub_spec = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
-                        if _sub_spec is None:
-                            # Unresolvable sub_agent_name — fall back to parent spec. A native
-                            # sub-agent (e.g. Claude Code's general-purpose) is named by the
-                            # CLI and never appears in the spec, so only warn for spec names.
-                            wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, "")
-                            if not wrapper.endswith("-subagent"):
-                                _logger.warning(
-                                    "Sub-agent %r for session %s did not resolve in the parent "
-                                    "spec; snapshot reports the parent's identity. Likely a "
-                                    "renamed/removed sub-agent or stale session metadata.",
-                                    conv.sub_agent_name,
-                                    session_id,
-                                    extra={"session_id": session_id},
-                                )
-                        else:
-                            resolved_spec = _sub_spec
-                    if resolved_spec is not None and resolved_spec.name:
-                        agent_name = resolved_spec.name
-        except Exception:  # noqa: BLE001
-            pass
-    llm_model, context_window = await asyncio.to_thread(
-        _session_model_and_context_window, conv, resolved_spec
+
+    def _read_spec_and_harness(
+        conv: Conversation, agent: Agent | None
+    ) -> tuple[Agent | None, str | None, str | None, int | None, str | None]:
+        # The bound agent's spec reads share one worker-thread hop: on a cold
+        # cache they fetch the bundle from the artifact store and parse it, and
+        # even a warm load checks the extracted bundle's path on disk.
+        agent_name: str | None = None
+        resolved_spec: AgentSpec | None = None
+        if agent_store is not None and agent_cache is not None and conv.agent_id is not None:
+            try:
+                if agent is None or agent.id != conv.agent_id:
+                    agent = agent_store.get(conv.agent_id)
+                if agent is not None:
+                    agent_name = agent.name
+                    if agent.bundle_location is not None:
+                        loaded = agent_cache.load(
+                            agent.id,
+                            agent.bundle_location,
+                            expand_env=agent.operator_authored,
+                        )
+                        resolved_spec = loaded.spec
+                        if conv.sub_agent_name:
+                            _sub_spec = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
+                            if _sub_spec is None:
+                                # Unresolvable sub_agent_name — fall back to parent spec. A
+                                # native sub-agent (e.g. Claude Code's general-purpose) is named
+                                # by the CLI and never appears in the spec, so only warn for
+                                # spec names.
+                                wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, "")
+                                if not wrapper.endswith("-subagent"):
+                                    _logger.warning(
+                                        "Sub-agent %r for session %s did not resolve in the "
+                                        "parent spec; snapshot reports the parent's identity. "
+                                        "Likely a renamed/removed sub-agent or stale session "
+                                        "metadata.",
+                                        conv.sub_agent_name,
+                                        session_id,
+                                        extra={"session_id": session_id},
+                                    )
+                            else:
+                                resolved_spec = _sub_spec
+                        if resolved_spec is not None and resolved_spec.name:
+                            agent_name = resolved_spec.name
+            except Exception:  # noqa: BLE001
+                pass
+        model, window = _session_model_and_context_window(conv, resolved_spec)
+        # Resolved once: the model picker and the response both need it, and
+        # resolving reads the agent row and its bundle.
+        resolved_harness = _resolve_harness(
+            conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+        )
+        return agent, agent_name, model, window, resolved_harness
+
+    agent, agent_name, llm_model, context_window, harness = await asyncio.to_thread(
+        _read_spec_and_harness, conv, agent
     )
     # The harness's own report is the display authority: when a session has
     # a verbatim ``reported_model``, it supersedes the spec-derived value on
@@ -17497,11 +17751,6 @@ async def _get_session_snapshot(
 
     inference_configured = configured_snapshot(conv.inference_snapshot)
     inference_error = None
-    # Resolved once, off the event loop: the model picker and the response
-    # both need it, and resolving reads the agent row and its bundle.
-    harness = await asyncio.to_thread(
-        _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
-    )
     if inference_configured and conv.inference_snapshot is not None:
         catalog = (
             await inference_service(request).catalog(conv.inference_snapshot)

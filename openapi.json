@@ -15845,6 +15845,17 @@
             "title": "Object",
             "type": "string"
           },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
+          },
           "permission_level": {
             "format": "int64",
             "title": "Permission Level",

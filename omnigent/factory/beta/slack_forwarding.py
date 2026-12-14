@@ -187,4 +187,10 @@ def forwarding_destination(
         )
     # Only validated ids from the binding belong outside the untrusted fence.
     context = link_context(project.id, binding_id, binding["channel_id"])
+    if factory.slack_reply_instructions is not None:
+        instructions = factory.slack_reply_instructions(
+            router, binding["channel_id"], bool(binding.get("reply_as_bot", True))
+        )
+        if instructions:
+            context += "\n" + instructions
     return ForwardingDestination(router.id, context)

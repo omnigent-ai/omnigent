@@ -349,6 +349,9 @@ class FactoryRuntime:
         self.slack_manager_first_start: Callable[..., bool] | None = None
         # Stops naming a replaced manager's checkpoint once its replacement's prompt went in.
         self.slack_manager_clear_checkpoint: Callable[[tuple[str, str], str], None] | None = None
+        self.slack_reply_instructions: Callable[[Conversation, str, bool], str | None] | None = (
+            None
+        )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
