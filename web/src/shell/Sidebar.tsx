@@ -7164,6 +7164,8 @@ function ConversationRowImpl({
   const rowActionsRef = useRef<HTMLDivElement>(null);
   const flyoutId = useId();
   const hoverOpenTimer = useRef<number | null>(null);
+  const flyoutCloseTimer = useRef<number | null>(null);
+  const pointerInFlyout = useRef(false);
   const pointerDown = useRef(false);
   const contextMenuOpen = useRef(false);
   const restoringMenuFocus = useRef(false);
@@ -7171,11 +7173,16 @@ function ConversationRowImpl({
     if (hoverOpenTimer.current !== null) window.clearTimeout(hoverOpenTimer.current);
     hoverOpenTimer.current = null;
   }, []);
+  const cancelFlyoutClose = useCallback(() => {
+    if (flyoutCloseTimer.current !== null) window.clearTimeout(flyoutCloseTimer.current);
+    flyoutCloseTimer.current = null;
+  }, []);
   const closeFlyout = useCallback(() => {
     cancelHoverOpen();
+    cancelFlyoutClose();
     setFlyoutOpen(false);
     setActionsPanelOpen(false);
-  }, [cancelHoverOpen]);
+  }, [cancelHoverOpen, cancelFlyoutClose]);
   const endPointerPress = useCallback(() => {
     pointerDown.current = false;
     document.removeEventListener("pointerup", endPointerPress);
@@ -7200,9 +7207,10 @@ function ConversationRowImpl({
   useEffect(
     () => () => {
       cancelHoverOpen();
+      cancelFlyoutClose();
       endPointerPress();
     },
-    [cancelHoverOpen, endPointerPress],
+    [cancelHoverOpen, cancelFlyoutClose, endPointerPress],
   );
   const gitBranch = conversation.git_branch ?? null;
   // Every row action gates on ownership alone — the sidebar carries no
@@ -7287,6 +7295,7 @@ function ConversationRowImpl({
     runArchive,
     runUnarchive,
     dialogs: actionDialogs,
+    dialogOpen: actionDialogOpen,
   } = useSessionActions({
     conversation,
     label,
@@ -7299,6 +7308,48 @@ function ConversationRowImpl({
       : undefined,
     componentIdPrefix: "sidebar.conversation",
   });
+  const actionDialogWasOpen = useRef(actionDialogOpen);
+  const closeFlyoutUnlessHeld = useStableCallback(() => {
+    if (
+      narrowActions &&
+      (pointerInFlyout.current ||
+        menuOpen ||
+        contextMenuOpen.current ||
+        actionDialogOpen ||
+        rowRef.current?.contains(document.activeElement) ||
+        actionsPanelRef.current?.contains(document.activeElement))
+    )
+      return;
+    closeFlyout();
+  });
+  const scheduleFlyoutClose = useCallback(() => {
+    cancelFlyoutClose();
+    // Let Radix finish restoring focus before checking the remaining holds.
+    flyoutCloseTimer.current = window.setTimeout(() => {
+      flyoutCloseTimer.current = null;
+      closeFlyoutUnlessHeld();
+    }, 150);
+  }, [cancelFlyoutClose, closeFlyoutUnlessHeld]);
+  useEffect(() => {
+    if (narrowActions && surfaceOpen) {
+      if (actionDialogWasOpen.current && !actionDialogOpen) {
+        // Programmatic dialogs have no Radix trigger to restore focus to.
+        rowActionsRef.current
+          ?.querySelector<HTMLButtonElement>('[data-testid="conversation-actions"]')
+          ?.focus();
+      }
+      if (!menuOpen && !actionDialogOpen) scheduleFlyoutClose();
+    }
+    actionDialogWasOpen.current = actionDialogOpen;
+    return cancelFlyoutClose;
+  }, [
+    narrowActions,
+    surfaceOpen,
+    menuOpen,
+    actionDialogOpen,
+    scheduleFlyoutClose,
+    cancelFlyoutClose,
+  ]);
   // Subscribed so the just-recorded optimistic label flips the row
   // immediately instead of at the next conversations poll.
   const optimisticTitle = useOptimisticTitle(conversation.id);
@@ -7803,6 +7854,7 @@ function ConversationRowImpl({
     // Radix restores focus synchronously, before the next keyboard event.
     queueMicrotask(() => {
       restoringMenuFocus.current = false;
+      if (narrowActions && actionsPanelRef.current) scheduleFlyoutClose();
     });
   };
   const handleContextMenuOpenChange = (open: boolean) => {
@@ -8019,6 +8071,7 @@ function ConversationRowImpl({
   const rowContents = (
     <div
       onPointerEnter={(event) => {
+        if (event.currentTarget.contains(event.target as Node)) pointerInFlyout.current = true;
         if (
           event.pointerType !== "touch" &&
           !isMobile &&
@@ -8044,6 +8097,7 @@ function ConversationRowImpl({
         }
       }}
       onPointerLeave={() => {
+        pointerInFlyout.current = false;
         if (!narrowActions) cancelHoverOpen();
       }}
       onPointerDown={(event) => {
@@ -8196,14 +8250,7 @@ function ConversationRowImpl({
         open={!isMobile && surfaceOpen}
         onOpenChange={(open) => {
           // Only the row's pointer entry, hover timer and link focus open the card.
-          if (
-            !open &&
-            (!narrowActions ||
-              (!menuOpen &&
-                !contextMenuOpen.current &&
-                !actionsPanelRef.current?.contains(document.activeElement)))
-          )
-            closeFlyout();
+          if (!open) closeFlyoutUnlessHeld();
         }}
         closeDelay={150}
       >
@@ -8220,14 +8267,14 @@ function ConversationRowImpl({
               "menu-surface flex max-w-[calc(100vw-2rem)] flex-col items-stretch rounded-lg p-1.5 text-sm text-popover-foreground whitespace-normal shadow-menu ring-0",
               flyoutOpen ? "w-72" : "w-fit",
             )}
-            onBlur={(event) => {
-              if (
-                !event.currentTarget.contains(event.relatedTarget as Node | null) &&
-                !menuOpen &&
-                !contextMenuOpen.current
-              )
-                closeFlyout();
+            onPointerEnter={(event) => {
+              if (event.currentTarget.contains(event.target as Node))
+                pointerInFlyout.current = true;
             }}
+            onPointerLeave={() => {
+              pointerInFlyout.current = false;
+            }}
+            onBlur={scheduleFlyoutClose}
             onEscapeKeyDown={handlePanelEscape}
           >
             <div ref={actionsPanelRef}>
