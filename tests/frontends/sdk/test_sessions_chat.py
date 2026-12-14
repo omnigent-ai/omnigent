@@ -42,10 +42,14 @@ from omnigent_client._tool_handler import StreamHooks
 from omnigent_client._types import File
 
 from omnigent.server.schemas import (
+    CancelledEvent,
     CompletedEvent,
     CreatedEvent,
     ElicitationRequestEvent,
     ElicitationRequestParams,
+    FailedEvent,
+    FailedResponseObject,
+    IncompleteEvent,
     OutputFileDoneEvent,
     OutputItemDoneEvent,
     OutputTextDeltaEvent,
@@ -105,10 +109,12 @@ class _StreamScript:
 
     :param events: Events to yield, in order.
     :param session_id: Session id the call must target.
+    :param keep_open: Leave the stream open after yielding its scripted events.
     """
 
     events: list[ServerStreamEvent]
     session_id: str | None = None
+    keep_open: bool = False
 
 
 class _FakeNamespace(SessionsNamespace):
@@ -217,7 +223,7 @@ class _FakeNamespace(SessionsNamespace):
                 f"stream() targeted {session_id!r} but the next "
                 f"scripted reply expected {script.session_id!r}"
             )
-        return _replay(script.events)
+        return _replay(script.events, keep_open=script.keep_open)
 
 
 class _GatedReadyNamespace(_FakeNamespace):
@@ -314,15 +320,20 @@ class _GatedReadyNamespace(_FakeNamespace):
         return _stream()
 
 
-async def _replay(events: list[ServerStreamEvent]) -> AsyncIterator[ServerStreamEvent]:
+async def _replay(
+    events: list[ServerStreamEvent], *, keep_open: bool = False
+) -> AsyncIterator[ServerStreamEvent]:
     """
     Yield each pre-built event in order.
 
     :param events: Events to replay.
+    :param keep_open: Wait for the consumer to close or cancel the stream.
     :yields: Each event in order.
     """
     for event in events:
         yield event
+    if keep_open:
+        await asyncio.Event().wait()
 
 
 @dataclass
@@ -879,6 +890,183 @@ async def test_send_with_files_but_no_uploader_raises() -> None:
     # No HTTP traffic should have happened either — failing loud
     # before the namespace is touched is part of the contract.
     assert ns.post_event_calls == []
+
+
+# ── await_turn() ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_await_turn_can_report_completion_without_changing_the_default_result() -> None:
+    session = _make_session()
+    events: list[ServerStreamEvent] = [
+        OutputTextDeltaEvent(type="response.output_text.delta", delta="Analysis ready"),
+        _completed_event(),
+    ]
+    chat = SessionsChat(
+        namespace=_FakeNamespace(
+            stream_scripts=[_StreamScript(events=events), _StreamScript(events=events)],
+            session_obj=session,
+        ),
+        files_uploader=None,
+        files_getter=None,
+        session=session,
+    )
+
+    legacy = await chat.await_turn()
+    result = await chat.await_turn(include_outcome=True)
+
+    assert type(legacy) is QueryResult
+    assert legacy == QueryResult(text="Analysis ready")
+    assert result.outcome == "completed"
+    assert result.text == legacy.text
+    assert result.files == legacy.files
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal_event", "outcome"),
+    [
+        (
+            FailedEvent(type="response.failed", response=FailedResponseObject(status="failed")),
+            "failed",
+        ),
+        (
+            SessionStatusEvent(type="session.status", conversation_id="conv_abc", status="failed"),
+            "failed",
+        ),
+        (
+            CancelledEvent(
+                type="response.cancelled",
+                response=ResponseObject(
+                    id="resp_1", status="cancelled", model="test-model", created_at=1700000000
+                ),
+            ),
+            "cancelled",
+        ),
+        (
+            IncompleteEvent(
+                type="response.incomplete",
+                response=ResponseObject(
+                    id="resp_1", status="incomplete", model="test-model", created_at=1700000000
+                ),
+            ),
+            "incomplete",
+        ),
+    ],
+)
+async def test_await_turn_reports_non_successful_terminal_outcomes(
+    terminal_event: ServerStreamEvent, outcome: str
+) -> None:
+    session = _make_session()
+    chat = SessionsChat(
+        namespace=_FakeNamespace(
+            stream_scripts=[
+                _StreamScript(
+                    events=[
+                        OutputTextDeltaEvent(
+                            type="response.output_text.delta", delta="Analysis ready"
+                        ),
+                        terminal_event,
+                    ],
+                    keep_open=True,
+                ),
+            ],
+            session_obj=session,
+        ),
+        files_uploader=None,
+        files_getter=None,
+        session=session,
+    )
+
+    result = await chat.await_turn(timeout=0.1, include_outcome=True)
+
+    assert result.outcome == outcome
+    assert result.text == "Analysis ready"
+
+
+@pytest.mark.asyncio
+async def test_await_turn_keeps_legacy_wait_behavior_after_setup_failure() -> None:
+    session = _make_session()
+    chat = SessionsChat(
+        namespace=_FakeNamespace(
+            stream_scripts=[
+                _StreamScript(
+                    events=[
+                        SessionStatusEvent(
+                            type="session.status", conversation_id="conv_abc", status="failed"
+                        ),
+                        OutputTextDeltaEvent(type="response.output_text.delta", delta="Next turn"),
+                        _completed_event(),
+                    ],
+                ),
+            ],
+            session_obj=session,
+        ),
+        files_uploader=None,
+        files_getter=None,
+        session=session,
+    )
+
+    result = await chat.await_turn()
+
+    assert type(result) is QueryResult
+    assert result == QueryResult(text="Next turn")
+
+
+@pytest.mark.asyncio
+async def test_await_turn_reports_no_outcome_when_session_is_waiting() -> None:
+    session = _make_session()
+    chat = SessionsChat(
+        namespace=_FakeNamespace(
+            stream_scripts=[
+                _StreamScript(
+                    events=[
+                        SessionStatusEvent(
+                            type="session.status", conversation_id="conv_abc", status="waiting"
+                        ),
+                    ],
+                    keep_open=True,
+                ),
+            ],
+            session_obj=session,
+        ),
+        files_uploader=None,
+        files_getter=None,
+        session=session,
+    )
+
+    result = await chat.await_turn(timeout=0.1, include_outcome=True)
+
+    assert result.outcome is None
+
+
+@pytest.mark.asyncio
+async def test_await_turn_reports_timeout_and_retains_partial_text() -> None:
+    session = _make_session()
+    events: list[ServerStreamEvent] = [
+        OutputTextDeltaEvent(type="response.output_text.delta", delta="Analysis ready"),
+    ]
+    chat = SessionsChat(
+        namespace=_FakeNamespace(
+            stream_scripts=[
+                _StreamScript(events=events, keep_open=True),
+                _StreamScript(events=events, keep_open=True),
+            ],
+            session_obj=session,
+        ),
+        files_uploader=None,
+        files_getter=None,
+        session=session,
+    )
+
+    legacy = await chat.await_turn(timeout=0.01)
+    result = await chat.await_turn(timeout=0.01, include_outcome=True)
+
+    assert type(legacy) is QueryResult
+    assert legacy == QueryResult(text="Analysis ready")
+    assert result.outcome == "timed_out"
+    assert result.text == legacy.text
+    assert result.files == legacy.files
 
 
 # ── query() ───────────────────────────────────────────────────────────

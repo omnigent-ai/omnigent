@@ -37,7 +37,7 @@ import mimetypes
 import pathlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, Protocol, cast, overload
 
 from omnigent.server.schemas import (
     CancelledEvent,
@@ -63,7 +63,7 @@ from omnigent.server.schemas import (
 from ._child_status import TERMINAL_TASK_STATUSES, child_summary_busy
 from ._errors import OmnigentError
 from ._files import FilesNamespace
-from ._query import QueryResult, QueryStream
+from ._query import AwaitTurnResult, QueryResult, QueryStream, TurnWaitOutcome
 from ._sessions import Session, SessionsNamespace
 from ._tool_handler import (
     ElicitationRequestCtx,
@@ -1211,7 +1211,19 @@ class SessionsChat:
             return self._stream_query(input, files=files)
         return await self._collect_query(input, files=files)
 
-    async def await_turn(self, *, timeout: float | None = 1200.0) -> QueryResult:
+    @overload
+    async def await_turn(
+        self, *, timeout: float | None = 1200.0, include_outcome: Literal[True]
+    ) -> AwaitTurnResult: ...
+
+    @overload
+    async def await_turn(
+        self, *, timeout: float | None = 1200.0, include_outcome: bool = False
+    ) -> QueryResult: ...
+
+    async def await_turn(
+        self, *, timeout: float | None = 1200.0, include_outcome: bool = False
+    ) -> QueryResult:
         """
         Collect the next auto-triggered turn without posting a message.
 
@@ -1224,20 +1236,21 @@ class SessionsChat:
         A ``timeout`` guards against the race window where the turn
         already completed before the subscription opened. If no terminal
         event arrives within ``timeout`` seconds, the coroutine returns
-        an empty :class:`QueryResult` so the caller can refresh session
-        status and decide how to proceed.
+        the text and files collected so far. The caller can refresh the
+        session for its current status.
 
         :param timeout: Seconds to wait for the turn to complete. ``None``
             waits indefinitely. Defaults to 1200 (20 minutes).
-        :returns: :class:`QueryResult` with the turn's text (may be empty
-            if the turn completed before we subscribed).
+        :param include_outcome: Return an :class:`AwaitTurnResult` with
+            the observed outcome. Defaults to ``False``.
+        :returns: The text and files collected during the wait.
         :raises OmnigentError: Propagated from :meth:`stream` if the
             session does not exist.
         """
         text_parts: list[str] = []
         produced: list[File] = []
 
-        async def _collect() -> None:
+        async def _collect() -> TurnWaitOutcome | None:
             async for event in self.stream():
                 if isinstance(event, OutputTextDeltaEvent):
                     if event.delta:
@@ -1246,30 +1259,29 @@ class SessionsChat:
                     text_parts.extend(_assistant_text_from_output_item(event.item))
                 elif isinstance(event, OutputFileDoneEvent):
                     produced.append(await self._fetch_file(event))
-                elif isinstance(event, CompletedEvent):
-                    if not text_parts:
-                        text_parts.extend(_assistant_text_from_response(event.response.output))
-                    break
-                elif isinstance(event, SessionStatusEvent) and event.status in (
-                    "waiting",
-                    "idle",
-                ):
-                    # Break on terminal status events so the async generator
-                    # closes cleanly (avoids "aclose(): already running" when
-                    # asyncio.timeout fires mid-stream).
-                    break
                 elif isinstance(event, _TURN_TERMINAL_EVENT_TYPES):
-                    break
+                    if isinstance(event, CompletedEvent) and not text_parts:
+                        text_parts.extend(_assistant_text_from_response(event.response.output))
+                    # The terminal event names are `response.<outcome>`.
+                    return cast(TurnWaitOutcome, event.type.removeprefix("response."))
+                elif isinstance(event, SessionStatusEvent):
+                    if include_outcome and event.status == "failed":
+                        return "failed"
+                    if event.status in ("waiting", "idle"):
+                        break
+            return None
 
+        deadline = asyncio.timeout(timeout)
         try:
-            async with asyncio.timeout(timeout):
-                await _collect()
+            async with deadline:
+                outcome = await _collect()
         except TimeoutError:
-            # Timeout is expected when the session completes before the deadline
-            # or the race window is missed; return whatever text was collected so
-            # far per the method contract (empty QueryResult is valid).
-            pass
-        return QueryResult(text="".join(text_parts), files=produced)
+            # A callback can also raise TimeoutError before this wait's deadline.
+            outcome = "timed_out" if deadline.expired() else None
+        text = "".join(text_parts)
+        if include_outcome:
+            return AwaitTurnResult(text=text, files=produced, outcome=outcome)
+        return QueryResult(text=text, files=produced)
 
     async def _collect_query(
         self,
