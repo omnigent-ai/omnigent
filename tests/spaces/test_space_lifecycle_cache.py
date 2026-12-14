@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -39,6 +41,87 @@ def _late_on_the_third_staged_file(
         return real_fdopen(fd, mode, *args, **keywords)
 
     monkeypatch.setattr(os, "fdopen", counting_fdopen)
+
+
+def _owner_with_cache(spaces: Fixture, cache: SpaceCache) -> Callable[[], SpaceService]:
+    """A fresh owner service per call, as each request makes, over one process's cache and with
+    the hooks the routes give it."""
+    return lambda: SpaceService(
+        spaces.store,
+        spaces.access,
+        SpaceViewer(person(1)),
+        None,
+        cache=cache,
+        on_repair=cache.drop_space,
+        on_gone=cache.drop_space,
+    )
+
+
+@pytest.mark.parametrize("unbuilt", [False, True], ids=["unconditional", "conditional"])
+def test_a_deleted_space_leaves_no_cached_copy_when_its_delete_raises_after_committing(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, unbuilt: bool
+) -> None:
+    # The owner-index unlink fails after the directory move: the delete has committed, and the
+    # owner's cache keeps nothing of the space.
+    owner = _owner_with_cache(spaces, SpaceCache(commit=GroupCommit(linger_seconds=0)))
+    app = owner().create("Board")
+    if not unbuilt:
+        created = revision(owner(), app)
+        owner().publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    owner().get(app["id"])  # warm
+    real_unlink = Path.unlink
+
+    def failing_unlink(self: Path, *args: Any, **keywords: Any) -> None:
+        if str(self).endswith(app["id"]):
+            raise PermissionError("synthetic failure unlinking the owner index")
+        return real_unlink(self, *args, **keywords)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with pytest.raises(PermissionError):
+        if unbuilt:
+            owner().discard_unbuilt(app["id"])
+        else:
+            owner().delete(app["id"])
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+
+    with pytest.raises(NotFound):
+        owner().get(app["id"])
+    assert spaces.store.get(app["id"]) is None
+
+
+@pytest.mark.parametrize("repaired_by", ["owner", "other-replica"])
+def test_a_failed_rename_is_repaired_by_a_list_and_the_next_rename_succeeds(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, repaired_by: str
+) -> None:
+    # A rename writes its settings, then the metadata write fails at the filesystem. A list, by
+    # the owner or by another replica without the owner's cache, repairs the settings; the owner's
+    # next rename must then succeed rather than conflict on a stale cached head.
+    real_replace = os.replace
+    armed = {"on": False}
+
+    def failing_replace(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+        if armed["on"] and os.fspath(target).endswith("/space.json"):
+            armed["on"] = False
+            raise OSError("synthetic failure writing the metadata")
+        real_replace(source, target, *args, **keywords)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    owner = _owner_with_cache(spaces, SpaceCache(commit=GroupCommit(linger_seconds=0)))
+    app = owner().create("Board")
+    created = revision(owner(), app)
+    owner().publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    owner().get(app["id"])  # warm
+
+    armed["on"] = True
+    with pytest.raises(OSError):
+        owner().rename(app["id"], {"name": "Beta"})
+    repairer = owner() if repaired_by == "owner" else spaces.service(1)
+    repairer.list_owned(100, None)
+    assert owner().get(app["id"])["name"] == "Board"
+
+    renamed = owner().rename(app["id"], {"name": "Gamma"})
+    assert renamed["name"] == "Gamma"
+    assert spaces.service(1).get(app["id"])["name"] == "Gamma"
 
 
 def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(

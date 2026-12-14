@@ -1222,9 +1222,11 @@ def create_spaces_router(
         decision = _decide(enabled, space_id)
         # Decided once here: a later flag change must not unfence an admitted write.
         request.state.write_fenced = _write_fenced(request.app.state)
+        # A write's deadline is that of its admission, not its worker's start: also for one that
+        # names no space yet, such as a create or a template use.
+        request.state.admitted_at = write_clock_now()
         if space_id is not None:
-            # A write's deadline and ownership are those of its admission, not its worker's start.
-            request.state.admitted_at = write_clock_now()
+            # And its ownership is that of its admission too.
             request.state.admitted_generation, request.state.admitted_stamp = admitted
             if request.state.write_fenced and is_space_id(space_id):
                 request.state.space_admission = _admitted(space_id)
@@ -1283,11 +1285,12 @@ def create_spaces_router(
         elif kind == "lost":
             acquired_at.pop(change[1], None)
             held_generation.pop(change[1], None)
-            if (
-                len(change) > 2
-                and ownership_stamps.get(change[1]) == change[2]
-                and not fenced_requests.get(change[1])
-            ):
+            if fenced_requests.get(change[1]):
+                # A request in flight may have been admitted after this loss was stamped and
+                # before it was queued, so it holds that stamp: a fresh one refuses every
+                # request admitted before the loss was applied.
+                ownership_stamps[change[1]] = next(stamps)
+            elif len(change) > 2 and ownership_stamps.get(change[1]) == change[2]:
                 # Nothing was notified since this loss and no fenced request is in flight to
                 # compare its stamp with, so the entry is not needed to refuse anything.
                 del ownership_stamps[change[1]]

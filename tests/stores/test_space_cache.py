@@ -18,6 +18,7 @@ import pytest
 from omnigent.stores.space_store import (
     Conflict,
     CorruptData,
+    InvalidInput,
     NotFound,
 )
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
@@ -666,6 +667,49 @@ def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_de
         scope.read_json("data/cards/late.json")
 
 
+def test_writes_past_the_batch_bound_run_in_further_batches_and_all_land(
+    scope: LocalSpaceFiles,
+) -> None:
+    # Five writers arrive while a flush is held, with at most two per batch: they wait in
+    # further batches, none larger than the bound, and every write lands once.
+    scope.mkdirs("data/cards")
+    commit = GroupCommit(linger_seconds=2.0, max_batch=2)
+    sizes: list[int] = []
+    real_execute = commit._execute
+
+    def recorded(batch: list[Any]) -> None:
+        sizes.append(len(batch))  # observed only; the batch runs as it would
+        real_execute(batch)
+
+    commit._execute = recorded  # type: ignore[method-assign]
+    started, release = threading.Event(), threading.Event()
+
+    def holds_the_flush() -> None:
+        started.set()
+        release.wait(10)
+
+    holder = threading.Thread(target=commit.run, args=(holds_the_flush,))
+    holder.start()
+    assert started.wait(10)
+
+    def write(index: int) -> None:
+        commit.run(lambda: scope.create_json(f"data/cards/{index}.json", {"n": index}))
+
+    writers = [threading.Thread(target=write, args=(index,)) for index in range(5)]
+    for writer in writers:
+        writer.start()
+    for writer in writers:
+        writer.join(timeout=10)
+    release.set()
+    holder.join(timeout=10)
+
+    assert max(sizes) <= 2 and sum(sizes) == 6  # the held flush and the five writes
+    assert len(sizes) >= 4  # five writes at two a batch take at least three batches
+    assert [scope.read_json(f"data/cards/{index}.json") for index in range(5)] == [
+        {"n": index} for index in range(5)
+    ]
+
+
 @pytest.mark.parametrize("budget", ["per-space", "global"])
 def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
     scope: LocalSpaceFiles, budget: str
@@ -749,6 +793,12 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     again = files.read_json_batch(["data/cards/b.json", "data/cards/broken.json"])
     assert [r.value for r in again] == [{"name": "B"}, {"name": "fixed"}]
     assert set(opened) == {"data/cards/broken.json"}
+    # A path that breaks the path contract fails its own slot only, and is never looked up.
+    opened.clear()
+    mixed = files.read_json_batch(["data/cards/b.json", "../outside.json", "data/cards/a.json"])
+    assert isinstance(mixed[1].error, InvalidInput)
+    assert [mixed[0].value, mixed[2].value] == [{"name": "B"}, {"name": "a"}]
+    assert opened == []  # both valid paths answer from memory
 
     # Listings are batched the same way, and a listing answered by the batch is cached.
     listed_now = files.list_paths_batch(["data/cards", "data/notes"])

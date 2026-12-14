@@ -597,48 +597,27 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
         )
         assert after.json()["result"]["value"] == {"title": "v2"}
 
-
-@pytest.mark.parametrize(
-    ("path_suffix", "publish"),
-    [("", True), ("?if_unbuilt=true", False)],
-    ids=["unconditional-raises", "conditional-raises"],
-)
-async def test_a_deleted_space_leaves_no_cached_copy_however_its_delete_ends(
-    stores: SimpleNamespace,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    path_suffix: str,
-    publish: bool,
-) -> None:
-    # The owner-index unlink fails after the directory move: the delete has committed.
-    owner = _Ownership(True)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    original_unlink = Path.unlink
-    space_ids: list[str] = []
-
-    def failing_unlink(self: Path, *args: Any, **keywords: Any) -> None:
-        if space_ids and str(self).endswith(space_ids[0]):
-            raise PermissionError("synthetic failure unlinking the owner index")
-        return original_unlink(self, *args, **keywords)
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        if publish:
-            space = await _published(client)
-        else:
-            created = await client.post("/v1/spaces", json={"name": "Draft"}, headers=_as(ALICE))
-            space = {"id": created.json()["id"]}
-        space_ids.append(space["id"])
-        base = f"/v1/spaces/{space['id']}"
-        assert (await client.get(base, headers=_as(ALICE))).status_code == 200  # warm
-        monkeypatch.setattr(Path, "unlink", failing_unlink)
-        with pytest.raises(PermissionError):
-            await client.delete(f"{base}{path_suffix}", headers=_as(ALICE))
-        monkeypatch.setattr(Path, "unlink", original_unlink)
-        after = await client.get(base, headers=_as(ALICE))
-
-    assert after.status_code == 404
+        # Another acquisition whose grace passes before any request: the grace is measured from
+        # the notification, so the first request after it catches up and caches at once.
+        owner.notify_acquired(space["id"])
+        offset[0] += 46
+        await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        await other.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=replaced.json()["result"]["version"],
+                value={"title": "v3"},
+                operation_id="r3",
+            ),
+            headers=_as(ALICE),
+        )
+        cached = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert cached.json()["result"]["value"] == {"title": "v2"}
 
 
 async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_reservation(
@@ -1105,16 +1084,33 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
         await client.get(base, headers=_as(ALICE))  # starts the drain
         offset[0] += 301  # the drain is over
 
-        # The completing request resets the epoch in a worker that waits for the cache lock.
+        # The completing request resets the epoch in a worker that waits for the cache lock. Its
+        # admission marks the drain as completing before it queues that worker, so the next
+        # requests overlap the completion once that job is queued.
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = ThreadPoolExecutor()
+        queued = threading.Event()
+        real_submit = pool.submit
+
+        def signalling_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
+            job = real_submit(fn, *args, **keywords)
+            queued.set()
+            return job
+
+        pool.submit = signalling_submit  # type: ignore[method-assign]
+        asyncio.get_running_loop().set_default_executor(pool)
         holder, release = _hold_lock(caches[-1])
-        completing = asyncio.create_task(client.get(base, headers=_as(ALICE)))
-        await asyncio.sleep(0.2)
-        # Requests overlapping the completion must not start another drain.
-        overlapping = await asyncio.gather(
-            *(client.get(base, headers=_as(ALICE)) for _ in range(3))
-        )
-        release.set()
-        holder.join(10)
+        try:
+            completing = asyncio.create_task(client.get(base, headers=_as(ALICE)))
+            await poll_until_async(queued.is_set, timeout_s=10, interval_s=0.01)
+            # Requests overlapping the completion must not start another drain.
+            overlapping = await asyncio.gather(
+                *(client.get(base, headers=_as(ALICE)) for _ in range(3))
+            )
+        finally:
+            release.set()
+            holder.join(10)
         assert (await completing).status_code == 200
         assert all(result.status_code == 200 for result in overlapping)
 
@@ -1127,56 +1123,6 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
         )
 
     assert write.status_code == 200, write.text
-
-
-async def test_a_grace_period_is_measured_from_the_notification_not_the_next_request(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The acquisition is notified and the grace period passes before the first request. That
-    # request catches up and caches the value, so a later external write is not seen until max age.
-
-    offset = _shifted_clock(monkeypatch)
-    owner = _Ownership(True)
-    owned_app = _app(
-        stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
-    )
-    other_app = _app(stores, tmp_path / "other", features="spaces")
-    async with (
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=owned_app), base_url="http://test"
-        ) as owned,
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
-        ) as other,
-    ):
-        space = await _published(owned)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await owned.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
-        owner.notify_acquired(space["id"])
-        offset[0] += 46  # the grace period is over before the owner's next request
-        await owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
-        await other.post(
-            base,
-            json=_rpc(
-                space,
-                "replace",
-                id=record["id"],
-                if_version=record["version"],
-                value={"title": "v2"},
-                operation_id="r2",
-            ),
-            headers=_as(ALICE),
-        )
-        cached = await owned.post(
-            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-        )
-
-    assert cached.json()["result"]["value"] == {"title": "v1"}
 
 
 async def test_an_uncached_rpc_bars_cached_serving_only_until_its_body_shows_a_read(
@@ -1765,50 +1711,6 @@ async def test_a_request_for_one_space_reads_and_repairs_no_other_owner_s_space(
     assert repaired_by_its_owner.json()["name"] == "Renamed by T's owner"
 
 
-@pytest.mark.parametrize("repaired_by", ["owner", "other-replica"])
-async def test_a_failed_rename_is_repaired_by_a_list_and_the_next_rename_succeeds(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repaired_by: str
-) -> None:
-    # A rename writes its settings, then the metadata write fails at the filesystem. A list, by the
-    # owner or by another replica, repairs the settings; the owner's next rename must then succeed
-    # rather than conflict on a stale cached head.
-    real_replace = os.replace
-    armed = {"on": False}
-
-    def failing_replace(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if armed["on"] and os.fspath(target).endswith("/space.json"):
-            armed["on"] = False
-            raise OSError("synthetic failure writing the metadata")
-        return real_replace(source, target, *args, **kwargs)
-
-    monkeypatch.setattr(os, "replace", failing_replace)
-    owner_app = _app(stores, tmp_path / "owner", features="spaces,space_owner_cache")
-    other_app = _app(stores, tmp_path / "other", features="spaces")
-    async with (
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
-        ) as owner,
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
-        ) as other,
-    ):
-        space = await _published(owner)
-        base = f"/v1/spaces/{space['id']}"
-        assert (await owner.get(base, headers=_as(ALICE))).status_code == 200
-
-        armed["on"] = True
-        with pytest.raises(OSError):
-            await owner.patch(base, json={"name": "Beta"}, headers=_as(ALICE))
-        repairer = owner if repaired_by == "owner" else other
-        listed = await repairer.get("/v1/spaces", headers=_as(ALICE))
-        assert listed.status_code == 200, listed.text
-        assert (await owner.get(base, headers=_as(ALICE))).json()["name"] == "Board"
-
-        renamed = await owner.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
-        assert renamed.status_code == 200, renamed.text
-        assert renamed.json()["name"] == "Gamma"
-
-
 async def test_turning_the_cache_off_drains_before_it_stops_serving_from_it(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2098,11 +2000,13 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
     assert read.json()["result"]["value"] == {"title": "v1"}
 
 
+@pytest.mark.parametrize("write", ["rpc-replace", "space-create", "template-use"])
 async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: str
 ) -> None:
     # The deadline runs from admission: a body that arrives after it refuses the write before any
-    # file is created, even though ownership is confirmed.
+    # file is created, even though ownership is confirmed. That holds for a request that names no
+    # space too, such as a create or a template use.
     from omnigent.stores.space_store import deadline as deadline_module
 
     real_monotonic = time.monotonic
@@ -2118,18 +2022,19 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=held), base_url="http://test"
     ) as client:
-        space = await _published(client)
+        space = await _published(client, as_template=write == "template-use")
         base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
-        write = asyncio.create_task(
-            client.post(
+        record: dict = {}
+        if write == "rpc-replace":
+            created = await client.post(
                 base,
-                json=_rpc(
+                json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+                headers=_as(ALICE),
+            )
+            record = created.json()["result"]
+            path, body = (
+                base,
+                _rpc(
                     space,
                     "replace",
                     id=record["id"],
@@ -2137,20 +2042,35 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
                     value={"title": "v2"},
                     operation_id="r2",
                 ),
-                headers={**_as(ALICE), "X-Delay-Body": "1"},
             )
+        elif write == "space-create":
+            path, body = "/v1/spaces", {"name": "Late"}
+        else:
+            path, body = f"/v1/spaces/templates/{space['template_id']}/use", {}
+        listed_before = await client.get("/v1/spaces", headers=_as(ALICE))
+        request = asyncio.create_task(
+            client.post(path, json=body, headers={**_as(ALICE), "X-Delay-Body": "1"})
         )
         await held.entered.wait()
         late[0] += 60  # past the deadline, measured from admission, before the body arrives
         gate.set()
-        refused = await write
-        readback = await client.post(
-            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        refused = await request
+        listed_after = await client.get("/v1/spaces", headers=_as(ALICE))
+        readback = (
+            await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+            if write == "rpc-replace"
+            else None
         )
 
     assert refused.status_code == 503, refused.text
     assert refused.json()["error"]["code"] == "WRITE_DEADLINE"
-    assert readback.json()["result"]["value"] == {"title": "v1"}
+    # Nothing was created, and an existing record kept its value.
+    ids = [
+        [item["id"] for item in listed.json()["items"]] for listed in (listed_before, listed_after)
+    ]
+    assert ids[0] == ids[1]
+    if readback is not None:
+        assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
 async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
@@ -2308,17 +2228,21 @@ async def test_a_write_admitted_uncached_bars_cached_serving_from_the_step_that_
     assert after_decision.cache is not None  # with U ended, cached serving resumes
 
 
+@pytest.mark.parametrize("admitted", ["before-the-notification", "while-it-is-stalled"])
 async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence_closed(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, admitted: str
 ) -> None:
     # A loss notification stalls on its own thread after it has stamped the space and before
     # its change is queued. The event loop never waits on it: a read of the space is served at
-    # once, and a write admitted before the notification is refused by its fence.
+    # once. A write admitted before the notification is refused by its fence while it is still
+    # stalled; one admitted during the stall, so holding its stamp, is refused once the loss is
+    # applied, though the provider still answers that it owns the space.
     import sys
 
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    plain_app = _app(stores, tmp_path / "plain", features="spaces")
     held = _HeldBodies(app, gate)
     stalled, resume = threading.Event(), threading.Event()
 
@@ -2340,9 +2264,14 @@ async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence
         finally:
             sys.settrace(None)
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=held), base_url="http://test"
-    ) as client:
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=held), base_url="http://test"
+        ) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=plain_app), base_url="http://test"
+        ) as uncached,
+    ):
         space = await _published(client)
         base = f"/v1/spaces/{space['id']}/rpc"
         created = await client.post(
@@ -2351,34 +2280,50 @@ async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence
             headers=_as(ALICE),
         )
         record = created.json()["result"]
-        write = asyncio.create_task(
-            client.post(
-                base,
-                json=_rpc(
-                    space,
-                    "replace",
-                    id=record["id"],
-                    if_version=record["version"],
-                    value={"title": "v2"},
-                    operation_id="r2",
-                ),
-                headers={**_as(ALICE), "X-Delay-Body": "1"},
+
+        def delayed_write() -> asyncio.Task:
+            return asyncio.create_task(
+                client.post(
+                    base,
+                    json=_rpc(
+                        space,
+                        "replace",
+                        id=record["id"],
+                        if_version=record["version"],
+                        value={"title": "v2"},
+                        operation_id="r2",
+                    ),
+                    headers={**_as(ALICE), "X-Delay-Body": "1"},
+                )
             )
-        )
-        await held.entered.wait()
+
         notifier = threading.Thread(target=notify_lost, args=(space["id"],))
-        notifier.start()
         try:
-            await _reached(stalled, write)
+            if admitted == "before-the-notification":
+                write = delayed_write()
+                await held.entered.wait()
+                notifier.start()
+                await _reached(stalled, write)
+            else:
+                notifier.start()
+                assert await asyncio.to_thread(stalled.wait, 10)
+                write = delayed_write()
+                await held.entered.wait()
             served = await asyncio.wait_for(
                 client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)), timeout=5
             )
+            if admitted == "while-it-is-stalled":
+                resume.set()
+                await asyncio.to_thread(notifier.join, 10)
+                # A request for the space applies its queued change: the loss is applied now.
+                await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
             gate.set()
             refused = await asyncio.wait_for(write, timeout=10)
         finally:
             resume.set()
+            gate.set()
             await asyncio.to_thread(notifier.join, 10)
-        readback = await client.post(
+        readback = await uncached.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
 
