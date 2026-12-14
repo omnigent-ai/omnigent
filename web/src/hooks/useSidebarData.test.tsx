@@ -119,6 +119,38 @@ it("excludes cached shared rows when disabled and keeps inbox policy separate", 
   expect(result.current.all.data?.pages[0]?.data.map((r) => r.id)).not.toContain("shared");
 });
 
+it("reports whether a scope's next page failed from the combined list's load", async () => {
+  let sharedPageFails = true;
+  fetchMock.mockImplementation((url: string) => {
+    const params = new URL(url, "http://localhost").searchParams;
+    const visibility = params.get("visibility");
+    const after = params.get("after");
+    if (after !== null && visibility === "shared" && sharedPageFails) {
+      return Promise.resolve(new Response("{}", { status: 500 }));
+    }
+    const rows =
+      params.get("pinned") === "true"
+        ? []
+        : [row(`${visibility}-${after ?? "first"}`, visibility === "shared" ? 1 : 4)];
+    return Promise.resolve({ ok: true, json: async () => sessionRowsPage(rows, after === null) });
+  });
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() =>
+    expect(result.current.mine.hasNextPage && result.current.shared.hasNextPage).toBe(true),
+  );
+  let outcome: unknown;
+  await act(async () => {
+    outcome = await result.current.all.fetchNextPage();
+  });
+  expect(outcome).toEqual({ isError: true });
+  sharedPageFails = false;
+  await act(async () => {
+    outcome = await result.current.all.fetchNextPage();
+  });
+  expect(outcome).toEqual({ isError: false });
+  expect(result.current.all.hasNextPage).toBe(false);
+});
+
 it("keeps the archived snapshot out of polling and invalidation refetches", async () => {
   const wrap = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
