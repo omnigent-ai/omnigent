@@ -1,11 +1,12 @@
 // A linked channel shows its watcher's state, and what its last Repair couldn't carry.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import * as factoryApi from "@/lib/factoryApi";
+import { ApiError } from "@/lib/sessionsApi";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
 
 vi.mock("@/hooks/useConversations", () => ({
@@ -15,6 +16,7 @@ vi.mock("@/hooks/useConversations", () => ({
 vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   ...(await importOriginal<typeof factoryApi>()),
   getFactoryOptInSettings: vi.fn(async () => ({ enabled: true, beta_available: true })),
+  linkSlackChannel: vi.fn(),
   listSlackLinks: vi.fn(async () => ({
     data: [
       {
@@ -57,6 +59,28 @@ function renderSettings() {
 }
 
 describe("FactorySlackLinksSettings", () => {
+  // Guards the conflict's project link; missed because the server message alone reads fine.
+  it("links the holding project's name in a link conflict", async () => {
+    const message =
+      "That Slack channel is linked to Launch plan, owned by Alice. Ask Alice to unlink it first.";
+    vi.mocked(factoryApi.linkSlackChannel).mockRejectedValueOnce(
+      new ApiError(message, 409, "conflict", null, {
+        holder_project: { id: "project-9", name: "Launch plan" },
+      }),
+    );
+    renderSettings();
+    fireEvent.change(await screen.findByLabelText("Channel link or ID"), {
+      target: { value: "C0EXAMPLE" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(`Not saved: ${message}`);
+    expect(within(alert).getByRole("link", { name: "Launch plan" })).toHaveAttribute(
+      "href",
+      "/projects/Launch%20plan?projectId=project-9",
+    );
+  });
+
   // Guards the new state label and the Repair notice; a reviewer would miss swapped lists
   // because both render the same way.
   it("labels a starting watcher and lists what Repair couldn't carry, apart", async () => {
