@@ -663,6 +663,8 @@ export interface CodeViewerProps {
   viewMode: "editor" | "preview" | "source" | "diff";
   /** FileViewer keeps this choice stable across autosaves for the current file. */
   markdownSourceFallback: boolean;
+  /** Latched per file visit: Markdown above the comment limit renders chunked, with editable Source. */
+  markdownOverCommentLimit?: boolean;
   /** Soft-wrap long lines in the Monaco editor; the Shiki source view always wraps. */
   wrapLines?: boolean;
   onDirtyChange?: (isDirty: boolean) => void;
@@ -727,6 +729,7 @@ function CodeViewerBody({
   searchInputRef,
   viewMode,
   markdownSourceFallback,
+  markdownOverCommentLimit,
   wrapLines = false,
   onDirtyChange,
   onSaveStatusChange,
@@ -814,8 +817,10 @@ function CodeViewerBody({
   // Preview is chunked and not commentable above the comment limit, even when the
   // rich editor still opens the file (up to 1 MiB).
   const largeMarkdownPreview = useMemo(
-    () => markdownSourceFallback || isMarkdownTooLargeForCommentablePreview(lang, content),
-    [markdownSourceFallback, lang, content],
+    () =>
+      markdownSourceFallback ||
+      (markdownOverCommentLimit ?? isMarkdownTooLargeForCommentablePreview(lang, content)),
+    [markdownSourceFallback, markdownOverCommentLimit, lang, content],
   );
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
   // Markdown above the comment limit has an editable Monaco source, even when the rich

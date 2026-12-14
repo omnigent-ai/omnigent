@@ -228,7 +228,11 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { type FileDiffResponse, useFileDiff } from "@/hooks/useFileDiff";
 import { prepareDiffEditor } from "./MonacoDiffViewer";
-import { MAX_PREVIEW_MARKDOWN_BYTES, MAX_RICH_MARKDOWN_BYTES } from "./codeViewerHelpers";
+import {
+  MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES,
+  MAX_PREVIEW_MARKDOWN_BYTES,
+  MAX_RICH_MARKDOWN_BYTES,
+} from "./codeViewerHelpers";
 import { useFileContent } from "@/hooks/useFileContent";
 import { getSeenCommentIds } from "@/hooks/useSeenComments";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
@@ -4030,6 +4034,23 @@ describe("large Markdown file routing", () => {
     } as ReturnType<typeof useFileContent>);
     render(viewerTree({ open: true, path: "partial.md" }));
     expect(viewModeOf()).toBe(c.viewMode);
+  });
+
+  it("keeps a cited medium Markdown source and its draft after the citation clears", () => {
+    seedPreference("editor");
+    setContent("a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1));
+    const view = render(viewerTree({ open: true, path: "medium.md", position: { line: 1 } }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    view.rerender(viewerTree({ open: true, path: "medium.md" }));
+    expect(viewModeOf()).toBe("source");
+    selectMode("Edit");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(viewModeOf()).toBe("source");
+    selectMode("Edit");
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(viewModeOf()).toBe("editor");
   });
 
   it("keeps a citation's source editor when the citation clears, guarding unsaved edits", () => {

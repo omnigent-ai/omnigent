@@ -147,6 +147,7 @@ interface ViewerOptions {
   conversationId?: string;
   viewMode?: "editor" | "preview" | "source" | "diff";
   truncated?: boolean;
+  markdownOverCommentLimit?: boolean;
   markdownSourceFallback?: boolean;
   mediaActive?: boolean;
   position?: { line: number; endLine?: number };
@@ -176,6 +177,7 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
   return (
     <CodeViewer
       markdownSourceFallback={opts.markdownSourceFallback ?? false}
+      markdownOverCommentLimit={opts.markdownOverCommentLimit}
       position={opts.position}
       conversationId={opts.conversationId ?? "conv_1"}
       path={path}
@@ -1522,6 +1524,14 @@ describe("explicit Preview above the comment limit", () => {
 
   it("opens Source for medium Markdown in editable Monaco", async () => {
     renderViewer(overLimit, true, "medium.md", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
+  });
+
+  it("keeps the latched Source editor when saved content falls below the comment limit", async () => {
+    renderViewer("# Small", true, "medium.md", {
+      viewMode: "source",
+      markdownOverCommentLimit: true,
+    });
     expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
   });
 
