@@ -1417,6 +1417,78 @@ describe("Factory project home gate", () => {
   });
 });
 
+describe("Factory ticket label picker", () => {
+  it("shows a long label's full text on focus, adds a key and value with Enter and unchecks a label", async () => {
+    const user = userEvent.setup();
+    const longValue = "upstream half is T-329 and the managed PR passes after the sync";
+    let labels = [
+      { key: "priority", value: "soon" },
+      { key: "waiting", value: longValue },
+    ];
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_EDIT,
+      override: (method, path, body) => {
+        if (path !== ticketPath) return undefined;
+        if (method === "PATCH") {
+          const edit = body as {
+            add_labels?: { key: string; value: string }[];
+            remove_labels?: string[];
+          };
+          labels = labels.filter((label) => !edit.remove_labels?.includes(label.key));
+          for (const added of edit.add_labels ?? []) {
+            labels = labels.filter((label) => label.key !== added.key).concat(added);
+          }
+        }
+        return [200, ticket({ labels })];
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    await within(panel).findByText("priority: soon");
+    const longChip = within(panel).getByText(`waiting: ${longValue}`);
+    expect(longChip).toHaveClass("truncate");
+    longChip.closest<HTMLElement>("[tabindex='0']")?.focus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(`waiting: ${longValue}`);
+    const trigger = within(panel).getByRole("button", { name: "Add or remove labels" });
+    await user.click(trigger);
+    const search = await screen.findByPlaceholderText("Change or add labels…");
+    expect(search).toHaveFocus();
+    expect(screen.getByRole("option", { name: "priority: soon" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    // Enter on text that only partly matches a label adds it, never removes the match.
+    await user.type(search, "prior{Enter}");
+    await waitFor(() =>
+      expect(screen.getByRole("option", { name: "prior" })).toHaveAttribute("aria-checked", "true"),
+    );
+    expect(screen.getByRole("option", { name: "priority: soon" })).toBeInTheDocument();
+    await user.type(search, "context : first: second {Enter}");
+    await waitFor(() =>
+      expect(screen.getByRole("option", { name: "context: first: second" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      ),
+    );
+    await waitFor(() => expect(search).toHaveValue(""));
+    await user.click(screen.getByRole("option", { name: "priority: soon" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("option", { name: "priority: soon" })).toBeNull(),
+    );
+    expect(
+      recorded.filter((request) => request.method === "PATCH").map((request) => request.body),
+    ).toEqual([
+      { add_labels: [{ key: "prior", value: "" }] },
+      { add_labels: [{ key: "context", value: "first: second" }] },
+      { remove_labels: ["priority"] },
+    ]);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+});
+
 describe("Factory ticket assignee", () => {
   const assignee = { key: "assignee", value: "Engineer 2", identity_id: "engineer-2" };
   it.each([
@@ -8823,6 +8895,19 @@ describe("Factory board retained state", () => {
       "Question for you",
       mine,
     );
+  });
+
+  it("truncates a long panel label and exposes its full text on keyboard focus", async () => {
+    const label = { key: "context", value: "A long label value with details. ".repeat(12).trim() };
+    render(<TicketLabelChips labels={[label]} ask={null} viewerId={null} />);
+    const text = screen.getByText(`${label.key}: ${label.value}`);
+    expect(text).toHaveClass("min-w-0", "truncate");
+    expect(text.closest('[data-slot="badge"]')).toHaveClass("max-w-full", "leading-none");
+    const trigger = text.closest('[data-slot="tooltip-trigger"]')!;
+    expect(trigger).toHaveClass("min-w-0", "max-w-full");
+    await userEvent.setup().tab();
+    expect(trigger).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(`${label.key}: ${label.value}`);
   });
 
   it("shows the approved sign-off as a green check chip with a plain tooltip", async () => {

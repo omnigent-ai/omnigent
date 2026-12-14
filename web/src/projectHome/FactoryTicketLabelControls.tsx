@@ -2,12 +2,13 @@
 // for Editors a label editor and an assignee picker. Every change is an ordinary
 // ticket edit, so the server keeps deciding who may add a sign-off, `kind` or `risk`.
 
-import { useId, useState, type FormEvent } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
-import { CircleCheckIcon, HandIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
+import { CircleCheckIcon, HandIcon, PlusIcon, TagIcon, UserRoundIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Command, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -90,10 +91,12 @@ function LabelChip({
       <Badge
         variant="outline"
         data-testid="factory-label-needs"
-        title={label.value || undefined}
-        className={cn(mine && "border-brand-accent/50 bg-brand-accent/10 text-brand-accent")}
+        className={cn(
+          "max-w-full leading-none",
+          mine && "border-brand-accent/50 bg-brand-accent/10 text-brand-accent",
+        )}
       >
-        {text}
+        <span className="min-w-0 truncate">{text}</span>
       </Badge>
     );
   }
@@ -102,7 +105,7 @@ function LabelChip({
       <Badge
         variant="secondary"
         data-testid="factory-label-assignee"
-        className={cn("max-w-full", label.removed && "text-muted-foreground")}
+        className={cn("max-w-full leading-none", label.removed && "text-muted-foreground")}
       >
         {!label.removed && (
           <FactoryAvatar
@@ -124,21 +127,20 @@ function LabelChip({
         variant="secondary"
         data-testid="factory-label-approved"
         title={isCommitSha(label.value) ? `Approved at ${label.value}` : undefined}
-        className={cn("max-w-full", APPROVED_TINT)}
+        className={cn("max-w-full leading-none", APPROVED_TINT)}
       >
         <CircleCheckIcon aria-hidden />
         <span className="truncate">{approvedText(label)}</span>
       </Badge>
     );
   }
-  // Sign-offs that carry a commit show its short form; the full SHA is on hover.
   return (
     <Badge
       variant="secondary"
       title={isCommitSha(label.value) ? `${label.key}: ${label.value}` : undefined}
-      className="max-w-full whitespace-normal break-words"
+      className="max-w-full leading-none"
     >
-      {labelText(label)}
+      <span className="min-w-0 truncate">{labelText(label)}</span>
     </Badge>
   );
 }
@@ -149,21 +151,47 @@ export function TicketLabelChips({
   ask,
   viewerId,
   compact = false,
+  children,
 }: {
   labels: readonly TicketLabel[];
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
   compact?: boolean;
+  children?: ReactNode;
 }) {
   return (
-    <span className={cn("flex min-w-0 flex-wrap", compact ? "gap-1" : "gap-1.5")}>
+    <span
+      className={cn(
+        "flex min-w-0 max-w-full flex-wrap items-center",
+        compact ? "gap-1" : "gap-1.5",
+      )}
+    >
       {orderedLabels(labels).map((label) =>
         compact ? (
           <CompactLabel key={label.key} label={label} ask={ask} viewerId={viewerId} />
         ) : (
-          <LabelChip key={label.key} label={label} ask={ask} viewerId={viewerId} />
+          <TooltipProvider key={label.key} delayDuration={0}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  tabIndex={0}
+                  className={cn(
+                    "inline-flex min-w-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    // Leaves room for the "+" button and its gap on a long chip's line.
+                    children ? "max-w-[calc(100%-1.875rem)]" : "max-w-full",
+                  )}
+                >
+                  <LabelChip label={label} ask={ask} viewerId={viewerId} />
+                </span>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-72 whitespace-pre-wrap wrap-anywhere">
+                {label.value ? `${label.key}: ${label.value}` : label.key}
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
         ),
       )}
+      {children}
     </span>
   );
 }
@@ -226,6 +254,8 @@ function CompactLabel({
 }
 
 /** Add, replace or remove a ticket's labels (Editor); the server refuses what isn't theirs. */
+const ADD_LABEL_VALUE = "__add_label__";
+
 export function TicketLabelEditor({
   labels,
   write,
@@ -233,22 +263,41 @@ export function TicketLabelEditor({
   labels: readonly TicketLabel[];
   write: TicketEditWrite;
 }) {
-  const formId = useId();
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const [open, setOpen] = useState(false);
-  const [key, setKey] = useState("");
-  const [value, setValue] = useState("");
+  const [search, setSearch] = useState("");
+  const [selected, setSelected] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
-  function add(event: FormEvent) {
-    event.preventDefault();
-    const found = labelProblem(labels, key);
+  const text = search.trim();
+  const separator = text.indexOf(":");
+  const key = (separator < 0 ? text : text.slice(0, separator)).trim();
+  const value = separator < 0 ? "" : text.slice(separator + 1).trim();
+  const matching = labels.filter((label) =>
+    `${label.key}${label.value ? `: ${label.value}` : ""}`
+      .toLowerCase()
+      .includes(text.toLowerCase()),
+  );
+  const canCreate =
+    text.length > 0 && !labels.some((label) => label.key === key && label.value === value);
+  function add() {
+    const found =
+      labelProblem(labels, key) ??
+      (key.length > LABEL_KEY_MAX_CHARS
+        ? `Label names can be at most ${LABEL_KEY_MAX_CHARS} characters`
+        : value.length > LABEL_VALUE_MAX_CHARS
+          ? `Label values can be at most ${LABEL_VALUE_MAX_CHARS} characters`
+          : null);
     setProblem(found);
     if (found || write.isPending) return;
     write.mutate(labelAddEdit(key, value), {
-      onSuccess: () => {
-        setKey("");
-        setValue("");
-      },
+      onSuccess: () => setSearch(""),
     });
+  }
+  function remove(labelKey: string) {
+    if (write.isPending) return;
+    setProblem(null);
+    inputRef.current?.focus();
+    write.mutate(labelRemoveEdit(labelKey));
   }
   return (
     <Popover
@@ -256,6 +305,7 @@ export function TicketLabelEditor({
       onOpenChange={(next) => {
         setOpen(next);
         if (!next) {
+          setSearch("");
           setProblem(null);
           // A write still in flight keeps its state, so its result or refusal still shows.
           if (!write.isPending) write.reset();
@@ -267,71 +317,91 @@ export function TicketLabelEditor({
           type="button"
           variant="ghost"
           size="icon-xs"
-          aria-label="Edit labels"
-          title="Edit labels"
+          aria-label="Add or remove labels"
+          title="Add or remove labels"
           // Overhangs the 20px chip line by 2px each way, so it centers on the chips.
-          className="-my-0.5 text-muted-foreground"
+          className="-my-0.5 shrink-0 text-muted-foreground"
         >
-          <TagIcon />
+          <PlusIcon />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="flex w-80 flex-col gap-3">
-        <p className="text-sm font-medium">Labels</p>
-        {labels.length > 0 ? (
-          <ul aria-label="Current labels" className="flex flex-col gap-1">
-            {labels.map((label) => (
-              <li key={label.key} className="flex items-center gap-2 text-sm">
-                <span className="min-w-0 flex-1 break-words">
+      <PopoverContent
+        align="start"
+        className="w-80 max-w-[calc(100vw-1rem)] gap-2 p-1"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          // CommandInput doesn't forward refs, so find its input in the opened content.
+          inputRef.current = (event.currentTarget as HTMLElement).querySelector("input");
+          inputRef.current?.focus();
+        }}
+      >
+        <Command
+          shouldFilter={false}
+          value={selected}
+          onValueChange={setSelected}
+          onKeyDownCapture={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === " " && !search && selected) {
+              event.preventDefault();
+              event.stopPropagation();
+              remove(selected);
+            }
+          }}
+        >
+          <CommandInput
+            aria-label="Change or add labels"
+            placeholder="Change or add labels…"
+            value={search}
+            onValueChange={(next) => {
+              setSearch(next);
+              setProblem(null);
+              // Typed text highlights Add first, so Enter adds it rather than removing a match.
+              setSelected(next.trim() ? ADD_LABEL_VALUE : "");
+            }}
+          />
+          <CommandList aria-label="Labels">
+            {canCreate && (
+              <CommandItem value={ADD_LABEL_VALUE} disabled={write.isPending} onSelect={add}>
+                <PlusIcon />
+                <span className="min-w-0 truncate">Add “{text}”</span>
+              </CommandItem>
+            )}
+            {matching.map((label) => (
+              <CommandItem
+                key={label.key}
+                value={label.key}
+                disabled={write.isPending}
+                onSelect={() => remove(label.key)}
+                // An option's children are presentational, so the option carries the state.
+                aria-checked
+                className="[&>svg:last-child]:hidden"
+              >
+                <Checkbox
+                  checked
+                  tabIndex={-1}
+                  aria-hidden
+                  disabled={write.isPending}
+                  onClick={(event) => event.stopPropagation()}
+                  onCheckedChange={() => remove(label.key)}
+                />
+                <span className="min-w-0 truncate">
                   {label.value ? `${label.key}: ${label.value}` : label.key}
                 </span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`Remove ${label.key}`}
-                  disabled={write.isPending}
-                  onClick={() => write.mutate(labelRemoveEdit(label.key))}
-                >
-                  <XIcon />
-                </Button>
-              </li>
+              </CommandItem>
             ))}
-          </ul>
-        ) : (
-          <p className="text-sm text-muted-foreground">No labels yet.</p>
-        )}
-        <form onSubmit={add} className="flex flex-col gap-2">
-          <div className="flex gap-2">
-            <Input
-              id={`${formId}-key`}
-              aria-label="Label"
-              placeholder="Label"
-              value={key}
-              maxLength={LABEL_KEY_MAX_CHARS}
-              disabled={write.isPending}
-              onChange={(event) => setKey(event.target.value)}
-            />
-            <Input
-              aria-label="Value"
-              placeholder="Value (optional)"
-              value={value}
-              maxLength={LABEL_VALUE_MAX_CHARS}
-              disabled={write.isPending}
-              onChange={(event) => setValue(event.target.value)}
-            />
-          </div>
-          <p className="text-xs text-muted-foreground">
-            A label with the same name is replaced. Up to {TICKET_LABELS_MAX} labels.
+            {!labels.length && !text && (
+              <p className="px-2 py-3 text-sm text-muted-foreground">No labels yet.</p>
+            )}
+          </CommandList>
+        </Command>
+        <p className="px-2 pb-1 text-xs text-muted-foreground">
+          A label with the same name is replaced. Up to {TICKET_LABELS_MAX} labels.
+        </p>
+        {(problem || write.isError) && (
+          <p role="alert" className="px-2 pb-1 text-sm text-destructive">
+            {problem ?? writeErrorMessage(write.error)}
           </p>
-          {(problem || write.isError) && (
-            <p role="alert" className="text-sm text-destructive">
-              {problem ?? writeErrorMessage(write.error)}
-            </p>
-          )}
-          <Button type="submit" size="sm" className="self-end" disabled={write.isPending}>
-            {write.isPending ? "Saving…" : "Add label"}
-          </Button>
-        </form>
+        )}
       </PopoverContent>
     </Popover>
   );
