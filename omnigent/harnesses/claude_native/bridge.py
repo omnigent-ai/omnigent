@@ -1838,9 +1838,9 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
     """
     Name each permission hook parked on this session's verdict right now.
 
-    Scans every hook's marker for the session; a stale one (a hook killed
-    mid-wait) is removed on the way so they never accumulate. Each hook
-    process owns one marker, so a name identifies one wait.
+    Scans every hook's marker for the session. Proven-dead owners do not
+    hold input; stale markers are removed. Each hook process owns one marker,
+    so a name identifies one wait.
 
     :param session_id: Omnigent session id to check, e.g.
         ``"conv_abc123"``.
@@ -1849,6 +1849,9 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
         :data:`APPROVAL_WAIT_MARKER_TTL_S`, e.g. ``["<digest>.4242.wait"]``;
         empty when none exists, all are stale, or the root is unreadable.
     """
+    from omnigent.inner._proc import process_alive
+    from omnigent.native.owner_claim import owner_is_gone, read_owner_claim
+
     root = bridge_dir.parent / _APPROVAL_WAIT_DIR_NAME if bridge_dir else _APPROVAL_WAIT_ROOT
     try:
         markers = list(root.glob(f"{_approval_wait_digest(session_id)}.*.wait"))
@@ -1862,6 +1865,14 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
         except OSError:
             continue
         if now - touched_at < APPROVAL_WAIT_MARKER_TTL_S:
+            claim = read_owner_claim(root, filename=marker.name)
+            if (
+                claim is not None
+                and marker.name == f"{_approval_wait_digest(session_id)}.{claim.pid}.wait"
+                and owner_is_gone(claim, process_alive=process_alive)
+            ):
+                # Do not unlink: a new owner could reuse this path during the check.
+                continue
             fresh.append(marker.name)
         else:
             clear_approval_wait_marker(marker)
@@ -1884,12 +1895,16 @@ def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
     :param marker: Marker path from :func:`approval_wait_marker_path`.
     :returns: ``None`` for the duration of the block.
     """
+    from omnigent.native.owner_claim import write_owner_claim
+
     stop = threading.Event()
 
     def _refresh() -> None:
         while not stop.wait(APPROVAL_WAIT_MARKER_REFRESH_S):
             touch_approval_wait_marker(marker)
 
+    with contextlib.suppress(OSError):
+        write_owner_claim(marker.parent, filename=marker.name)
     touch_approval_wait_marker(marker)
     refresher = threading.Thread(
         target=_refresh, name="omnigent-approval-wait-marker", daemon=True
