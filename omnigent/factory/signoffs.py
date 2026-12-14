@@ -63,6 +63,13 @@ def is_outside_requester(requested_by: str | None) -> bool:
     return bool(requested_by) and str(requested_by).startswith(OUTSIDE_REQUESTER_PREFIX)
 
 
+def _requires_default_product_ok(
+    kind: str, requested_by: str | None, owner: str | None, follow_up: FollowUp | None
+) -> bool:
+    product_requester = follow_up.filed_by if follow_up is not None else requested_by
+    return normalize_kind(kind) == FEATURE_KIND and product_requester != owner
+
+
 def pending_sign_offs(
     labels: Iterable[Mapping[str, Any]],
     *,
@@ -81,9 +88,8 @@ def pending_sign_offs(
     required = set(profile.requires)
     if follow_up is not None and has_default_landing(policy_settings):
         required.discard(PRODUCT_OK_LABEL)
-        if (
-            normalize_kind(values.get(KIND_LABEL, "")) == FEATURE_KIND
-            and follow_up.filed_by != owner
+        if _requires_default_product_ok(
+            values.get(KIND_LABEL, ""), requested_by, owner, follow_up
         ):
             required.add(PRODUCT_OK_LABEL)
     if RISK_LABEL in values:
@@ -233,11 +239,9 @@ def land_gate(
                 f"The owner didn't request it, so it needs a {KIND_LABEL} label "
                 f"({', '.join(KINDS)})"
             )
-        product_requester = follow_up.filed_by if follow_up is not None else requested_by
         if (
             (follow_up is not None or profile.allowed)
-            and product_requester != owner
-            and kind == FEATURE_KIND
+            and _requires_default_product_ok(kind, requested_by, owner, follow_up)
             and PRODUCT_OK_LABEL not in values
         ):
             reasons.append(
