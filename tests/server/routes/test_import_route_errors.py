@@ -36,7 +36,6 @@ from typing import Any, cast
 import httpx
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.envelope import EnvelopeDecodeError, EnvelopeSizeError
@@ -633,33 +632,16 @@ class AuditRowTest(ImportPatchTestCase):
         )
 
     def test_validation_paths_drop_values_and_indices(self) -> None:
-        class _Body(BaseModel):
-            items: list[imports_module.ImportItemInput]
-            metadata: dict[str, str]
-
         summary = app_module._validation_audit_errors(
             [
                 {"loc": ("body", "items", 3, "data"), "type": "missing"},
                 {"loc": ("body", "metadata", "user typed key!"), "type": "string_type"},
-                # A caller's key that looks like a field name is still the caller's.
-                {"loc": ("body", "metadata", "api_token_abc123"), "type": "string_type"},
-                {"loc": ("body", "items", 0, "data", "caller_key"), "type": "missing"},
-                {"loc": ("body", "not_a_field"), "type": "extra_forbidden"},
                 {"loc": "not-a-tuple", "type": "x y"},
                 *({"loc": ("body", f"f{n}"), "type": "missing"} for n in range(20)),
-            ],
-            _Body,
+            ]
         )
         entries = summary.split(";")
-        assert entries[:6] == [
-            "body.items.*.data:missing",
-            "body.metadata.*:string_type",
-            "body.metadata.*:string_type",
-            "body.items.*.data.*:missing",
-            "body.?:extra_forbidden",
-            "?:?",
-        ]
-        assert "api_token_abc123" not in summary and "caller_key" not in summary
+        assert entries[:3] == ["body.items.*.data:missing", "body.metadata.?:string_type", "?:?"]
         assert len(entries) == 8
 
     def test_cli_import_whose_lookup_fails_is_classified_and_saves_nothing(self) -> None:

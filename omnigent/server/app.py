@@ -13,8 +13,6 @@ import posixpath
 import re
 import tarfile
 import time
-import types
-import typing
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
@@ -961,9 +959,9 @@ def _session_id_from_request(request: Request) -> str | None:
     return match.group(1) if match else None
 
 
-# A 422 audit row names the rejected fields by schema path and pydantic's built-in error
-# type, never the rejected values; list indices and mapping keys become "*", and any
-# part the schema doesn't name "?".
+# A 422 audit row names each rejected field by its location and pydantic's built-in
+# error type, not by the rejected value. Integer indices become "*" and any part that
+# isn't identifier-shaped "?"; an identifier-shaped dictionary key is kept as sent.
 _VALIDATION_AUDIT_MAX_ERRORS = 8
 _VALIDATION_AUDIT_MAX_DEPTH = 12
 _VALIDATION_AUDIT_PART_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
@@ -977,63 +975,15 @@ def _validation_audit_part(part: object) -> str:
     return "?"
 
 
-def _schema_members(annotation: object) -> list[object]:
-    """The types an annotation admits, through ``Optional``, unions and ``Annotated``."""
-    origin = typing.get_origin(annotation)
-    if origin is typing.Annotated:
-        return _schema_members(typing.get_args(annotation)[0])
-    if origin in (typing.Union, types.UnionType):
-        return [member for arg in typing.get_args(annotation) for member in _schema_members(arg)]
-    return [annotation]
-
-
-def _schema_step(annotation: object, part: object) -> tuple[str, object]:
-    """How the schema names one location part, and the annotation below it."""
-    members = _schema_members(annotation)
-    if isinstance(part, str):
-        for member in members:
-            if isinstance(member, type) and issubclass(member, BaseModel):
-                for name, field in member.model_fields.items():
-                    if part in (name, field.alias):
-                        return part, field.annotation
-    for member in members:
-        origin = typing.get_origin(member)
-        args = typing.get_args(member)
-        if isinstance(origin, type) and issubclass(origin, Mapping) and len(args) == 2:
-            # A key the caller chose, not a field name.
-            return "*", args[1]
-        if isinstance(part, int) and origin in (list, tuple, set, frozenset) and args:
-            return "*", args[0]
-    return ("*" if isinstance(part, int) else "?"), None
-
-
-def _request_body_model(request: Request) -> object:
-    """The model the matched route validates its body against, or ``None``."""
-    body_field = getattr(request.scope.get("route"), "body_field", None)
-    return getattr(getattr(body_field, "field_info", None), "annotation", None)
-
-
-def _validation_audit_errors(errors: Sequence[Any], body_model: object = None) -> str:
-    """``loc.path:error_type`` for the first few validation errors, ``;``-joined.
-
-    Body locations are named through ``body_model``: dictionary keys in them are
-    the caller's, so only fields the schema declares are kept.
-    """
+def _validation_audit_errors(errors: Sequence[Any]) -> str:
+    """``loc.path:error_type`` for the first few validation errors, ``;``-joined."""
     entries = []
     for error in errors[:_VALIDATION_AUDIT_MAX_ERRORS]:
         if not isinstance(error, Mapping):
             continue
         loc = error.get("loc")
         parts = tuple(loc)[:_VALIDATION_AUDIT_MAX_DEPTH] if isinstance(loc, (list, tuple)) else ()
-        if parts and parts[0] == "body":
-            names = ["body"]
-            annotation = body_model
-            for part in parts[1:]:
-                name, annotation = _schema_step(annotation, part)
-                names.append(name)
-            path = ".".join(names)
-        else:
-            path = ".".join(_validation_audit_part(part) for part in parts) or "?"
+        path = ".".join(_validation_audit_part(part) for part in parts) or "?"
         entries.append(f"{path}:{_validation_audit_part(error.get('type'))}")
     return ";".join(entries)
 
@@ -4278,7 +4228,7 @@ def create_app(
         errors = exc.errors()
         add_audit_attrs(
             validation_error_count=str(len(errors)),
-            validation_errors=_validation_audit_errors(errors, _request_body_model(request)),
+            validation_errors=_validation_audit_errors(errors),
         )
         return await request_validation_exception_handler(request, exc)
 
