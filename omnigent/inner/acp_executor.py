@@ -1787,18 +1787,18 @@ class AcpExecutor(Executor):
     ) -> tuple[list[_AcpJsonObject], str]:
         """Give a fresh session the earlier turns: blocks sent before the prompt, and its text.
 
-        A vendor handoff goes in an embedded resource when the agent accepts one, so the
-        new message stays its own block; otherwise the history prefixes the message text.
+        A vendor handoff goes before the new message in its own block: an embedded resource
+        when the agent accepts one, else text. A plain transcript prefixes the message text.
         """
         render = self._extension.history_handoff
         if render is None:
             history = self._history_prefix(prior)
-        else:
-            tool_names = frozenset(str(tool.get("name")) for tool in self._omnigent_tools)
-            history = render(prior, tool_names, omnigent_session_id)
-            if self._embedded_context_supported:
-                return [_handoff_resource(history, omnigent_session_id)], user_text
-        return [], f"{history}\n\nuser: {user_text}" if user_text else history
+            return [], f"{history}\n\nuser: {user_text}" if user_text else history
+        tool_names = frozenset(str(tool.get("name")) for tool in self._omnigent_tools)
+        handoff = render(prior, tool_names, omnigent_session_id)
+        if self._embedded_context_supported:
+            return [_handoff_resource(handoff, omnigent_session_id)], user_text
+        return [{"type": "text", "text": handoff}], user_text
 
     # ------------------------------------------------------------------
     # Executor interface
