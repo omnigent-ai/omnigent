@@ -49,6 +49,7 @@ async def test_resolve_verdict_completes_the_pending_future(
     assert state.resolve_verdict(verdict) is True
 
     assert future.result() is approved
+    state.finish(None)
     assert state.pending is False
     # Resolving is one-shot: a second verdict finds nothing pending.
     assert state.resolve_verdict(verdict) is False
@@ -73,18 +74,48 @@ async def test_other_verdicts_do_not_populate_the_always_cache(verdict: _Approva
     assert state.is_pre_approved("policy_a", "tool_call") is False
 
 
-async def test_begin_refuses_a_superseded_pending_approval() -> None:
+async def test_concurrent_approvals_keep_order_and_independent_verdicts() -> None:
     state = _ApprovalState()
-    first = state.begin("policy_a", "tool_call")
+    shown: list[str] = []
+    first = state.begin(
+        "policy_a", "tool_call", elicitation_id="a", on_activate=lambda: shown.append("a")
+    )
+    second = state.begin(
+        "policy_b", "request", elicitation_id="b", on_activate=lambda: shown.append("b")
+    )
+    assert shown == ["a"]
+    assert not first.done() and not second.done()
+    assert state.resolve_verdict(_ApprovalVerdict.APPROVE_ALWAYS)
+    assert first.result() is True and not second.done()
+    state.finish("a")
+    assert shown == ["a", "b"]
+    assert state.is_pre_approved("policy_a", "tool_call")
+    assert state.resolve_verdict(_ApprovalVerdict.REFUSE)
+    assert second.result() is False
 
-    second = state.begin("policy_b", "request")
 
-    assert first.result() is False
-    assert second is not first and not second.done()
-    # The replacement carries its own identity for an "always" answer.
-    state.resolve_verdict(_ApprovalVerdict.APPROVE_ALWAYS)
-    assert state.is_pre_approved("policy_b", "request") is True
-    assert state.is_pre_approved("policy_a", "tool_call") is False
+async def test_queued_external_resolution_does_not_change_active_prompt() -> None:
+    from omnigent.repl._repl import _EXTERNALLY_RESOLVED
+
+    state = _ApprovalState()
+    shown: list[str] = []
+    first = state.begin("a", "request", elicitation_id="a", on_activate=lambda: shown.append("a"))
+    second = state.begin("b", "request", elicitation_id="b", on_activate=lambda: shown.append("b"))
+    assert state.resolve_elsewhere("b")
+    assert second.result() is _EXTERNALLY_RESOLVED
+    assert not first.done() and shown == ["a"]
+    state.resolve_verdict(_ApprovalVerdict.REFUSE)
+    state.finish("a")
+    assert shown == ["a"] and not state.pending
+
+
+async def test_cancel_refuses_all_queued_approvals() -> None:
+    state = _ApprovalState()
+    first = state.begin("a", "request", elicitation_id="a")
+    second = state.begin("b", "request", elicitation_id="b")
+    state.cancel()
+    assert first.result() is False and second.result() is False
+    assert not state.pending
 
 
 async def test_cancel_refuses_pending_approval_but_keeps_always_cache() -> None:
@@ -107,10 +138,10 @@ async def test_resolve_elsewhere_ignores_other_elicitations() -> None:
 
     # An earlier card answered on the approval page or an abandoned prompt
     # expiring is not an answer to the card in front of the user.
-    assert state.resolve_elsewhere("elicit_earlier", "decline") is False
-    assert state.resolve_elsewhere("elicit_earlier", "accept") is False
-    assert state.resolve_elsewhere("elicit_earlier", None) is False
-    assert state.resolve_elsewhere("", "accept") is False
+    assert state.resolve_elsewhere("elicit_earlier") is False
+    assert state.resolve_elsewhere("elicit_earlier") is False
+    assert state.resolve_elsewhere("elicit_earlier") is False
+    assert state.resolve_elsewhere("") is False
 
     assert state.pending is True
     assert not future.done()
@@ -126,9 +157,12 @@ async def test_resolve_elsewhere_applies_the_carried_verdict(
     state = _ApprovalState()
     future = state.begin("policy_a", "request", elicitation_id="elicit_current")
 
-    assert state.resolve_elsewhere("elicit_current", action) is True
+    assert state.resolve_elsewhere("elicit_current") is True
 
-    assert future.result() is approved
+    from omnigent.repl._repl import _EXTERNALLY_RESOLVED
+
+    assert future.result() is _EXTERNALLY_RESOLVED
+    state.finish("elicit_current")
     assert state.pending is False
     assert state.is_pre_approved("policy_a", "request") is False
 
@@ -137,13 +171,13 @@ async def test_resolve_elsewhere_needs_a_known_elicitation_id() -> None:
     state = _ApprovalState()
     future = state.begin("policy_a", "request")
 
-    assert state.resolve_elsewhere("elicit_any", "accept") is False
+    assert state.resolve_elsewhere("elicit_any") is False
     assert not future.done()
 
 
 async def test_resolve_elsewhere_is_idle_without_a_pending_approval() -> None:
     state = _ApprovalState()
-    assert state.resolve_elsewhere("elicit_any", "accept") is False
+    assert state.resolve_elsewhere("elicit_any") is False
 
 
 @pytest.mark.parametrize(

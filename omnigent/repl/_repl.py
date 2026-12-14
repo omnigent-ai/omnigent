@@ -800,11 +800,6 @@ _RESOLVED_ELSEWHERE: dict[str, tuple[_ApprovalVerdict, str]] = {
 }
 
 
-def _resolved_elsewhere_verdict(action: str | None) -> _ApprovalVerdict:
-    """Verdict for an external resolution; anything but ``accept`` refuses."""
-    return _RESOLVED_ELSEWHERE.get(action or "", (_ApprovalVerdict.REFUSE, ""))[0]
-
-
 def _resolved_elsewhere_label(action: str | None, reason: str | None) -> str:
     """Transcript line for an ASK another client settled, e.g. ``"declined elsewhere"``."""
     if action in _RESOLVED_ELSEWHERE:
@@ -814,90 +809,47 @@ def _resolved_elsewhere_label(action: str | None, reason: str | None) -> str:
     return "resolved elsewhere · no verdict recorded · refused"
 
 
+class _ExternalResolution(enum.Enum):
+    RESOLVED = "resolved_elsewhere"
+
+
+_EXTERNALLY_RESOLVED = _ExternalResolution.RESOLVED
+
+
+class _ResolvedElsewhere(Exception):
+    """Stop the REPL from posting a verdict another client already sent."""
+
+
+@dataclass
+class _PendingApproval:
+    policy: str
+    phase: str
+    elicitation_id: str | None
+    url_mode: bool
+    future: asyncio.Future[bool | _ExternalResolution]
+    on_activate: Callable[[], None] | None = None
+    externally_resolved: bool = False
+
+
 class _ApprovalState:
-    """
-    Per-REPL holder for pending approvals and the session
-    auto-approve cache.
-
-    Owning an object (rather than module globals) keeps
-    multiple REPL sessions in the same process isolated —
-    tests can spin up two :func:`run_repl` invocations and
-    their state doesn't collide.
-
-    Two pieces of state:
-
-    1. The currently-pending approval :class:`asyncio.Future`
-       (``None`` when no ASK is in flight). The hook creates
-       it via :meth:`begin`; the main input loop resolves it
-       via :meth:`resolve`. Using a future avoids the stdin /
-       ``patch_stdout`` fight that a direct ``input()`` call
-       produced.
-    2. The session auto-approve cache: a set of
-       ``(policy_name, phase)`` pairs the user said "always"
-       to. Future ASKs matching one of these entries skip the
-       prompt and auto-approve. Scoped to this REPL run —
-       restart wipes the cache.
-    """
+    """Keep independent approvals while presenting one keyboard prompt at a time."""
 
     def __init__(self) -> None:
-        """Start with no pending approval and an empty cache."""
-        self._future: asyncio.Future[bool] | None = None
-        # Current ASK's identity — captured on ``begin`` so
-        # ``resolve_verdict`` can stash the pair on an
-        # APPROVE_ALWAYS without the caller having to re-pass
-        # ctx fields.
-        self._current_policy: str | None = None
-        self._current_phase: str | None = None
-        # Server id of the current ASK, so a resolved event from another
-        # client only settles the prompt when it is for this elicitation.
-        self._current_elicitation_id: str | None = None
-        # When True, the current approval is URL-mode-only and
-        # keyboard input (y/a/n) should be rejected.
-        self._url_mode: bool = False
-        # (policy_name, phase) → "approve always" cache.
-        # ``phase`` comes from the server as a string
-        # (``"request"``, ``"tool_call"``, ...) so storing the
-        # pair as-is avoids any re-parsing overhead.
+        self._queue: list[_PendingApproval] = []
         self._always: set[tuple[str, str]] = set()
 
     @property
     def pending(self) -> bool:
-        """:returns: ``True`` iff an approval is awaiting a verdict."""
-        return self._future is not None and not self._future.done()
+        return bool(self._queue and not self._queue[0].future.done())
+
+    @property
+    def _url_mode(self) -> bool:
+        return bool(self._queue and self._queue[0].url_mode)
 
     def is_pre_approved(self, policy_name: str, phase: str) -> bool:
-        """
-        Look up an earlier "always" decision.
-
-        Called by the approval hook BEFORE rendering anything —
-        a pre-approved ASK must produce no UI noise. The cache
-        key is specifically ``(policy_name, phase)``; different
-        policies or different phases still prompt even if the
-        user approved a related one.
-
-        :param policy_name: Deciding policy's name from the
-            :class:`ElicitationRequestCtx`.
-        :param phase: Phase string from the ctx (``"request"`` /
-            ``"tool_call"`` / etc.).
-        :returns: ``True`` iff the user previously answered
-            "always" for this policy+phase pair.
-        """
         return (policy_name, phase) in self._always
 
     def remember_always(self, policy_name: str, phase: str) -> None:
-        """
-        Cache an "approve always" decision for the rest of the
-        session.
-
-        Idempotent — adding a duplicate entry is a no-op. The
-        cache is NEVER persisted to disk; closing ``omnigent chat``
-        clears it, so the next session starts from a clean
-        slate. That matches what users expect from
-        session-scoped approvals in other tools.
-
-        :param policy_name: Deciding policy's name.
-        :param phase: Phase string.
-        """
         self._always.add((policy_name, phase))
 
     def begin(
@@ -907,107 +859,67 @@ class _ApprovalState:
         *,
         elicitation_id: str | None = None,
         url_mode: bool = False,
-    ) -> asyncio.Future[bool]:
-        """
-        Start a new approval — create the future the hook awaits.
-
-        Records the identity of the ASK so
-        :meth:`resolve_verdict` can cache an "always" decision
-        against the right ``(policy_name, phase)`` pair
-        without the caller having to re-pass them, and so
-        :meth:`resolve_elsewhere` can tell this elicitation's
-        resolved event apart from any other's.
-
-        If a previous approval's future is still open (the user
-        never answered before a new ASK arrived), refuse the
-        old one fail-closed and replace it. In practice the
-        server only has one parked workflow per REPL at a
-        time, so this is defense-in-depth.
-
-        :param policy_name: Deciding policy's name from the
-            :class:`ElicitationRequestCtx`.
-        :param phase: Phase string from the ctx.
-        :param elicitation_id: Server-assigned id of this ASK,
-            e.g. ``"elicit_abc123"``. ``None`` when unknown; the
-            prompt then only settles through keyboard input.
-        :returns: The future to await. Resolves to ``True`` on
-            approve (one or always) and ``False`` on refuse.
-        """
-        if self._future is not None and not self._future.done():
-            self._future.set_result(False)
-        self._current_policy = policy_name
-        self._current_phase = phase
-        self._current_elicitation_id = elicitation_id or None
-        self._url_mode = url_mode
-        self._future = asyncio.get_running_loop().create_future()
-        return self._future
+        on_activate: Callable[[], None] | None = None,
+    ) -> asyncio.Future[bool | _ExternalResolution]:
+        if elicitation_id:
+            for pending in self._queue:
+                if pending.elicitation_id == elicitation_id:
+                    return pending.future
+        future: asyncio.Future[bool | _ExternalResolution] = (
+            asyncio.get_running_loop().create_future()
+        )
+        pending = _PendingApproval(
+            policy_name, phase, elicitation_id, url_mode, future, on_activate
+        )
+        self._queue.append(pending)
+        if len(self._queue) == 1 and on_activate is not None:
+            on_activate()
+        return future
 
     def resolve_verdict(self, verdict: _ApprovalVerdict) -> bool:
-        """
-        Resolve a pending approval with a three-way verdict.
-
-        On :attr:`_ApprovalVerdict.APPROVE_ALWAYS`, caches
-        ``(current_policy, current_phase)`` so subsequent
-        ASKs for that pair auto-approve without prompting.
-        On any other verdict, the cache is untouched.
-
-        :param verdict: The user's answer.
-        :returns: ``True`` iff a pending approval existed and
-            was resolved. ``False`` when there was nothing to
-            resolve (the caller should route input normally).
-        """
-        if self._future is None or self._future.done():
+        if not self.pending:
             return False
-        approved = verdict != _ApprovalVerdict.REFUSE
-        if (
-            verdict == _ApprovalVerdict.APPROVE_ALWAYS
-            and self._current_policy is not None
-            and self._current_phase is not None
-        ):
-            self.remember_always(self._current_policy, self._current_phase)
-        self._future.set_result(approved)
-        self._future = None
-        self._current_policy = None
-        self._current_phase = None
-        self._current_elicitation_id = None
+        current = self._queue[0]
+        if verdict == _ApprovalVerdict.APPROVE_ALWAYS:
+            self.remember_always(current.policy, current.phase)
+        current.future.set_result(verdict != _ApprovalVerdict.REFUSE)
         return True
 
-    def resolve_elsewhere(self, elicitation_id: str, action: str | None) -> bool:
-        """
-        Settle the pending approval from another client's resolution of
-        the same elicitation.
-
-        The server publishes ``elicitation_resolved`` for every elicitation
-        in the session, so only an event carrying this ASK's id may release
-        the gate. ``accept`` approves once; a decline, cancel, or
-        verdict-less clear refuses fail-closed.
-
-        :param elicitation_id: Id carried by the resolved event.
-        :param action: MCP verdict carried by the event, or ``None``.
-        :returns: ``True`` iff the pending approval was for this
-            elicitation and has now been resolved.
-        """
-        if not self.pending or not elicitation_id:
+    def resolve_elsewhere(self, elicitation_id: str) -> bool:
+        if not elicitation_id:
             return False
-        if elicitation_id != self._current_elicitation_id:
-            return False
-        return self.resolve_verdict(_resolved_elsewhere_verdict(action))
+        for pending in self._queue:
+            if pending.elicitation_id == elicitation_id and not pending.externally_resolved:
+                pending.externally_resolved = True
+                if not pending.future.done():
+                    pending.future.set_result(_EXTERNALLY_RESOLVED)
+                return True
+        return False
+
+    def is_active(self, elicitation_id: str) -> bool:
+        return bool(self._queue and self._queue[0].elicitation_id == elicitation_id)
+
+    def resolved_elsewhere(self, elicitation_id: str) -> bool:
+        return any(
+            p.elicitation_id == elicitation_id and p.externally_resolved for p in self._queue
+        )
+
+    def finish(self, elicitation_id: str | None) -> None:
+        for index, pending in enumerate(self._queue):
+            if pending.elicitation_id == elicitation_id:
+                self._queue.pop(index)
+                if index == 0:
+                    while self._queue and self._queue[0].externally_resolved:
+                        self._queue.pop(0)
+                    if self._queue and self._queue[0].on_activate is not None:
+                        self._queue[0].on_activate()
+                return
 
     def cancel(self) -> None:
-        """
-        Cancel any pending approval — refuse fail-closed.
-
-        Called on REPL teardown or when the user ``/cancel``s
-        an in-progress response to avoid leaking an unresolved
-        future. Does NOT clear the "always" cache — that
-        persists for the REPL session.
-        """
-        if self._future is not None and not self._future.done():
-            self._future.set_result(False)
-        self._future = None
-        self._current_policy = None
-        self._current_phase = None
-        self._current_elicitation_id = None
+        for pending in self._queue:
+            if not pending.future.done():
+                pending.future.set_result(False)
+        self._queue.clear()
 
 
 class _FieldInputState:
@@ -1159,63 +1071,70 @@ def _make_elicitation_prompt(
             )
             return True
 
-        host.output(
-            Text.from_markup(
-                f"\n [{fmt.warning}]⚠ approval required · {ctx.phase}[/{fmt.warning}]",
-            ),
-        )
-        host.output(
-            Text.from_markup(
-                f"   [{fmt.muted}]policy: {ctx.policy_name}[/{fmt.muted}]",
-            ),
-        )
-        if ctx.message:
-            host.output(
-                Text.from_markup(
-                    f"   [{fmt.muted}]reason: {ctx.message}[/{fmt.muted}]",
-                ),
-            )
-        if ctx.content_preview:
-            preview = ctx.content_preview
-            if len(preview) > 200:
-                preview = preview[:200] + "…"
-            host.output(
-                Text.from_markup(
-                    f"   [{fmt.muted}]preview:[/{fmt.muted}] {preview}",
-                ),
-            )
         _is_external_url = (
             ctx.mode == "url"
             and isinstance(ctx.url, str)
             and not ctx.url.startswith("/approve/")
             and server_url is not None
         )
-        if _is_external_url:
-            assert server_url is not None
-            assert isinstance(ctx.url, str)
-            # External URL (OAuth, MCP server, etc.) — show the link,
-            # block keyboard approval.
-            full_url = f"{server_url.rstrip('/')}{ctx.url}"
-            host.output(
-                Text.from_markup(f"   [{fmt.accent}]approve:[/{fmt.accent}]"),
-            )
-            host.output(Text(full_url))
-        else:
-            # Our own URL or form mode — use keyboard y/a/n.
+
+        def activate() -> None:
             host.output(
                 Text.from_markup(
-                    f"   [{fmt.accent}]y = approve once, "
-                    f"a = approve always (this session), "
-                    f"n = refuse[/{fmt.accent}]",
+                    f"\n [{fmt.warning}]⚠ approval required · {ctx.phase}[/{fmt.warning}]",
                 ),
             )
+            host.output(
+                Text.from_markup(
+                    f"   [{fmt.muted}]policy: {ctx.policy_name}[/{fmt.muted}]",
+                ),
+            )
+            if ctx.message:
+                host.output(
+                    Text.from_markup(
+                        f"   [{fmt.muted}]reason: {ctx.message}[/{fmt.muted}]",
+                    ),
+                )
+            if ctx.content_preview:
+                preview = ctx.content_preview
+                if len(preview) > 200:
+                    preview = preview[:200] + "…"
+                host.output(
+                    Text.from_markup(
+                        f"   [{fmt.muted}]preview:[/{fmt.muted}] {preview}",
+                    ),
+                )
+            if _is_external_url:
+                assert server_url is not None
+                assert isinstance(ctx.url, str)
+                # External URL (OAuth, MCP server, etc.) — show the link,
+                # block keyboard approval.
+                full_url = f"{server_url.rstrip('/')}{ctx.url}"
+                host.output(
+                    Text.from_markup(f"   [{fmt.accent}]approve:[/{fmt.accent}]"),
+                )
+                host.output(Text(full_url))
+            else:
+                # Our own URL or form mode — use keyboard y/a/n.
+                host.output(
+                    Text.from_markup(
+                        f"   [{fmt.accent}]y = approve once, "
+                        f"a = approve always (this session), "
+                        f"n = refuse[/{fmt.accent}]",
+                    ),
+                )
+
         future = state.begin(
             ctx.policy_name,
             ctx.phase,
             elicitation_id=ctx.elicitation_id,
             url_mode=bool(_is_external_url),
+            on_activate=activate,
         )
-        return await future
+        result = await future
+        if result is _EXTERNALLY_RESOLVED:
+            raise _ResolvedElsewhere
+        return result
 
     return _on_elicitation_request
 
@@ -1516,6 +1435,9 @@ class _SessionsChatReplAdapter:
         self._context_window: int | None = None
         self._last_total_tokens: int | None = None
         self._pending_local_tasks: dict[str, asyncio.Task[None]] = {}
+        self._elicitation_inflight: set[tuple[str, str]] = set()
+        self._elicitation_completed: dict[tuple[str, str], None] = {}
+        self._approval_state: _ApprovalState | None = None
         self._turn_done: asyncio.Event
         # FIFO counter: local sends are already echoed by ``on_input``,
         # so their ``session.input.consumed`` events are suppressed.
@@ -2773,6 +2695,24 @@ class _SessionsChatReplAdapter:
         :param session_id: Session to post the approval to.
         :param event: The translated :class:`ElicitationRequest`.
         """
+        elicitation_id = getattr(event, "elicitation_id", "")
+        key = (session_id, elicitation_id)
+        if elicitation_id and (
+            key in self._elicitation_inflight or key in self._elicitation_completed
+        ):
+            return
+        self._elicitation_inflight.add(key)
+        try:
+            if await self._handle_elicitation_once(session_id, event) and elicitation_id:
+                self._elicitation_completed[key] = None
+                if len(self._elicitation_completed) > 1024:
+                    self._elicitation_completed.pop(next(iter(self._elicitation_completed)))
+        finally:
+            self._elicitation_inflight.discard(key)
+            if self._approval_state is not None:
+                self._approval_state.finish(elicitation_id)
+
+    async def _handle_elicitation_once(self, session_id: str, event: object) -> bool:
         import inspect
 
         from omnigent_client._tool_handler import ElicitationRequestCtx
@@ -2797,9 +2737,17 @@ class _SessionsChatReplAdapter:
                 result = hook(ctx)
                 if inspect.isawaitable(result):
                     result = await result
+                if result is _EXTERNALLY_RESOLVED:
+                    return True
                 action = "accept" if result else "decline"
+            except _ResolvedElsewhere:
+                return True
             except Exception:  # noqa: BLE001
                 action = "decline"
+        if self._approval_state is not None and self._approval_state.resolved_elsewhere(
+            elicitation_id
+        ):
+            return True
         # Build the resolve payload. For accept with a requestedSchema,
         # populate ``content`` from the schema so the MCP server receives
         # the form data it expects. Simple schemas (boolean, enum) are
@@ -2825,24 +2773,33 @@ class _SessionsChatReplAdapter:
                 else:
                     resolve_payload["action"] = "decline"
 
+        if self._approval_state is not None and self._approval_state.resolved_elsewhere(
+            elicitation_id
+        ):
+            return True
+
         # URL-based elicitation: deliver the verdict to the elicitation's
         # dedicated resolve URL rather than as an in-band ``approval`` event.
         # A transport error can happen after the server accepted the POST but
         # before the client received its response, so retrying is safe: the
         # server either accepts the retry or reports the elicitation resolved.
         for attempt in range(3):
+            if self._approval_state is not None and self._approval_state.resolved_elsewhere(
+                elicitation_id
+            ):
+                return True
             try:
                 await self._client.sessions.resolve_elicitation(
                     session_id,
                     elicitation_id,
                     resolve_payload,
                 )
-                return
+                return True
             except OmnigentError as exc:
                 if exc.code == "not_found":
                     # Another client may have resolved it while the terminal
                     # prompt was open, or the first POST reached the server.
-                    return
+                    return True
                 raise
             except Exception as exc:
                 if not _is_recoverable_sse_transport_error(exc):
@@ -2859,8 +2816,10 @@ class _SessionsChatReplAdapter:
                     # turn waits on a verdict that will never arrive. Say so
                     # instead of leaving an apparently live prompt.
                     self._emit_elicitation_resolve_error(exc)
-                    return
+                    return False
                 await asyncio.sleep(0.1 * (2**attempt))
+
+        return False
 
     async def _prompt_schema_fields(
         self,
@@ -3559,6 +3518,7 @@ async def run_repl(
         host=host,
         fmt=fmt,
     )
+    session._approval_state = approval_state
     # Make per-invocation log paths visible to slash commands such as
     # /logs without broadening the slash-command dispatch signature.
     session._server_log_path = server_log_path  # type: ignore[attr-defined]
@@ -3821,7 +3781,9 @@ async def run_repl(
         from omnigent.server.schemas import ElicitationResolvedEvent
 
         if isinstance(event, ElicitationResolvedEvent):
-            if approval_state.resolve_elsewhere(event.elicitation_id, event.action):
+            if approval_state.resolve_elsewhere(event.elicitation_id):
+                if approval_state.is_active(event.elicitation_id):
+                    field_input_state.cancel()
                 label = _resolved_elsewhere_label(event.action, event.reason)
                 host.output(
                     Text.from_markup(

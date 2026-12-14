@@ -3354,3 +3354,151 @@ def test_describe_active_credential_declines_own_auth_acp_harnesses() -> None:
     # resolver: qwen consumes the openai family at spawn.
     qwen_cred = describe_active_credential(config, "qwen")
     assert qwen_cred is not None and qwen_cred.provider_name == "openai"
+
+
+@pytest.mark.asyncio
+async def test_external_elicitation_resolution_never_posts_a_second_verdict() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from omnigent_client import StreamHooks
+
+    from omnigent.repl._repl import _ApprovalState, _make_elicitation_prompt
+
+    state = _ApprovalState()
+    client = MagicMock()
+    client.sessions.resolve_elicitation = AsyncMock()
+
+    hook = _make_elicitation_prompt(
+        MagicMock(), SimpleNamespace(muted="dim", warning="yellow", accent="cyan"), state
+    )
+
+    adapter = _SessionsChatReplAdapter(
+        client=client,
+        agent_name="test-agent",
+        hooks=StreamHooks(on_elicitation_request=hook),
+        session_id="conv_abc",
+    )
+    adapter._approval_state = state
+    event = SimpleNamespace(
+        elicitation_id="elicit_a",
+        message="question",
+        requested_schema={},
+        mode="form",
+        phase="request",
+        policy_name="policy",
+        content_preview="",
+        url=None,
+    )
+    task = asyncio.create_task(adapter._handle_elicitation("conv_abc", event))
+    await asyncio.sleep(0)
+    duplicate = asyncio.create_task(adapter._handle_elicitation("conv_abc", event))
+    await asyncio.sleep(0)
+    assert state.resolve_elsewhere("elicit_a")
+    await asyncio.gather(task, duplicate)
+    await adapter._handle_elicitation("conv_abc", event)
+    client.sessions.resolve_elicitation.assert_not_awaited()
+    assert not state.pending
+
+
+@pytest.mark.asyncio
+async def test_external_resolution_during_field_entry_does_not_post_a_verdict() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from omnigent_client import StreamHooks
+
+    from omnigent.repl._repl import _ApprovalState, _ApprovalVerdict
+
+    state = _ApprovalState()
+    client = MagicMock()
+    client.sessions.resolve_elicitation = AsyncMock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hook(ctx):
+        return await state.begin("policy", "request", elicitation_id=ctx.elicitation_id)
+
+    async def prompt_fields(schema):
+        started.set()
+        await release.wait()
+        return
+
+    adapter = _SessionsChatReplAdapter(
+        client=client,
+        agent_name="test-agent",
+        hooks=StreamHooks(on_elicitation_request=hook),
+        session_id="conv_abc",
+    )
+    adapter._approval_state = state
+    adapter._prompt_schema_fields = prompt_fields
+    event = SimpleNamespace(
+        elicitation_id="elicit_a",
+        message="question",
+        requested_schema={
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+        mode="form",
+        phase="request",
+        policy_name="policy",
+        content_preview="",
+        url=None,
+    )
+    task = asyncio.create_task(adapter._handle_elicitation("conv_abc", event))
+    await asyncio.sleep(0)
+    assert state.resolve_verdict(_ApprovalVerdict.APPROVE_ONCE)
+    await started.wait()
+    assert state.resolve_elsewhere("elicit_a")
+    release.set()
+    await task
+    client.sessions.resolve_elicitation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_external_resolution_stops_retry_of_failed_elicitation_post() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    import httpx
+    from omnigent_client import StreamHooks
+
+    from omnigent.repl._repl import _ApprovalState, _ApprovalVerdict
+
+    state = _ApprovalState()
+    client = MagicMock()
+
+    async def hook(ctx):
+        return await state.begin("policy", "request", elicitation_id=ctx.elicitation_id)
+
+    async def send(*args):
+        state.resolve_elsewhere("elicit_a")
+        raise httpx.ReadError("connection lost")
+
+    client.sessions.resolve_elicitation = AsyncMock(side_effect=send)
+    adapter = _SessionsChatReplAdapter(
+        client=client,
+        agent_name="test-agent",
+        hooks=StreamHooks(on_elicitation_request=hook),
+        session_id="conv_abc",
+    )
+    adapter._approval_state = state
+    event = SimpleNamespace(
+        elicitation_id="elicit_a",
+        message="question",
+        requested_schema={},
+        mode="form",
+        phase="request",
+        policy_name="policy",
+        content_preview="",
+        url=None,
+    )
+    task = asyncio.create_task(adapter._handle_elicitation("conv_abc", event))
+    await asyncio.sleep(0)
+    assert state.resolve_verdict(_ApprovalVerdict.REFUSE)
+    await task
+    assert client.sessions.resolve_elicitation.await_count == 1
