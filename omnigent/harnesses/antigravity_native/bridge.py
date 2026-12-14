@@ -2128,6 +2128,17 @@ def _session_alive(socket_path: str, tmux_target: str) -> bool:
     return proc.returncode == 0
 
 
+def agy_terminal_alive(bridge_dir: Path) -> bool:
+    """
+    Return whether the advertised agy terminal is still running.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :returns: ``False`` when no terminal is advertised or its tmux pane is gone.
+    """
+    info = read_tmux_info(bridge_dir)
+    return info is not None and _session_alive(info["socket_path"], info["tmux_target"])
+
+
 def _paste_payload_bytes(text: str) -> bytes:
     r"""
     Encode text for ``tmux load-buffer``.
