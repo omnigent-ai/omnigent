@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from omnigent.runtime.space_data_stream import Cursor, SpaceUpdateHub
 from omnigent.spaces.access import (
     FULL_ACCESS,
     NO_ACCESS,
@@ -195,3 +197,20 @@ def late_on_the_third_staged_file(
         return real_fdopen(fd, mode, *args, **keywords)
 
     monkeypatch.setattr(os, "fdopen", counting_fdopen)
+
+
+def watch(hub: SpaceUpdateHub, space_id: str, viewer: SpaceViewer) -> Cursor:
+    """Register a socket of *viewer* on *space_id* and take the cursor its stream reads, as the
+    update route does. Call on the event loop."""
+    hub.subscribe(space_id, viewer.user_id, viewer.key)
+    return hub.cursor(space_id, viewer.key)
+
+
+async def delivered(cursor: Cursor) -> list[tuple[str, str, str, bool]]:
+    """The changes the hub has appended to *cursor*'s logs, in sequence order, as
+    ``(scope, collection, id, deleted)``. Changes published from the loop thread land once the
+    loop runs its callbacks, so a few turns come first."""
+    for _ in range(3):
+        await asyncio.sleep(0)
+    events = sorted([*cursor.space.entries, *cursor.viewer.entries], key=lambda e: e["seq"])
+    return [(e["scope"], e["collection"], e["id"], e["deleted"]) for e in events]

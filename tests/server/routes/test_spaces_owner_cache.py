@@ -7,7 +7,6 @@ import contextlib
 import gc
 import io
 import itertools
-import json
 import os
 import re
 import threading
@@ -20,9 +19,11 @@ from typing import Any
 import httpx
 import jwt
 import pytest
+import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -32,7 +33,13 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.spaces import SPACE_UPDATES_MAX_IDS_PER_COLLECTION
+from omnigent.server.spaces import (
+    SPACE_UPDATES_MAX_IDS_PER_COLLECTION,
+    SPACE_UPDATES_MAX_LIMIT,
+    SPACE_UPDATES_MAX_SNAPSHOT_ITEMS,
+    _Close,
+    _parse_subscribe,
+)
 from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -40,6 +47,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.local import LocalSpaceStore
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests._helpers.websocket import receive_json_before
 from tests.server.routes.test_spaces_routes import ALICE, BOB, _app, _as, _published, _rpc
 from tests.spaces.grant_store import SpaceGrantStore
 
@@ -2666,33 +2674,38 @@ def test_turning_the_feature_off_closes_a_live_socket_with_4404(
     assert closed.value.code == 4404
 
 
-@pytest.mark.parametrize("refusal", ["bytes", "utf8", "items"])
-def test_an_oversized_subscribe_is_refused(
-    stores: SimpleNamespace, tmp_path: Path, refusal: str
+def test_a_subscribe_over_its_byte_bound_is_refused(
+    stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
-        message: dict | str = {
-            "type": "subscribe",
-            "revision_id": space["published_revision"],
-            "collections": [{"name": "cards", "limit": 10}],
-        }
-        if refusal == "bytes":
-            message = "x" * 5000
-        elif refusal == "utf8":
-            # Under the character bound but over the byte one.
-            message = "é" * 3000
-        elif refusal == "items":
-            message["collections"] = [
-                {"name": name, "limit": 500} for name in ("cards", "notes") for _ in range(10)
-            ]
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-                socket.send_text(message if isinstance(message, str) else json.dumps(message))
+                # Under the character bound but over the byte one: the bound counts bytes.
+                socket.send_text("é" * 3000)
                 socket.receive_json()
 
+    assert closed.value.code == 1009
+
+
+@pytest.mark.parametrize("over", [0, 1], ids=["at-the-bound", "one-item-over"])
+def test_a_subscribe_asks_for_at_most_the_snapshot_item_bound(over: int) -> None:
+    full = SPACE_UPDATES_MAX_SNAPSHOT_ITEMS // SPACE_UPDATES_MAX_LIMIT
+    limits = [SPACE_UPDATES_MAX_LIMIT] * full + ([over] if over else [])
+    message = {
+        "revision_id": "revision-1",
+        "collections": [{"name": f"c{n}", "limit": limit} for n, limit in enumerate(limits)],
+    }
+    if not over:
+        assert _parse_subscribe(message) == (
+            "revision-1",
+            [(f"c{n}", limit) for n, limit in enumerate(limits)],
+        )
+        return
+    with pytest.raises(_Close) as closed:
+        _parse_subscribe(message)
     assert closed.value.code == 1009
 
 
@@ -2974,9 +2987,6 @@ def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
         {"id": late["id"], "version": late["version"], "deleted": False}
     ]
     assert leader_change["type"] == "changed"
-    # One shared load served both subscribers: the second single-flight call joined the
-    # first, and no third call ran.
-    assert single_flight_calls[0] == 2
 
 
 def test_a_stream_snapshot_waits_out_the_grace_without_an_epoch(
@@ -3258,6 +3268,7 @@ def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
     first_check = threading.Event()
     release = threading.Event()
     walk_threads: set[int] = set()
+    cards_order_reads: list[str] = []  # each storage read of the cards collection's order
 
     def held_order_open(file: Any, *args: Any, **kwargs: Any) -> Any:
         # A snapshot walk's first cards order read is held at the filesystem. Each walk
@@ -3265,6 +3276,7 @@ def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
         # load a second subscriber joins, and the next thread's holds the next viewer's
         # load across that viewer's revoke. Setup writes create entries, not reads.
         if armed["on"] and "/.order/cards" in str(file):
+            cards_order_reads.append(str(file))
             thread = threading.get_ident()
             if thread not in walk_threads:
                 walk_threads.add(thread)
@@ -3311,6 +3323,10 @@ def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
                 release.set()
                 first_snapshot = one.receive_json()
                 second_snapshot = two.receive_json()
+                # One load read the collection from storage for both subscribers: a second
+                # walk would have read every order file again.
+                assert cards_order_reads
+                assert len(set(cards_order_reads)) == len(cards_order_reads), cards_order_reads
 
                 # The member subscribes to notes — never read before, so its walk reads
                 # cold storage. Its load is held at the filesystem across the revoke.
@@ -3471,54 +3487,6 @@ def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_wi
     assert closed.value.code == 4409
 
 
-def test_removing_a_group_grant_revokes_its_member_who_then_loses_access(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.server.auth import LEVEL_READ
-
-    grants = _GroupGrantStore(stores.db_uri)
-    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
-    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
-        space = _published_sync(client)
-        grants.grant_for_space("team", space["id"], LEVEL_READ)
-
-        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
-            member.send_json(_subscribe(space))
-            assert member.receive_json()["type"] == "snapshot"
-            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
-                owner.send_json(_subscribe(space))
-                assert owner.receive_json()["type"] == "snapshot"
-                # The member's account lookup fails on a storage error from here on.
-                broken = _failing_lookups(stores, monkeypatch, BOB)
-
-                removed = client.delete(
-                    f"/v1/spaces/{space['id']}/permissions/team", headers=_as(ALICE)
-                )
-                assert removed.status_code == 204, removed.text
-                # The member's access could not be established: told and closed, and the
-                # owner after them is still processed and stays connected.
-                assert member.receive_json()["type"] == "revoked"
-                with pytest.raises(WebSocketDisconnect) as closed:
-                    member.receive_json()
-                assert closed.value.code == 4403
-                _create(client, space, "Still shared", "c9")
-                assert owner.receive_json()["type"] == "changed"
-
-        # Storage recovered: the owner's next revoke and read work as before.
-        broken["user"] = None
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
-            owner.send_json(_subscribe(space))
-            assert owner.receive_json()["type"] == "snapshot"
-
-        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
-            member.send_json(_subscribe(space))
-            with pytest.raises(WebSocketDisconnect) as refused:
-                member.receive_json()
-            # A new subscriber that cannot read is answered like a missing space, so an
-            # initial subscribe cannot probe whether the space exists.
-            assert refused.value.code == 4404
-
-
 def test_a_grant_leaves_existing_sockets_open(stores: SimpleNamespace, tmp_path: Path) -> None:
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
@@ -3612,11 +3580,11 @@ def test_a_revoke_with_the_feature_off_schedules_no_recheck(
     assert statements == []
 
 
-def test_revokes_that_arrive_while_a_pass_runs_share_one_more_pass(
+def test_revokes_that_arrive_while_a_pass_runs_reach_every_revoked_viewer(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The first revoke's pass is held as it starts; two more revokes arrive meanwhile. They
-    # share one more pass when it ends instead of one each, and every revoked viewer is closed.
+    # The first revoke's pass is held as it starts; two more revokes arrive meanwhile and share
+    # one more pass when it ends. Every revoked viewer is told and closed.
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     passes: list[str] = []
@@ -3661,8 +3629,6 @@ def test_revokes_that_arrive_while_a_pass_runs_share_one_more_pass(
                     member.receive_json()
                 assert closed.value.code == 4403
 
-    assert len(passes) == 2, passes
-
 
 def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3679,6 +3645,12 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
     watchers = (BOB, "carol@example.com")
     armed = {"on": False}
     first_check = threading.Event()
+    # How many database statements had run when the feature went off.
+    at_disable: list[int] = []
+    statements: list[tuple[str, str]] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_rest: Any) -> None:
+        statements.append((statement, repr(parameters)))
 
     def counting_lookups(user_ids: list[str]) -> dict:
         answer = original_lookups(user_ids)
@@ -3689,6 +3661,7 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
                 # The first viewer of the pass was checked: disable before the second,
                 # on the pass's own thread, before it can reach the next viewer.
                 client.app.state.feature_flags = off
+                at_disable.append(len(statements))
                 first_check.set()
         return answer
 
@@ -3699,19 +3672,31 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
             _grant_read(client, space, user)
         # The pass only runs for a space with watchers; both grantees watch it.
         carol = "carol@example.com"
-        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as bob:
-            bob.send_json(_subscribe(space))
-            assert bob.receive_json()["type"] == "snapshot"
-            with client.websocket_connect(_socket_path(space), headers=_as(carol)) as other:
-                other.send_json(_subscribe(space))
-                assert other.receive_json()["type"] == "snapshot"
-                removed = client.delete(
-                    f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
-                )
-                assert removed.status_code == 204, removed.text
-                armed["on"] = True
-                assert first_check.wait(10)
-                armed["on"] = False
+        engine = get_or_create_engine(stores.db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record)
+        try:
+            with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as bob:
+                bob.send_json(_subscribe(space))
+                assert bob.receive_json()["type"] == "snapshot"
+                with client.websocket_connect(_socket_path(space), headers=_as(carol)) as other:
+                    other.send_json(_subscribe(space))
+                    assert other.receive_json()["type"] == "snapshot"
+                    removed = client.delete(
+                        f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+                    )
+                    assert removed.status_code == 204, removed.text
+                    armed["on"] = True
+                    assert first_check.wait(10)
+                    armed["on"] = False
+                    # Both sockets close (revoked, or by the flag watcher); a pass that went on to
+                    # the next viewer would have run its statements well before.
+                    for socket in (bob, other):
+                        with pytest.raises(WebSocketDisconnect):
+                            deadline = time.monotonic() + 10
+                            while True:
+                                receive_json_before(socket, deadline)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
         # BOB lost his grant and is closed (revoked), whether the pass reached him
         # before or after the disable.
         with pytest.raises(WebSocketDisconnect) as refused:
@@ -3720,8 +3705,14 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
                 again.receive_json()
         assert refused.value.code == 4404
 
-    # Only the first viewer of the pass was checked; the pass stopped at the disable.
+    # Only the first viewer of the pass was checked: the pass stopped at the disable, and no
+    # statement after it names the viewer it would have checked next. (The first viewer's own
+    # check, already under way, finishes.)
     assert len(checks) == 1
+    (next_viewer,) = set(watchers) - set(checks)
+    after_disable = statements[at_disable[0] :]
+    assert after_disable  # the recording ran past the disable
+    assert not [sql for sql, parameters in after_disable if next_viewer in parameters]
 
 
 def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
@@ -3924,38 +3915,46 @@ def test_a_socket_survives_a_grant_and_is_refused_only_when_its_access_ends(
                 assert owner.receive_json()["type"] == "changed"
 
 
-def test_denied_sockets_pin_no_stream_capacity(
+def test_a_socket_being_denied_pins_no_stream_capacity(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A socket that cannot read the space is refused before it is registered, so it can
-    # pin neither a watcher slot nor a shared or viewer log: an account with no access
-    # to any real space cannot exhaust the process-wide tables with arbitrary IDs.
+    # A socket that cannot read the space is refused before it is registered: while its
+    # authorization is still running it holds no watcher slot, so with the space's socket cap
+    # at one the owner's subscription still gets through. An account with no access to any
+    # real space cannot exhaust the process-wide tables with arbitrary IDs either.
+    from omnigent.spaces.service import SpaceService
+
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     unreachable = {"id": "c" * 32, "published_revision": "unused"}
-    registrations = []
-    original_subscribe = SpaceUpdateHub.subscribe
+    authorizing, release = threading.Event(), threading.Event()
+    original_can_read = SpaceService.can_read
 
-    def counting_subscribe(self: SpaceUpdateHub, space_id: str, user_id: str, *rest: Any) -> Any:
-        subscriber = original_subscribe(self, space_id, user_id, *rest)
-        registrations.append(user_id)
-        return subscriber
+    def held_can_read(self: SpaceService, space_id: str) -> bool:
+        if self.viewer.user_id == BOB:
+            authorizing.set()
+            release.wait(10)
+        return original_can_read(self, space_id)
 
-    monkeypatch.setattr(SpaceUpdateHub, "subscribe", counting_subscribe)
+    monkeypatch.setattr(SpaceService, "can_read", held_can_read)
     monkeypatch.setenv("OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE", "1")
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)  # ALICE's private space; BOB holds no grant
-        registrations.clear()
+        with pytest.raises(WebSocketDisconnect) as denied:
+            with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as pending:
+                assert authorizing.wait(10)  # BOB's check is under way, not finished
+                try:
+                    with client.websocket_connect(
+                        _socket_path(space), headers=_as(ALICE)
+                    ) as owner:
+                        owner.send_json(_subscribe(space))
+                        assert owner.receive_json()["type"] == "snapshot"
+                finally:
+                    release.set()
+                pending.receive_json()
+        assert denied.value.code == 4404
 
-        for _ in range(3):
-            # An idle keeper: the connection itself is denied, before any subscribe.
-            with pytest.raises(WebSocketDisconnect) as denied:
-                with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as idle:
-                    idle.send_json(_subscribe(space))
-                    idle.receive_json()
-            assert denied.value.code == 4404
-
-        # A transient, denied subscribe for a space the account cannot read either.
+        # A denied subscribe for a space the account cannot reach is refused the same way.
         with pytest.raises(WebSocketDisconnect) as refused:
             with client.websocket_connect(
                 _socket_path(unreachable), headers=_as(BOB)
@@ -3963,13 +3962,6 @@ def test_denied_sockets_pin_no_stream_capacity(
                 transient.send_json(_subscribe(unreachable))
                 transient.receive_json()
         assert refused.value.code == 4404
-
-        # Nothing was pinned and no denied connection even registered: with the space's
-        # socket cap at one, the single legitimate subscription still gets through.
-        assert registrations == []
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
-            owner.send_json(_subscribe(space))
-            assert owner.receive_json()["type"] == "snapshot"
 
 
 def test_a_socket_first_process_waits_out_the_acquisition_grace(

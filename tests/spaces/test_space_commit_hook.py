@@ -1,59 +1,52 @@
-"""The document store's commit hook: called once per committed change, never for a replay."""
+"""The document store's commit hook, through the service to a watching socket: each committed
+change reaches it once, a replay reaches it never, and what it announces is in storage."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import os
 
 import pytest
 
-from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
-from omnigent.stores.space_store.local import LocalSpaceFiles
+from omnigent.runtime.space_data_stream import SpaceUpdateHub
+from omnigent.spaces.service import SpaceService, SpaceViewer
+from tests.spaces.conftest import Fixture, delivered, person, watch
+from tests.spaces.test_space_service import publish_board, rpc
 
 
-def _files(tmp_path: Path) -> LocalSpaceFiles:
-    root = tmp_path / "scope"
-    temporary = tmp_path / "tmp"
-    root.mkdir()
-    temporary.mkdir()
-    return LocalSpaceFiles(root, temporary)
+def _watched_board(spaces: Fixture) -> tuple[SpaceService, dict, SpaceUpdateHub, SpaceViewer]:
+    hub = SpaceUpdateHub()
+    viewer = SpaceViewer(person(1))
+    service = SpaceService(spaces.store, spaces.access, viewer, None, publish=hub.publish)
+    return service, publish_board(service), hub, viewer
 
 
-def test_each_committed_change_is_reported_once_and_a_replay_reports_nothing(
-    tmp_path: Path,
+async def test_each_committed_change_reaches_a_watching_socket_once_and_a_replay_never(
+    spaces: Fixture,
 ) -> None:
-    calls: list[tuple[str, str, str, bool]] = []
-    store = ImmutableDocumentStore(
-        _files(tmp_path),
-        "data",
-        limits=StoreLimits(),
-        committed=lambda collection, record_id, version, deleted: calls.append(
-            (collection, record_id, version, deleted)
-        ),
-    )
+    service, app, hub, viewer = _watched_board(spaces)
+    cursor = watch(hub, app["id"], viewer)
 
-    created = store.create("cards", "c1", {"title": "Ship"}, "op-1", "alice")
-    store.create("cards", "c1", {"title": "Ship"}, "op-1", "alice")  # the same operation again
-    deleted = store.delete("cards", "c1", created.version, "op-2", "alice")
+    created = rpc(service, app, "create", id="c1", value={"title": "Ship"}, operation_id="op-1")
+    replayed = rpc(service, app, "create", id="c1", value={"title": "Ship"}, operation_id="op-1")
+    assert replayed == created
+    assert await delivered(cursor) == [("shared", "cards", "c1", False)]
+    assert rpc(service, app, "get", id="c1")["version"] == created["version"]
 
-    assert [(c, r, d) for c, r, _v, d in calls] == [("cards", "c1", False), ("cards", "c1", True)]
-    assert calls[0][2] == created.version
-    assert calls[1][2] == deleted.version
+    rpc(service, app, "delete", id="c1", if_version=created["version"], operation_id="op-2")
+
+    assert await delivered(cursor) == [
+        ("shared", "cards", "c1", False),
+        ("shared", "cards", "c1", True),
+    ]
+    later = SpaceService(spaces.store, spaces.access, viewer)  # a later request reads storage
+    assert rpc(later, app, "get", id="c1") is None
 
 
-def test_a_committed_create_is_reported_even_when_its_index_write_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_a_committed_create_is_announced_even_when_its_index_write_fails(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls: list[str] = []
-    files = _files(tmp_path)
-    store = ImmutableDocumentStore(
-        files,
-        "data",
-        limits=StoreLimits(),
-        committed=lambda collection, record_id, version, deleted: calls.append(record_id),
-    )
-
-    import os
-
+    service, app, hub, viewer = _watched_board(spaces)
+    cursor = watch(hub, app["id"], viewer)
     original_link = os.link
 
     def broken_index(src: str, dst: str) -> None:
@@ -64,6 +57,10 @@ def test_a_committed_create_is_reported_even_when_its_index_write_fails(
 
     monkeypatch.setattr(os, "link", broken_index)
     with pytest.raises(OSError):
-        store.create("cards", "c1", {"title": "Ship"}, "op-1", "alice")
+        rpc(service, app, "create", id="c1", value={"title": "Ship"}, operation_id="op-1")
+    monkeypatch.setattr(os, "link", original_link)
 
-    assert calls == ["c1"]
+    # The record is in storage, so the socket was told about it.
+    assert await delivered(cursor) == [("shared", "cards", "c1", False)]
+    later = SpaceService(spaces.store, spaces.access, viewer)
+    assert rpc(later, app, "get", id="c1")["value"] == {"title": "Ship"}

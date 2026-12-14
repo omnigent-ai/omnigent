@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
@@ -25,7 +26,16 @@ from omnigent.stores.space_store import (
     NotFound,
 )
 from omnigent.stores.space_store.local import LocalSpaceFiles
-from tests.spaces.conftest import DATA_EDIT, EDIT, READ, Fixture, HookedFiles, person
+from tests.spaces.conftest import (
+    DATA_EDIT,
+    EDIT,
+    READ,
+    Fixture,
+    HookedFiles,
+    delivered,
+    person,
+    watch,
+)
 
 CARDS = {
     "cards": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}}}
@@ -1492,17 +1502,14 @@ def _put(service: SpaceService, app: dict, collection: str, record_id: str, valu
     )
 
 
-def test_a_cascaded_delete_reaches_the_commit_publisher(spaces: Fixture) -> None:
-    # The commit publisher is a caller-supplied callback: a delete that cascades reports
-    # both its own committed change and the dependent's, in commit order.
-    pushed: list[tuple[str, bool]] = []
-
-    def record(space_id: str, scope: str, change: dict, user_id: str) -> None:
-        pushed.append((change["id"], change["deleted"]))
-
-    service = SpaceService(
-        spaces.store, spaces.access, SpaceViewer(person(1)), None, publish=record
-    )
+async def test_a_cascaded_delete_reaches_a_watching_socket_and_removes_both_records(
+    spaces: Fixture,
+) -> None:
+    # A delete that cascades pushes both its own committed change and the dependent's, in
+    # commit order, to a socket watching the space; both records are then gone from storage.
+    hub = SpaceUpdateHub()
+    viewer = SpaceViewer(person(1))
+    service = SpaceService(spaces.store, spaces.access, viewer, None, publish=hub.publish)
     rule = {
         "name": "item_parent",
         "kind": "reference",
@@ -1514,7 +1521,7 @@ def test_a_cascaded_delete_reaches_the_commit_publisher(spaces: Fixture) -> None
     app = _publish_any_board(service, [rule], _ITEMS_WITH_PARENT)
     parent = _put(service, app, "parents", "p", {"name": "P"}, "p")
     _put(service, app, "items", "i", {"parent": "p", "n": 1}, "i")
-    pushed.clear()
+    cursor = watch(hub, app["id"], viewer)
 
     rpc(
         service,
@@ -1526,7 +1533,13 @@ def test_a_cascaded_delete_reaches_the_commit_publisher(spaces: Fixture) -> None
         operation_id="p-del",
     )
 
-    assert pushed == [("p", True), ("i", True)]
+    assert await delivered(cursor) == [
+        ("shared", "parents", "p", True),
+        ("shared", "items", "i", True),
+    ]
+    later = SpaceService(spaces.store, spaces.access, viewer)  # a later request reads storage
+    assert rpc(later, app, "get", collection="parents", id="p") is None
+    assert rpc(later, app, "get", collection="items", id="i") is None
 
 
 @pytest.mark.parametrize("on_delete", ["restrict", "cascade", "unset"])
