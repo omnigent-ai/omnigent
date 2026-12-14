@@ -9704,6 +9704,7 @@ def create_runner_app(
         _kimi_terminal_ensure_locks=_kimi_terminal_ensure_locks,
         _kiro_terminal_ensure_locks=_kiro_terminal_ensure_locks,
         _native_pane_names=_native_pane_names,
+        _omp_terminal_ensure_locks=_omp_terminal_ensure_locks,
         _opencode_terminal_ensure_locks=_opencode_terminal_ensure_locks,
         _pi_terminal_ensure_locks=_pi_terminal_ensure_locks,
         _publish_event=_publish_event,
