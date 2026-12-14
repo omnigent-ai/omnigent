@@ -1601,11 +1601,7 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
     healthy_files.create_json("data/notes/a.json", {"n": 1})
     healthy_files.delete_tree("data/notes")
     for _ in range(4):
-        if not [
-            p
-            for p in files.tree()
-            if f"/spaces/{healthy.id}/files/data/notes" in p
-        ]:
+        if not [p for p in files.tree() if f"/spaces/{healthy.id}/files/data/notes" in p]:
             break
         store._drain_step(
             budget=volume_module._DRAIN_PIGGYBACK_REMOVALS,
