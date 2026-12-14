@@ -1383,36 +1383,35 @@ def test_shutdown_never_revives_after_worker_stops(monkeypatch: pytest.MonkeyPat
     assert delivered == []
 
 
-def test_close_waits_for_emit_before_stopping_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_close_waits_for_row_build_before_stopping_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     delivered: list[str] = []
     sink = dl.DebugLogHandler(
         "runner", lambda batch: delivered.extend(str(r["message"]) for r in batch)
     )
     entered, release = threading.Event(), threading.Event()
-    original = dl.record_to_row
+    original = dl._build_row
 
-    def paused_record_to_row(record: logging.LogRecord, source: str) -> dl.DebugLogRow:
+    def paused_build_row(
+        record: logging.LogRecord, source: str, ctx: dl._RowContext
+    ) -> dl.DebugLogRow:
         entered.set()
         assert release.wait(timeout=2)
-        return original(record, source)
+        return original(record, source, ctx)
 
-    monkeypatch.setattr(dl, "record_to_row", paused_record_to_row)
+    monkeypatch.setattr(dl, "_build_row", paused_build_row)
     record = logging.LogRecord("test.close", logging.INFO, __file__, 1, "row", (), None)
-    emit = threading.Thread(target=lambda: sink.emit(record))
     close = threading.Thread(target=lambda: sink.close(timeout=1))
     try:
-        emit.start()
+        sink.emit(record)
         assert entered.wait(timeout=2)
         close.start()
         release.set()
-        emit.join(timeout=2)
         close.join(timeout=2)
-        assert not emit.is_alive() and not close.is_alive()
+        assert not close.is_alive()
         assert delivered == ["row"]
         assert not sink._thread.is_alive()
     finally:
         release.set()
-        emit.join(timeout=2)
         if close.ident is not None:
             close.join(timeout=2)
         sink.shutdown()

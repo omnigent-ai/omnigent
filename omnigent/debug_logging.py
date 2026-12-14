@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -470,6 +471,13 @@ def _parse_databricks_app_host(url: str | None) -> tuple[str | None, str | None]
     return app_name, workspace_id
 
 
+# Last ``(env key, identity)`` computed by :func:`_process_identity`. One
+# assignment, so a concurrent reader sees either the old or the new pair.
+_identity_memo: (
+    tuple[tuple[str | None, str | None, str | None], tuple[str | None, str | None]] | None
+) = None
+
+
 def _process_identity() -> tuple[str | None, str | None]:
     """Best-available ``(workspace_id, app_name)`` for single-tenant deployments.
 
@@ -478,13 +486,27 @@ def _process_identity() -> tuple[str | None, str | None]:
     managed service resolves its workspace id and publishes it there, and injects
     it into each runner it spawns), else the values parsed from the server URL a
     runner/host connected to an App carries. ``(None, None)`` on the managed
-    service (which supplies identity per-record) and on OSS/local. Read fresh per
-    call, not cached: the host resolves and sets the env after import.
+    service (which supplies identity per-record) and on OSS/local.
+
+    The result is memoized on the three env values it depends on, so steady-state
+    calls cost three env reads and a tuple compare (no URL parse). A change to any
+    of them -- the host sets the env after import, and tests patch it -- misses the
+    memo and recomputes, so the answer always reflects the current env.
     """
-    url_app, url_ws = _parse_databricks_app_host(os.environ.get(SERVER_URL_ENV_VAR))
-    workspace_id = _clean(os.environ.get(ORIGIN_WORKSPACE_ID_ENV_VAR)) or url_ws
-    app_name = _clean(os.environ.get(APP_NAME_ENV_VAR)) or url_app
-    return workspace_id, app_name
+    global _identity_memo
+    env_key = (
+        os.environ.get(SERVER_URL_ENV_VAR),
+        os.environ.get(ORIGIN_WORKSPACE_ID_ENV_VAR),
+        os.environ.get(APP_NAME_ENV_VAR),
+    )
+    memo = _identity_memo
+    if memo is not None and memo[0] == env_key:
+        return memo[1]
+    server_url, origin_workspace_id, app_env = env_key
+    url_app, url_ws = _parse_databricks_app_host(server_url)
+    identity = (_clean(origin_workspace_id) or url_ws, _clean(app_env) or url_app)
+    _identity_memo = (env_key, identity)
+    return identity
 
 
 # Workspace-id probe results by API base, success or not, so a process probes a
@@ -629,9 +651,9 @@ def _stack_trace(record: logging.LogRecord) -> str | None:
     return record.exc_text or getattr(record, CAPTURED_STACK_TRACE_FIELD, None)
 
 
-def _attributes(record: logging.LogRecord, source: str) -> dict[str, str]:
+def _attributes(record: logging.LogRecord, ctx: _RowContext) -> dict[str, str]:
     raw = getattr(record, "attributes", None)
-    combined = {**(_log_attributes_var.get() or {}), **(raw if isinstance(raw, dict) else {})}
+    combined = {**(ctx.log_attributes or {}), **(raw if isinstance(raw, dict) else {})}
     attrs: dict[str, str] = {}
     if combined:
         # The target column is MAP<STRING,STRING>; coerce values, redact them,
@@ -639,21 +661,21 @@ def _attributes(record: logging.LogRecord, source: str) -> dict[str, str]:
         # messages.
         attrs = {str(k): redact_log_text(str(v)) for k, v in combined.items() if v is not None}
     for key, value in (
-        ("request_id", getattr(record, "request_id", None) or _request_id_var.get()),
+        ("request_id", getattr(record, "request_id", None) or ctx.request_id),
         (
             "runner_id",
-            getattr(record, "runner_id", None)
-            or _runner_id_var.get()
-            or (os.environ.get(RUNNER_ID_ENV_VAR) if source in {"runner", "harness"} else None),
+            getattr(record, "runner_id", None) or ctx.runner_id or ctx.env_runner_id,
         ),
     ):
         if value:
             attrs.setdefault(key, redact_log_text(str(value)))
-    _stamp_error_dimensions(attrs, record)
+    _stamp_error_dimensions(attrs, record, ctx.phase)
     return attrs
 
 
-def _stamp_error_dimensions(attrs: dict[str, str], record: logging.LogRecord) -> None:
+def _stamp_error_dimensions(
+    attrs: dict[str, str], record: logging.LogRecord, ambient_phase: ErrorPhase | None
+) -> None:
     """Auto-attribute a logged exception the callsite did not classify itself.
 
     Any record carrying ``exc_info`` gains ``error_category`` / ``error_impact``
@@ -680,12 +702,14 @@ def _stamp_error_dimensions(attrs: dict[str, str], record: logging.LogRecord) ->
     # would inherit a spurious error_phase from the ambient scope.
     is_error_row = exc is not None or "error_category" in attrs or "error_impact" in attrs
     if is_error_row and "error_phase" not in attrs:
-        phase = _resolve_error_phase(exc)
+        phase = _resolve_error_phase(exc, ambient_phase)
         if phase is not None:
             attrs["error_phase"] = phase.value
 
 
-def _resolve_error_phase(exc: BaseException | None) -> ErrorPhase | None:
+def _resolve_error_phase(
+    exc: BaseException | None, ambient_phase: ErrorPhase | None
+) -> ErrorPhase | None:
     """Locate a logged error's lifecycle phase.
 
     Precedence: a coded ``OmnigentError``'s own (concrete) phase, then the ambient
@@ -697,7 +721,7 @@ def _resolve_error_phase(exc: BaseException | None) -> ErrorPhase | None:
     coded = exc.phase if isinstance(exc, OmnigentError) else None
     if coded is not None and coded is not ErrorPhase.UNKNOWN:
         return coded
-    ambient = current_phase()
+    ambient = ambient_phase
     if ambient is not None:
         return ambient
     return coded
@@ -723,13 +747,68 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
     :func:`_process_identity`. ``app_name`` has no per-request source, so it is
     null on the managed service.
     """
+    return _build_row(record, source, _capture_row_context(source))
+
+
+@dataclass(frozen=True, slots=True)
+class _RowContext:
+    """Ambient state a row needs, read on the thread that emitted the record.
+
+    ContextVars and the runner's env are per-thread or per-request, so they are
+    captured at emit time; the uploader thread then builds the row from this
+    snapshot and gets the same values the emitting code saw.
+    """
+
+    session_id: str | None
+    user_id: str | None
+    request_id: str | None
+    runner_id: str | None
+    env_runner_id: str | None
+    log_attributes: dict[str, object] | None
+    phase: ErrorPhase | None
+    primary_session_id: str | None
+    workspace_id: str | None
+    app_name: str | None
+
+
+def _capture_row_context(source: str) -> _RowContext:
+    """Read every ambient value :func:`_build_row` needs for a record from *source*."""
     workspace_id, app_name = _process_identity()
+    log_attributes = _log_attributes_var.get()
+    runner_source = source in {"runner", "harness"}
+    return _RowContext(
+        session_id=current_session_id(),
+        user_id=current_user_id(),
+        request_id=_request_id_var.get(),
+        runner_id=_runner_id_var.get(),
+        env_runner_id=os.environ.get(RUNNER_ID_ENV_VAR) if runner_source else None,
+        log_attributes=dict(log_attributes) if log_attributes else None,
+        phase=current_phase(),
+        primary_session_id=runner_primary_session_id() if runner_source else None,
+        workspace_id=workspace_id,
+        app_name=app_name,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingRow:
+    """A record frozen on its emitting thread, awaiting its row on the uploader."""
+
+    record: logging.LogRecord
+    source: str
+    context: _RowContext
+
+
+def _build_row(record: logging.LogRecord, source: str, ctx: _RowContext) -> dict[str, object]:
+    """Serialize *record* into a row using the ambient values captured in *ctx*.
+
+    The expensive part (regex redaction, traceback text, uuid4) runs here, on the
+    uploader thread for queued records. Output is identical to :func:`record_to_row`.
+    """
     stack_trace = _stack_trace(record)
     return {
         "session_id": (
-            getattr(record, "session_id", None)
-            or current_session_id()
-            or (runner_primary_session_id() if source in {"runner", "harness"} else None)
+            getattr(record, "session_id", None) or ctx.session_id or ctx.primary_session_id
         ),
         "turn_id": getattr(record, "turn_id", None),
         "source": source,
@@ -742,11 +821,11 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
         "func_name": record.funcName,
         "app_version": VERSION,
         "stack_trace": redact_log_text(stack_trace) if stack_trace is not None else None,
-        "attributes": _attributes(record, source),
+        "attributes": _attributes(record, ctx),
         "log_id": uuid.uuid4().hex,
-        "user_id": getattr(record, "user_id", None) or current_user_id(),
-        "workspace_id": _clean(getattr(record, "workspace_id", None)) or workspace_id,
-        "app_name": _clean(getattr(record, "app_name", None)) or app_name,
+        "user_id": getattr(record, "user_id", None) or ctx.user_id,
+        "workspace_id": _clean(getattr(record, "workspace_id", None)) or ctx.workspace_id,
+        "app_name": _clean(getattr(record, "app_name", None)) or ctx.app_name,
     }
 
 
@@ -1007,7 +1086,9 @@ class DebugLogHandler(logging.Handler):
         thread. A fresh queue/thread lets delivery resume; the inherited ones
         (whose locks are in an indeterminate post-fork state) are dropped.
         """
-        self._queue: queue.Queue[DebugLogRow] = queue.Queue(maxsize=_QUEUE_MAX_RECORDS)
+        self._queue: queue.Queue[_PendingRow | DebugLogRow] = queue.Queue(
+            maxsize=_QUEUE_MAX_RECORDS
+        )
         self._stop = threading.Event()
         # Stop starting drain work after this deadline; in-flight requests may finish later.
         self._drain_deadline: float | None = None
@@ -1025,6 +1106,12 @@ class DebugLogHandler(logging.Handler):
             return
         # Drop chatty HTTP-client internals (httpx/httpcore) as noise.
         if _is_ignored_logger(record.name):
+            return
+        # Freeze the record on this thread, outside self.lock. Redaction, row
+        # building and uuid4 run later on the uploader (see _collect_batch).
+        try:
+            pending = self._snapshot(record)
+        except Exception:  # noqa: BLE001 — a logging handler must never raise into the app
             return
         # logging.config.dictConfig() (uvicorn applies one at startup) calls
         # logging.shutdown() on every handler — which close()s this one and stops
@@ -1045,20 +1132,31 @@ class DebugLogHandler(logging.Handler):
                 except Exception:  # noqa: BLE001 — never break logging over the sink
                     return
             try:
-                row = record_to_row(record, self._source)
-            except Exception:  # noqa: BLE001 — a logging handler must never raise into the app
-                return
-            try:
-                self._queue.put_nowait(row)
+                self._queue.put_nowait(pending)
             except queue.Full:
                 # Shed the oldest row to keep the newest under sustained overflow.
                 try:
                     self._queue.get_nowait()
-                    self._queue.put_nowait(row)
+                    self._queue.put_nowait(pending)
                 except queue.Empty:
                     # The uploader drained the queue between our full put and
                     # get; dropping this row is acceptable for a best-effort sink.
                     pass
+
+    def _snapshot(self, record: logging.LogRecord) -> _PendingRow:
+        """Freeze *record* for the uploader thread.
+
+        The message is formatted now, so a later mutation of ``args`` cannot change
+        the row. ``attributes`` is copied for the same reason, and the ambient
+        ContextVars are captured from the emitting thread.
+        """
+        snapshot = copy.copy(record)
+        raw = getattr(record, "attributes", None)
+        if isinstance(raw, dict):
+            snapshot.attributes = dict(raw)
+        snapshot.msg = record.getMessage()
+        snapshot.args = ()
+        return _PendingRow(snapshot, self._source, _capture_row_context(self._source))
 
     def _run(self) -> None:
         dropped = 0  # rows lost to the shutdown deadline, reported once
@@ -1109,20 +1207,21 @@ class DebugLogHandler(logging.Handler):
         return False
 
     def _collect_batch(self, wait: float) -> list[DebugLogRow]:
+        """Drain up to one batch of queued records, building their rows on this thread."""
         batch: list[DebugLogRow] = []
         try:
             first = self._queue.get(timeout=wait) if wait else self._queue.get_nowait()
         except queue.Empty:
             return batch
         if first is not _CLOSE_WAKEUP:
-            batch.append(first)
+            _append_row(batch, first)
         while len(batch) < _BATCH_MAX_RECORDS:
             try:
                 item = self._queue.get_nowait()
             except queue.Empty:
                 break
             if item is not _CLOSE_WAKEUP:
-                batch.append(item)
+                _append_row(batch, item)
         return batch
 
     def close(self, timeout: float = 5.0) -> None:
@@ -1156,6 +1255,16 @@ class DebugLogHandler(logging.Handler):
         with lock:
             self._terminal = True
         self.close(timeout=timeout)
+
+
+def _append_row(batch: list[DebugLogRow], pending: _PendingRow | DebugLogRow) -> None:
+    """Build the row for *pending* and append it; a record that cannot be built is dropped."""
+    if not isinstance(pending, _PendingRow):
+        return
+    try:
+        batch.append(_build_row(pending.record, pending.source, pending.context))
+    except Exception:  # noqa: BLE001 — a best-effort sink must never kill the uploader
+        return
 
 
 class ZerobusLogHandler(DebugLogHandler):
