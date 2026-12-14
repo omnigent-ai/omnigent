@@ -227,23 +227,24 @@ it("keeps shared projects listed after New session from all", async () => {
   expect(screen.getByTitle(`Shared project: ${other.name}`)).toBeInTheDocument();
 });
 
-it.each(["project home", "session"])(
+it.each(["project home", "Factory Lead session"])(
   "temporarily shows only the open shared project in mine on a %s without listing shared projects",
   async (page) => {
     const { own, other, sharing } = renderSharedProjects("mine", true);
     await screen.findByRole("button", { name: own.name });
-    if (page === "session") {
+    if (page === "Factory Lead session") {
       // The session header has already loaded this project's display record.
       client.setQueryData(projectByIdKey(other.id), other);
       client.setQueryData(["session", "shared_session"], {
         id: "shared_session",
         projectId: other.id,
         parentSessionId: null,
+        labels: { "omnigent.project_identity_id": "00000000000000000000000000000001" },
       });
     }
     fireEvent.click(
       screen.getByRole("link", {
-        name: page === "session" ? "Open shared session" : "Open shared project",
+        name: page === "Factory Lead session" ? "Open shared session" : "Open shared project",
       }),
     );
     const shared = await screen.findByTitle(`Shared project: ${other.name}`);
@@ -257,6 +258,23 @@ it.each(["project home", "session"])(
     expect(sharing.sharedListRequests).toBe(0);
   },
 );
+
+it("does not reveal a cached shared project from an ordinary session", async () => {
+  const { own, other, sharing } = renderSharedProjects("mine", true);
+  await screen.findByRole("button", { name: own.name });
+  client.setQueryData(projectByIdKey(other.id), other);
+  client.setQueryData(["session", "shared_session"], {
+    id: "shared_session",
+    projectId: other.id,
+    parentSessionId: null,
+    labels: {},
+  });
+  fireEvent.click(screen.getByRole("link", { name: "Open shared session" }));
+  await act(async () => {});
+  expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/shared_session");
+  expect(screen.queryByTitle(`Shared project: ${other.name}`)).toBeNull();
+  expect(sharing.sharedListRequests).toBe(0);
+});
 
 it("remembers the open shared project's quick action after reloading", async () => {
   const { own, other, sharing, remount } = renderSharedProjects("mine", true);

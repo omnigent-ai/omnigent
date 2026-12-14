@@ -1070,7 +1070,7 @@ describe("AppShell header", () => {
     expect(getSessionSlimMock).not.toHaveBeenCalledWith("conv_manager");
   });
 
-  it("caches the open shared project's display record for an ordinary session", async () => {
+  it("does not read an off-window ordinary session's shared project", async () => {
     const projectId = "a".repeat(32);
     const project = {
       id: projectId,
@@ -1106,10 +1106,10 @@ describe("AppShell header", () => {
       error: null,
     });
     const shell = renderShell("/c/shared_session", serverInfo({ factory_available: true }));
-    await waitFor(() =>
-      expect(shell.queryClient.getQueryData(projectByIdKey(projectId))).toEqual(project),
-    );
-    expect(projectReads).toEqual([`/v1/projects/${projectId}`]);
+    await act(async () => {});
+    expect(shell.queryClient.getQueryData(projectByIdKey(projectId))).toBeUndefined();
+    expect(projectReads).toEqual([]);
+    expect(screen.queryByText(project.name)).not.toBeInTheDocument();
   });
 
   it.each([1, 3, 4])(

@@ -478,17 +478,10 @@ function useHeaderConversation(conversationId: string | undefined, conversations
   const headerProjectId = breadcrumbConv ? breadcrumbConv.project_id : leadProjectId;
   const headerProjectSummary =
     headerProjectId != null ? projectSummaries?.find((p) => p.id === headerProjectId) : undefined;
-  const openProjectId =
-    activeSession?.id === conversationId ? activeSession?.projectId : breadcrumbConv?.project_id;
   const sharedProject = useQuery({
-    queryKey: projectByIdKey(openProjectId),
-    queryFn: () => getProject(openProjectId!),
-    enabled:
-      !!openProjectId &&
-      projectSummaries !== undefined &&
-      !projectSummaries.some((project) => project.id === openProjectId) &&
-      serverInfo !== "loading" &&
-      serverInfo.factory_available === true,
+    queryKey: projectByIdKey(leadProjectId),
+    queryFn: () => getProject(leadProjectId!),
+    enabled: !!leadProjectId && !headerProjectSummary,
     staleTime: 30_000,
     retry: false,
   });

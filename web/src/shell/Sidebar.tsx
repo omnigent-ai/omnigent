@@ -39,7 +39,8 @@ import {
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
 import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
-import { personName } from "@/projectHome/factoryTicketLabels";
+import { apiRoleId, personName } from "@/projectHome/factoryTicketLabels";
+import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   useFactorySessionRole,
   useFactorySessionProjectFixed,
@@ -3543,15 +3544,24 @@ function ConversationList({
     ...sessionQueryOptions(activeId ?? null),
     enabled: false,
   });
+  const openSessionProjectRow = allConversations.find((row) => row.id === activeId);
+  const openSessionProjectId = openSessionProjectRow
+    ? openSessionProjectRow.project_id
+    : openSession.data?.projectId;
+  const openSessionIsLead =
+    openSession.data?.id === activeId &&
+    openSession.data?.parentSessionId == null &&
+    apiRoleId(openSession.data?.labels?.["omnigent.project_identity_id"] ?? "") ===
+      LEAD_IDENTITY_ID &&
+    openSessionProjectId === openSession.data?.projectId;
   const openProjectId =
     projectHomeName !== null
       ? (projectHomeId ??
         (projects.some((project) => project.name === projectHomeName)
           ? null
           : resolvedSharedProjectId(sharedProjectLookup)))
-      : activeId
-        ? (openSession.data?.projectId ??
-          allConversations.find((row) => row.id === activeId)?.project_id)
+      : openSessionIsLead
+        ? openSessionProjectId
         : null;
   const openProject = useQuery({
     queryKey: projectByIdKey(openProjectId),
