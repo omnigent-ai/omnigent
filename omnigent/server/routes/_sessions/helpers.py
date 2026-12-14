@@ -8853,6 +8853,8 @@ async def _forward_session_change_to_runner_impl(
     runner_router: Any,
     event: dict[str, Any],
     timeout_s: float = 5.0,
+    *,
+    conversation: Conversation | None = None,
 ) -> _RunnerForwardResult | None:
     """
     Best-effort POST a control event to the bound runner.
@@ -8895,6 +8897,8 @@ async def _forward_session_change_to_runner_impl(
     :param timeout_s: Request budget, e.g. ``5.0``. Callers whose event the
         runner answers by driving the TUI pass
         :data:`_TUI_INJECT_FORWARD_TIMEOUT_S`.
+    :param conversation: The session the caller already read, which routes
+        the POST without reading it again; ``None`` reads it.
     :returns: The runner's HTTP status/body, or ``None`` when no
         runner client could be resolved or the POST failed at the
         transport layer (in both cases the AP-side persisted value /
@@ -8904,6 +8908,7 @@ async def _forward_session_change_to_runner_impl(
     from omnigent.server.runtime_compatibility import RuntimeSupportError
 
     event_type = event.get("type")
+    reuse = {} if conversation is None else {"conversation": conversation}
     try:
         if event_type in (
             "interrupt",
@@ -8911,9 +8916,11 @@ async def _forward_session_change_to_runner_impl(
             "cost_approval_popup",
             "policy_blocked_notice",
         ):
-            runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+            runner_client = await _get_runner_client(
+                session_id, runner_router, for_control=True, **reuse
+            )
         else:
-            runner_client = await _get_runner_client(session_id, runner_router)
+            runner_client = await _get_runner_client(session_id, runner_router, **reuse)
     except OmnigentError as exc:
         if event_type not in ("effort_change", "model_change") or not (
             isinstance(exc, RuntimeSupportError)

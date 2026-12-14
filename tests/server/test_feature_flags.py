@@ -527,6 +527,7 @@ def test_factory_backend_feature_policies(
         Feature.CLAUDE_OSC_STATUS,
         Feature.CLAUDE_EMPTY_STDIN_SHELL,
         Feature.PEER_SESSION_MESSAGING,
+        Feature.RUNNER_EVENT_BATCH_AUTHORIZATION,
     ],
 )
 def test_backend_features_are_not_frontend_visible(feature: Feature) -> None:

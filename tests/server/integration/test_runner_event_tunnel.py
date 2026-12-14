@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+from typing import Any
 
 import httpx
 import pytest
@@ -21,16 +23,22 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     EventBatchFrame,
     EventReadyFrame,
     HelloFrame,
+    RequestFrame,
+    ResponseEndFrame,
+    ResponseHeadFrame,
     decode_frame,
     encode_frame,
 )
 from omnigent.runtime import session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
+from omnigent.server.routes import sessions as sessions_facade
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import create_test_agent
@@ -51,9 +59,14 @@ _ITEM = {
 }
 
 
-async def _connect(app: FastAPI, token: str | None = None) -> ApplicationCommunicator:
+async def _connect(
+    app: FastAPI, token: str | None = None, *, owner: str | None = None
+) -> ApplicationCommunicator:
     runner_id = token_bound_runner_id(token) if token else _RUNNER_ID
     path = f"/v1/runners/{runner_id}/tunnel"
+    headers = [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), token.encode())] if token else []
+    if owner is not None:
+        headers.append((b"x-forwarded-email", owner.encode()))
     comm = ApplicationCommunicator(
         app,
         {
@@ -63,9 +76,7 @@ async def _connect(app: FastAPI, token: str | None = None) -> ApplicationCommuni
             "path": path,
             "raw_path": path.encode(),
             "query_string": b"",
-            "headers": [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), token.encode())]
-            if token
-            else [],
+            "headers": headers,
             "client": ("127.0.0.1", 50000),
             "server": ("testserver", 80),
             "subprotocols": [],
@@ -454,3 +465,420 @@ async def test_tunnel_delta_budget_rechecks_binding_on_the_next_batch(
     finally:
         await stream.aclose()
         await _close(comm)
+
+
+_BATCH_GATE = "runner_event_batch_authorization"
+_RUNNING_STATUS = {"type": "external_session_status", "data": {"status": "running"}}
+_USAGE = {
+    "type": "external_session_usage",
+    "data": {
+        "input_tokens": 15,
+        "output_tokens": 8,
+        "model": "example-model",
+        "context_window": 200000,
+    },
+}
+_ITEM_TYPE = "external_conversation_item"
+_STATUS_TYPE = "external_session_status"
+# The tunnel's owner: a user other than the single-user identity, so its grants decide access.
+_TUNNEL_OWNER = "runner-owner@example.com"
+
+
+def _text_delta(index: int) -> dict[str, Any]:
+    return {"type": "external_output_text_delta", "data": {"delta": str(index)}}
+
+
+def _transcript_item(index: int) -> dict[str, Any]:
+    return {
+        "type": _ITEM_TYPE,
+        "data": {
+            "source_id": f"native-record-{index}",
+            "item_type": "message",
+            "response_id": "response-1",
+            "item_data": {
+                "role": "assistant",
+                "agent": "claude-native-ui",
+                "content": [{"type": "output_text", "text": f"item {index}"}],
+            },
+        },
+    }
+
+
+def _set_batch_gate(app: FastAPI, on: bool) -> None:
+    """Set the batch gate that the next runner batch and status event read."""
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": _BATCH_GATE if on else ""}
+    )
+
+
+async def _bound_tunnel(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, *, owner: str | None = None
+) -> tuple[str, ApplicationCommunicator]:
+    """A session bound to the test runner, and that runner's tunnel connected as ``owner``."""
+    agent = await create_test_agent(client)
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    comm = await _connect(app, owner=owner)
+    await asyncio.sleep(0)
+    # Finish empty-runner recovery before binding; its setup reads are not batch reads.
+    await asyncio.wait_for(
+        asyncio.gather(
+            *[
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name() == f"tunnel-recovery:{_RUNNER_ID}"
+            ]
+        ),
+        timeout=budget(3),
+    )
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, _RUNNER_ID)
+    return session_id, comm
+
+
+async def _read_ack_answering_forwards(
+    comm: ApplicationCommunicator, forwarded: list[str]
+) -> EventAckFrame:
+    """Return a batch's ack, answering the status forwards the runner receives meanwhile."""
+    for _ in range(20):
+        frame = decode_frame((await comm.receive_output(timeout=budget(5.0)))["text"])
+        if isinstance(frame, EventAckFrame):
+            return frame
+        if isinstance(frame, RequestFrame):
+            forwarded.append(frame.path)
+            for reply in (ResponseHeadFrame(frame.id, 204), ResponseEndFrame(frame.id)):
+                await comm.send_input({"type": "websocket.receive", "text": encode_frame(reply)})
+    raise AssertionError("server never acknowledged the event batch")
+
+
+async def _send_batch(
+    comm: ApplicationCommunicator,
+    batch_id: str,
+    session_id: str,
+    events: list[dict[str, Any]],
+    forwarded: list[str],
+) -> EventAckFrame:
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_frame(EventBatchFrame(batch_id, session_id, events)),
+        }
+    )
+    return await _read_ack_answering_forwards(comm, forwarded)
+
+
+def _count_type(events: list[dict[str, Any]], event_type: str) -> int:
+    return sum(event["type"] == event_type for event in events)
+
+
+def _count_access_checks(monkeypatch: pytest.MonkeyPatch, session_id: str) -> list[str]:
+    """Record each edit-access check the permission store runs on the session."""
+    checks: list[str] = []
+    resolve_access = SqlAlchemyPermissionStore.resolve_access
+
+    def counted(store: Any, user_id: str | None, conversation_id: str) -> Any:
+        if conversation_id == session_id:
+            checks.append(conversation_id)
+        return resolve_access(store, user_id, conversation_id)
+
+    monkeypatch.setattr(SqlAlchemyPermissionStore, "resolve_access", counted)
+    return checks
+
+
+async def _settle() -> None:
+    """Let background work that a batch started, or an earlier test left, finish first."""
+    await asyncio.sleep(0.2)
+
+
+def _read_counts(statements: list[str]) -> tuple[int, int]:
+    """SELECTs and label reads among the statements a block ran."""
+    selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    return len(selects), sum("FROM conversation_labels" in sql for sql in selects)
+
+
+# Caches are warmed with one batch of every event kind before a scenario is measured.
+_WARM_EVENTS = [_transcript_item(-1), _text_delta(-1), _USAGE, _RUNNING_STATUS]
+
+# Each scenario's events, then its (SELECTs, label reads, edit-access checks) with the gate
+# off (today's reads) and on.
+_READ_BUDGET_SCENARIOS: dict[
+    str, tuple[list[dict[str, Any]], tuple[int, int, int], tuple[int, int, int]]
+] = {
+    "text deltas": ([_text_delta(i) for i in range(10)], (2, 0, 1), (2, 0, 1)),
+    "transcript items": ([_transcript_item(i) for i in range(10)], (60, 30, 0), (33, 21, 0)),
+    "deltas and usage": (
+        [event for i in range(5) for event in (_text_delta(i), _USAGE)],
+        (25, 5, 10),
+        (25, 5, 1),
+    ),
+    "items and deltas": (
+        [event for i in range(5) for event in (_transcript_item(i), _text_delta(i))],
+        (40, 15, 5),
+        (23, 12, 1),
+    ),
+    "status events": ([_RUNNING_STATUS] * 5, (40, 10, 5), (25, 5, 1)),
+    "items then status": (
+        [_transcript_item(0), _transcript_item(1), _transcript_item(2), _RUNNING_STATUS],
+        (26, 11, 1),
+        (17, 8, 1),
+    ),
+}
+
+
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("scenario", list(_READ_BUDGET_SCENARIOS))
+async def test_runner_batch_has_a_fixed_read_budget(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    on: bool,
+) -> None:
+    # Guard the session reads, label reads and edit-access checks a runner batch costs. The
+    # gate changes no ack, persisted item or status forward.
+    events, off_budget, on_budget = _READ_BUDGET_SCENARIOS[scenario]
+    session_id, comm = await _bound_tunnel(auth_app, auth_client, db_uri, owner=_TUNNEL_OWNER)
+    auth_app.state.permission_store.grant(_TUNNEL_OWNER, session_id, LEVEL_EDIT)
+    _set_batch_gate(auth_app, on)
+    stream = session_stream.subscribe(session_id, ready_event={"type": "session.heartbeat"})
+    await anext(stream)
+    try:
+        await _send_batch(comm, "warm", session_id, _WARM_EVENTS, [])
+        checks = _count_access_checks(monkeypatch, session_id)
+        forwarded: list[str] = []
+        await _settle()
+        with recorded_statements(db_uri) as statements:
+            ack = await _send_batch(comm, "budget", session_id, events, forwarded)
+            await _settle()
+        assert ack == EventAckFrame("budget", len(events))
+        selects, labels = _read_counts(statements)
+        print(
+            f"runner batch {scenario!r} gate={on}: {selects} SELECTs, {labels} label reads, "
+            f"{len(checks)} access checks"
+        )
+        assert (selects, labels, len(checks)) == (on_budget if on else off_budget)
+        assert forwarded == [f"/v1/sessions/{session_id}/events"] * _count_type(
+            events, _STATUS_TYPE
+        )
+    finally:
+        await stream.aclose()
+        await _close(comm)
+    items = (await auth_client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert len(items) == 1 + _count_type(events, _ITEM_TYPE)
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_session_rebound_mid_batch_is_refused_from_its_next_read(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    on: bool,
+) -> None:
+    # Events that reuse the read taken before the move still apply. The move is seen by the
+    # next event that reads the session, and by the next batch.
+    session_id, comm = await _bound_tunnel(app, client, db_uri)
+    _set_batch_gate(app, on)
+    read = SqlAlchemyConversationStore.get_conversation
+    moved = False
+
+    def move_after_first_read(store: Any, conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal moved
+        conversation = read(store, conversation_id, *args, **kwargs)
+        if conversation_id == session_id and not moved:
+            moved = True
+            store.replace_runner_id(
+                session_id, "runner-replacement", expected_runner_id=_RUNNER_ID
+            )
+        return conversation
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", move_after_first_read)
+    forwarded: list[str] = []
+    try:
+        ack = await _send_batch(
+            comm,
+            "moved",
+            session_id,
+            [_transcript_item(0), _transcript_item(1), _RUNNING_STATUS],
+            forwarded,
+        )
+        assert ack == EventAckFrame("moved", 3)
+        assert forwarded == []
+        later = await _send_batch(comm, "later", session_id, [_transcript_item(2)], forwarded)
+        assert later == EventAckFrame("later", 1)
+    finally:
+        await _close(comm)
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert len(items) == (2 if on else 1)
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_revoked_grant_takes_effect_on_the_next_batch(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, on: bool
+) -> None:
+    session_id, comm = await _bound_tunnel(auth_app, auth_client, db_uri, owner=_TUNNEL_OWNER)
+    permissions = auth_app.state.permission_store
+    permissions.grant(_TUNNEL_OWNER, session_id, LEVEL_EDIT)
+    _set_batch_gate(auth_app, on)
+    forwarded: list[str] = []
+    try:
+        granted = await _send_batch(comm, "granted", session_id, [_text_delta(0)], forwarded)
+        assert granted == EventAckFrame("granted", 1)
+        assert permissions.revoke(_TUNNEL_OWNER, session_id)
+        revoked = await _send_batch(
+            comm, "revoked", session_id, [_text_delta(1), _text_delta(2)], forwarded
+        )
+    finally:
+        await _close(comm)
+    assert revoked.applied == 0
+    assert revoked.error is not None
+
+
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("level", [LEVEL_READ, None])
+async def test_owner_without_edit_access_is_refused_for_non_transcript_events(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, on: bool, level: int | None
+) -> None:
+    session_id, comm = await _bound_tunnel(auth_app, auth_client, db_uri, owner=_TUNNEL_OWNER)
+    if level is not None:
+        auth_app.state.permission_store.grant(_TUNNEL_OWNER, session_id, level)
+    _set_batch_gate(auth_app, on)
+    forwarded: list[str] = []
+    try:
+        # A bound runner may mirror the transcript without edit access, as upstream allows.
+        mirrored = await _send_batch(
+            comm, "mirror", session_id, [_transcript_item(0), _transcript_item(1)], forwarded
+        )
+        assert mirrored == EventAckFrame("mirror", 2)
+        refused = await _send_batch(
+            comm,
+            "refused",
+            session_id,
+            [_transcript_item(2), _text_delta(0), _text_delta(1)],
+            forwarded,
+        )
+    finally:
+        await _close(comm)
+    assert refused.applied == 1
+    assert refused.error == ("forbidden" if level is not None else "not_found")
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_events_from_a_runner_the_session_is_not_bound_to_are_discarded(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, on: bool
+) -> None:
+    session_id, comm = await _bound_tunnel(app, client, db_uri)
+    assert SqlAlchemyConversationStore(db_uri).replace_runner_id(
+        session_id, "runner-replacement", expected_runner_id=_RUNNER_ID
+    )
+    _set_batch_gate(app, on)
+    forwarded: list[str] = []
+    try:
+        ack = await _send_batch(
+            comm, "unbound", session_id, [_transcript_item(0), _text_delta(0)], forwarded
+        )
+    finally:
+        await _close(comm)
+    assert ack == EventAckFrame("unbound", 2)
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert items == []
+
+
+class _FailingBatchGateFlags(FeatureFlags):
+    def enabled(self, feature: Feature) -> bool:
+        if feature is Feature.RUNNER_EVENT_BATCH_AUTHORIZATION:
+            raise RuntimeError("feature source unavailable")
+        return super().enabled(feature)
+
+
+async def test_a_failing_batch_gate_falls_back_to_the_per_run_reads(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session_id, comm = await _bound_tunnel(auth_app, auth_client, db_uri, owner=_TUNNEL_OWNER)
+    auth_app.state.permission_store.grant(_TUNNEL_OWNER, session_id, LEVEL_EDIT)
+    auth_app.state.feature_flags = _FailingBatchGateFlags()
+    events = [_transcript_item(0), _transcript_item(1), _transcript_item(2), _RUNNING_STATUS]
+    stream = session_stream.subscribe(session_id, ready_event={"type": "session.heartbeat"})
+    await anext(stream)
+    try:
+        await _send_batch(comm, "warm", session_id, _WARM_EVENTS, [])
+        checks = _count_access_checks(monkeypatch, session_id)
+        await _settle()
+        with caplog.at_level(logging.WARNING), recorded_statements(db_uri) as statements:
+            ack = await _send_batch(comm, "failing", session_id, events, [])
+            await _settle()
+    finally:
+        await stream.aclose()
+        await _close(comm)
+    assert ack == EventAckFrame("failing", len(events))
+    selects, labels = _read_counts(statements)
+    assert (selects, labels, len(checks)) == _READ_BUDGET_SCENARIOS["items then status"][1]
+    assert "runner_event_batch_authorization gate failed" in caplog.text
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_status_after_transcript_items_reads_the_position_they_advanced(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    on: bool,
+) -> None:
+    session_id, comm = await _bound_tunnel(app, client, db_uri)
+    _set_batch_gate(app, on)
+    read = SqlAlchemyConversationStore.get_conversation
+    positions: list[int] = []
+
+    def record_position(store: Any, conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+        conversation = read(store, conversation_id, *args, **kwargs)
+        if conversation_id == session_id and conversation is not None:
+            positions.append(conversation.next_position)
+        return conversation
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", record_position)
+    try:
+        ack = await _send_batch(
+            comm,
+            "advanced",
+            session_id,
+            [_transcript_item(0), _transcript_item(1), _RUNNING_STATUS],
+            [],
+        )
+    finally:
+        await _close(comm)
+    assert ack == EventAckFrame("advanced", 3)
+    final = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert final is not None
+    assert positions[-1] == final.next_position
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_status_forward_routes_with_the_session_it_authorized(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    on: bool,
+) -> None:
+    agent = await create_test_agent(client)
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    routed: list[dict[str, Any]] = []
+
+    async def get_runner_client(session: str, runner_router: Any, **kwargs: Any) -> None:
+        routed.append(kwargs)
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", get_runner_client)
+    _set_batch_gate(app, on)
+    response = await client.post(f"/v1/sessions/{session_id}/events", json=_RUNNING_STATUS)
+    assert response.status_code == 202, response.text
+    [kwargs] = routed
+    if on:
+        assert kwargs["conversation"].id == session_id
+    else:
+        assert "conversation" not in kwargs
