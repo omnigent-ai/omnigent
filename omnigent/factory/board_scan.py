@@ -88,6 +88,17 @@ def parse_wait(ticket: Ticket) -> tuple[str, float, str] | None:
     return None
 
 
+def _label_snapshot(event: ScanEvent) -> list[Any] | None:
+    payload = event.payload or {}
+    changes = payload.get("changes", {})
+    labels = (
+        payload.get("labels")
+        if event.kind == "created"
+        else (changes.get("labels") if isinstance(changes, dict) else None)
+    )
+    return labels if isinstance(labels, list) else None
+
+
 def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     """Identify a proven transition into this wait within the bounded activity window."""
     if any(event.payload_unreadable for event in events):
@@ -97,13 +108,7 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     previous = None
     origin = None
     for event in reversed(events):
-        payload = event.payload or {}
-        changes = payload.get("changes", {})
-        labels = (
-            payload.get("labels")
-            if event.kind == "created"
-            else (changes.get("labels") if isinstance(changes, dict) else None)
-        )
+        labels = _label_snapshot(event)
         if not isinstance(labels, list):
             continue
         current = next(
@@ -267,6 +272,14 @@ class BoardScan:
                 invalid_waits += sum(
                     any(label["key"] == "waiting" for label in ticket.labels)
                     and parse_wait(ticket) is None
+                    and not stall_watched(
+                        ticket.labels,
+                        ticket.stage_id,
+                        rules.watched,
+                        roles.names,
+                        linked=False,
+                        prose_wait_ok=ticket.stage_id == board[0].id,
+                    )
                     for ticket in page.items
                 )
                 # Without an `agent` label, a person's ticket needs a linked agent session.
@@ -298,6 +311,9 @@ class BoardScan:
                                 rules.watched,
                                 roles.names,
                                 linked=ticket.id in linked,
+                                prose_wait_ok=(
+                                    ticket.stage_id == board[0].id and parse_wait(ticket) is None
+                                ),
                             )
                             or self._triage_candidate(ticket, initial.id if initial else None)
                         )
@@ -310,7 +326,9 @@ class BoardScan:
                         project_id,
                         [ticket.id for ticket in candidates],
                         payload_ticket_ids=[
-                            ticket.id for ticket in candidates if parse_wait(ticket)
+                            ticket.id
+                            for ticket in candidates
+                            if any(label["key"] == "waiting" for label in ticket.labels)
                         ],
                     )
                     if candidates
@@ -380,7 +398,39 @@ class BoardScan:
                         unwritten_waits += not saved
                         continue
                     triage = self._triage_candidate(ticket, initial.id if initial else None)
+                    prose_wait = next(
+                        (
+                            label.get("value", "")
+                            for label in ticket.labels
+                            if label["key"] == "waiting"
+                        ),
+                        None,
+                    )
                     genuine = self._triage_created(events) if triage else genuine_activity(events)
+                    generation = None
+                    if prose_wait is not None:
+                        # Empty labels and unparseable timestamps are prose waits too.
+                        genuine = wait_origin(events, prose_wait)
+                        if (
+                            genuine is None
+                            and events
+                            and not any(event.payload_unreadable for event in events)
+                        ):
+                            # A visible wait snapshot bounds its age even without a proven origin.
+                            genuine = next(
+                                (
+                                    event
+                                    for event in reversed(events)
+                                    if any(
+                                        isinstance(label, dict)
+                                        and label.get("key") == "waiting"
+                                        and label.get("value", "") == prose_wait
+                                        for label in (_label_snapshot(event) or [])
+                                    )
+                                ),
+                                events[-1],
+                            )
+                            generation = f"prose-wait:{prose_wait}"
                     if genuine is None:
                         if (
                             triage
@@ -401,7 +451,7 @@ class BoardScan:
                         workspace,
                         project_id,
                         ticket.id,
-                        genuine.id,
+                        generation or genuine.id,
                         kind="untriaged" if triage else "stall",
                     )
                     minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
