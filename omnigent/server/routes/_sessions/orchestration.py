@@ -11054,6 +11054,7 @@ class _LivenessReads:
 # Waiting liveness reads, keyed by ``(id(store), workspace id)``: a shared read runs in
 # its first request's context, so only reads of one workspace share it. An entry
 # lives while its drain runs.
+# custom-lint: disable-next=workspace-scoped-cache -- the key already holds the workspace id
 _liveness_reads: dict[tuple[int, int], _LivenessReads] = {}
 # Waiting sessions a drain answers per loop pass before yielding to other tasks.
 _LIVENESS_ANSWERS_PER_PASS = 100
