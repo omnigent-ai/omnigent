@@ -4018,7 +4018,8 @@ def test_a_socket_waiting_for_its_space_polls_nothing_between_heartbeats(
                 interval_s=0.01,
             )
             asked = owner.asked.count(space["id"])
-            time.sleep(1.0)  # shorter than the heartbeat: a polling wait would ask again here
+            # A window shorter than the heartbeat: a polling wait would ask again within it.
+            time.sleep(1.0)  # custom-lint: disable=sleep-then-assert -- absence over a window
             assert owner.asked.count(space["id"]) == asked
             # Ownership settles with no notification; the next heartbeat lets the wait see it.
             owner.answer = True
