@@ -1075,6 +1075,163 @@
         "title": "BrowserActionRequestEvent",
         "type": "object"
       },
+      "BulkUpdateSessionItem": {
+        "additionalProperties": false,
+        "description": "One session's update inside `POST /v1/sessions/bulk-update`.\n\nA strict subset of `UpdateSessionRequest`, validated by the same rules. A field\nthat is present in the item is present in the update it becomes, so `project_id`\nomitted leaves membership unchanged, as on the single PATCH.",
+        "properties": {
+          "archived": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`True` archives, `False` unarchives, `None` leaves unchanged.",
+            "title": "Archived"
+          },
+          "delete_worktree": {
+            "default": false,
+            "description": "With `archived=True`, also remove the session's worktree. Without it the item is a 400.",
+            "title": "Delete Worktree",
+            "type": "boolean"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "File into a project (`\"\"` unfiles). Omitting it leaves membership unchanged.",
+            "title": "Project Id"
+          },
+          "session_id": {
+            "description": "Session to update, e.g. `\"conv_abc123\"`.",
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "BulkUpdateSessionItem",
+        "type": "object"
+      },
+      "BulkUpdateSessionResult": {
+        "description": "One item's outcome in a bulk update, in request order.",
+        "properties": {
+          "archived": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Committed archived state on success.",
+            "title": "Archived"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`{\"code\", \"message\"}` on failure, absent on success.",
+            "title": "Error"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Committed project id on success.",
+            "title": "Project Id"
+          },
+          "session_id": {
+            "description": "The item's session id, as sent.",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "status": {
+            "description": "200 on success. On failure, the status the single PATCH would return for this session: 400, 403, 404 or 409, or another status for another error.",
+            "format": "int64",
+            "title": "Status",
+            "type": "integer"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Committed `updated_at` on success.",
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "session_id",
+          "status"
+        ],
+        "title": "BulkUpdateSessionResult",
+        "type": "object"
+      },
+      "BulkUpdateSessionsRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/sessions/bulk-update`.",
+        "properties": {
+          "items": {
+            "description": "One item per session, at most `BULK_UPDATE_SESSIONS_MAX_ITEMS`. A session id may appear once.",
+            "items": {
+              "$ref": "#/components/schemas/BulkUpdateSessionItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "BulkUpdateSessionsRequest",
+        "type": "object"
+      },
+      "BulkUpdateSessionsResponse": {
+        "description": "Response body for `POST /v1/sessions/bulk-update`: one result per item, in request order.",
+        "properties": {
+          "results": {
+            "description": "The per-item outcomes.",
+            "items": {
+              "$ref": "#/components/schemas/BulkUpdateSessionResult"
+            },
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "title": "BulkUpdateSessionsResponse",
+        "type": "object"
+      },
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
@@ -24520,6 +24677,48 @@
           }
         },
         "summary": "Create Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/bulk-update": {
+      "post": {
+        "description": "Apply the same session PATCH to up to 100 sessions in one request.\n\nEach item runs through the single PATCH's decide-and-write path, so access\ndecisions, guards, writes, deferred stops and events match a single PATCH on that\nsession. Items are processed in request order, each committing on its own. An\nitem's failure is reported on that item and does not stop the others.\n\nPartial success is possible. Each item commits on its own, so a request can\nsucceed on some items and fail on others, and each failure is reported on its\nitem. There is no transaction across items. Ordering holds only in-process: the\nrequest takes each session's place in the write queue, and replicas are last-commit-wins.\n\n**Returns:** One result per item, in request order. A success carries the committed row's `updated_at`, `archived` and `project_id`. A failure carries the status and error the single PATCH would have returned.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 for the whole request if it has more than `BULK_UPDATE_SESSIONS_MAX_ITEMS` items or repeats a session id.",
+        "operationId": "bulk_update_sessions_v1_sessions_bulk_update_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkUpdateSessionsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkUpdateSessionsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Bulk Update Sessions",
         "tags": [
           "sessions"
         ]
