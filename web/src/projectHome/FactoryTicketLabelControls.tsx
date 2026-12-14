@@ -274,14 +274,31 @@ export function TicketLabelEditor({
   const value = separator < 0 ? "" : text.slice(separator + 1).trim();
   // Match on the parsed "key: value" form, so "priority:soon" finds "priority: soon".
   const typed = (separator < 0 ? key : `${key}: ${value}`).toLowerCase();
-  const matching = labels.filter((label) =>
-    `${label.key}${label.value ? `: ${label.value}` : ""}`.toLowerCase().includes(typed),
-  );
+  // An exact match comes first, so the list's first item is the label Enter toggles.
+  const matching = labels
+    .filter((label) =>
+      `${label.key}${label.value ? `: ${label.value}` : ""}`.toLowerCase().includes(typed),
+    )
+    .sort(
+      (a, b) =>
+        Number(b.key === key && b.value === value) - Number(a.key === key && a.value === value),
+    );
   const canCreate =
     text.length > 0 && !labels.some((label) => label.key === key && label.value === value);
   // Adding a key that already has a label replaces it, so the Add item names that label.
   const sameKey = labels.find((label) => label.key === key);
   const replaced = sameKey ? labelText(sameKey) : null;
+  // Typed text highlights its exact label, so Enter toggles that one; otherwise Add,
+  // so Enter adds the text rather than removing a partial match.
+  function highlightFor(next: string): string {
+    const typedText = next.trim();
+    if (!typedText) return "";
+    const at = typedText.indexOf(":");
+    const typedKey = (at < 0 ? typedText : typedText.slice(0, at)).trim();
+    const typedValue = at < 0 ? "" : typedText.slice(at + 1).trim();
+    const exact = labels.find((label) => label.key === typedKey && label.value === typedValue);
+    return exact ? exact.key : ADD_LABEL_VALUE;
+  }
   function add() {
     const found =
       labelProblem(labels, key) ??
@@ -360,8 +377,7 @@ export function TicketLabelEditor({
             onValueChange={(next) => {
               setSearch(next);
               setProblem(null);
-              // Typed text highlights Add first, so Enter adds it rather than removing a match.
-              setSelected(next.trim() ? ADD_LABEL_VALUE : "");
+              setSelected(highlightFor(next));
             }}
           />
           <CommandList aria-label="Labels">

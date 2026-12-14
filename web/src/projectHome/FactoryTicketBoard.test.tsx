@@ -1523,6 +1523,39 @@ describe("Factory ticket label picker", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(trigger).toHaveFocus());
   });
+
+  it("removes only the exact match on Enter when another label contains the typed text", async () => {
+    const user = userEvent.setup();
+    let labels = [
+      { key: "review-owner", value: "" },
+      { key: "owner", value: "" },
+    ];
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_EDIT,
+      override: (method, path, body) => {
+        if (path !== ticketPath) return undefined;
+        if (method === "PATCH") {
+          const edit = body as { remove_labels?: string[] };
+          labels = labels.filter((label) => !edit.remove_labels?.includes(label.key));
+        }
+        return [200, ticket({ labels })];
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    await within(panel).findByText("review-owner");
+    await user.click(within(panel).getByRole("button", { name: "Add or remove labels" }));
+    const search = await screen.findByPlaceholderText("Change or add labels…");
+    await user.type(search, "owner{Enter}");
+    await waitFor(() =>
+      expect(recorded.filter((request) => request.method === "PATCH").length).toBeGreaterThan(0),
+    );
+    expect(recorded.filter((request) => request.method === "PATCH").map((r) => r.body)).toEqual([
+      { remove_labels: ["owner"] },
+    ]);
+  });
 });
 
 describe("Factory ticket assignee", () => {
