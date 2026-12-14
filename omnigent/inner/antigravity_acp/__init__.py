@@ -32,6 +32,9 @@ API_KEY_METHOD = "gemini-api-key"
 _EXECUTOR_ERROR_PREFIX = "⚠ agent executor error:"
 # A status-coded failure, e.g. "⚠ NOT_FOUND (code 404): Requested entity was not found."
 _STATUS_ERROR_PATTERN = re.compile(r"⚠ [A-Z][A-Z_]* \(code \d+\):")
+# agentInfo.version, e.g. "1.5.30" (or "v1.5.30").
+_VERSION_PATTERN = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+_STEERING_RELEASE = (1, 5, 0)
 
 
 def configure_antigravity_acp(config: AcpAgentConfig) -> AcpAgentConfig:
@@ -83,6 +86,19 @@ def antigravity_system_prompt_meta(
     return {"antigravity": {"systemPrompt": {"append": system_prompt}}}
 
 
+def antigravity_steers_with_prompt(initialize_result: Mapping[str, object]) -> bool:
+    """Whether agy steers a running turn with the next prompt, from its reported version.
+
+    agy 1.5.0 steers a running turn; 1.4 queues the prompt until the turn ends.
+    """
+    info = initialize_result.get("agentInfo")
+    version = info.get("version") if isinstance(info, dict) else None
+    match = _VERSION_PATTERN.match(version.strip()) if isinstance(version, str) else None
+    if match is None:
+        return False
+    return tuple(int(part) for part in match.groups()) >= _STEERING_RELEASE
+
+
 def antigravity_turn_error(text: str) -> str | None:
     """Return agy's error message when a message chunk reports a failed turn.
 
@@ -103,6 +119,7 @@ ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
     turn_error_text=antigravity_turn_error,
     # agy rejects unknown model ids; answering on its default would mislabel the turn.
     strict_model_selection=True,
+    steers_with_prompt=antigravity_steers_with_prompt,
 )
 
 __all__ = ["ANTIGRAVITY_ACP_EXTENSION"]
