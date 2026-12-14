@@ -2686,6 +2686,8 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         ("multipart", True, ("provider-a",), False, "provider-b", None),
         ("profile-project-read", True, ("provider-a",), False, None, "provider-a"),
         ("profile-fork", True, ("provider-a",), False, "provider-b", None),
+        # Guards fork fallback; missed because inherited repositories were selected too late.
+        ("fork-multi-repo", True, ("provider-b", "provider-a"), False, None, "provider-a"),
         ("multi-repo", True, ("provider-a",), False, None, "provider-a"),
         ("identity-lead", True, ("provider-a",), False, "provider-b", None),
         # Guards capability fallback; missed because only one allowed provider was tested.
@@ -2733,6 +2735,7 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         "multipart",
         "profile-project-read",
         "profile-fork",
+        "fork-multi-repo",
         "multi-repo",
         "identity-lead",
         "multi-repo-next",
@@ -2759,6 +2762,7 @@ async def test_factory_provider_launch_policy(
 
     profiles_on = source.startswith("profile-")
     profile_reads = []
+    launchers = []
 
     class ProviderLauncher(_ProviderLauncher):
         provision = _Launcher.provision
@@ -2798,6 +2802,7 @@ async def test_factory_provider_launch_policy(
         instance = ProviderLauncher(env.recording, env.hosts, owner=_OWNER)
         instance.provider = name
         instance.manages_profiles = profiles_on
+        launchers.append(instance)
         return instance
 
     deployment = dataclasses.replace(
@@ -2858,14 +2863,23 @@ async def test_factory_provider_launch_policy(
         identity = env.app.state.factory.identities.create_identity(
             project_id, actor_user_id=_OWNER, name="Developer", agent_id=role_agent_id
         )
-    if source in ("profile-inherited", "profile-fork"):
+    if source in ("profile-inherited", "profile-fork", "fork-multi-repo"):
         parent = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
         assert parent.status_code == 201, parent.text
         parent_id = parent.json()["id"]
-        env.catalog.bind_session(
-            parent_id, env.catalog.resolve("build", provider="provider-b", user_id=_OWNER)
-        )
-        if source == "profile-fork":
+        if source == "fork-multi-repo":
+            from omnigent.server.managed_hosts import managed_repo_labels
+
+            repositories = [
+                "https://example.test/repository-a.git",
+                "https://example.test/repository-b.git",
+            ]
+            env.conversations.set_labels(parent_id, managed_repo_labels(repositories))
+        else:
+            env.catalog.bind_session(
+                parent_id, env.catalog.resolve("build", provider="provider-b", user_id=_OWNER)
+            )
+        if source in ("profile-fork", "fork-multi-repo"):
             env.conversations.set_conversation_project(parent_id, project_id)
     if source == "profile-project-read":
         project_reads = Mock(wraps=env.app.state.factory.project)
@@ -2878,6 +2892,7 @@ async def test_factory_provider_launch_policy(
         "multipart",
         "profile-project-read",
         "profile-fork",
+        "fork-multi-repo",
         "multi-repo",
         "identity-lead",
         "multi-repo-next",
@@ -2914,13 +2929,13 @@ async def test_factory_provider_launch_policy(
                 metadata["sandbox_profile_revision"] = "outdated"
         if source == "profile-inherited":
             metadata["parent_session_id"] = parent_id
-        if source == "profile-fork":
+        if source in ("profile-fork", "fork-multi-repo"):
             response = await env.client.post(
                 f"/v1/sessions/{parent_id}/fork",
                 json={
                     "host_type": "managed",
                     "sandbox_provider": provider,
-                    "sandbox_profile_id": "build",
+                    **({"sandbox_profile_id": "build"} if source == "profile-fork" else {}),
                 },
             )
         else:
@@ -3037,3 +3052,12 @@ async def test_factory_provider_launch_policy(
         assert launch.error is None, launch.error
         assert env.hosts.get_host(conversation.host_id).sandbox_provider == expected
         assert env.recording.allocations == [_PROVIDER_CONFIG if profiles_on else None]
+        if source == "fork-multi-repo":
+            from omnigent.server.managed_hosts import read_managed_repo_workspaces
+
+            assert read_managed_repo_workspaces(conversation.labels) == repositories
+            running = next(instance for instance in launchers if instance.host_starts)
+            assert running.provider == "provider-a"
+            assert all(
+                any(repo in command for command in running.commands) for repo in repositories
+            )

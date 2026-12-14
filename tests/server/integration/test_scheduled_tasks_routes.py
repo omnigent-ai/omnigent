@@ -1346,7 +1346,7 @@ async def test_factory_schedule_project_authorization(auth_app, auth_client, db_
             )
     assert response.status_code == 200, response.text
     project_reads = [sql for sql in statements if "from projects" in sql.lower()]
-    assert len(project_reads) == 2, project_reads
+    assert len(project_reads) == 1, project_reads
 
 
 async def test_profile_schedules_with_a_default_profile_are_saved(auth_app, auth_client, db_uri):

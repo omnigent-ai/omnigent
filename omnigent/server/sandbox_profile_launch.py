@@ -27,8 +27,12 @@ async def prepare_profile(
     inherited_session_id: str | None = None,
     project: Project | None = None,
     factory_active: bool | None = None,
+    workspaces: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve a selection, inherit an already-authorized session's, or use the default."""
+    """Resolve a selection, inherit an already-authorized session's, or use the default.
+
+    :param workspaces: The launch's effective repositories when they differ from the body's.
+    """
     catalog = getattr(request.app.state, "sandbox_profiles", None)
     snapshot = (
         await asyncio.to_thread(catalog.get_session_snapshot, inherited_session_id)
@@ -67,7 +71,7 @@ async def prepare_profile(
             catalog=catalog,
             profile_id=body.sandbox_profile_id,
             profile_revision=body.sandbox_profile_revision,
-            multi_repo=len(body.workspaces or []) > 1,
+            multi_repo=len(body.workspaces or [] if workspaces is None else workspaces) > 1,
         )
         body.sandbox_provider = provider
         if selected_profile is not None:

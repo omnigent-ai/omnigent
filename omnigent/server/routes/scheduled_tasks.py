@@ -35,7 +35,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from omnigent.db.account_authority import account_generation, current_account_user
-from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_RETRIES,
@@ -1135,14 +1135,23 @@ def create_scheduled_tasks_router(
                 )
             target = sandbox_config.default
             if sandbox_config.factory_allowed_providers is not None:
+                factory_active = False
                 if project_id is not None:
-                    project_id = await _owned_project_id(_project_owner(owner), project_id)
+                    project = await _owned_project(_project_owner(owner), project_id)
+                    project_id = project.id
                     authorized_projects.add(project_id)
+                    factory = getattr(request.app.state, "factory", None)
+                    factory_active = (
+                        factory is not None
+                        and factory.may_be_enabled()
+                        and await asyncio.to_thread(factory.project_active, project)
+                    )
                 provider, _ = await asyncio.to_thread(
                     sandbox_config.factory_provider,
                     None,
                     owner,
                     project_id,
+                    factory_active=factory_active,
                     catalog=getattr(request.app.state, "sandbox_profiles", None),
                 )
                 target = sandbox_config.for_provider(provider)
@@ -1202,8 +1211,8 @@ def create_scheduled_tasks_router(
         # Match /v1/projects owner scoping ("local" in single-user mode).
         return None if auth_provider is None else owner
 
-    async def _owned_project_id(project_owner: str | None, project_id: str) -> str:
-        """Return *project_id* if it is one of the owner's projects, else a 404."""
+    async def _owned_project(project_owner: str | None, project_id: str) -> Project:
+        """Return the project if it is one of the owner's projects, else a 404."""
         if project_store is None:
             raise OmnigentError(
                 "projects are not available on this server", code=ErrorCode.NOT_FOUND
@@ -1211,7 +1220,11 @@ def create_scheduled_tasks_router(
         project = await asyncio.to_thread(project_store.get, project_id, user_id=project_owner)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        return project.id
+        return project
+
+    async def _owned_project_id(project_owner: str | None, project_id: str) -> str:
+        """Return *project_id* if it is one of the owner's projects, else a 404."""
+        return (await _owned_project(project_owner, project_id)).id
 
     async def _bind_agent(agent: Agent, owner_id: str | None) -> Agent:
         """A task runs another user's agent from its owner's own copy, taken now."""

@@ -6623,6 +6623,18 @@ def register_core_routes(
             fork_project_id = fork_resolution.project_id
             fork_project = fork_resolution.project
 
+        from omnigent.server.managed_hosts import read_managed_repo_workspaces
+
+        # Explicit workspaces, else workspace, else every repository recorded on the source.
+        fork_workspaces: list[str] = []
+        if body.host_type == "managed":
+            if "workspaces" in fields_set:
+                fork_workspaces = list(body.workspaces or [])
+            elif workspace_set:
+                fork_workspaces = [body.workspace] if body.workspace is not None else []
+            else:
+                fork_workspaces = read_managed_repo_workspaces(source.labels)
+
         if factory_admission:
             sandbox_profile = await prepare_profile(
                 request,
@@ -6630,6 +6642,7 @@ def register_core_routes(
                 user_id=user_id,
                 inherited_session_id=source_id,
                 project=fork_project,
+                workspaces=fork_workspaces,
             )
             if sandbox_profile is not None and body.host_type == "managed":
                 body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
@@ -6833,18 +6846,9 @@ def register_core_routes(
         if permission_store is not None and user_id is not None and not continue_source:
             await asyncio.to_thread(permission_store.ensure_user, user_id)
             await asyncio.to_thread(permission_store.grant, user_id, new_conv.id, LEVEL_OWNER)
-        from omnigent.server.managed_hosts import read_managed_repo_workspaces
-
-        # Provision in the background with the caller's credentials. Use explicit
-        # workspaces, else workspace, else every repository recorded on the source.
+        # Provision in the background with the caller's credentials.
         try:
             if body.host_type == "managed":
-                if "workspaces" in fields_set:
-                    fork_workspaces = list(body.workspaces or [])
-                elif workspace_set:
-                    fork_workspaces = [body.workspace] if body.workspace is not None else []
-                else:
-                    fork_workspaces = read_managed_repo_workspaces(source.labels)
                 await _schedule_managed_launch(
                     request,
                     session_id=new_conv.id,
