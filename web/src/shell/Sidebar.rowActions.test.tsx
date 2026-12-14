@@ -1588,16 +1588,44 @@ describe("narrow session action panel", () => {
     }
   });
 
+  it.each(["row", "archive"])(
+    "closes after mouse focus on the %s when the pointer leaves",
+    async (target) => {
+      vi.useRealTimers();
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderSidebar();
+      const link = screen.getByRole("link", { name: "My Session" });
+      if (target === "row") {
+        await user.click(link);
+        await user.unhover(link);
+      }
+      await user.hover(link);
+      const panel = screen.getByTestId("session-actions-panel");
+      const clicked =
+        target === "row" ? link : within(panel).getByTestId("quick-archive-conversation");
+      if (target === "archive") await user.click(clicked);
+      expect(clicked).toHaveFocus();
+      expect(clicked.matches(":focus-visible")).toBe(false);
+      await user.unhover(clicked);
+      await act(() => vi.advanceTimersByTimeAsync(150));
+      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    },
+  );
+
   it.each(["rename", "delete"])(
-    "keeps More mounted and opens %s without losing focus",
+    "keeps More mounted and opens %s without losing keyboard focus",
     async (action) => {
+      vi.useRealTimers();
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       renderSidebar();
       const link = screen.getByRole("link", { name: "My Session" });
       fireEvent.pointerEnter(link, { pointerType: "mouse" });
       const panel = screen.getByTestId("session-actions-panel");
       const more = within(panel).getByTestId("conversation-actions");
-      fireEvent.pointerDown(more, { pointerType: "mouse", button: 0 });
-      fireEvent.pointerUp(more, { pointerType: "mouse", button: 0 });
+      act(() => more.focus());
+      await user.keyboard("{ArrowDown}");
       fireEvent.pointerLeave(link.closest('[data-slot="hover-card-trigger"]')!, {
         pointerType: "mouse",
         relatedTarget: screen.getByRole("menu"),
@@ -1607,7 +1635,8 @@ describe("narrow session action panel", () => {
       expect(screen.getByTestId("session-actions-panel")).toBe(panel);
       expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
 
-      fireEvent.click(screen.getByTestId(`${action}-conversation`));
+      act(() => screen.getByTestId(`${action}-conversation`).focus());
+      await user.keyboard("{Enter}");
       await act(() => vi.advanceTimersByTimeAsync(0));
       if (action === "rename") {
         expect(screen.getByTestId("rename-conversation-input")).toHaveFocus();
@@ -1619,29 +1648,37 @@ describe("narrow session action panel", () => {
         expect(screen.getByRole("dialog")).toBe(dialog);
         expect(dialog).toContainElement(document.activeElement as HTMLElement);
         expect(screen.getByTestId("session-actions-panel")).toBe(panel);
-        fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+        act(() => within(dialog).getByRole("button", { name: "Cancel" }).focus());
+        await user.keyboard("{Enter}");
         await act(() => vi.advanceTimersByTimeAsync(150));
         expect(screen.queryByRole("dialog")).toBeNull();
         expect(more).toHaveFocus();
+        expect(more.matches(":focus-visible")).toBe(true);
       }
     },
   );
 
-  it("restores More focus without closing the panel or expanding a stale timer", async () => {
+  it("restores keyboard focus to More without closing the panel or expanding a stale timer", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
     const trigger = link.closest('[data-slot="hover-card-trigger"]')!;
     fireEvent.pointerEnter(link, { pointerType: "mouse" });
     const panel = screen.getByTestId("session-actions-panel");
     const more = within(panel).getByTestId("conversation-actions");
-    fireEvent.pointerDown(more, { pointerType: "mouse", button: 0 });
-    fireEvent.pointerUp(more, { pointerType: "mouse", button: 0 });
+    act(() => more.focus());
+    await user.keyboard("{ArrowDown}");
     fireEvent.pointerLeave(trigger, { pointerType: "mouse", relatedTarget: document.body });
     await act(() => vi.advanceTimersByTimeAsync(150));
     expect(screen.getByTestId("session-actions-panel")).toBe(panel);
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    // Release Escape on the restored trigger so jsdom observes the keyboard focus.
+    await user.keyboard("{Escape>}");
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(more).toHaveFocus();
+    await user.keyboard("{/Escape}");
+    expect(more.matches(":focus-visible")).toBe(true);
     expect(screen.queryByRole("menu")).toBeNull();
     fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: document.body });
     act(() => vi.advanceTimersByTime(1100));
@@ -1654,28 +1691,31 @@ describe("narrow session action panel", () => {
   });
 
   it("enters and cycles the keyboard toolbar, then returns to the row on Escape", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     mockConversations([{ ...CONV, git_branch: "feature/example" }]);
     renderSidebar(undefined, serverInfo({ features: { sidebar_grouping_ui: true } }));
     const link = screen.getByRole("link", { name: "My Session" });
     act(() => link.focus());
     const panel = screen.getByTestId("session-actions-panel");
     const [pin, archive, more] = within(panel).getAllByRole("button");
-    fireEvent.keyDown(link, { key: "ArrowRight" });
+    await user.keyboard("{ArrowRight}");
     expect(pin).toHaveFocus();
     act(() => vi.advanceTimersByTime(150));
     expect(screen.getByTestId("session-actions-panel")).toBe(panel);
-    fireEvent.keyDown(pin, { key: "ArrowLeft" });
+    await user.keyboard("{ArrowLeft}");
     expect(more).toHaveFocus();
-    fireEvent.keyDown(more, { key: "ArrowRight" });
+    await user.keyboard("{ArrowRight}");
     expect(pin).toHaveFocus();
-    fireEvent.keyDown(pin, { key: "ArrowRight" });
+    await user.keyboard("{ArrowRight}");
     expect(archive).toHaveFocus();
-    fireEvent.keyDown(archive, { key: "Escape" });
+    await user.keyboard("{Escape}");
     await act(() => vi.advanceTimersByTimeAsync(151));
     expect(link).toHaveFocus();
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
 
-    fireEvent.keyDown(link, { key: "ArrowRight" });
+    await user.keyboard("{ArrowRight}");
     const reopened = screen.getByTestId("session-actions-panel");
     expect(within(reopened).getByTestId("quick-pin-conversation")).toHaveFocus();
     expect(screen.queryByTestId("session-tooltip-content")).toBeNull();

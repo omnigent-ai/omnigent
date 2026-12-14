@@ -7316,8 +7316,8 @@ function ConversationRowImpl({
         menuOpen ||
         contextMenuOpen.current ||
         actionDialogOpen ||
-        rowRef.current?.contains(document.activeElement) ||
-        actionsPanelRef.current?.contains(document.activeElement))
+        rowRef.current?.querySelector(":focus-visible") ||
+        actionsPanelRef.current?.querySelector(":focus-visible"))
     )
       return;
     closeFlyout();
