@@ -879,6 +879,28 @@ describe("ApprovalCard — Codex MCP persistence choices", () => {
 });
 
 describe("ApprovalCard — MCP multi-select", () => {
+  it.each([
+    [{ type: "string", enum: ["basic", "pro"] }, [], {}],
+    [{ type: "string", enum: ["basic", "pro"], default: "pro" }, ["answer"], { answer: "pro" }],
+  ])("preserves optional and default single-choice answers", (answer, required, expected) => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_single"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{ type: "object", properties: { answer }, required }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(submit).toHaveBeenCalledWith("elic_single", "accept", expected);
+  });
+
   it("lets an optional choice be cleared without sending it", () => {
     const submit = vi.fn();
     render(
