@@ -3639,6 +3639,88 @@ async def test_an_accepted_prompt_marks_the_run_and_validates_seen_keys(
     assert await check(fresh, fresh.next_run_at - 60) is True
 
 
+@pytest.mark.parametrize("state", ["no-anchor", "pending-debt"])
+async def test_an_accepted_poll_with_checks_off_touches_no_coverage_state(
+    store, monkeypatch, github_builtin, db_uri: str, state: str
+) -> None:
+    # With the live flag off, an otherwise eligible trigger's accepted poll is
+    # delivered as before: no run is read for coverage and no coverage label
+    # is written, whether no anchor stands yet or a seen state still owes polls.
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.routes import sessions as route_sessions
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    _since_key, seen_key = trigger_check_label_keys(task_id)
+    if state == "pending-debt":
+        conversation_store.set_labels(
+            conversation_id,
+            {seen_key: format_seen(NOW - 60, (item_key_hash(ITEM_A),), GITHUB_FP)},
+        )
+    dispatch = AsyncMock(
+        return_value=route_sessions._SessionEventDispatchResult(
+            item_id="item-1", pending_id=None, accepted=True
+        )
+    )
+    monkeypatch.setattr(route_sessions, "_dispatch_session_event_to_runner", dispatch)
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    run_reads: list[str] = []
+    real_get_run = store.get_run
+
+    def counting_get_run(run_id, *args, **kwargs):
+        run_reads.append(run_id)
+        return real_get_run(run_id, *args, **kwargs)
+
+    monkeypatch.setattr(store, "get_run", counting_get_run)
+    task = store.get(task_id)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    fire_deps = _deps(conversation_store, task_store=store)
+    fire_deps.trigger_poll_resolver = _resolver(enabled=False)
+    statements: list[tuple[str, object]] = []
+
+    def record(_conn, _cursor, statement, parameters, *_context):
+        statements.append((statement, parameters))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+    dispatch.assert_awaited_once()
+    [delivered] = _occurrence_runs(store, task_id)
+    assert delivered.status == "succeeded"
+    assert run_reads == [], "no run read for coverage bookkeeping"
+    coverage_writes = [
+        statement
+        for statement, parameters in statements
+        if "conversation_labels" in statement
+        and statement.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        and "omnigent.trigger_check." in repr(parameters)
+    ]
+    assert coverage_writes == [], "no coverage label written with checks off"
+
+
 async def test_an_accepted_poll_after_enabling_establishes_the_first_anchor(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
