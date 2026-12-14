@@ -209,6 +209,34 @@ async def outer(client, process_manager):
     assert _flagged(source) == [6]
 
 
+def test_an_inner_parameter_shadows_an_outer_harness_client() -> None:
+    source = """\
+async def outer(process_manager, server_client):
+    client = await process_manager.get_client("session", "any")
+
+    async def send(client):
+        return await client.post("/v1/sessions")
+
+    return await send(server_client)
+"""
+    assert _flagged(source) == [5]
+
+
+def test_a_retry_in_a_nested_function_does_not_cover_its_parent() -> None:
+    source = """\
+from omnigent.util.http_retry import wait_out_rate_limits
+
+
+async def outer(client):
+    async def inner():
+        return await wait_out_rate_limits(lambda: client.get("/v1/a"))
+
+    await client.post("/v1/b")
+    return await inner()
+"""
+    assert _flagged(source) == [8]
+
+
 def test_a_helper_retried_at_one_call_site_stays_flagged_for_its_bare_ones() -> None:
     source = """\
 from omnigent.util.http_retry import wait_out_rate_limits

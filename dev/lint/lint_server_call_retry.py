@@ -144,6 +144,16 @@ def _uses(node: ast.AST, names: set[str], modules: set[str]) -> bool:
     return False
 
 
+def _uses_in_own_scope(function: ast.AST, names: set[str], modules: set[str]) -> bool:
+    """Like :func:`_uses`, but only in *function*'s own scope, lambdas included."""
+    for node in _own_scope(function, into_lambdas=True):
+        if isinstance(node, ast.Name) and node.id in names:
+            return True
+        if isinstance(node, ast.Attribute) and _dotted(node.value) in modules:
+            return True
+    return False
+
+
 def _dotted(node: ast.AST) -> str | None:
     """``a.b.c`` for a chain of names, else None."""
     parts = []
@@ -193,34 +203,50 @@ def _is_server_call(call: ast.Call) -> bool:
     return any(text is not None and _SERVER_ROUTE.search(text) for text in texts)
 
 
-def _local_clients(functions: tuple[ast.AST, ...]) -> set[str]:
-    """Names in *functions* bound to a harness or runner client rather than a server client."""
-    local = set(_LOCAL_CLIENT_NAMES)
-    for node in (sub for function in functions for sub in _own_scope(function)):
+def _bindings(function: ast.AST, name: str) -> tuple[bool, bool]:
+    """Whether *function*'s own scope binds *name* to a local client, and binds it at all."""
+    arguments = (
+        function.args if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+    )
+    bound = arguments is not None and name in {
+        a.arg
+        for a in [
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+            arguments.vararg,
+            arguments.kwarg,
+        ]
+        if a is not None
+    }
+    local = False
+    for node in _own_scope(function):
         if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
+            pairs = [(target, node.value) for target in node.targets]
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            pairs = [(node.target, node.value)]
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             pairs = [(i.optional_vars, i.context_expr) for i in node.items if i.optional_vars]
-            local.update(
-                target.id
-                for target, expr in pairs
-                if isinstance(target, ast.Name) and _calls_local_factory(expr)
-            )
-            continue
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            pairs = [(node.target, None)]
         else:
             continue
-        if _calls_local_factory(value):
-            local.update(target.id for target in targets if isinstance(target, ast.Name))
-    return local
+        for target, value in pairs:
+            if isinstance(target, ast.Name) and target.id == name:
+                bound = True
+                local = local or (value is not None and _calls_local_factory(value))
+    return local, bound
 
 
-def _own_scope(function: ast.AST) -> Iterator[ast.AST]:
+def _own_scope(function: ast.AST, *, into_lambdas: bool = False) -> Iterator[ast.AST]:
     """Nodes in *function*'s own body, not inside the functions or classes it defines."""
+    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    stop = nested if into_lambdas else (*nested, ast.Lambda)
     stack = list(ast.iter_child_nodes(function))
     while stack:
         node = stack.pop()
         yield node
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if not isinstance(node, stop):
             stack.extend(ast.iter_child_nodes(node))
 
 
@@ -234,11 +260,19 @@ def _calls_local_factory(node: ast.AST) -> bool:
 def _to_local_client(call: ast.Call, functions: tuple[ast.AST, ...]) -> bool:
     """Whether *call* is sent on a harness or runner client, e.g. ``harness_client.post``.
 
-    The client may be bound in any enclosing function, as closures use their parent's.
+    The receiver resolves to its nearest binding, so a closure uses its parent's client and
+    an inner parameter or assignment of the same name shadows it.
     """
     if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
         return False
-    return call.func.value.id in _local_clients(functions)
+    name = call.func.value.id
+    if name in _LOCAL_CLIENT_NAMES:
+        return True
+    for function in reversed(functions):
+        local, bound = _bindings(function, name)
+        if bound:
+            return local
+    return False
 
 
 def _passed_to_canonical(tree: ast.AST, names: set[str], modules: set[str]) -> set[str]:
@@ -345,7 +379,8 @@ def _covered_functions(
         by_name.setdefault(node.name, []).append(node)
     unique = {name: nodes[0] for name, nodes in by_name.items() if len(nodes) == 1}
     passed_names = {name for name in passed if name in unique}
-    direct = {id(node) for node in functions if _uses(node, names, modules)}
+    # A retry inside a nested definition covers that definition, not its parent.
+    direct = {id(node) for node in functions if _uses_in_own_scope(node, names, modules)}
     callers: dict[str, list[_Site]] = {}
     for site in sites:
         callee = _local_callee(site.call)
