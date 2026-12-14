@@ -575,8 +575,8 @@ class ScheduledTaskDispatchHooks:
     dispatch_enabled: DispatchEnabled = _always_enabled
     poll_interval: PollInterval | None = None
     fire_stagger: FireStagger | None = None
-    trigger_poll_policy: Callable[[], Callable[[ScheduledTask], int]] | None = None
     delivers_event_groups: bool = False
+    trigger_poll_policy: Callable[[], Callable[[ScheduledTask], int]] | None = None
 
     @property
     def groups_events(self) -> bool:

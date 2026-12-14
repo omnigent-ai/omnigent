@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -295,6 +295,21 @@ def test_the_hooks_carry_the_window_to_the_scheduler() -> None:
         return _WINDOW_S
 
     assert ScheduledTaskDispatchHooks(fire_stagger=window).fire_stagger is window
+
+
+def test_positional_hooks_keep_their_event_group_setting() -> None:
+    """The trigger poll policy follows the existing fields, so positional callers keep theirs."""
+
+    async def owns(keys: Sequence[str]) -> Collection[str]:
+        return keys
+
+    def enabled() -> bool:
+        return True
+
+    hooks = ScheduledTaskDispatchHooks(None, None, owns, None, enabled, None, None, True)
+
+    assert hooks.delivers_event_groups is True
+    assert hooks.trigger_poll_policy is None
 
 
 class _Clock:
