@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { writeErrorMessage, type IdentityPage, type TicketAsk } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { rolesBySession } from "./FactoryTicketRoles";
 import {
@@ -24,7 +25,7 @@ import {
 import { personLabel } from "./factoryTicketLabels";
 
 const QUESTION_REASON = "question";
-const NO_PULL_REQUESTS: readonly { url: string }[] = [];
+const NO_PULL_REQUESTS: LoadedTicketPullRequests = { urls: [], complete: false };
 /** The server keeps at most this many code points of a question (`ASK_QUESTION_MAX_CHARS`). */
 const STORED_QUESTION_LIMIT = 500;
 
@@ -127,7 +128,7 @@ export function FactoryTicketDecision({
   linkedPullRequests = NO_PULL_REQUESTS,
 }: {
   ask: TicketAsk;
-  linkedPullRequests?: readonly { url: string }[];
+  linkedPullRequests?: LoadedTicketPullRequests;
   viewerId: string | null;
   identities: IdentityPage | undefined;
   /** Whether the viewer may comment, which is how an answer is posted. */

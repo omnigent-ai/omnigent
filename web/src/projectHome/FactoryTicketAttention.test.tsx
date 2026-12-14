@@ -120,9 +120,9 @@ it.each([
   const onShowAsk = vi.fn();
   const onCardClick = vi.fn();
   const client = new QueryClient();
-  const linkedUrl = "https://github.com/example/project/pull/42";
+  const linkedUrl = "https://github.com/example/repo-a/pull/42";
   const stored =
-    "Read **bold** [the guide](https://example.test/guide) and https://example.test/check before #42 or #99? `#42` [#42](https://example.test/existing)\nA. Compact\nB. Spacious";
+    "Read **bold** [the guide](https://example.test/guide) and https://example.test/check before #42, example/repo-a#42 and PR 42 or #99? `#42` [#42](https://example.test/existing)\nA. Compact\nB. Spacious";
   render(
     <MemoryRouter>
       <QueryClientProvider client={client}>
@@ -141,6 +141,33 @@ it.each([
   expect(within(detail).getByText("bold")).toHaveAttribute("data-streamdown", "strong");
   expect(detail).not.toHaveTextContent("**");
   expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(1);
+  await act(async () => {
+    client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
+      pages: [{ data: [{ url: linkedUrl }], next_cursor: "older" }],
+      pageParams: [null],
+    });
+  });
+  expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(1);
+  expect(within(detail).queryByRole("link", { name: "42" })).toBeNull();
+  const qualified = within(detail).getByRole("link", { name: "example/repo-a#42" });
+  expect(qualified).toHaveAttribute("href", linkedUrl);
+  expect(qualified).toHaveAttribute("target", "_blank");
+  expect(qualified).toHaveAttribute("rel", "noopener noreferrer");
+  await act(async () => {
+    client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
+      pages: [
+        { data: [{ url: linkedUrl }], next_cursor: "older" },
+        { data: [{ url: "https://github.com/example/repo-b/pull/42" }], next_cursor: null },
+      ],
+      pageParams: [null, "older"],
+    });
+  });
+  expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(1);
+  expect(within(detail).queryByRole("link", { name: "42" })).toBeNull();
+  expect(within(detail).getByRole("link", { name: "example/repo-a#42" })).toHaveAttribute(
+    "href",
+    linkedUrl,
+  );
   await act(async () => {
     client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
       pages: [
@@ -175,6 +202,8 @@ it.each([
     expect(guide).toHaveFocus();
     onCardClick.mockClear();
     fireEvent.click(guide, { ctrlKey: true });
+    // A resolved pull request link stays off the card's actions too.
+    fireEvent.click(within(detail).getAllByRole("link", { name: "#42" })[0], { ctrlKey: true });
     expect(onCardClick).not.toHaveBeenCalled();
     expect(toggle).toHaveAttribute("aria-expanded", String(expanded));
     expect(onShowAsk).not.toHaveBeenCalled();
@@ -184,7 +213,7 @@ it.each([
     client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
       pages: [
         {
-          data: [{ url: linkedUrl }, { url: "https://github.com/example/other/pull/42" }],
+          data: [{ url: linkedUrl }, { url: "https://github.com/example/repo-b/pull/42" }],
           next_cursor: null,
         },
       ],

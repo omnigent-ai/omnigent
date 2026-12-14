@@ -34,8 +34,16 @@ const NO_LINKS: Page<{ url: string }> & { unavailable: true } = {
 
 type Listing = InfiniteData<Page<{ url: string }>>;
 
+export interface LoadedTicketPullRequests {
+  urls: readonly string[];
+  complete: boolean;
+}
+
 /** The listing already loaded by the pull request section, without starting a request. */
-export function useLoadedTicketPullRequests(projectId: string, ticketId: string) {
+export function useLoadedTicketPullRequests(
+  projectId: string,
+  ticketId: string,
+): LoadedTicketPullRequests {
   const client = useQueryClient();
   const subscribe = useCallback(
     (onChange: () => void) => client.getQueryCache().subscribe(onChange),
@@ -44,7 +52,13 @@ export function useLoadedTicketPullRequests(projectId: string, ticketId: string)
   const data = useSyncExternalStore(subscribe, () =>
     client.getQueryData<Listing>(factoryKeys.ticketPullRequests(projectId, ticketId)),
   );
-  return useMemo(() => data?.pages.flatMap((page) => page.data) ?? [], [data]);
+  return useMemo(
+    () => ({
+      urls: data?.pages.flatMap((page) => page.data.map(({ url }) => url)) ?? [],
+      complete: data?.pages.at(-1)?.next_cursor === null,
+    }),
+    [data],
+  );
 }
 
 /** A server without the listing (or a ticket that's gone) answers 404: show no section. */

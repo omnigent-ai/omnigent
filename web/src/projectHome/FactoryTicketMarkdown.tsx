@@ -29,6 +29,7 @@ import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerConte
 import { citedFilePosition } from "@/shell/filePositionState";
 import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 
+import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
@@ -108,7 +109,13 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
         : reference.number;
     const url = pullRequests?.get(key);
     return url ? (
-      <MarkdownLink {...props} href={url} onClick={(event) => event.stopPropagation()} />
+      <MarkdownLink
+        {...props}
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => event.stopPropagation()}
+      />
     ) : (
       <span>{props.children}</span>
     );
@@ -151,18 +158,20 @@ export function TicketMarkdown({
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
-  linkedPullRequests?: readonly { url: string }[];
+  linkedPullRequests?: LoadedTicketPullRequests;
 }) {
   const pullRequests = useMemo(() => {
     if (!linkedPullRequests) return undefined;
     const byReference = new Map<string, string | null>();
-    for (const { url } of linkedPullRequests) {
+    for (const url of linkedPullRequests.urls) {
       const parsed = parseHttpUrl(url);
       const parts = parsed && ticketPullRequestParts(parsed);
       if (!parts) continue;
-      const keys = [parts.number];
+      const keys: string[] = [];
+      if (linkedPullRequests.complete) keys.push(parts.number);
       if (parts.repository) {
-        keys.push(`${parts.repository.toLowerCase()}#${parts.number}`, `pr-${parts.number}`);
+        keys.push(`${parts.repository.toLowerCase()}#${parts.number}`);
+        if (linkedPullRequests.complete) keys.push(`pr-${parts.number}`);
       }
       for (const key of keys) {
         const previous = byReference.get(key);
