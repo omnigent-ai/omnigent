@@ -11033,27 +11033,32 @@ class _LivenessReadFailed:
         self.traceback = error.__traceback__
 
 
+class _ReadAlone:
+    """Tells a waiter to read on its own store: the shared read failed on another one."""
+
+    __slots__ = ()
+
+
+_READ_ALONE = _ReadAlone()
+
+
 class _LivenessReads:
-    """One store's runner-liveness reads waiting to share a store call on one loop."""
+    """Runner-liveness reads of one storage and workspace waiting to share a store call."""
 
-    __slots__ = ("drain", "key", "loop", "store", "waiting")
+    __slots__ = ("drain", "key", "loop", "waiting")
 
-    def __init__(
-        self,
-        store: ConversationStore,
-        loop: asyncio.AbstractEventLoop,
-        key: tuple[int, int],
-    ) -> None:
-        self.store = store
+    def __init__(self, loop: asyncio.AbstractEventLoop, key: tuple[int, int]) -> None:
         self.loop = loop
         self.key = key
-        self.waiting: dict[str, list[asyncio.Future[Any]]] = {}
+        # Each waiter's future and the store object it holds (its own proxy, maybe).
+        self.waiting: dict[str, list[tuple[asyncio.Future[Any], ConversationStore]]] = {}
         self.drain: asyncio.Task[None] | None = None
 
 
-# Waiting liveness reads, keyed by ``(id(store), workspace id)``: a shared read runs in
-# its first request's context, so only reads of one workspace share it. An entry
-# lives while its drain runs.
+# Waiting liveness reads, keyed by ``(store.read_sharing_key, workspace id)``. Relays can
+# hold separate proxies of one store (each binding its own request context), so the key is
+# the storage's identity, not the proxy's. A shared read runs through one waiter's store,
+# so only reads of one workspace share it. An entry lives while its drain runs.
 # custom-lint: disable-next=workspace-scoped-cache -- the key already holds the workspace id
 _liveness_reads: dict[tuple[int, int], _LivenessReads] = {}
 # Waiting sessions a drain answers per loop pass before yielding to other tasks.
@@ -11089,34 +11094,42 @@ def _read_liveness_batch(store: ConversationStore, batch: Mapping[str, object]) 
 
 async def _drain_liveness_reads(reads: _LivenessReads) -> None:
     """Serve *reads* in batches: one store call per batch, the next batch queued meanwhile."""
-    batch: dict[str, list[asyncio.Future[Any]]] = {}
+    batch: dict[str, list[tuple[asyncio.Future[Any], ConversationStore]]] = {}
     try:
         # Relays woken by the same runner loss join before the first read.
         await asyncio.sleep(0)
         while reads.waiting:
             batch, reads.waiting = reads.waiting, {}
+            # Read through the first waiter's store, which is still waiting on it.
+            reader = next(iter(batch.values()))[0][1]
             # The thread builds the id list and the answers; the loop only hands them out.
             outcomes: dict[str, Any] = {}
             rejected: _LivenessReadFailed | None = None
             try:
-                outcomes = await asyncio.to_thread(_read_liveness_batch, reads.store, batch)
+                outcomes = await asyncio.to_thread(_read_liveness_batch, reader, batch)
             except Exception as exc:  # noqa: BLE001 — e.g. no worker thread could start
                 # Each waiter fails as its own offloaded read would have; none is cancelled.
                 rejected = _LivenessReadFailed(exc)
-            for index, (session_id, futures) in enumerate(batch.items()):
+            for index, (session_id, waiters) in enumerate(batch.items()):
                 if index and index % _LIVENESS_ANSWERS_PER_PASS == 0:
                     await asyncio.sleep(0)
                 result = rejected if rejected is not None else outcomes[session_id]
-                for future in futures:
-                    if not future.done():
+                for future, store in waiters:
+                    if future.done():
+                        continue
+                    if isinstance(result, _LivenessReadFailed) and store is not reader:
+                        # The failure may be the reader's own (its request context
+                        # ended, say); a waiter holding another store reads on its own.
+                        future.set_result(_READ_ALONE)
+                    else:
                         future.set_result(result)
             batch = {}
     finally:
         if _liveness_reads.get(reads.key) is reads:
             del _liveness_reads[reads.key]
         # Only a cancelled drain (loop shutdown) leaves waiters unresolved.
-        for futures in (*batch.values(), *reads.waiting.values()):
-            for future in futures:
+        for waiters in (*batch.values(), *reads.waiting.values()):
+            for future, _store in waiters:
                 future.cancel()
 
 
@@ -11129,10 +11142,13 @@ async def _read_runner_liveness(
     When a runner drops, every session relayed through it checks its binding
     in the same loop pass, at the loss and again when the grace expires. One
     executor job per session queued 1-2k jobs per outage ahead of every other
-    request's thread. Reads that arrive together, or while a read is in
-    flight, share the next :meth:`ConversationStore.get_runner_liveness_many`
-    call instead. Each read still starts after its request, so a session sees
-    its binding as of that moment.
+    request's thread. Reads of the same storage and workspace that arrive
+    together, or while a read is in flight, share the next
+    :meth:`ConversationStore.get_runner_liveness_many` call instead. Each read
+    still starts after its request, so a session sees its binding as of that
+    moment. If a shared read fails through another caller's store object, this
+    session reads again through its own, so its answer or error is the one its
+    own read gives.
 
     :param conversation_store: Store used to read runner metadata.
     :param session_id: Session/conversation identifier.
@@ -11140,15 +11156,19 @@ async def _read_runner_liveness(
     :raises Exception: The store's error, re-raised to each session that shared the read.
     """
     loop = asyncio.get_running_loop()
-    key = (id(conversation_store), current_workspace_id())
+    # A store without the key (a test double, say) shares reads only with itself.
+    sharing_key = getattr(conversation_store, "read_sharing_key", None)
+    key = (id(conversation_store) if sharing_key is None else sharing_key, current_workspace_id())
     reads = _liveness_reads.get(key)
     if reads is None or reads.loop is not loop:
-        reads = _liveness_reads[key] = _LivenessReads(conversation_store, loop, key)
+        reads = _liveness_reads[key] = _LivenessReads(loop, key)
     future: asyncio.Future[Any] = loop.create_future()
-    reads.waiting.setdefault(session_id, []).append(future)
+    reads.waiting.setdefault(session_id, []).append((future, conversation_store))
     if reads.drain is None:
         reads.drain = loop.create_task(_drain_liveness_reads(reads))
     result = await future
+    if result is _READ_ALONE:
+        return await asyncio.to_thread(conversation_store.get_runner_liveness, session_id)
     if isinstance(result, _LivenessReadFailed):
         # Reset the shared traceback so each session's warning logs the original.
         raise result.error.with_traceback(result.traceback)

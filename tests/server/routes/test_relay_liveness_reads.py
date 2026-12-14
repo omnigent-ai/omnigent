@@ -373,3 +373,77 @@ async def test_an_executor_rejection_fails_each_check_like_its_own_read(
     )
     assert retried == [True] * 250
     assert orchestration._liveness_reads == {}
+
+
+class _RequestBoundProxy:
+    """A per-relay store proxy: forwards attributes to one shared store, like a request lease."""
+
+    def __init__(self, inner: SqlAlchemyConversationStore, *, ended: bool = False) -> None:
+        self._inner = inner
+        self.ended = ended
+        self.calls: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if not callable(attr):
+            return attr
+
+        def bound_call(*args: Any, **kwargs: Any) -> Any:
+            self.calls.append(name)
+            if self.ended:
+                raise PermissionError("request context ended")
+            return attr(*args, **kwargs)
+
+        return bound_call
+
+
+@pytest.mark.asyncio
+async def test_relays_holding_separate_proxies_of_one_store_share_a_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sharing key is the wrapped store's, so per-relay proxies still share one call."""
+    session_ids = [store.create_conversation(runner_id="runner_b").id for _ in range(8)]
+    batch = _CountingBatch(store)
+    monkeypatch.setattr(store, "get_runner_liveness_many", batch)
+    proxies = [_RequestBoundProxy(store) for _ in session_ids]
+    assert len({proxy.read_sharing_key for proxy in proxies}) == 1
+    assert proxies[0].read_sharing_key == store.read_sharing_key
+
+    rebound = await asyncio.gather(
+        *(
+            orchestration._relay_session_rebound(sid, proxy, "runner_a")  # type: ignore[arg-type]
+            for sid, proxy in zip(session_ids, proxies, strict=True)
+        )
+    )
+
+    assert rebound == [True] * 8
+    assert [sorted(call) for call in batch.calls] == [sorted(session_ids)]
+    # The shared read ran through one relay's proxy, under its context.
+    assert sum(len(proxy.calls) for proxy in proxies) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_shared_read_failing_through_one_proxy_lets_the_others_read_on_their_own(
+    store: SqlAlchemyConversationStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failure that may be the reader's own context gives the other relays their own reads."""
+    session_ids = [store.create_conversation(runner_id="runner_b").id for _ in range(5)]
+    # The first relay's request context has ended; the others' are live.
+    proxies = [_RequestBoundProxy(store, ended=True)]
+    proxies += [_RequestBoundProxy(store) for _ in session_ids[1:]]
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        rebound = await asyncio.gather(
+            *(
+                orchestration._relay_session_rebound(sid, proxy, "runner_a")  # type: ignore[arg-type]
+                for sid, proxy in zip(session_ids, proxies, strict=True)
+            )
+        )
+
+    # Only the relay whose own context ended fails its check; the others see the move.
+    assert rebound == [False, True, True, True, True]
+    failed = [r for r in caplog.records if "runner binding lookup failed" in r.getMessage()]
+    assert [r.session_id for r in failed] == [session_ids[0]]
+    assert proxies[0].calls == ["get_runner_liveness_many"]
+    assert all(proxy.calls == ["get_runner_liveness"] for proxy in proxies[1:])
