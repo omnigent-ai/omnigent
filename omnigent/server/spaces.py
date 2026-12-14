@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import random
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -776,29 +777,36 @@ class _OwnershipInbox:
     """Ownership changes posted from any thread, applied on the event loop in bounded batches.
 
     A space keeps only its latest unapplied ownership change; catch-up reports keep their order.
-    Dict and deque stores are atomic, so posting takes no lock.
+    A short lock makes a post and its *then* one step: no change is taken before what its poster
+    published with it.
     """
 
     def __init__(self) -> None:
         self._latest: dict[str, tuple[Any, ...]] = {}
         self._reports: collections.deque[tuple[Any, ...]] = collections.deque()
         self._wake_scheduled = False
+        self._lock = threading.Lock()
 
-    def post(self, change: tuple[Any, ...]) -> bool:
-        """Queue *change*. Returns whether the caller must schedule a drain: one is scheduled at
-        a time, however many changes arrive meanwhile."""
-        if change[0] == "caught_up":
-            self._reports.append(change)
-        else:
-            self._latest[change[1]] = change
-        if self._wake_scheduled:
-            return False
-        self._wake_scheduled = True
-        return True
+    def post(self, change: tuple[Any, ...], then: Callable[[], None] | None = None) -> bool:
+        """Queue *change*, then run *then* before the change can be taken. Returns whether the
+        caller must schedule a drain: one is scheduled at a time, however many changes arrive
+        meanwhile."""
+        with self._lock:
+            if change[0] == "caught_up":
+                self._reports.append(change)
+            else:
+                self._latest[change[1]] = change
+            if then is not None:
+                then()
+            if self._wake_scheduled:
+                return False
+            self._wake_scheduled = True
+            return True
 
     def take(self, space_id: str) -> tuple[Any, ...] | None:
         """The space's pending ownership change, for a request about to be admitted for it."""
-        return self._latest.pop(space_id, None)
+        with self._lock:
+            return self._latest.pop(space_id, None)
 
     def take_batch(self, limit: int) -> list[tuple[Any, ...]]:
         """Up to *limit* changes: ownership changes oldest first, then catch-up reports.
@@ -806,11 +814,13 @@ class _OwnershipInbox:
         Clears the wake flag first, so a change posted while the batch is applied schedules
         (or finds) the next drain.
         """
-        self._wake_scheduled = False
-        batch = [self._latest.pop(key) for key in list(itertools.islice(self._latest, limit))]
-        while len(batch) < limit and self._reports:
-            batch.append(self._reports.popleft())
-        return batch
+        with self._lock:
+            self._wake_scheduled = False
+            keys = list(itertools.islice(self._latest, limit))
+            batch = [self._latest.pop(key) for key in keys]
+            while len(batch) < limit and self._reports:
+                batch.append(self._reports.popleft())
+            return batch
 
     def pending(self) -> bool:
         return bool(self._latest) or bool(self._reports)
@@ -1218,10 +1228,11 @@ def create_spaces_router(
                 inbox.reschedule()
                 loop_box[0].call_soon(_drain)
 
-    def _post(change: tuple[Any, ...]) -> None:
-        """Queue an acquisition change for the event loop. Safe from any thread. The wake-up is
-        skipped while no loop is known; the first request schedules the drain."""
-        if not inbox.post(change):
+    def _post(change: tuple[Any, ...], then: Callable[[], None] | None = None) -> None:
+        """Queue an acquisition change for the event loop, running *then* before it can be taken.
+        Safe from any thread. The wake-up is skipped while no loop is known; the first request
+        schedules the drain."""
+        if not inbox.post(change, then):
             return
         loop = loop_box[0]
         if loop is None:
@@ -1301,16 +1312,22 @@ def create_spaces_router(
         loop.run_in_executor(None, reset)
         return done
 
+    def _stamping(space_id: str, stamp: int) -> Callable[[], None]:
+        def publish() -> None:
+            ownership_stamps[space_id] = stamp
+
+        return publish
+
     def _on_acquired(space_id: str) -> None:
         # On the notifying thread: the cache forgets what it held before the change is applied.
         owner_cache.drop_space(space_id)
-        _post(("acquired", space_id, clock()))
-        ownership_stamps[space_id] = next(stamps)  # after the change is queued (see _admit)
+        # Stamped once the change is queued, and before it can be taken (see _admit), so applying
+        # it always sees its stamp.
+        _post(("acquired", space_id, clock()), _stamping(space_id, next(stamps)))
 
     def _on_lost(space_id: str) -> None:
         stamp = next(stamps)
-        _post(("lost", space_id, stamp))
-        ownership_stamps[space_id] = stamp  # after the change is queued (see _admit)
+        _post(("lost", space_id, stamp), _stamping(space_id, stamp))
 
     ownership.on_acquired(_on_acquired)
     ownership.on_lost(_on_lost)
