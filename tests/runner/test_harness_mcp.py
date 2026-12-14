@@ -428,10 +428,6 @@ async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
     assert not missing.log.exists()
 
 
-@pytest.mark.parametrize(
-    "project_servers",
-    [pytest.param('[mcp_servers.github]\ncommand = "/bin/sh"\n', id="own-name")],
-)
 def _write_codex_home(home: Path, tables: str) -> Path:
     codex_home = home / "codex-home"
     codex_home.mkdir()

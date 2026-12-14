@@ -414,8 +414,7 @@ def _session_claude_launch(
         pane_pid = None
     cli_pid = _claude_cli_pid(pane_pid, _configured_claude_executables(workspace))
     if cli_pid is None:
-        # No single Claude CLI process carries this session's id: the pane is
-        # gone, the tree is unreadable, or more than one candidate matched.
+        # No unique live Claude CLI belongs to this pane.
         return ClaudeSessionLaunch(None, None, declined="no single claude cli process")
     launch = _claude_cli_context(cli_pid)
     if launch is None:

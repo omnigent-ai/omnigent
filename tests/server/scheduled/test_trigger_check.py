@@ -4399,13 +4399,7 @@ async def test_an_edited_trigger_anchors_only_on_its_own_acceptance(
 async def test_a_retired_checks_delayed_write_cannot_overwrite_its_successor(
     store, monkeypatch, github_builtin, db_uri: str, retirement
 ) -> None:
-    # The retirement sequence: a sweep for a trigger whose checks turned off,
-    # or a forget from an edit or deletion, removes the check's tracking entry
-    # while its conditional state write is still in flight, and the successor
-    # that then starts writes its own state. When the retired check's write
-    # finally lands, the labels it expected have changed, so the write is a
-    # no-op and the successor's state survives — the root fix for a fence
-    # that cannot close every hole.
+    # A retired check's delayed write must not replace its successor's state.
     conversation_store, conversation_id = _real_conversation(db_uri)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     since_key, seen_key = trigger_check_label_keys(task_id)
@@ -4736,13 +4730,7 @@ async def test_a_shared_session_with_an_editor_still_checks(
 async def test_an_overflow_markers_owed_polls_survive_a_smaller_answer(
     store, monkeypatch, db_uri: str, caplog
 ) -> None:
-    # A complete multi-scope answer of forty keys records a four-poll marker:
-    # the label cannot hold them, so nothing is claimed handled. One
-    # acceptance, then a complete answer that shrinks to a single key: the
-    # marker's count, base and covered bound stay frozen — the smaller answer
-    # cannot replace a debt its polls have not earned — so the next check
-    # keeps polling, with no search at all, until all four owed polls are
-    # accepted.
+    # A smaller answer cannot discharge an overflow marker's remaining poll debt.
     conversation_store, conversation_id = _real_conversation(db_uri)
     prompt = _scoped_prompt("a, b, c, d")
     fingerprint = trigger_config_fingerprint(parse_trigger_config(prompt))
