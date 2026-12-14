@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import logging
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TypedDict, cast
@@ -25,6 +26,7 @@ _MAX_TRACKED_PINGS = 8
 # A healthy peer's last frame can predate a local stall by up to one ping
 # interval (30 s), so a stall this close to the silence explains all of it.
 _LOCAL_STALL_SLACK_S = 35.0
+_MONITOR_TASK_NAME = "tunnel-diagnostics"
 
 
 class TunnelKeepaliveSettings(TypedDict, total=False):
@@ -169,7 +171,9 @@ class TunnelDiagnostics:
         self._queued_pings = 0
         self._pings: dict[int, float] = {}
         self._ping_samples_dropped = 0
+        # Mirrors the shared sampler's next due time while this tunnel is a member.
         self._loop_due_at: float | None = None
+        self._loop_monitor: _SharedLoopMonitor | None = None
         self._sampler_failed = False
         self._report: Callable[[], None] | None = None
         self._next_report_at = 0.0
@@ -184,52 +188,42 @@ class TunnelDiagnostics:
     async def monitoring(
         self, report: Callable[[], None], *, connection_id: str | None = None
     ) -> AsyncIterator[None]:
-        """Sample scheduling delays and report slow operations at most once/minute."""
+        """Share the loop's lag sampler and report slow operations at most once/minute.
+
+        Every tunnel on one event loop (and clock) shares one sampler task, which
+        starts with the first tunnel and stops with the last.
+        """
         self._report = report
-        self._loop_due_at = self._clock() + _SAMPLE_INTERVAL_S
-        task = asyncio.create_task(self._monitor(connection_id), name="tunnel-diagnostics")
+        monitor = _join_loop_monitor(self, connection_id)
+        self._loop_monitor = monitor
         try:
             yield
         finally:
             try:
                 self.freeze()
             finally:
-                task.cancel()
-                self._loop_due_at = None
                 self._report = None
-                await asyncio.gather(task, return_exceptions=True)
+                self._loop_monitor = None
+                await monitor.leave(self)
 
-    async def _monitor(self, connection_id: str | None) -> None:
-        try:
-            while (due_at := self._loop_due_at) is not None:
-                await asyncio.sleep(max(0.0, due_at - self._clock()))
-                now = self._clock()
-                lag = max(0.0, now - due_at)
-                self._loop_lag.observe(lag, now)
-                self._loop_due_at = now + _SAMPLE_INTERVAL_S
-                oldest_send = min(self._active_sends.values(), default=now)
-                if max(lag, now - oldest_send) >= _SLOW_OPERATION_S:
-                    self._maybe_report(now)
-        except Exception:
-            # A dead sampler must not look like an ever-growing scheduling delay.
-            self._loop_due_at = None
-            self._sampler_failed = True
-            with contextlib.suppress(Exception):
-                _logger.exception(
-                    "Tunnel diagnostics monitor failed",
-                    extra={
-                        "attributes": {
-                            "connection_id": connection_id,
-                            "tunnel_side": self.settings.get("tunnel_side"),
-                        }
-                    },
-                )
+    def _observe_loop_lag(self, lag: float, now: float, next_due_at: float) -> None:
+        self._loop_lag.observe(lag, now)
+        self._loop_due_at = next_due_at
+
+    def _send_stalled(self, now: float) -> bool:
+        """Whether this connection's own oldest outstanding send is a slow operation."""
+        oldest_send = min(self._active_sends.values(), default=now)
+        return now - oldest_send >= _SLOW_OPERATION_S
 
     def _maybe_report(self, now: float) -> None:
         if self._report is not None and self._frozen is None and now >= self._next_report_at:
             self._next_report_at = now + _REPORT_INTERVAL_S
-            # Diagnostic sinks must not interfere with socket I/O or cleanup.
-            with contextlib.suppress(Exception):
+            self._emit_report()
+
+    def _emit_report(self) -> None:
+        # Diagnostic sinks must not interfere with socket I/O or cleanup.
+        with contextlib.suppress(Exception):
+            if self._report is not None:
                 self._report()
 
     def frame_received(self) -> None:
@@ -371,3 +365,127 @@ class TunnelDiagnostics:
         if self._frozen is None:
             self._frozen = self.snapshot()
             self._frozen_at = self._clock()
+
+
+# One sampler per (event loop, clock). Keyed by loop so it is released with the loop;
+# keyed by clock so tests that inject a fake clock keep an isolated, deterministic sampler.
+_SHARED_MONITORS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[int, _SharedLoopMonitor]
+] = weakref.WeakKeyDictionary()
+
+
+class _SharedLoopMonitor:
+    """Measure one event loop's scheduling lag once for all of its tunnels.
+
+    A connection-local send stall reports through that tunnel's own 60 s throttle.
+    A loop lag with no stalled send reports once per 60 s for the whole loop, not once
+    per tunnel, so one stall cannot fan out into a warning storm.
+    """
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        clock: Callable[[], float],
+        registry: dict[int, _SharedLoopMonitor],
+        key: int,
+    ) -> None:
+        self._loop = loop
+        self._clock = clock
+        self._registry = registry
+        self._key = key
+        self._members: dict[TunnelDiagnostics, str | None] = {}
+        self._due_at = clock() + _SAMPLE_INTERVAL_S
+        self._next_loop_report_at: float | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    def add(self, diagnostics: TunnelDiagnostics, connection_id: str | None) -> None:
+        self._members[diagnostics] = connection_id
+        diagnostics._loop_due_at = self._due_at
+        if self._task is None:
+            self._task = self._loop.create_task(self._run(), name=_MONITOR_TASK_NAME)
+
+    async def leave(self, diagnostics: TunnelDiagnostics) -> None:
+        self._members.pop(diagnostics, None)
+        diagnostics._loop_due_at = None
+        if self._members:
+            return
+        self._detach()
+        task = self._task
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _detach(self) -> None:
+        """Stop new tunnels joining this monitor; idempotent."""
+        if self._registry.get(self._key) is self:
+            del self._registry[self._key]
+            if not self._registry:
+                _SHARED_MONITORS.pop(self._loop, None)
+
+    async def _run(self) -> None:
+        try:
+            while self._members:
+                due_at = self._due_at
+                await asyncio.sleep(max(0.0, due_at - self._clock()))
+                now = self._clock()
+                lag = max(0.0, now - due_at)
+                self._due_at = now + _SAMPLE_INTERVAL_S
+                stalled: list[TunnelDiagnostics] = []
+                for diagnostics in tuple(self._members):
+                    diagnostics._observe_loop_lag(lag, now, self._due_at)
+                    if diagnostics._send_stalled(now):
+                        stalled.append(diagnostics)
+                for diagnostics in stalled:
+                    diagnostics._maybe_report(now)
+                if lag >= _SLOW_OPERATION_S and not stalled:
+                    self._maybe_report_loop(now)
+        except Exception:
+            attributes = self._fail()
+            if attributes is not None:
+                with contextlib.suppress(Exception):
+                    _logger.exception(
+                        "Tunnel diagnostics monitor failed",
+                        extra={"attributes": attributes},
+                    )
+
+    def _maybe_report_loop(self, now: float) -> None:
+        if self._next_loop_report_at is not None and now < self._next_loop_report_at:
+            return
+        reporter = next(
+            (d for d in self._members if d._report is not None and d._frozen is None),
+            None,
+        )
+        if reporter is None:
+            return
+        self._next_loop_report_at = now + _REPORT_INTERVAL_S
+        reporter._emit_report()
+
+    def _fail(self) -> dict[str, object] | None:
+        """Mark every member's sampler dead; return the first member's log attributes."""
+        self._detach()
+        for diagnostics in self._members:
+            diagnostics._loop_due_at = None
+            diagnostics._sampler_failed = True
+        first = next(iter(self._members.items()), None)
+        if first is None:
+            return None
+        diagnostics, connection_id = first
+        return {
+            "connection_id": connection_id,
+            "tunnel_side": diagnostics.settings.get("tunnel_side"),
+        }
+
+
+def _join_loop_monitor(
+    diagnostics: TunnelDiagnostics, connection_id: str | None
+) -> _SharedLoopMonitor:
+    loop = asyncio.get_running_loop()
+    registry = _SHARED_MONITORS.get(loop)
+    if registry is None:
+        registry = _SHARED_MONITORS[loop] = {}
+    key = id(diagnostics._clock)
+    monitor = registry.get(key)
+    if monitor is None:
+        monitor = registry[key] = _SharedLoopMonitor(loop, diagnostics._clock, registry, key)
+    monitor.add(diagnostics, connection_id)
+    return monitor
