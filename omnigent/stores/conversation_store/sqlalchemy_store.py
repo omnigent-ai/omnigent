@@ -2306,7 +2306,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         default until it sets ``_CHILD_LABEL_WINDOW_READ = True`` in its own class
         body.
         """
-        if not type(self).__dict__.get("_CHILD_LABEL_WINDOW_READ", False):
+        # SQLite's listing breaks creation-time ties by rowid, which the parent index
+        # does not serve, so a bounded window cannot follow its order.
+        if (
+            not type(self).__dict__.get("_CHILD_LABEL_WINDOW_READ", False)
+            or self._conv_engine.dialect.name == "sqlite"
+        ):
             return super().find_sub_agent_children_by_label_page(
                 parent_conversation_id, label_values, after=after
             )
@@ -2343,12 +2348,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         many of them are archived; ``archived`` and the label probe (on the
         ``conversation_labels`` primary key) apply to the window's rows only.
 
-        Windows follow the index, which breaks creation-time ties by id. SQLite's
-        listing breaks them by insertion order, which no index serves, so there a
-        window's matches are put in listing order afterwards. Only matches created
-        in the same second that fall in different windows can come in another
-        order than the listing's.
-
         :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
         :param label_values: Accepted values per label key; keys with no values
             are ignored.
@@ -2367,7 +2366,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversation.id,
                 SqlConversation.archived,
                 SqlConversation.created_at,
-                self._tiebreaker_col.label("listing_tiebreaker"),
+                self._tiebreaker_col.label("tiebreaker"),
             ).where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.parent_conversation_id == parent_conversation_id,
@@ -2379,12 +2378,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     after,
                     SqlConversation.created_at,
                     True,
-                    tiebreaker_col=cast(ColumnElement[Any], SqlConversation.id),
+                    tiebreaker_col=self._tiebreaker_col,
                     forward=True,
                 )
             # A derived table, since MySQL rejects LIMIT inside IN (subquery).
             window = (
-                window_stmt.order_by(desc(SqlConversation.created_at), desc(SqlConversation.id))
+                window_stmt.order_by(desc(SqlConversation.created_at), desc(self._tiebreaker_col))
                 .limit(_CHILD_LABEL_WINDOW + 1)
                 .subquery("child_window")
             )
@@ -2419,14 +2418,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 select(
                     window.c.id,
                     case((and_(window.c.archived.is_(False), label_match), 1), else_=0),
-                    window.c.created_at,
-                    window.c.listing_tiebreaker,
-                ).order_by(desc(window.c.created_at), desc(window.c.id))
+                ).order_by(desc(window.c.created_at), desc(window.c.tiebreaker))
             ).all()
         has_more = len(rows) > _CHILD_LABEL_WINDOW
         rows = rows[:_CHILD_LABEL_WINDOW]
-        matches = sorted((row for row in rows if row[1]), key=lambda row: row[2:], reverse=True)
-        return [row[0] for row in matches], rows[-1][0] if rows else None, has_more
+        return (
+            [child_id for child_id, matched in rows if matched],
+            rows[-1][0] if rows else None,
+            has_more,
+        )
 
     def list_project_conversation_ids_page(
         self,
