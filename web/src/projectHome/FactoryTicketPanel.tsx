@@ -63,6 +63,7 @@ import {
   type TicketEdit,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
@@ -93,7 +94,11 @@ import {
   FactoryTicketDescription,
   type TicketEditField,
 } from "./FactoryTicketInlineEditor";
-import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
+import {
+  FactoryTicketPullRequests,
+  refreshTicketPullRequests,
+  useLoadedTicketPullRequests,
+} from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import {
   clearSentFactoryDrafts,
@@ -210,6 +215,7 @@ function FactoryTicketPanelBody({
   const viewerId = useViewerId();
   const identities = useFactoryIdentities(projectId);
   const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
+  const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const [scrollRequest, setScrollRequest] = useState<{ position: number; count: number } | null>(
     null,
   );
@@ -573,6 +579,7 @@ function FactoryTicketPanelBody({
             {ticket.ask && (
               <FactoryTicketDecision
                 ask={ticket.ask}
+                linkedPullRequests={linkedPullRequests}
                 viewerId={viewerId}
                 identities={identities.data}
                 canAnswer={canEdit}
@@ -693,7 +700,9 @@ function FactoryTicketPanelBody({
               fallbackSessionId={leadSessionId}
             />
           )}
-          {changeStage.isError && <WriteError error={changeStage.error} />}
+          {changeStage.isError && !isSupersededWrite(changeStage.error) && (
+            <WriteError error={changeStage.error} />
+          )}
           {!twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
           <TicketActivity
             projectId={projectId}

@@ -41,7 +41,7 @@ from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
     session_resource_view_to_dict,
 )
-from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
@@ -115,6 +115,7 @@ from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
     _attachment_disposition,
     _await_settled_managed_launch,
+    _clear_model_options_hold,
     _enforce_filesystem_attachment_policy,
     _file_content_etag,
     _filesystem_attachment_policy,
@@ -133,6 +134,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _stored_file_to_resource,
     require_filesystem_attachment_runtime,
+    tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
@@ -2187,6 +2189,9 @@ def register_resources_routes(
             body,
             conv,
         )
+        if is_native_bootstrap and status < 400:
+            # The native pane is up again, so its catalog is asked for at once.
+            _clear_model_options_hold(session_id)
         timings.mark("runner_launch")
         _logger.info(
             "Terminal create finished",
@@ -2201,11 +2206,18 @@ def register_resources_routes(
         )
         if status >= 400:
             error = payload.get("error", {})
-            # OmnigentError derives http_status from code; pass the runner's code, not a status.
-            raise OmnigentError(
-                error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
-                code=error.get("code", ErrorCode.INTERNAL_ERROR),
+            message = error.get(
+                "message", f"Terminal launch failed (runner returned HTTP {status})"
             )
+            code = error.get("code", ErrorCode.INTERNAL_ERROR)
+            if code == ErrorCode.RATE_LIMITED:
+                # Pass the limit's own wait on, so the 429 says when to retry.
+                hint = error.get("retry_after_s")
+                raise RateLimitedError(
+                    message, retry_after_s=hint if isinstance(hint, int | float) else None
+                )
+            # OmnigentError derives http_status from code; pass the runner's code, not a status.
+            raise OmnigentError(message, code=code)
         await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",
@@ -3178,7 +3190,11 @@ def register_resources_routes(
     # Included into ``router`` at the end of this function.
     file_read_router = APIRouter(route_class=GZipFileContentRoute)
 
-    def _skip_gzip_for_binary(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    def _skip_gzip_for_binary(
+        request: Request,
+        response: Response,
+        payload: dict[str, Any] | _RunnerJSONResponse,
+    ) -> dict[str, Any] | _RunnerJSONResponse:
         """
         Opt a base64 (binary) file read out of gzip, and return the payload.
 
@@ -3189,11 +3205,19 @@ def register_resources_routes(
         layer cannot tell binary from text without re-parsing the body.
 
         :param request: The active request, carrying the flag to the route class.
+        :param response: The route's injected response. FastAPI adds its headers
+            to a returned dict but not to a returned response, so they are copied
+            onto the runner's forwarded one here.
         :param payload: The read result, either a file-content object or a
-            directory listing.
-        :returns: *payload*, unchanged, for direct return by the caller.
+            directory listing, parsed or as the runner's forwarded response.
+        :returns: *payload*, for direct return by the caller.
         """
-        if payload.get("encoding") == "base64":
+        if isinstance(payload, _RunnerJSONResponse):
+            payload.headers.raw.extend(response.headers.raw)
+            binary = _BASE64_ENCODING_MEMBER in payload.body
+        else:
+            binary = payload.get("encoding") == "base64"
+        if binary:
             skip_gzip(request)
         return payload
 
@@ -3262,7 +3286,8 @@ def register_resources_routes(
             response.headers.update(_WORKSPACE_FILE_SCOPE_HEADERS)
         return _skip_gzip_for_binary(
             request,
-            await _fs_get_with_host_fallback(
+            response,
+            await _fs_get_forwarding_json(
                 session_id,
                 conv,
                 op="list_or_read",
@@ -3671,7 +3696,7 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/diff/{encoded}"
         )
         conv = await _authorize_browse_read(session_id, request, relative_path)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="diff",
@@ -3709,7 +3734,7 @@ def register_resources_routes(
             params["head_sha"] = head_sha
         if base_sha:
             params["base_sha"] = base_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_pr_diff",
@@ -3746,7 +3771,7 @@ def register_resources_routes(
         params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
         if commit_sha is not None:
             params["commit_sha"] = commit_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_commit_diff",
@@ -3785,7 +3810,7 @@ def register_resources_routes(
             params["head_sha"] = head_sha
         if from_sha is not None:
             params["from_sha"] = from_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_compare_diff",
@@ -3844,7 +3869,7 @@ def register_resources_routes(
         }
         encoded = _runner_path_segment(relative_path, absolute=relative_path.startswith("/"))
         params = await _github_params(session_id, params)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_diff",
@@ -3994,7 +4019,8 @@ def register_resources_routes(
         # stricter than main's plain LEVEL_READ for an absolute path.
         return _skip_gzip_for_binary(
             request,
-            await _fs_get_with_host_fallback(
+            response,
+            await _fs_get_forwarding_json(
                 session_id,
                 conv,
                 op="list_or_read",
@@ -4385,27 +4411,10 @@ def register_resources_routes(
             await _store_unlink(session_id, url)
         return await _with_server_pull_requests(session_id, result, requested_at)
 
-    def _tunnel_is_local(conv: Conversation) -> bool:
-        """Whether this replica holds the session's runner or host tunnel."""
-        from omnigent.runtime import get_runner_router
-
-        routing = get_runner_router()
-        if (
-            conv.runner_id is not None
-            and routing is not None
-            and routing.runner_is_online(conv.runner_id)
-        ):
-            return True
-        return (
-            conv.host_id is not None
-            and host_registry is not None
-            and host_registry.get(conv.host_id) is not None
-        )
-
     async def _refresh_session_pull_requests(session_id: str) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
         conv = await _validate_session(session_id)
-        if not _tunnel_is_local(conv):
+        if not tunnel_is_local(conv, host_registry):
             return
         stored = (
             await asyncio.to_thread(pull_request_store.read, session_id)

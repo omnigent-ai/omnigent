@@ -1,4 +1,5 @@
 // Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
+import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -62,6 +63,7 @@ import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
+import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import {
   PROJECT_FOLDER_PAGE_SIZE,
   writeProjectFolderCollapse,
@@ -2660,33 +2662,43 @@ describe("Sidebar sections", () => {
     expect(screen.queryByText("conv_only_mine")).toBeNull();
   });
 
-  it("highlights the open nested draft and deletes a parked draft from its context menu", async () => {
-    mockConversations([conv("conv_first", "Codex"), conv("conv_second", "Codex")]);
-    const { queryClient } = renderSidebar(true, "/?sibling=conv_first");
-    act(() => {
-      for (const id of ["conv_first", "conv_second"]) {
-        addNestedSessionDraft(queryClient, `temp:${id}`, {
-          id,
-          title: id,
-          createdAt: 1,
-          labels: {},
-          permissionLevel: null,
-        } as Session);
-      }
-    });
-    const drafts = await screen.findAllByRole("link", { name: "New nested agent" });
-    const first = drafts.find((link) => link.getAttribute("href") === "/?sibling=conv_first")!;
-    const second = drafts.find((link) => link.getAttribute("href") === "/?sibling=conv_second")!;
-    expect(first).toHaveClass("bg-[var(--sidebar-active)]");
-    expect(second).not.toHaveClass("bg-[var(--sidebar-active)]");
-    fireEvent.click(second);
-    expect(first).not.toHaveClass("bg-[var(--sidebar-active)]");
-    expect(second).toHaveClass("bg-[var(--sidebar-active)]");
-    fireEvent.contextMenu(first);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete draft" }));
-    await waitFor(() => expect(first).not.toBeInTheDocument());
-    expect(second).toHaveClass("bg-[var(--sidebar-active)]");
-  });
+  it.each(["sidebar", "title"] as const)(
+    "highlights the open nested draft and deletes a parked draft with %s placement",
+    async (placement) => {
+      writeNestedAgentsPlacement(placement);
+      const family = { id: "family", representative_id: "conv_first", pinned: false };
+      mockConversations([
+        conv("conv_first", "Codex", { family }),
+        conv("conv_peer", "Codex", { family, created_at: 2 }),
+        conv("conv_second", "Codex"),
+      ]);
+      const { queryClient } = renderSidebar(true, "/?sibling=conv_first");
+      act(() => {
+        for (const id of ["conv_first", "conv_second"]) {
+          addNestedSessionDraft(queryClient, `temp:${id}`, {
+            id,
+            title: id,
+            createdAt: 1,
+            labels: {},
+            permissionLevel: null,
+          } as Session);
+        }
+      });
+      const drafts = await screen.findAllByRole("link", { name: "New nested agent" });
+      const first = drafts.find((link) => link.getAttribute("href") === "/?sibling=conv_first")!;
+      const second = drafts.find((link) => link.getAttribute("href") === "/?sibling=conv_second")!;
+      expect(first).toHaveClass("bg-[var(--sidebar-active)]");
+      expect(second).not.toHaveClass("bg-[var(--sidebar-active)]");
+      if (placement === "title") expect(screen.queryByText("conv_peer")).not.toBeInTheDocument();
+      fireEvent.click(second);
+      expect(first).not.toHaveClass("bg-[var(--sidebar-active)]");
+      expect(second).toHaveClass("bg-[var(--sidebar-active)]");
+      fireEvent.contextMenu(first);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Delete draft" }));
+      await waitFor(() => expect(first).not.toBeInTheDocument());
+      expect(second).toHaveClass("bg-[var(--sidebar-active)]");
+    },
+  );
 
   it.each([
     "sessions",
@@ -6182,6 +6194,19 @@ describe("Sidebar view options", () => {
     },
   );
 
+  it("draws Genie's gradient mark in the session tooltip", async () => {
+    mockConversations([conv("conv_genie", "genie", { harness: "genie" })]);
+    renderGroupingSidebar();
+
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_genie" }), {
+      pointerType: "mouse",
+    });
+    const tooltip = await screen.findByTestId("session-tooltip-content");
+    expect(
+      within(tooltip).getByTestId("session-tooltip-harness").querySelector("img"),
+    ).toHaveAttribute("src", genieCodeLogo);
+  });
+
   it.each([
     {
       merge_state_status: "DIRTY",
@@ -6754,6 +6779,19 @@ describe("sidebar_grouping_ui release flag", () => {
       "justify-center",
     );
     expect(loading).not.toHaveClass("text-sm");
+  });
+
+  it("shows no loading footer under a folder's rows while its first page is in flight", () => {
+    projectsMock.push("Alpha");
+    projectSessionsLoadingRef.current = true;
+    mockConversations([conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } })]);
+    renderGroupingSidebar();
+    fireEvent.click(screen.getByRole("button", { name: /^Alpha/ }));
+
+    // The folder already lists this session from the global window, so the
+    // footer below it would read as a stuck fetch under a loaded list.
+    expect(screen.getByText("conv_mine")).toBeInTheDocument();
+    expect(screen.queryByText("Loading…")).toBeNull();
   });
 
   it("selects project, Shared and Sessions rows together from the Projects header", () => {

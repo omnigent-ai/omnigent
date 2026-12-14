@@ -33,6 +33,7 @@ from datetime import UTC
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+import click
 import httpx
 from fastapi import (
     HTTPException,
@@ -102,6 +103,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
     created_session_launch_args,
     inherited_permission_mode,
+    without_codex_permission_args,
 )
 from omnigent.native.session_todos import validate_session_todos
 from omnigent.policies.types import EvaluationContext
@@ -244,6 +246,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _MAX_TERMINAL_LAUNCH_ARG_LEN,
     _MAX_TERMINAL_LAUNCH_ARGS,
     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
+    _MODEL_OPTIONS_FAILURE_HOLD_MAX_S,
+    _MODEL_OPTIONS_FAILURE_HOLD_S,
     _MODEL_TOKEN_KEYS,
     _NATIVE_POLICY_NOT_ENFORCED_CODE,
     _NATIVE_TERMINAL_ENSURE_FAILED_CODE,
@@ -264,9 +268,11 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
+    _ErrorLabelWriteLock,
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
+    _model_options_failure_hold,
     _model_options_inflight,
     _model_options_stale,
     _native_ask_gate_locks,
@@ -280,7 +286,10 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_error_label_intake,
+    _session_error_label_locks,
     _session_last_applied_intake,
+    _session_last_running_intake,
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -298,6 +307,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -1387,6 +1397,31 @@ def _format_sse(event_type: str, data: dict[str, Any]) -> str:
     :returns: A formatted SSE message string ending in two newlines.
     """
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+
+def tunnel_is_local(conv: Conversation, host_registry: HostRegistry | None) -> bool:
+    """
+    Whether this replica holds the session's runner or host tunnel.
+
+    :param conv: The session, e.g. one listed by ``GET /v1/sessions``.
+    :param host_registry: This replica's host registry, or ``None``.
+    :returns: ``True`` when the session's runner is online here or its host is
+        registered here.
+    """
+    from omnigent.runtime import get_runner_router
+
+    routing = get_runner_router()
+    if (
+        conv.runner_id is not None
+        and routing is not None
+        and routing.runner_is_online(conv.runner_id)
+    ):
+        return True
+    return (
+        conv.host_id is not None
+        and host_registry is not None
+        and host_registry.get(conv.host_id) is not None
+    )
 
 
 def _permission_level_from_grants(
@@ -3043,6 +3078,7 @@ async def _persist_external_session_title(
         session_id,
         title=title,
     )
+    session_triggers.notify("session.renamed", session_id)
     event = SessionTitleEvent(
         type="session.title",
         conversation_id=session_id,
@@ -3463,43 +3499,7 @@ def _merge_codex_permission_launch_args(
     permission_args: Sequence[str],
 ) -> list[str]:
     """Replace Codex permission arguments while preserving other launch args."""
-    config_keys = {
-        "approval_policy",
-        "approvals_reviewer",
-        "default_permissions",
-        "sandbox_mode",
-    }
-    value_options = {"--ask-for-approval", "-a", "--sandbox", "-s"}
-    merged: list[str] = []
-    args = list(existing_args or ())
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--dangerously-bypass-approvals-and-sandbox":
-            index += 1
-            continue
-        if arg in value_options:
-            index += 2
-            continue
-        if arg.startswith(("--ask-for-approval=", "-a=", "--sandbox=", "-s=")):
-            index += 1
-            continue
-        if arg in {"--config", "-c"} and index + 1 < len(args):
-            key = args[index + 1].partition("=")[0].strip()
-            if key in config_keys:
-                index += 2
-                continue
-            merged.extend(args[index : index + 2])
-            index += 2
-            continue
-        if arg.startswith(("--config=", "-c=")):
-            key = arg.split("=", 1)[1].partition("=")[0].strip()
-            if key in config_keys:
-                index += 1
-                continue
-        merged.append(arg)
-        index += 1
-    return [*merged, *permission_args]
+    return [*without_codex_permission_args(existing_args), *permission_args]
 
 
 def _strip_claude_permission_launch_arg(args: list[str]) -> tuple[list[str], bool]:
@@ -4144,6 +4144,7 @@ def _parse_external_conversation_item(
     )
 
 
+@restart_on_stale_cursor
 def _find_claude_native_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4167,12 +4168,26 @@ def _find_claude_native_subagent_child(
     :returns: The matching child :class:`Conversation`, or ``None``
         when no row has been minted for this sub-agent yet.
     """
-    matches = conversation_store.find_sub_agent_children_by_label(
-        parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, limit=1
-    )
-    return matches[0] if matches else None
+    # Page through all children so the lookup isn't capped by result
+    # ordering. A parent with > 100 sub-agents would otherwise miss the
+    # existing row for an older ``subagent_id`` and fall through to
+    # ``create_conversation``, which then trips the
+    # ``(parent, title)`` unique constraint instead of returning the
+    # existing child id.
+    after: str | None = None
+    while True:
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
+        )
+        for child in page.data:
+            if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
+                return child
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
 
 
+@restart_on_stale_cursor
 def _find_acp_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4181,18 +4196,26 @@ def _find_acp_subagent_child(
     """
     Look up an existing ACP sub-agent child by its harness-side id.
 
-    Mirrors :func:`_find_claude_native_subagent_child` but keys on
-    :data:`_ACP_SUBAGENT_ID_LABEL_KEY`.
+    Mirrors :func:`_find_claude_native_subagent_child` (including its
+    pagination, so a parent with many sub-agents still finds an older row)
+    but keys on :data:`_ACP_SUBAGENT_ID_LABEL_KEY`.
 
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
     :param subagent_id: The agent's own sub-agent id, e.g. ``"a0ac9364"``.
     :returns: The matching child :class:`Conversation`, or ``None``.
     """
-    matches = conversation_store.find_sub_agent_children_by_label(
-        parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, limit=1
-    )
-    return matches[0] if matches else None
+    after: str | None = None
+    while True:
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
+        )
+        for child in page.data:
+            if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
+                return child
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
 
 
 async def _persist_external_acp_subagent_start(
@@ -4701,6 +4724,7 @@ async def _create_and_publish_antigravity_child(
     return child.id
 
 
+@restart_on_stale_cursor
 def _find_codex_native_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4722,10 +4746,17 @@ def _find_codex_native_subagent_child(
     :returns: Matching child :class:`Conversation`, or ``None`` when no
         row exists for this thread id.
     """
-    matches = conversation_store.find_sub_agent_children_by_label(
-        parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, limit=1
-    )
-    return matches[0] if matches else None
+    after: str | None = None
+    while True:
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, after=after
+        )
+        for child in page.data:
+            if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
+                return child
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
 
 
 def _codex_subagent_display_tool(labels: dict[str, str]) -> str:
@@ -5015,10 +5046,17 @@ def _find_devin_native_subagent_child(
     :param agent_id: Devin sub-agent id, e.g. ``"690d786b"``.
     :returns: Matching child :class:`Conversation`, or ``None``.
     """
-    matches = conversation_store.find_sub_agent_children_by_label(
-        parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, limit=1
-    )
-    return matches[0] if matches else None
+    after: str | None = None
+    while True:
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, after=after
+        )
+        for child in page.data:
+            if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
+                return child
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
 
 
 def _devin_subagent_labels_from_body(agent_id: str, body: SessionEventInput) -> dict[str, str]:
@@ -5637,6 +5675,7 @@ def _publish_status(
     disconnect_evidence: Mapping[str, str] | None = None,
     turn_completed: bool = False,
     background_agents: list[BackgroundTaskInfo] | None = None,
+    reports_turn_end: bool = False,
     status_intake: int | None = None,
     status_at_intake: str | None = None,
 ) -> None:
@@ -5687,6 +5726,10 @@ def _publish_status(
     :param background_agents: Background agents a finished claude-native turn
         left running, on its ``"waiting"`` edge. Kept for snapshots until the
         next non-``waiting`` edge; ignored on every other status.
+    :param reports_turn_end: Whether an ``"idle"`` edge is the caller's proof that
+        a turn finished, which session triggers report as ``turn.completed``. Idle
+        also marks transcript lulls, PTY quiet, stops and undelivered input, so
+        only a caller holding a terminal signal sets it.
     """
     if status_intake is None:
         status_intake = _next_status_intake()
@@ -5731,6 +5774,12 @@ def _publish_status(
                     else None
                 ),
             )
+        # A newer status already won, but the ended turn's own end still reaches
+        # session triggers, keyed by its response so a replay records nothing new.
+        if persist_live_status and status == "idle" and reports_turn_end and response_id:
+            session_triggers.notify("turn.completed", session_id, occurrence=response_id)
+        elif persist_live_status and status == "failed":
+            session_triggers.notify("turn.failed", session_id, occurrence=response_id)
         return
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a
@@ -5762,6 +5811,9 @@ def _publish_status(
         from omnigent.server.startup_inputs import forget_factory_idle
 
         forget_factory_idle(session_id)
+        _session_last_running_intake[session_id] = max(
+            _session_last_running_intake.get(session_id, 0), status_intake
+        )
     if previous_status != status:
         _session_last_applied_intake[session_id] = max(
             _session_last_applied_intake.get(session_id, 0), status_intake
@@ -5780,6 +5832,13 @@ def _publish_status(
         _session_background_agents_cache.pop(session_id, None)
     if previous_status != status:
         _publish_child_status_to_parent(session_id, status)
+    if (
+        status in ("idle", "failed")
+        and previous_status in ("running", "waiting")
+        and persist_live_status
+    ):
+        # Events an automation held while this session was busy can go out now.
+        session_triggers.notify_session_idle(session_id)
     if status == "idle" and previous_status in ("running", "waiting") and persist_live_status:
         # A turn can open or merge a PR while nobody watches, and the first turn's
         # reply can name a session better than its first message did. Stops and
@@ -5789,6 +5848,27 @@ def _publish_status(
             response_id=response_id if turn_completed else None,
             status_intake=status_intake,
         )
+    if (
+        status == "idle"
+        and reports_turn_end
+        and persist_live_status
+        and (
+            previous_status in ("running", "waiting")
+            # A reported end counts when its running edge was never seen (a short
+            # turn, or a forwarder's end after the relay's PTY idle): its response
+            # ID keys it, so a replay records nothing new.
+            or response_id is not None
+            # A confirmed completion also clears a previous turn's late failure.
+            or (turn_completed and previous_status == "failed")
+        )
+    ):
+        # Native harnesses settle turns only through these edges, never response events.
+        turn_id = response_id or _session_active_response_cache.get(session_id)
+        session_triggers.notify("turn.completed", session_id, occurrence=turn_id)
+    elif status == "failed" and previous_status != "failed" and persist_live_status:
+        # A failure without a response may belong to an earlier turn, so it gets an
+        # identity of its own rather than the active response's.
+        session_triggers.notify("turn.failed", session_id, occurrence=response_id)
     # Mirror the transition onto the conversation row (best-effort,
     # deduplicated, off-loop) so replicas that don't hold this session's
     # runner tunnel serve the same sidebar status.
@@ -6046,6 +6126,7 @@ async def _persist_session_status_error_labels(
     agent_name: str | None = None,
     item_id: str | None = None,
     keep_run_interruption: bool = False,
+    status_intake: int | None = None,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -6068,6 +6149,8 @@ async def _persist_session_status_error_labels(
         a client whose POST answer was lost can match the refusal to its own send.
     :param keep_run_interruption: Leave the run-interruption marker when clearing,
         because the runner's return does not show that the turn continued.
+    :param status_intake: Intake of the status edge this write records, so it is
+        skipped once a write for a newer edge has run. ``None`` is a fresh intake.
     """
     # Structured fields are optional (present only when the runner classified
     # the failure). Always write all keys — empty when absent — because the
@@ -6105,14 +6188,29 @@ async def _persist_session_status_error_labels(
         )
     elif not keep_run_interruption:
         updates[RUN_INTERRUPTED_AT_LABEL_KEY] = ""
+    if status_intake is None:
+        status_intake = _next_status_intake()
+    write_lock = _session_error_label_locks.get(session_id)
+    if write_lock is None:
+        write_lock = _session_error_label_locks[session_id] = _ErrorLabelWriteLock()
+    write_lock.writers += 1
     try:
-        await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
+        async with write_lock.lock:
+            if _session_error_label_intake.get(session_id, 0) > status_intake:
+                return
+            _session_error_label_intake[session_id] = status_intake
+            # Joined, so a cancelled caller still holds the lock until its write lands.
+            await to_thread_joined(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001
         _logger.exception(
             "Failed to persist session status error labels for %s",
             session_id,
             extra={"session_id": session_id},
         )
+    finally:
+        write_lock.writers -= 1
+        if not write_lock.writers:
+            _session_error_label_locks.pop(session_id, None)
 
 
 def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | None:
@@ -7316,6 +7414,40 @@ def _move_in_progress_attempt(claim: str) -> _HostLaunchAttempt:
     )
 
 
+# The user fixes these on their own host (set up the harness, restore the
+# workspace) and the launch path already tells them how, so they are not server
+# errors.
+_USER_FIXABLE_REFUSAL_CATEGORIES = frozenset({ErrorCategory.USER, ErrorCategory.CONFIG})
+
+
+def _log_host_launch_refusal(refusal_code: object) -> None:
+    """
+    Log a host's refusal to launch a runner.
+
+    :param refusal_code: The ``error_code`` from the host's failed launch result.
+    """
+    # Unmapped codes (spawn failures) are attributed on the host's own row.
+    refusal_category: ErrorCategory | None = None
+    if isinstance(refusal_code, str):
+        mapped = category_for_code(refusal_code)
+        if mapped is not ErrorCategory.UNKNOWN:
+            refusal_category = mapped
+    log = (
+        _logger.warning if refusal_category in _USER_FIXABLE_REFUSAL_CATEGORIES else _logger.error
+    )
+    log(
+        "Host refused runner launch",
+        extra=debug_event(
+            "runner_launch_failed",
+            stage="runner_launch",
+            error_code=refusal_code,
+            error_category=refusal_category.value if refusal_category else None,
+            error_impact=ErrorImpact.BLOCKING.value,
+            error_phase=ErrorPhase.RUNNER_LAUNCH.value,
+        ),
+    )
+
+
 async def _launch_runner_on_host_locked(
     conv: Conversation,
     conversation_store: ConversationStore,
@@ -7533,24 +7665,7 @@ async def _launch_runner_on_host_locked(
             if not launch_future.done():
                 launch_future.cancel()
         if result.get("status") == "failed":
-            refusal_code = result.get("error_code")
-            # Unmapped codes (spawn failures) are attributed on the host's own row.
-            refusal_category: str | None = None
-            if isinstance(refusal_code, str):
-                mapped = category_for_code(refusal_code)
-                if mapped is not ErrorCategory.UNKNOWN:
-                    refusal_category = mapped.value
-            _logger.error(
-                "Host refused runner launch",
-                extra=debug_event(
-                    "runner_launch_failed",
-                    stage="runner_launch",
-                    error_code=refusal_code,
-                    error_category=refusal_category,
-                    error_impact=ErrorImpact.BLOCKING.value,
-                    error_phase=ErrorPhase.RUNNER_LAUNCH.value,
-                ),
-            )
+            _log_host_launch_refusal(result.get("error_code"))
             return _HostLaunchAttempt(
                 runner_id=new_runner_id,
                 error_code=result.get("error_code"),
@@ -7855,6 +7970,10 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+# The longest launcher refusal a session's sandbox status shows.
+_LAUNCH_REASON_LIMIT = 500
+
+
 async def _provision_managed_sandbox(
     *,
     session_id: str,
@@ -7946,6 +8065,21 @@ async def _provision_managed_sandbox(
         )
         tracker.fail(session_id, str(exc.detail))
         _publish_sandbox_status(session_id, "failed", str(exc.detail))
+        return None
+    except click.ClickException as exc:
+        # A launcher's own refusal outside the guarded provision step names its reason too.
+        # Only the first part is shown, so only that much is cleaned.
+        shown = exc.message[:_LAUNCH_REASON_LIMIT]
+        reason = " ".join("".join(c if c.isprintable() else " " for c in shown).split())
+        detail = f"managed sandbox launch failed: {reason}"[:_LAUNCH_REASON_LIMIT]
+        _logger.warning(
+            "Managed sandbox launch failed for session %s: %s",
+            session_id,
+            detail,
+            extra={"session_id": session_id},
+        )
+        tracker.fail(session_id, detail)
+        _publish_sandbox_status(session_id, "failed", detail)
         return None
     except Exception:  # noqa: BLE001
         # Broad on purpose: this is a fire-and-forget task — an
@@ -11313,7 +11447,9 @@ async def _stream_live_events(
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
                 if event_type == "session.child_session.updated":
                     try:
-                        await require_session_scope(request, event["child_session_id"], "read")
+                        await require_session_scope(
+                            request, event["child_session_id"], "read", fresh_source=True
+                        )
                     except OmnigentError as error:
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
@@ -12203,7 +12339,7 @@ def _repl_terminal_ui_labels(
     construction and such sessions fall back to the passive "Connecting…"
     band instead. Stamping the same label at creation closes the gap.
 
-    Mirrors the runner's own auto-create predicate (non-native harness,
+    Mirrors the runner's own auto-create predicate (``hosts_repl_terminal``,
     top-level session — see ``_auto_create_repl_terminal``'s call site in
     ``omnigent/runner/app.py``); the caller adds the host-bound check.
 
@@ -12216,7 +12352,7 @@ def _repl_terminal_ui_labels(
     :returns: ``{ui_key: "terminal"}`` when the runner will host a REPL
         terminal, else ``{}``.
     """
-    from omnigent.harness_aliases import is_native_harness
+    from omnigent.harness_aliases import hosts_repl_terminal
 
     if agent_cache is None or harness_override == "auto":
         return {}
@@ -12232,7 +12368,7 @@ def _repl_terminal_ui_labels(
             # own later stamp rather than guessing at creation.
             return {}
         harness = _spec_harness(spec)
-    if is_native_harness(harness):
+    if not hosts_repl_terminal(harness):
         return {}
     return {_CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
 
@@ -12299,8 +12435,15 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.server.startup_inputs import SENT_AT_LABEL
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
+    if SENT_AT_LABEL in labels:
+        if not at_creation:
+            # The drain holds later saved inputs behind this time, so a client may not set it.
+            raise OmnigentError("Startup send time is server-owned", code=ErrorCode.INVALID_INPUT)
+        # A /clear snapshot taken from an older server still carries the key.
+        del labels[SENT_AT_LABEL]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
@@ -12862,11 +13005,12 @@ async def _notify_runner_of_bundled_child(
             )
     try:
         send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
-        if initializer is None or conversation is None or not enveloped:
-            # An id-only fallback isn't a full setup, so it isn't recorded.
-            await send
-        else:
-            await initializer.record(conversation, runner_client, send)
+        # An id-only fallback isn't a full setup, so it isn't recorded.
+        if initializer is not None and conversation is not None and enveloped:
+            send = initializer.record(conversation, runner_client, send)
+        # A tunnel-backed runner client ignores httpx timeouts, so the deadline is
+        # enforced here, as on the JSON path. A slow init goes on in the runner.
+        await asyncio.wait_for(send, 10.0)
     except Exception:  # noqa: BLE001 — the notify is best effort, as on the JSON path.
         _logger.warning(
             "Failed to notify runner about bundled session %s",
@@ -13767,6 +13911,68 @@ def _model_options_from_wire(raw_models: Any) -> list[dict[str, Any]]:
     return options
 
 
+# The failure hold's clock; tests replace it to step time.
+_model_options_hold_clock = time.monotonic
+
+
+def _hold_model_options_after_failure(session_id: str) -> None:
+    """
+    Hold off the snapshot path's next catalog fetch for a session whose fetch failed.
+
+    The hold starts at ``_MODEL_OPTIONS_FAILURE_HOLD_S`` and doubles with each
+    consecutive failure, up to ``_MODEL_OPTIONS_FAILURE_HOLD_MAX_S``.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    """
+    previous = _model_options_failure_hold.get(session_id)
+    hold_s = (
+        _MODEL_OPTIONS_FAILURE_HOLD_S
+        if previous is None
+        else min(previous[0] * 2, _MODEL_OPTIONS_FAILURE_HOLD_MAX_S)
+    )
+    _model_options_failure_hold[session_id] = (hold_s, _model_options_hold_clock() + hold_s)
+
+
+def _forget_model_options_fetch(session_id: str, fetch: asyncio.Task[None]) -> None:
+    """
+    Drop a finished catalog fetch from the in-flight map, unless a newer one replaced it.
+
+    A cancelled fetch finishes a loop turn after its cancel. By then a rebind may
+    have started the next fetch under the same session, which must stay tracked.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    :param fetch: The fetch that finished.
+    """
+    if _model_options_inflight.get(session_id) is fetch:
+        _model_options_inflight.pop(session_id, None)
+
+
+def _clear_model_options_hold(session_id: str) -> None:
+    """
+    Let the next snapshot ask for a session's catalog at once: its native pane is up.
+
+    A fetch still in flight was asking the dead backend. It's let go rather than
+    cancelled, so a routing wait on it isn't cut short. Its late answer changes
+    neither the catalog nor the hold, and the next snapshot can ask the new pane
+    at once.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    """
+    _model_options_failure_hold.pop(session_id, None)
+    _model_options_inflight.pop(session_id, None)
+
+
+def _model_options_held(session_id: str) -> bool:
+    """
+    Whether a recent failed catalog fetch still holds off the next one.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    :returns: ``True`` while the session's failure hold lasts.
+    """
+    hold = _model_options_failure_hold.get(session_id)
+    return hold is not None and _model_options_hold_clock() < hold[1]
+
+
 async def _load_model_options(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -13775,6 +13981,11 @@ async def _load_model_options(
 ) -> None:
     """
     Background single-flight fetch of a session's native model catalog.
+
+    A fetch that ends without a catalog holds off the snapshot path's next one
+    (:func:`_hold_model_options_after_failure`); one that succeeds clears the hold.
+    A fetch let go before it ends (:func:`_clear_model_options_hold`) changes
+    neither the catalog nor the hold.
 
     :param runner_client: HTTP client pointed at the bound runner.
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
@@ -13799,7 +14010,7 @@ async def _load_model_options(
                 session_id,
                 extra={"session_id": session_id},
             )
-            return
+            break
         if resp.status_code != 200:
             # An older runner has no unified route; drop to the harness-named
             # one without consuming a retry.
@@ -13812,7 +14023,7 @@ async def _load_model_options(
             if resp.status_code == 503 and attempt < len(delays):
                 await asyncio.sleep(delays[attempt])
                 continue
-            return
+            break
         try:
             options = _model_options_from_wire(resp.json().get("models", []))
         except (ValueError, KeyError, TypeError, ValidationError):
@@ -13821,7 +14032,7 @@ async def _load_model_options(
                 session_id,
                 extra={"session_id": session_id},
             )
-            return
+            break
         if not options:
             # Older runners returned 200 + [] for the same not-ready window.
             # Do not cache that empty catalog; retry, then leave the cache
@@ -13829,11 +14040,30 @@ async def _load_model_options(
             if attempt < len(delays):
                 await asyncio.sleep(delays[attempt])
                 continue
+            break
+        if not _is_tracked_model_options_fetch(session_id):
             return
         _model_options_cache[session_id] = options
         _model_options_stale.discard(session_id)
+        _model_options_failure_hold.pop(session_id, None)
         _publish_model_options(session_id)
         return
+    if _is_tracked_model_options_fetch(session_id):
+        _hold_model_options_after_failure(session_id)
+
+
+def _is_tracked_model_options_fetch(session_id: str) -> bool:
+    """
+    Whether the running catalog fetch is still the session's tracked one.
+
+    A fetch let go when its pane came back was asking the old backend. The fetch
+    that asks the new pane owns the catalog and the hold, so the old one's late
+    answer, success or failure, mustn't overwrite either.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    :returns: ``True`` when the current task is the session's in-flight fetch.
+    """
+    return _model_options_inflight.get(session_id) is asyncio.current_task()
 
 
 #: How many sessions may warm their catalogs at once. A tunnel flap reconnects
@@ -13955,7 +14185,7 @@ def prefetch_session_routing_catalogs(
         )
         _model_options_inflight[session_id] = options_task
         options_task.add_done_callback(
-            lambda _task, sid=session_id: _model_options_inflight.pop(sid, None)
+            lambda done, sid=session_id: _forget_model_options_fetch(sid, done)
         )
     _catalog_prefetch_tasks.add(
         task := asyncio.create_task(
@@ -14082,6 +14312,7 @@ __all__ = [
     "_child_session_summary_from_conversation",
     "_claude_native_remember_host",
     "_claude_subagent_display_tool",
+    "_clear_model_options_hold",
     "_client_supplied_hook_elicitation_id",
     "_codex_plan_mode_enabled",
     "_codex_subagent_display_tool",
@@ -14116,6 +14347,7 @@ __all__ = [
     "_find_devin_native_subagent_child",
     "_find_subagent_child_by_title",
     "_flush_relay_text",
+    "_forget_model_options_fetch",
     "_format_sse",
     "_forward_approval_to_runner",
     "_forward_session_change_to_runner",
@@ -14125,6 +14357,7 @@ __all__ = [
     "_handle_advise_models_mcp",
     "_handle_external_session_todos",
     "_handle_mcp_tools_list",
+    "_hold_model_options_after_failure",
     "_host_model_options_via_registry",
     "_if_none_match_matches",
     "_inherited_parent_permission_launch_args",
@@ -14150,6 +14383,7 @@ __all__ = [
     "_merge_pending_file_blocks",
     "_message_text",
     "_model_options_from_wire",
+    "_model_options_held",
     "_model_usage_bucket",
     "_multipart_missing_detail",
     "_native_ask_gate_lock",

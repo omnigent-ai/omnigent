@@ -6555,6 +6555,38 @@ async def _only_executor_error(executor, fake_sdk):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    ("result", "errors", "subtype", "expected"),
+    [
+        (
+            None,
+            ["Reached maximum number of turns (1)"],
+            "error_max_turns",
+            "Reached maximum number of turns (1)",
+        ),
+        (
+            "fallback",
+            ["First error", "Second error"],
+            "error_during_execution",
+            "First error; Second error",
+        ),
+        ("failure details", [], "error_during_execution", "failure details"),
+        (None, ["", "  "], "error_max_turns", "error_max_turns"),
+        (None, None, "success", "claude-sdk harness error"),
+    ],
+)
+async def test_result_error_preserves_cli_diagnostics(result, errors, subtype, expected):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    fake_sdk = _failed_result_sdk(result)
+    fake_sdk.messages[0].errors = errors
+    fake_sdk.messages[0].subtype = subtype
+    error = await _only_executor_error(ClaudeSDKExecutor(), fake_sdk)
+    assert error.message == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
     [
@@ -8697,6 +8729,57 @@ def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> Non
     ):
         metadata = _tool_call_metadata(SimpleNamespace(id="toolu_1", name=name))  # type: ignore[arg-type]
         assert metadata == {"call_id": "toolu_1", "internally_executed": internal}, name
+
+
+@pytest.mark.parametrize("mode", ["form", "url"])
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_inherited_mcp_elicitation_preserves_the_user_verdict(mode, action):
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string", "enum": ["dev", "prod"]}},
+    }
+    content = {"answer": "prod"} if action == "accept" and mode == "form" else None
+    executor = _default_executor()
+    handler = AsyncMock(return_value=ElicitationResult(action=action, content=content))
+    executor._form_elicitation_handler = handler
+    payload = {"mode": mode, "message": "Which environment?"}
+    if mode == "form":
+        payload["requested_schema"] = schema
+    else:
+        payload["url"] = "https://auth.example.com/confirm"
+
+    result = await executor._handle_mcp_elicitation(payload)
+
+    elicitation_id, params = handler.await_args.args
+    assert elicitation_id.startswith("elicit_")
+    assert params == ElicitationRequestParams(
+        mode=mode,
+        message=payload["message"],
+        requestedSchema=schema if mode == "form" else None,
+        url=payload.get("url"),
+    )
+    assert result == {"action": action, **({"content": content} if content is not None else {})}
+
+
+@pytest.mark.parametrize("failure", ["unwired", "invalid", "raised", "cancelled"])
+async def test_inherited_mcp_elicitation_never_fabricates_an_answer(failure):
+    executor = _default_executor()
+    handler = AsyncMock(
+        side_effect=asyncio.CancelledError() if failure == "cancelled" else RuntimeError()
+    )
+    if failure != "unwired":
+        executor._form_elicitation_handler = handler
+    payload = {} if failure == "invalid" else {"message": "Which environment?"}
+
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await executor._handle_mcp_elicitation(payload)
+    else:
+        assert await executor._handle_mcp_elicitation(payload) == {"action": "cancel"}
+    if failure in ("unwired", "invalid"):
+        handler.assert_not_awaited()
 
 
 class TestAskUserQuestionHook(unittest.TestCase):

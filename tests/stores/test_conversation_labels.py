@@ -11,14 +11,19 @@ tests land in Phase 3+.
 
 from __future__ import annotations
 
+import functools
 import itertools
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 from sqlalchemy import event
 
 from omnigent.entities import (
+    Conversation,
     MessageData,
     NewConversationItem,
+    PagedList,
 )
 from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY, ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -659,78 +664,158 @@ def test_label_reads_use_exact_projection(
 
 # ── Sub-agent child lookup by label ────────────────────
 
+_WINDOW = "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_WINDOW"
 
-@pytest.mark.parametrize(
-    ("label_values", "limit", "expected"),
-    [
-        ({"native.id": ["shared"]}, None, ["newer", "older"]),
-        ({"native.id": ["shared"]}, 1, ["newer"]),
-        ({"native.id": ["archived-only"]}, None, []),
-        ({"native.id": ["missing"]}, 1, []),
-        (
-            {"native.id": ["agent-7", "agent-108"], "native.call": ["call-3", "call-7"]},
-            None,
-            ["agent-108", "agent-7", "agent-3"],
-        ),
-        ({"native.id": [], "native.call": ["call-108"]}, None, ["agent-108"]),
-        ({"native.id": []}, None, []),
-        ({}, None, []),
-    ],
-    ids=[
-        "duplicates",
-        "newest",
-        "archived",
-        "miss",
-        "two-keys",
-        "empty-key",
-        "no-values",
-        "no-keys",
-    ],
-)
-def test_find_sub_agent_children_by_label_matches_paging_every_child(
-    conversation_store: SqlAlchemyConversationStore,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    label_values: dict[str, list[str]],
-    limit: int | None,
-    expected: list[str],
-) -> None:
-    """The one-query lookup returns what paging the parent's children and comparing labels does."""
+
+def _label_lookup_parent(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str, dict[str, str]]:
+    """A parent whose three newest children are archived, and its child ids by name."""
     # Distinct creation times, so the newest-first order does not rest on a tiebreaker.
     clock = itertools.count(1_000)
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: next(clock)
     )
-    parent = conversation_store.create_conversation()
-    other_parent = conversation_store.create_conversation()
-    child_ids: dict[str, str] = {}
+    parent = store.create_conversation()
+    other_parent = store.create_conversation()
+    ids: dict[str, str] = {}
 
     def add_child(name: str, labels: dict[str, str], parent_id: str = parent.id) -> None:
-        child_ids[name] = conversation_store.create_conversation(
+        ids[name] = store.create_conversation(
             kind="sub_agent", title=name, parent_conversation_id=parent_id, labels=labels
         ).id
 
-    # More children than one listing page holds, so the paging side crosses a page.
-    for i in range(110):
+    for i in range(4):
         add_child(f"agent-{i}", {"native.id": f"agent-{i}", "native.call": f"call-{i}"})
     add_child("older", {"native.id": "shared"})
     add_child("newer", {"native.id": "shared"})
-    add_child("archived-duplicate", {"native.id": "shared"})
-    add_child("archived", {"native.id": "archived-only"})
-    for name in ("archived-duplicate", "archived"):
-        conversation_store.update_conversation(child_ids[name], archived=True)
+    # Each exact match is older than a value that differs only by case or a trailing space.
+    add_child("exact-case", {"native.id": "AbC"})
+    add_child("other-case", {"native.id": "abc"})
+    add_child("exact-space", {"native.id": "trail"})
+    add_child("other-space", {"native.id": "trail "})
     add_child("elsewhere", {"native.id": "shared", "native.call": "call-3"}, other_parent.id)
+    for name, value in (("archived-0", "shared"), ("archived-1", "only"), ("archived-2", "x")):
+        add_child(name, {"native.id": value})
+        store.update_conversation(ids[name], archived=True)
+    return parent.id, ids
 
-    paged = ConversationStore.find_sub_agent_children_by_label(
-        conversation_store, parent.id, label_values, limit=limit
+
+def _every_match(
+    find_page: Callable[..., PagedList[Conversation]],
+    parent_id: str,
+    label_values: dict[str, list[str]],
+) -> list[Conversation]:
+    matches: list[Conversation] = []
+    after = None
+    while True:
+        page = find_page(parent_id, label_values, after=after)
+        matches += page.data
+        if not page.has_more or page.last_id is None:
+            return matches
+        after = page.last_id
+
+
+@pytest.mark.parametrize(
+    ("label_values", "expected"),
+    [
+        ({"native.id": ["shared"]}, ["newer", "older"]),
+        ({"native.id": ["only"]}, []),
+        ({"native.id": ["missing"]}, []),
+        (
+            {"native.id": ["agent-1", "agent-3"], "native.call": ["call-0", "call-1"]},
+            ["agent-3", "agent-1", "agent-0"],
+        ),
+        ({"native.id": [], "native.call": ["call-2"]}, ["agent-2"]),
+        ({"native.id": ["AbC"]}, ["exact-case"]),
+        ({"native.id": ["trail"]}, ["exact-space"]),
+    ],
+    ids=["duplicates", "archived", "miss", "two-keys", "empty-key", "case", "trailing-space"],
+)
+def test_sub_agent_label_pages_match_the_child_listing(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    label_values: dict[str, list[str]],
+    expected: list[str],
+) -> None:
+    """Paged to the end, the window read returns what listing every child does."""
+    parent_id, ids = _label_lookup_parent(conversation_store, monkeypatch)
+    # Three children a window: the first is all archived, and every match lies beyond it.
+    monkeypatch.setattr(_WINDOW, 3)
+
+    listed = _every_match(
+        functools.partial(
+            ConversationStore.find_sub_agent_children_by_label_page, conversation_store
+        ),
+        parent_id,
+        label_values,
     )
+    direct = _every_match(
+        conversation_store.find_sub_agent_children_by_label_page, parent_id, label_values
+    )
+
+    assert direct == listed
+    assert [child.id for child in direct] == [ids[name] for name in expected]
+
+
+def test_sub_agent_label_page_examines_one_window_whatever_it_matches(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A window of archived children is one statement: no match, and a cursor past it."""
+    parent_id, ids = _label_lookup_parent(conversation_store, monkeypatch)
+    monkeypatch.setattr(_WINDOW, 3)
+
     with recorded_statements(db_uri) as statements:
-        direct = conversation_store.find_sub_agent_children_by_label(
-            parent.id, label_values, limit=limit
+        first = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {"native.id": ["shared"]}
+        )
+    second = conversation_store.find_sub_agent_children_by_label_page(
+        parent_id, {"native.id": ["shared"]}, after=first.last_id
+    )
+
+    assert (first.data, first.last_id, first.has_more) == ([], ids["archived-0"], True)
+    assert len([s for s in statements if s.startswith("SELECT")]) == 1
+    # The second window holds other-space, exact-space and other-case: no match either.
+    assert (second.data, second.last_id, second.has_more) == ([], ids["other-case"], True)
+    assert conversation_store.find_sub_agent_children_by_label_page(parent_id, {}) == PagedList()
+
+
+def test_sub_agent_label_page_keeps_a_subclass_on_its_own_listing(db_uri: str) -> None:
+    """A subclass whose listing hides rows keeps hiding them until its own class body opts in."""
+
+    class HidesChildren(SqlAlchemyConversationStore):
+        def list_conversations(self, *args: Any, **kwargs: Any) -> PagedList[Conversation]:
+            page = super().list_conversations(*args, **kwargs)
+            page.data = [child for child in page.data if child.title != "hidden"]
+            return page
+
+    class OptsIn(HidesChildren):
+        _CHILD_LABEL_WINDOW_READ = True
+
+    class InheritsTheOptIn(OptsIn):
+        pass
+
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    for title in ("hidden", "shown"):
+        store.create_conversation(
+            kind="sub_agent", title=title, parent_conversation_id=parent.id, labels={"id": "a"}
         )
 
-    assert direct == paged
-    assert [child.id for child in direct] == [child_ids[name] for name in expected]
-    # A miss, the usual case for a new sub-agent, is one query however many children there are.
-    if not expected:
-        assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) <= 1
+    titles = {
+        cls: sorted(
+            child.title or ""
+            for child in cls(db_uri)
+            .find_sub_agent_children_by_label_page(parent.id, {"id": ["a"]})
+            .data
+        )
+        for cls in (HidesChildren, OptsIn, InheritsTheOptIn)
+    }
+
+    assert titles == {
+        HidesChildren: ["shown"],
+        OptsIn: ["hidden", "shown"],
+        InheritsTheOptIn: ["shown"],
+    }

@@ -1,0 +1,332 @@
+# React 19 migration
+
+- Status: proposed. Step 0 (prototype) not started.
+- Scope: OSS web app (`web/`), the embed build consumed by the managed host, and
+  the Electron/iOS/Android shells that load the served SPA.
+- Line numbers below are as of `ad752576f4`. Prefer the named symbol when a line
+  has moved.
+
+## Decisions
+
+Each decision is final unless a later PR revises this doc.
+
+| ID | Decision | Reason |
+|---|---|---|
+| D1 | **Runtime default is React 18.** If any toggle mechanism fails (a missing alias, shim or bootstrap, a failed chunk load, a bad flag or storage value, an early React import), the app runs on 18. | 18 is known-good. There is no evidence yet that the app works on 19. |
+| D2 | **Unit tests run on React 19 only.** No test support for both versions. | 19 is the target. A 19-only suite is simpler. D9 and E2E guard 18 at runtime. |
+| D3 | **Installed `react`/`react-dom` stay 18** (catalog). 19 comes only through the aliases `react-19` / `react-dom-19`. | Whatever `react` resolves to with no extra plumbing is the runtime fallback (D1). Installing 19 and pinning the runtime back with an alias fails toward 19. |
+| D4 | **Toggle mechanism: shim + globals + async bootstrap** ("approach C"). Every `react*` specifier resolves to a CJS shim exporting `globalThis.<override> ??= require("react-18…")`. A bootstrap lazy-loads 19 into the globals before the app imports React. | One build; only React exists twice. Works in every browser. Plain bundler aliasing, so dev and prod behave the same. The managed host already runs this pattern in production. |
+| D5 | The toggle works in the **prod build and the Vite dev server**. Switching is a page reload; no server restart, no rebuild. | Developers need to flip versions locally. |
+| D6 | **Rejected: approach A** (two full builds, server picks `index.html`). | +42% raw dist. 362 of the 364 changed JS files differ only in hashed import names. Needs server, packaging and mixed-fleet asset changes. The dev toggle needs a restart. |
+| D7 | **Rejected: approach B** (one build with React external, an import map picks vendor ESM files). | Import maps need Safari/iOS 16.4; the build targets `safari15`/`ios15` (`web/vite.config.ts:411`). Dev needed workarounds: fake `https://…invalid` specifiers, and removing React from `@vitejs/plugin-react`'s `optimizeDeps`. Needs four vendor builds ({18,19} × {dev,prod}). It did work headlessly, so it stays the fallback if C fails step 0. |
+| D8 | **The embed has no OSS-side toggle.** The host decides which React the embed runs on. | The embed imports bare `react*` (externals), which the host resolves through its own shims. |
+| D9 | **While 18 is the runtime default, lint bans 19-only APIs.** | No unit test runs on 18 after PR 6. |
+| D10 | **An escape hatch back to 18 that does not depend on the app working**: `?react=18`, and a "Reload on React 18" action in the top-level error boundary. | If the app crashes on 19, the ⌘K toggle is unreachable. |
+| D11 | **Pin 19 exactly** (`19.2.9`). | `^19.2.0` resolved to 19.3.1 in a fresh install. |
+| D12 | Removing 18 is a separate, later PR. PR 8 names the target removal version in a deprecation note. | Repo deprecation rule. |
+| D13 | Step 0 prototype first, in a throwaway worktree. PRs 6–8 start only after its acceptance criteria pass. | PRs 6–7 rest on mechanics that have not been demonstrated yet. |
+
+## Current state
+
+- `react`/`react-dom` are `^18.2.0` (resolved 18.3.1) in three places: `web/package.json:99-100`, `pnpm-workspace.yaml` `catalog:` (`:33-34`), and the global `overrides: react/react-dom: "catalog:"` (`:74-75`).
+- `@types/react` / `@types/react-dom` are already 19.2.x. TypeScript uses the `react-jsx` transform. Build: Vite 8 (rolldown) with `@vitejs/plugin-react` 6. No React Compiler.
+- Legacy APIs: none. No `ReactDOM.render`, `findDOMNode`, `defaultProps`, `propTypes`, string refs, legacy context, `react-dom/test-utils` or `react-test-renderer`. The root uses `createRoot` (`web/src/main.tsx`).
+- The ~45 `forwardRef` calls and `<Ctx.Provider>` usages are valid on 18 and 19; keep them while 18 is supported. `web/src/components/ui/button.tsx` and `input.tsx` document why `forwardRef` is needed on 18.
+- React-coupled deps: every upstream peer range allows 19, except `@emoji-mart/react@1.1.1` (`^16.8 || ^17 || ^18`, no newer release). `@lobehub/icons` / `@lobehub/fluent-emoji` declare 19 only and run on 18 today; the global override hides this.
+- Shells: Electron's main window and the iOS (`WKWebView`) and Android (`WebView`) apps load the served SPA, so they follow its toggle.
+  - Electron's update-overlay and server-selector pages are separate builds (`web/vite.update-overlay.config.ts`, `web/vite.server-selector-v2.config.ts`). They use the installed React (18) and get no toggle.
+- Embed: `web/vite.embed.config.ts` `SHARED_EXTERNALS` (`:344`) is `react`, `react-dom`, `react/jsx-runtime`, `react-router`, `react-router-dom`.
+  - These are exact-match externals, so subpaths like `react-dom/client` are bundled.
+  - `resolveExternalCjsRequire` (`:130`, wired at `:365`) rewrites rolldown's `__require` of externals to the statically imported ESM namespaces.
+- The SPA server rewrites `index.html` once at startup (`_rewrite_web_ui_index`, `omnigent/server/app.py:815`; served by `_SPAStaticFiles`, `:7208`). It injects `window.__OMNIGENT_BASE_PATH__` for non-root mounts. `web/index.html` already has an inline script (`:72`) before the module script (`:89`).
+
+## Findings
+
+### F1: pnpm overrides and aliases (reproduced in the repo and in an isolated repo)
+
+- A global `overrides: react: X` does **not** rewrite an aliased dependency key (`react-19: npm:react@19.2.9` stays 19.2.9).
+- It **does** rewrite the alias package's own `react` dependency. With 18 installed, `react-dom-19` gets linked to `react@18.3.1`, and the reverse holds when 19 is installed.
+- Loading the mismatched pair directly throws. With `react-dom-19/client` + React 18: `Cannot read properties of undefined (reading 'S')`. With `react-dom-18/client` + React 19: `… (reading 'ReactCurrentBatchConfig')`.
+- pnpm gives no warning because `strictPeerDependencies: false`. `check_npm_peers.py` reads the rewritten lock metadata, so it can't catch this.
+- Consequence: never let the 19 DOM package resolve `react` through `node_modules`.
+  - In bundles, the shim aliases intercept `react-dom-19`'s internal `require("react")`.
+  - In tests, the Node resolve hook does (PR 6).
+  - A parent-scoped override (`"react-dom@19>react": "19.2.9"`) is untested.
+- Catalog entries with `npm:` aliases are accepted.
+
+### F2: The embed bundles `react-dom/client` (a live managed bug when the host runs 19)
+
+- `react-dom/client` isn't in `SHARED_EXTERNALS`, so the embed bundles React 18's `react-dom/client.js`. That file is a wrapper: `var m = require('react-dom'); exports.createRoot = m.createRoot`.
+- The host supplies `react-dom`. React DOM 19's main entry has no `createRoot` (it moved to `react-dom/client`).
+- So on a host running 19, `createRoot` from the embed's bundled `react-dom/client` is `undefined`, and `web/src/lib/copyMarkdown.tsx:2` breaks.
+- If the installed version were ever 19, the embed would bundle a whole private React DOM 19 client (~180 KB) next to the host's renderer.
+- Fix: PR 4.
+
+### F3: Unit-suite blast radius
+
+React swapped at the pnpm level. 8 workers, `CI=true`, Node 22.
+
+| | React 18.3.1 | React 19.2.9 |
+|---|---|---|
+| Files passed / failed | 1,783 / 0 | 1,773 / 10 |
+| Tests passed / failed | 37,847 / 0 | 37,833 / 14 |
+| Wall time | 713 s | 751 s |
+
+- 13 tests fail only on 19; each one was rerun alone on both versions. The causes:
+  - React-generated ID format changed from `:r…:` to `_r_…_` (3 tests). Test-only.
+  - Callback-ref cleanup calls `dispose()` a second time (3 parameterized cases). `TerminalSession.dispose()` is idempotent, so this is test-only.
+  - **Real bug (2 tests):** `SpacePendingInputPopover`'s MutationObserver re-arms on React 19's transient `name`/`type` rewrites of controlled radios. Diagnostic: 18 → 1 re-arm; 19 → 11 re-arms and 30 input mutations in 1.3 s.
+  - React Query notification / `act` / fake-timer timing (5 tests in 4 areas). Not proven to share one fix.
+- 1 test is a pre-existing order-dependent race that also fails alone on 18: Mermaid in `message.test.tsx`.
+- Install: exactly one `react@19.2.9` and one `react-dom@19.2.9`. `scheduler` moves from 0.23.2 to 0.27.0.
+- No new warning types. The 18-only "ref callback returned a value" warning (301 occurrences) disappears on 19. No global fail-on-console policy exists.
+- Not covered by the suite:
+  - the emoji picker (mocked);
+  - Lobehub icons (mocked in `web/src/test-setup.ts`);
+  - forwarded-ref cleanups. Three merge helpers drop a callback ref's returned cleanup:
+    - `web/src/hooks/useInertRef.ts:64`;
+    - `web/src/components/composer/ChatComposer.tsx:601`;
+    - `web/src/components/composer/ComposerContextRing.tsx:84`.
+
+### F4: Dist size
+
+- **A (two builds, measured):**
+  - 535 of 900 files are byte-identical: all CSS, fonts, images and workers, plus every chunk that doesn't transitively reach React.
+  - 364 JS files differ; only 2 contain React code.
+  - Shared `assets/` growth: +16.4 MB raw (+42%), about +45% zipped.
+- **B (measured):**
+  - Both vendor sets add ~111 KB gzip on disk. Per client: React 18 prod set ~48 KB gzip, React 19 ~63 KB.
+  - The app chunks are the same files for both versions.
+  - The main entry gets ~54 KB smaller once React is external.
+- **C (expected):** close to B. React 18 is eager, React 19 is one lazy chunk (~63 KB gzip, prod), and the app chunks are shared. Step 0 measures it.
+
+### F5: CommonJS deps that `require("react")`
+
+- With React external or shimmed, rolldown emits a `__require("react")` stub that throws in the browser.
+- Direct CJS importers in the prod graph: `ansi-to-react` and `use-sync-external-store` (`shim`, `shim/with-selector`, `with-selector`; v1.6.0 and v1.7.0).
+- `resolveExternalCjsRequire` fixes this. B used it in both prod and dev pre-bundling, and it worked.
+- For C, shims are aliased, not external, so rolldown should bundle the CJS shim normally. Step 0 confirms there are no `__require` stubs.
+
+### F6: `react-is`
+
+- Recharts 3.10.1 bundles `react-is@19.3.0` next to React 18 today. `isFragment(<React 18 Fragment>)` returns `false`, a pre-existing mismatch.
+- On 19 it matches. Under C, decide in step 0 whether `react-is` also goes through a shim (an 18/19 pair).
+
+### F7: Vitest dependency externalization
+
+- Vitest loads `node_modules` dependencies with Node, without Vite transforms.
+- `resolve.alias` / `test.alias` only reach inlined modules, and are not applied to `require`.
+- So aliasing alone leaves `@testing-library/react` on the installed React, two Reacts in one test.
+- `module.registerHooks` (sync resolve hooks; available in local Node 22.19 and 24) covers both `require` and `import`. Step 0 checks it against Vitest workers.
+
+### F8: The managed host's existing opt-in (the pattern D4 copies)
+
+- Package aliases `react-19` / `react-dom-19`. The installed React stays 18.
+- A bundler alias sends every `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `react-dom/client` and `react-dom/server` to a ≤9-line CJS shim: `globalThis.<OVERRIDE> ??= require('react-18'); module.exports = globalThis.<OVERRIDE>`.
+  - `react-18*` is a bundler alias to the installed package's resolved path.
+  - The host's shim **throws** if 19 was requested and the override isn't set yet. OSS falls back to 18 instead (D1).
+- An inline `index.html` script sets a version global: a `localStorage` override, then the server-injected flag (default off), defaulting to 18.
+- The entry awaits a setup step that `import()`s the 19 packages in dependency order into the globals: `react` first, then the jsx runtimes and `react-dom`, then `react-dom/client` and `server`. They sit in one preloaded chunk. 18 stays eager.
+- Libraries are not duplicated; they must work on both versions. Lint rules keep source code 19-clean. Browser E2E runs on both versions; unit tests use one.
+- Since the embed's bare externals go through these shims, **the host's flag flips the embed to 19 with no embed rebuild.**
+- Known host-side risks:
+  - The host's react-router (6.4.1) was never officially validated on 19.
+  - The embed route has no dual-version E2E coverage.
+
+## Fail-safe matrix (D1)
+
+| Failure | Result |
+|---|---|
+| Whole alias/shim layer or bootstrap missing, or a new entry that skips the bootstrap | Installed React = 18 |
+| Some `react*` specifier not shimmed (partial alias layer, e.g. a new subpath) | Build fails (PR 7 build check). Not a runtime fallback: an unshimmed `react-dom/client` loads React 18's wrapper, which `require`s the shimmed `react-dom`, gets DOM 19 and has no `createRoot` (as in F2) |
+| Selector input missing, invalid, or not exactly `"19"`/`true` | 18 |
+| Stored `"18"` while the server default is 19 | 18 (an explicit choice beats the default) |
+| `localStorage`/`sessionStorage` throws | 18 |
+| Server doesn't inject the default (older server, mixed fleet) | 18 |
+| `import()` of the 19 chunk rejects (network, 404, stale deploy) | Nothing from 19 evaluated → 18 |
+| React was imported before the bootstrap (shim already pinned 18) | Stay on 18, `console.warn`; throw in dev and tests |
+| `version` mismatch after loading 19 | Not committed → 18 |
+| Evaluation throws after the first 19 global is set | `sessionStorage["omnigent:react19-failed"]=1` + reload → 18 for the browser session. If writing the marker throws: `location.replace` with `?react=18`. Never reload without one of the two |
+| App crashes on 19 | Error-boundary action or `?react=18` → 18, stored as `"18"` |
+| React 19 code leaks into an eager chunk | Build fails (PR 7 build check) |
+| App code imports `react-19*` directly | Lint fails (PR 7) |
+
+## Step 0: prototype (throwaway worktree, not a PR)
+
+Must demonstrate all of these before PRs 6–8:
+
+- [ ] **Tests:** a Vitest worker `--import` of a `module.registerHooks` resolve hook, plus a `test.alias` mapping, puts both app code and `@testing-library/react` on one 19 instance.
+  - The self-check in test setup fails when the hook is removed.
+  - The full suite results match the pnpm-swap run in F3.
+- [ ] **Shims, prod build:**
+  - named imports (`import { useState } from "react"`) work through the CJS shim;
+  - no `__require("react")` stubs;
+  - exactly one React per selected version.
+- [ ] **Shims, Vite dev server:**
+  - named imports work through the shim, including in pre-bundled deps (`optimizeDeps`);
+  - the shim form is decided: a local workspace package or a source file;
+  - whether React has to be removed from `@vitejs/plugin-react`'s forced `optimizeDeps` includes is known;
+  - React Refresh/HMR runtime works on 18 and 19.
+- [ ] **19 chunk:**
+  - one `import()` fetches everything; a fetch failure evaluates nothing;
+  - CJS-wrapped modules evaluate lazily and in order (react → runtimes/dom → client).
+- [ ] **Build check:** fails on a 19 module outside the `react-19` chunk, on a missing React 18 in the entry's static closure, and on an unshimmed `react*` specifier (e.g. drop the `react-dom/client` alias).
+- [ ] `react-is` handling decided (F6).
+- [ ] Sizes compared with baseline: eager entry, lazy 19 chunk, total.
+- [ ] Headless smoke (Node + jsdom, as B did): render with hooks, context, `forwardRef` and `flushSync` on each version, including one real built app chunk.
+- If any item fails, record it here and reconsider D4 against D7 (B plus an import-map polyfill or dropping iOS 15).
+
+## PR plan
+
+All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local full-suite run on 19: a throwaway worktree with the catalog set to `19.2.9`.
+
+### PR 1: test fixes (test-only)
+
+- ID normalization accepts `:r…:` and `_r_…_`; reuse one helper if one exists:
+  - `web/src/pages/InboxPage.test.tsx` (flag-off markup equality cases);
+  - `web/src/pages/TasksPage.test.tsx` (the same, list actions);
+  - `web/src/components/composer/SessionHarnessPicker.test.tsx` ("without a ⌘K source … renders the same picker").
+- `web/src/components/blocks/TerminalView.test.tsx`: in "redials a $kind bridge after external recovery…", assert one effective dispose (calling it twice is fine) instead of `toHaveBeenCalledTimes(1)`.
+- Wait for React Query's observer notification (`waitFor`, or a flush under fake timers) instead of asserting synchronously:
+  - `web/src/hooks/useScheduledTasks.test.tsx` ("keeps asking once the viewer's day has moved on…");
+  - `web/src/newPullRequestPage/hooks/useSessionPullRequests.removalProgress.test.tsx` ("ends a batch that breaks off…");
+  - `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx` ("says the machine isn't answering once retries run out…" and "…right after a resume"; shared fake-timer helper);
+  - `web/src/projectHome/FactorySmokeJourneys.test.tsx` ("uses both header rows and preserves settings drafts (pending query \"\")").
+  - A case that turns out to be a product bug moves to its own PR.
+- `web/src/components/ai-elements/message.test.tsx` ("leaves Escape to the fullscreen diagram…", pre-existing race): wait for the `svg` inside `.chat-mermaid`, not anywhere in `document`.
+
+### PR 2: popover re-arm fix (runtime bug on 19)
+
+- `web/src/spaces/host/SpacePendingInputPopover.tsx` (the MutationObserver at `:175`): ignore attribute mutations that leave the value unchanged. Use `attributeOldValue: true` and compare, or skip `name`/`type` on `input`. Genuine content, size and structure changes still re-arm.
+- Test: in `SpacePendingInputPopover.test.tsx`, re-render controlled radios and assert one re-arm. The existing "answers a tap on an option's text…" and "re-arms on any change inside it…" cases pass on 18 and 19.
+
+### PR 3: forward ref-callback cleanups (runtime)
+
+- `useInertRef.ts:64`, `ChatComposer.tsx:601`, `ComposerContextRing.tsx:84`: collect what each callback ref returns.
+  - Return a cleanup that calls the collected cleanups, or calls `ref(null)` for refs that returned nothing.
+  - On 18 the return is ignored and React calls the merged ref with `null`, which detaches each ref.
+  - Use one shared helper for all three sites.
+- Test: `web/src/hooks/useInertRef.test.tsx` gets a cleanup-returning callback case.
+
+### PR 4: embed `react-dom/client` external (managed bug fix, F2; ship first)
+
+- `web/vite.embed.config.ts` `SHARED_EXTERNALS`: add `"react-dom/client"`. The `resolveExternalCjsRequire` table picks it up.
+- `web/src/embed.tsx` header comment: list it.
+- Check: the built `dist-embed` inlines no `react-dom/client` code, and its import of `react-dom/client` is bare.
+- Host side: it already aliases `react-dom/client` to its shim, so nothing else is needed after sync.
+
+### PR 5: drop `@emoji-mart/react`
+
+- `web/src/components/ProjectIconPicker.tsx` (`lazy(() => import("@emoji-mart/react"))`): replace it with a ref-mounted `Picker` from `emoji-mart` (already a direct dependency, `web/package.json:86`), which is what the wrapper does.
+- Remove `@emoji-mart/react` from `web/package.json` and the lockfile. Adjust the mock in `ProjectIconPicker.test.tsx`.
+- Fallback if the replacement isn't trivial: keep the package and document the unsupported peer.
+
+### PR 6: `react-19` alias, tests on 19 only
+
+- `web/package.json` devDependencies: `"react-19": "npm:react@19.2.9"`, `"react-dom-19": "npm:react-dom@19.2.9"`, unless PR 7 already added them. Add `react-is-19` if step 0 requires it. The installed `react`/`react-dom` stay `catalog:` 18.
+- Run `dev/lint/lint_pnpm_override_consistency.py`; follow `CONTRIBUTING.md` dependency notes.
+- New `web/test/react19-hooks.mjs`: `module.registerHooks({ resolve })` maps `^react(/.*)?$` → `react-19…` and `^react-dom(/.*)?$` → `react-dom-19…`, by realpath.
+- `web/vite.config.ts` `test` block (`:361`):
+  - register the hook via worker `execArgv` (`--import`; the exact Vitest 4 option comes from step 0);
+  - add the same mapping to `test.alias`.
+  - Test mode only.
+- `web/src/test-setup.ts`:
+  - assert `React.version` and `ReactDOM.version` start with `19.`;
+  - assert the React that `@testing-library/react` resolves is the same instance.
+- `web/.oxlintrc.json` `no-restricted-imports`:
+  - `react`: `use`, `useActionState`, `useOptimistic`;
+  - `react-dom`: `useFormStatus`, `requestFormReset`, `preconnect`, `prefetchDNS`, `preinit`, `preinitModule`, `preload`, `preloadModule`.
+  - Ref-as-prop and `<Context>` used as a provider can't be linted; reviews and E2E (runtime 18) cover them.
+- CI commands are unchanged; the suite now runs on 19.
+- Test Plan: full suite green on 19. Removing the hook locally fails the setup assertion.
+
+### PR 7: shims + fail-safe bootstrap (runtime still always 18)
+
+- Adds the `react-19`/`react-dom-19` aliases (as in PR 6) if PR 6 hasn't landed.
+- Shims for `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `react-dom/client` (plus `react-is` per F6).
+  - CJS form: `module.exports = globalThis.__OMNIGENT_REACT_OVERRIDE ??= require("react-18")`, one global per specifier.
+  - Location and form come from step 0: likely a tiny local workspace package so Vite dev pre-bundles it.
+- `web/vite.config.ts` `resolve.alias`, for `build` and `serve` only, **never** `test`:
+  - `^react$`, `^react/jsx-runtime$`, `^react/jsx-dev-runtime$`, `^react-dom$`, `^react-dom/client$` → the shims;
+  - `react-18*` / `react-dom-18*` → `require.resolve` of the installed packages;
+  - do not catch `react-router*`;
+  - `react-dom/server` is test-only, so it gets no shim.
+- New entry `web/src/boot.ts`, referenced by `web/index.html:89` in place of `/src/main.tsx`: `await setupReactOverride(); await import("./main")`. `main.tsx` is unchanged.
+- `web/src/reactOverride/setupReactOverride.ts` implements the fail-safe matrix:
+  - If `window.__OMNIGENT_REACT_VERSION !== 19` → return (18).
+  - If an override global is already set → stay on 18 (warn; throw in dev and tests).
+  - One `import()` of the `react-19` chunk; a rejection → 18.
+  - Evaluate `react` → set its global → jsx runtimes and `react-dom` → `react-dom/client`. Check `version.startsWith("19.")` at each step.
+  - A throw after the first global is set → write the `sessionStorage` marker, then `location.reload()`. If the write throws → `location.replace` with `?react=18` instead.
+- Build check, a plugin in `web/vite.config.ts` (`generateBundle`):
+  - fail if a module under the realpath of `react-19`/`react-dom-19` lands outside the `react-19` chunk;
+  - fail if the entry's static closure doesn't contain React 18;
+  - fail if a module of the installed `react`/`react-dom` (realpath) is imported by anything other than a shim (through its `react-18*` alias) or a module of the same package. This catches any `react*` specifier without a shim.
+- Lint: imports of `react-19*` are allowed only in `web/src/reactOverride/**`.
+- Unchanged: the embed (externals, D8), and the Electron overlay and server-selector builds (installed 18).
+- Tests:
+  - unit tests for `setupReactOverride` with an injected loader: chunk rejection, version mismatch, early import, evaluation throw, evaluation throw with a throwing `sessionStorage` (→ `?react=18`);
+  - the build check runs on every `vite build`.
+
+### PR 8: toggle (default 18)
+
+- New `web/src/reactOverride/selectReactVersion.js`, a pure function inlined into `index.html` before module scripts via `transformIndexHtml`:
+  - `?react=18` or the `sessionStorage` failure marker → 18. `?react=18` also stores `localStorage["omnigent:react-version"]="18"`.
+  - `?react=19` → 19, and stores `"19"`.
+  - Stored `"18"` → 18; stored `"19"` → 19. Both are checked before the server default.
+  - `window.__OMNIGENT_REACT19_DEFAULT === true` (server-injected) → 19.
+  - Storage writes are best-effort: if one throws, the URL parameter still decides that load.
+  - Anything else, including exceptions → 18.
+  - It sets `window.__OMNIGENT_REACT_VERSION`.
+- Server default:
+  - a frontend-visible flag `react19` (default off) in `omnigent/server/feature_flags.py`;
+  - when on, `_SPAStaticFiles` / `_rewrite_web_ui_index` inject `window.__OMNIGENT_REACT19_DEFAULT=true`;
+  - it must follow the repo feature-flag rules: read at the point of use (per HTML request), choosing between two precomputed `index.html` variants, not cached at startup;
+  - this is a small in-memory/text change, so it needs no load gate;
+  - mixed fleet: a missing injection means 18.
+  - The server default can move to PR 9 if PR 8 should stay client-only.
+- UI:
+  - a ⌘K command "Use React 19 / Use React 18 (reload)" that stores `"19"` or `"18"`;
+  - `web/src/components/RenderErrorBoundary.tsx` shows "Reload on React 18" when running on 19 (navigates with `?react=18`).
+- Deprecation note: name the release in which the 18 path is removed (D12).
+- Tests:
+  - a unit test of `selectReactVersion` over the input matrix (including stored `"18"` with the server default on), a throwing storage, and garbage values;
+  - `tests/server/integration/test_app.py` and `test_base_path.py`: the injection with the flag on and off, and under a base path.
+
+### PR 9 (later): default to 19
+
+- Turn on the server default or the selector default, after running on 19 shows no problems.
+
+### PR 10 (later): remove 18
+
+- The installed `react`/`react-dom` move to 19.
+- Delete the aliases, shims, bootstrap, build check, selector, error-boundary action, lint bans, the `react19` flag and the test hook.
+- Revisit `forwardRef` / `<Ctx.Provider>` usage.
+
+## Order
+
+```text
+step 0 ─┐
+PR 4 (urgent, independent)
+PR 1, PR 2, PR 3, PR 5 (any order)
+        └─> PR 6, PR 7 (either order) ─> PR 8 ─> … PR 9 ─> PR 10
+```
+
+- PR 6 and PR 7 can land in either order. Both need step 0. Whichever lands first adds the `react-19`/`react-dom-19` aliases (D11).
+- PR 6 needs PR 1–3 merged, so the suite is green on 19.
+
+## Managed host follow-ups (outside this repo)
+
+- After PR 4 syncs: no change needed for the host's React 19 opt-in.
+- Recommended: browser E2E of the embed route with the host's opt-in on and off.
+- Check whether the host's sync of `web/` carries PR 6's alias and test hook into its package manager setup, or needs a rewrite rule.
+- Risk: the host's react-router (6.4.1) has never been validated on 19.
+
+## Open questions
+
+- Q1: The exact Vitest 4 option for a worker `--import` (step 0).
+- Q2: The shim's form for Vite dev, a local workspace package or a source file (step 0).
+- Q3: `react-is` shim or not (F6, step 0).
+- Q4: Whether the four timing failures in PR 1 hide a product behaviour change.
+- Q5: Whether the server default in PR 8 lands in PR 8 or PR 9.
+- Q6: The removal version for D12.

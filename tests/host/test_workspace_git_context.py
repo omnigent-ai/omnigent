@@ -7,6 +7,7 @@ refs are written directly. Global configuration lives in a temporary ``HOME``.
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import time
 from pathlib import Path
@@ -599,7 +600,8 @@ async def test_remote_urls_and_their_secrets_never_reach_the_response(tmp_path: 
 
     assert _push_of(response) is not None
     assert response.unsupported_remote_count == 1
-    serialized = _serialized(response)
+    # Commit SHAs are random hex, so drop them before looking for the port's digits.
+    serialized = re.sub(r"[0-9a-f]{40}", "", _serialized(response))
     for leaked in (*_FORBIDDEN_IN_RESPONSES, "8443"):
         assert leaked not in serialized
 

@@ -16,6 +16,8 @@ and the recording protocol for comparing revisions.
 - `find`: search finds edited content without typing into the document.
 - `modes`: Edit, Source, and Preview retain the same saved content.
 - `review`: selected text anchors a comment; an unsent draft remains editable.
+  Preview accepts the same comments on rendered text, highlights existing
+  ones, and activates a comment when its text is clicked.
 - `copy`: copying in Edit pastes as Markdown into plain-text targets (inline
   Markdown for part of a block, the file's source for the whole document) and
   as formatting into rich-text targets. Preview still copies rendered text.
@@ -37,8 +39,9 @@ and the recording protocol for comparing revisions.
 - `project-files`: open Markdown from a project's Files or a ticket's uploaded
   files to view Preview or Source and comment with project permissions. Document
   editing is deferred; project files never mount the rich-text or code editor.
-  Document links follow ordinary browser behavior. In-place file/comment links
-  and project comment permalinks are deferred to a follow-up.
+  Project document links and copied project comment links open the destination
+  in the same viewer. A later-page comment link follows bounded continuation
+  reads; Retry and Load more keep further pages reachable.
 - Desktop with `workspace_direct_access` on, for a host on another machine:
   the first file opened may ask, in a native dialog, to read that host's files
   over SSH. "Not now" keeps reading through the server.
@@ -189,6 +192,11 @@ These runs do not cover every Markdown shape or establish the limits for every m
   including a word split across formatting beside a hidden URL and a plain copy,
   a bold word in an ordered-list parent followed by a nested ordered list,
   and a repeated bold word outside a table containing an escaped pipe.
+  `tests/e2e_ui/comments/test_markdown_preview_comments.py` drags across
+  rendered text spanning bold markup in Preview, saves a comment, checks its raw
+  range and painted highlight, and finds it in Edit; it also clicks a highlight
+  to activate its card. `web/src/shell/MarkdownPreviewComments.test.tsx` holds
+  the rendered-to-source mapping matrix.
   `tests/e2e_ui/comments/test_markdown_editor_comments.py::test_mixed_structures_accumulated_comments_after_autosave`
   edits the mixed fixture, waits for real autosave, then comments on every
   duplicate through the UI, selecting the nested-list parent last. It checks
@@ -273,6 +281,9 @@ instead of treating one comparison clip as complete feature verification.
   raw-HTML parsing when the document has none, and skips layout of off-screen
   blocks; a single paragraph spanning tens of thousands of lines still parses
   slowly in GFM.
+- Preview comments come from rendered text spans tagged with raw-source
+  offsets. Math, Mermaid, images, and generated alert titles cannot anchor a
+  comment. Large-file Preview skips the tagging and keeps the switch-to-edit hint.
 - File editing uses TipTap. Chat Markdown, read-only Preview, and Source use
   different rendering paths; speeding up one does not validate the others.
 - Task-list tokenization and table-start detection bound the source passed to

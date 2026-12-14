@@ -818,36 +818,6 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
     )
 
 
-async def test_attach_terminal_runner_close_propagates_close_code(
-    app: FastAPI,
-) -> None:
-    """
-    A runner-side WS close with code 4404 (terminal not found) is
-    mirrored on the browser side so the UI can show "no such
-    terminal" instead of a generic disconnect.
-
-    :param app: The FastAPI app fixture.
-    """
-    from websockets.exceptions import ConnectionClosedError
-    from websockets.frames import Close
-
-    class _ImmediateCloseConn(_FakeRunnerWSConn):
-        async def recv(self) -> bytes | str:
-            close = Close(4404, "terminal not found or not running")
-            raise ConnectionClosedError(close, None, None)
-
-    factory = _FakeRunnerWSFactory(_ImmediateCloseConn())
-    set_runner_ws_factory(factory)
-
-    with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_missing/attach"
-    ) as ws:
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            ws.receive_bytes()
-
-    assert exc_info.value.code == 4404
-
-
 # ── WS attach: local fallback when no ws factory ─────────
 
 
@@ -982,39 +952,20 @@ def _served_on_loopback(app: FastAPI) -> Iterator[int]:
     [(1006, 1011), (1005, 1011), (4404, 4404)],
 )
 async def test_a_runner_close_ends_the_live_attach_with_a_code_it_can_send(
-    runner_code: int, browser_code: int, runner_client_reset: None
+    app: FastAPI, runner_code: int, browser_code: int
 ) -> None:
-    """An aborted runner tunnel (1006) closes the attach with 1011, over real uvicorn.
-
-    No close frame may carry 1005 or 1006. Before, the route tried to, websockets refused,
-    and the attach stayed open. Browsers and the CLI both reconnect on 1011.
-    """
+    """A runner close ends the live attach with a close frame a client can receive."""
     from websockets.asyncio.client import connect
     from websockets.exceptions import ConnectionClosed
 
-    conv_store = _StubConversationStore()
-    conv_store.add("conv_alice")
-    perm_store = _StubPermissionStore()
-    perm_store.add_grant("alice@example.com", "conv_alice", LEVEL_OWNER)
-    app = FastAPI()
-    app.include_router(
-        create_terminal_attach_router(
-            auth_provider=UnifiedAuthProvider(source="header"),
-            permission_store=perm_store,  # type: ignore[arg-type]
-            conversation_store=conv_store,  # type: ignore[arg-type]
-        ),
-        prefix="/v1",
-    )
     conn = _FakeRunnerWSConn(
         close_code=runner_code, close_reason="tunnel aborted", wait_close_after=1
     )
     set_runner_ws_factory(_FakeRunnerWSFactory(conn))
 
     with _served_on_loopback(app) as port:
-        url = f"ws://127.0.0.1:{port}/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach"
-        async with connect(
-            url, additional_headers={"X-Forwarded-Email": "alice@example.com"}
-        ) as ws:
+        url = f"ws://127.0.0.1:{port}/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+        async with connect(url) as ws:
             await ws.send(b"whoami\n")
             with pytest.raises(ConnectionClosed) as closed:
                 await asyncio.wait_for(ws.recv(), timeout=budget(5.0))
