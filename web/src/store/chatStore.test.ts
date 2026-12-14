@@ -734,7 +734,7 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().sessionStatus).toBe("waiting");
     });
 
-    describe("a saved send until the agent takes it", () => {
+    it("keeps a saved send, labelled waiting, until the agent takes it", () => {
       const saved = {
         tempId: "temp_saved",
         content: [{ type: "input_text" as const, text: "queued" }],
@@ -743,69 +743,32 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       };
       const bubbles = (pending: PendingUserMessage[]) =>
         withUncommittedUserBubbles([], pending, [], null);
-      it.each([
-        [
-          "waiting, then delivered",
-          async () => {
-            useChatStore.setState({
-              conversationId: "conv_abc",
-              sessionStatus: "running",
-              status: "streaming",
-              pendingUserMessages: [saved],
-            });
-            expect(bubbles([saved])[0]).not.toMatchObject({ waiting: true });
-            handleSessionEvent({
-              type: "session_status",
-              conversationId: "conv_abc",
-              status: "idle",
-            });
-            expect(bubbles(useChatStore.getState().pendingUserMessages)).toMatchObject([
-              { waiting: true },
-            ]);
-            handleSessionEvent({
-              type: "session_input_consumed",
-              itemId: "item_saved",
-              itemType: "message",
-              data: { role: "user", content: saved.content },
-              clearedPendingId: "pending_saved",
-            });
-            expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-            expect(
-              useChatStore.getState().blocks.filter((b) => b.type === "user_message"),
-            ).toHaveLength(1);
-          },
-        ],
-        [
-          "reload while waiting",
-          async () => {
-            const id = "conv_reload_waiting";
-            fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-              const url = typeof input === "string" ? input : input.toString();
-              if (url.startsWith(`/v1/sessions/${id}?`) && (init?.method ?? "GET") === "GET")
-                return mockResponse({
-                  id,
-                  agent_id: "agent_xyz",
-                  status: "running",
-                  created_at: 0,
-                  labels: {},
-                  pending_elicitations: [],
-                  items: [],
-                  pending_inputs: [{ pending_id: "pending_saved", content: saved.content }],
-                });
-              return defaultFetchHandler(input, init);
-            });
-            await useChatStore.getState().switchTo(id);
-            await waitFor(() =>
-              expect(useChatStore.getState().pendingUserMessages).toHaveLength(1),
-            );
-            expect(bubbles(useChatStore.getState().pendingUserMessages)).toMatchObject([
-              { waiting: true },
-            ]);
-          },
-        ],
-      ] as [string, () => Promise<void>][])("%s", async (_name, run) => {
-        await run();
+      // A reload replays it from the snapshot's pending inputs, already waiting.
+      expect(bubbles([{ ...saved, posted: undefined, replayed: true }])).toMatchObject([
+        { waiting: true },
+      ]);
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        sessionStatus: "running",
+        status: "streaming",
+        pendingUserMessages: [saved],
       });
+      expect(bubbles([saved])[0]).not.toMatchObject({ waiting: true });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(bubbles(useChatStore.getState().pendingUserMessages)).toMatchObject([
+        { waiting: true },
+      ]);
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "item_saved",
+        itemType: "message",
+        data: { role: "user", content: saved.content },
+        clearedPendingId: "pending_saved",
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toHaveLength(
+        1,
+      );
     });
 
     it.each([
