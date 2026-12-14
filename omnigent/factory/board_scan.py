@@ -22,7 +22,6 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeE
 from omnigent.entities import Conversation, Project
 from omnigent.factory.assignees import Roles, project_roles
 from omnigent.factory.background import background_scope
-from omnigent.factory.identity_store import effective_router
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages, review_stage
@@ -239,7 +238,6 @@ class BoardScan:
             scan_stages = {stage.id: stage.name for stage in board if not stage.is_complete}
             finished_stages = [stage.id for stage in board if stage.is_complete]
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
-            router_id = effective_router(factory_settings(project.config), list(roles.names))
             after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
             attempts = deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
@@ -481,9 +479,13 @@ class BoardScan:
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
                         return
                     if reminded:
-                        target = await asyncio.to_thread(
-                            self._role_session, project, router_id, roles
-                        )
+                        # Read the router once per pass, even when it is offline.
+                        if not router_loaded:
+                            router_session = await asyncio.to_thread(
+                                self._role_session, project, roles.router, roles
+                            )
+                            router_loaded = True
+                        target = router_session
                         if target is None:
                             continue
                         event_id = follow_up_id
@@ -493,7 +495,7 @@ class BoardScan:
                         )
                         # The router's own reminder stays in its digest key: it heard already.
                         reached_role = (
-                            target is not None and assignee_role(ticket.labels) != router_id
+                            target is not None and assignee_role(ticket.labels) != roles.router
                         )
                         event_id = role_id if reached_role else digest_id
                     attempts += 1

@@ -21,6 +21,7 @@ from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
     SqlAlchemyProjectIdentityStore,
+    effective_router,
     retired_identities,
 )
 from omnigent.factory.project_settings import factory_settings
@@ -61,16 +62,21 @@ class Roles:
     retired: frozenset[str] = frozenset()
     # Each identity's active session, from the same page, so a scan needs no second read.
     sessions: Mapping[str, str | None] = field(default_factory=dict)
+    # The identity that receives routed events, from the same settings read as the retirements.
+    router: str | None = None
 
 
 def project_roles(identities: SqlAlchemyProjectIdentityStore, project: Project) -> Roles:
     """*project*'s roles, from one bounded read; retirements come from its settings."""
     page = identities.list_identities(project.id, limit=IDENTITY_MAX_COUNT + 1)
-    retired = retired_identities(factory_settings(project.config))
+    settings = factory_settings(project.config)
+    retired = retired_identities(settings)
+    ids = [identity.id for identity in page.items]
     return Roles(
         {identity.id: identity.name for identity in page.items},
         frozenset(retired),
         {identity.id: identity.active_session_id for identity in page.items},
+        effective_router(settings, ids),
     )
 
 
