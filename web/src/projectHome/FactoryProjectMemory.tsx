@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { skipToken, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { FileTree, useFileTree } from "@/components/file-tree/vendored";
 import { FILE_TREE_THEME, WORKSPACE_FILE_TREE_CLASS } from "@/components/file-tree/fileTreeStyle";
@@ -30,18 +30,43 @@ export function FactoryProjectMemory({
     enabled: active,
     retry: false,
   });
-  const paths = useMemo(
-    () =>
-      entries.data?.pages.flatMap((page) => page.entries.map(({ path }) => path.slice(1))) ?? [],
-    [entries.data],
-  );
+  const treeEntries = useMemo(() => {
+    const entryPaths =
+      entries.data?.pages.flatMap((page) => page.entries.map(({ path }) => path.slice(1))) ?? [];
+    const folders = new Set<string>();
+    for (const path of entryPaths) {
+      const segments = path.split("/");
+      for (let depth = 1; depth < segments.length; depth++) {
+        folders.add(segments.slice(0, depth).join("/"));
+      }
+    }
+    const occupiedPaths = new Set([...entryPaths, ...folders]);
+    return new Map(
+      entryPaths.map((path) => {
+        let treePath = path;
+        if (folders.has(path)) {
+          const label = `${path.split("/").at(-1)} (entry)`;
+          treePath = `${path}/${label}`;
+          for (let suffix = 2; occupiedPaths.has(treePath); suffix++) {
+            treePath = `${path}/${label} ${suffix}`;
+          }
+        }
+        return [treePath, `/${path}`];
+      }),
+    );
+  }, [entries.data]);
+  const paths = useMemo(() => [...treeEntries.keys()], [treeEntries]);
+  // The tree keeps its initial callback while later pages can move entries into folders.
+  const currentEntries = useRef(treeEntries);
+  currentEntries.current = treeEntries;
   const { model } = useFileTree({
     paths,
     initialExpansion: "closed",
     flattenEmptyDirectories: false,
     onSelectionChange: (selected) => {
       const path = selected.at(-1);
-      if (path && !path.endsWith("/")) setSelectedPath(`/${path}`);
+      const entryPath = path ? currentEntries.current.get(path) : undefined;
+      if (entryPath) setSelectedPath(entryPath);
     },
   });
   useEffect(() => model.resetPaths(paths), [model, paths]);

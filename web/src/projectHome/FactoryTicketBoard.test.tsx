@@ -3119,6 +3119,54 @@ describe("Factory Summary navigation", () => {
     ).toEqual([]);
   });
 
+  // Guards entries with descendants across pages; missed because memory fixtures had only leaves.
+  it.each([
+    { laterPaths: ["/project/a/b"], entryLabel: "a (entry)" },
+    { laterPaths: ["/project/a/b", "/project/a/a (entry)/note"], entryLabel: "a (entry) 2" },
+  ])(
+    "opens a memory entry and its paged descendants: $entryLabel",
+    async ({ laterPaths, entryLabel }) => {
+      const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
+      serve({
+        owned: false,
+        level: LEVEL_READ,
+        betaAvailable: true,
+        override: (_method, path, _body, url) => {
+          if (path === `${memoryBase}/entry`) {
+            const entryPath = url.searchParams.get("path");
+            return [200, { path: entryPath, text: `Saved text for ${entryPath}` }];
+          }
+          if (path !== `${memoryBase}/entries`) return undefined;
+          const nextPage = url.searchParams.has("page_token");
+          return [
+            200,
+            {
+              entries: (nextPage ? laterPaths : ["/project/a"]).map((entryPath) => ({
+                path: entryPath,
+                snippet: "Saved note",
+              })),
+              next_page_token: nextPage ? null : "next-page",
+            },
+          ];
+        },
+      });
+      renderHome(true, "/projects/Payments?tab=memory");
+      const tree = within(await screen.findByRole("tree", { name: "Memory entries" }));
+      fireEvent.click(tree.getByRole("treeitem", { name: "project" }));
+      fireEvent.click(tree.getByRole("treeitem", { name: "a" }));
+      expect(await screen.findByText("Saved text for /project/a")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+      await waitFor(() =>
+        expect(tree.getByRole("treeitem", { name: "a" })).toHaveAttribute("aria-expanded", "false"),
+      );
+      fireEvent.click(tree.getByRole("treeitem", { name: "a" }));
+      fireEvent.click(tree.getByRole("treeitem", { name: "b" }));
+      expect(await screen.findByText("Saved text for /project/a/b")).toBeVisible();
+      fireEvent.click(tree.getByRole("treeitem", { name: entryLabel }));
+      expect(await screen.findByText("Saved text for /project/a")).toBeVisible();
+    },
+  );
+
   it("counts waiting mandate proposals on Rules' Edit mandate for a Manager", async () => {
     const roster = serveRoster();
     serve({
