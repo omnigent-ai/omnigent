@@ -4703,49 +4703,82 @@ function ConversationList({
                       </SortableContext>
                       {!effectiveCollapsedSections.includes("Projects") && (
                         <>
-                          {visibleSharedProjects.map((project) => (
-                            <Link
-                              key={project.id}
-                              to={projectHomePath(project.name, project.id)}
-                              componentId="sidebar.shared_project"
-                              title={`Shared project: ${project.name}`}
-                              aria-current={sharedProjectHomeActive(project) ? "page" : undefined}
-                              className={cn(
-                                SIDEBAR_ROW,
-                                SIDEBAR_HOVER_HIGHLIGHT,
-                                "flex items-center text-foreground",
-                                sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
-                              )}
-                              onClick={(event) => {
-                                if (!isPlainPrimaryClick(event)) return;
-                                if (onOpenProjectHome) {
-                                  event.preventDefault();
-                                  onOpenProjectHome(project.name, project.id);
-                                } else onRowClick(event);
-                              }}
-                            >
-                              <FolderIcon aria-hidden className="size-4 shrink-0" />
-                              <span className="truncate">{project.name}</span>
-                              {project.owner_id && (
-                                <span className="truncate text-ui-xs text-muted-foreground">
-                                  {personName(project.owner_id)}
-                                </span>
-                              )}
-                              <UsersIcon
-                                aria-label="Shared project"
-                                className="ml-auto size-3.5 shrink-0 text-muted-foreground"
-                              />
-                            </Link>
-                          ))}
-                          {temporarySharedProject && (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => onOwnerFilterChange("shared")}
-                            >
-                              Show projects shared with you
-                            </Button>
-                          )}
+                          {visibleSharedProjects.map((project) => {
+                            const projectLink = (
+                              <Link
+                                key={project.id}
+                                to={projectHomePath(project.name, project.id)}
+                                componentId="sidebar.shared_project"
+                                title={`Shared project: ${project.name}`}
+                                aria-current={sharedProjectHomeActive(project) ? "page" : undefined}
+                                className={cn(
+                                  SIDEBAR_ROW,
+                                  SIDEBAR_HOVER_HIGHLIGHT,
+                                  "flex items-center text-foreground",
+                                  temporarySharedProject && "w-full pr-8 mobile-app:pr-2",
+                                  sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
+                                )}
+                                onClick={(event) => {
+                                  if (!isPlainPrimaryClick(event)) return;
+                                  if (onOpenProjectHome) {
+                                    event.preventDefault();
+                                    onOpenProjectHome(project.name, project.id);
+                                  } else onRowClick(event);
+                                }}
+                              >
+                                <FolderIcon aria-hidden className="size-4 shrink-0" />
+                                <span className="truncate">{project.name}</span>
+                                {project.owner_id && (
+                                  <span className="truncate text-ui-xs text-muted-foreground">
+                                    {personName(project.owner_id)}
+                                  </span>
+                                )}
+                                {!temporarySharedProject && (
+                                  <UsersIcon
+                                    aria-label="Shared project"
+                                    className="ml-auto size-3.5 shrink-0 text-muted-foreground"
+                                  />
+                                )}
+                              </Link>
+                            );
+                            return temporarySharedProject ? (
+                              <div
+                                key={project.id}
+                                className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
+                              >
+                                {projectLink}
+                                <div
+                                  data-header-controls
+                                  className="mobile-app:static mobile-app:translate-y-0 mobile-app:pr-1 mobile-app:pointer-events-auto -translate-y-1/2 absolute top-1/2 right-1 flex items-center gap-0.5"
+                                >
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-xs"
+                                        aria-label="Show projects shared with you"
+                                        className="text-muted-foreground"
+                                        onClick={(event) => {
+                                          event.preventDefault();
+                                          event.stopPropagation();
+                                          onOwnerFilterChange("all");
+                                        }}
+                                      >
+                                        <UsersIcon
+                                          aria-label="Shared project"
+                                          className="size-3.5"
+                                        />
+                                      </Button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>Show projects shared with you</TooltipContent>
+                                  </Tooltip>
+                                </div>
+                              </div>
+                            ) : (
+                              projectLink
+                            );
+                          })}
                           {sharedProjects.hasNextPage && (
                             <Button
                               variant="ghost"

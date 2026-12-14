@@ -249,7 +249,14 @@ it.each(["project home", "Factory Lead session"])(
     );
     const shared = await screen.findByTitle(`Shared project: ${other.name}`);
     expect(shared).toHaveTextContent(`${other.name}Casey Morgan`);
-    expect(within(shared).getByLabelText("Shared project")).toBeInTheDocument();
+    const action = within(shared.parentElement!).getByRole("button", {
+      name: "Show projects shared with you",
+    });
+    expect(within(action).getByLabelText("Shared project")).toBeInTheDocument();
+    expect(shared).not.toContainElement(action);
+    expect(screen.getAllByRole("button", { name: "Show projects shared with you" })).toEqual([
+      action,
+    ]);
     expect(screen.getAllByTitle(/^Shared project:/)).toHaveLength(1);
     expect(localStorage.getItem("omnigent:sidebar-owner")).toBe("mine");
     expect(sharing.sharedListRequests).toBe(0);
@@ -282,13 +289,27 @@ it("remembers the open shared project's quick action after reloading", async () 
   fireEvent.click(screen.getByRole("link", { name: "Open shared project" }));
   await screen.findByTitle(`Shared project: ${other.name}`);
   expect(sharing.sharedListRequests).toBe(0);
-  fireEvent.click(screen.getByRole("button", { name: "Show projects shared with you" }));
-  expect(localStorage.getItem("omnigent:sidebar-owner")).toBe("shared");
+  const action = screen.getByRole("button", { name: "Show projects shared with you" });
+  expect.soft(action.closest("a")).toBeNull();
+  expect.soft(action).toHaveTextContent(/^$/);
+  const propagatedClick = vi.fn();
+  document.addEventListener("click", propagatedClick);
+  const location = screen.getByTestId("opened-location").textContent;
+  fireEvent.click(action);
+  document.removeEventListener("click", propagatedClick);
+  expect
+    .soft({
+      owner: localStorage.getItem("omnigent:sidebar-owner"),
+      location: screen.getByTestId("opened-location").textContent,
+      propagatedClicks: propagatedClick.mock.calls.length,
+    })
+    .toEqual({ owner: "all", location, propagatedClicks: 0 });
   await waitFor(() => expect(sharing.sharedListRequests).toBeGreaterThan(0));
+  expect.soft(screen.queryByRole("button", { name: own.name })).toBeVisible();
   remount();
   await screen.findByTitle(`Shared project: ${other.name}`);
-  expect(screen.queryByRole("button", { name: own.name })).toBeNull();
-  expect(localStorage.getItem("omnigent:sidebar-owner")).toBe("shared");
+  expect.soft(screen.queryByRole("button", { name: own.name })).toBeVisible();
+  expect(localStorage.getItem("omnigent:sidebar-owner")).toBe("all");
 });
 
 it("lists the server's shared projects only in the selected owner scope", async () => {
