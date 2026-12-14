@@ -38,11 +38,14 @@ from omnigent.session_import import (
     IMPORT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
 from omnigent.stores.conversation_store import (
+    PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     ConversationUpdateResult,
+    LabelChange,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -132,6 +135,25 @@ def test_replace_label_if_changes_only_the_expected_value(
     assert conversation_store.replace_label_if(source.id, "k", expected="mine", value=value)
     assert conversation_store.get_conversation(source.id).labels.get("k") == value
     assert not conversation_store.replace_label_if(source.id, "absent", expected="x", value="y")
+
+
+# Saving an input also creates its previously absent label, on every store dialect.
+def test_a_saved_input_writes_its_absent_label_in_the_same_transaction(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    source = conversation_store.create_conversation()
+    pending = NewConversationItem(
+        type="message",
+        response_id=PENDING_INPUT_RESPONSE_ID,
+        stable_id="a" * 32,
+        status="in_progress",
+        data=MessageData(role="user", content=[{"type": "input_text", "text": "Hi"}]),
+    )
+    conversation_store.append(
+        source.id, [pending], label_change=LabelChange("k", lambda previous: previous or "set")
+    )
+    assert conversation_store.get_conversation(source.id).labels["k"] == "set"
+    assert len(conversation_store.list_pending_inputs(source.id)) == 1
 
 
 def test_replace_label_if_can_require_the_label_to_be_absent(
@@ -242,6 +264,20 @@ def test_overlapping_run_attempts_preserve_the_last_sent_run(
     labels = conversation_store.get_conversation(session_id).labels
     assert labels.get(SCHEDULED_TASK_RUN_LABEL_KEY) == (expected * 32 if expected else initial_run)
     assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels)
+
+
+def test_fork_drops_the_run_interruption_label(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork is a new run, so the source's interrupted turn must not list it in the Inbox."""
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(source.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert RUN_INTERRUPTED_AT_LABEL_KEY not in fork.labels
 
 
 def test_fork_drops_the_automation_run_label(
@@ -678,6 +714,15 @@ def test_get_conversations_bulk(
                 connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
             )
         assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
+    # The expiry count stays out of ordinary bulk reads and appears only when a caller names it.
+    record_expired_automatic(conversation_store, a.id, trigger=uuid.uuid4().hex, since=1)
+    ordinary = conversation_store.get_conversations([a.id, b.id])
+    explicit = conversation_store.get_conversations(
+        [a.id, b.id], label_keys=(EXPIRED_AUTOMATIC_LABEL,)
+    )
+    assert EXPIRED_AUTOMATIC_LABEL not in ordinary[a.id].labels
+    assert EXPIRED_AUTOMATIC_LABEL in explicit[a.id].labels
+    assert EXPIRED_AUTOMATIC_LABEL not in explicit[b.id].labels
 
 
 def test_get_conversations_empty_input_skips_query(
@@ -1333,11 +1378,14 @@ def test_append_and_list_items(conversation_store: SqlAlchemyConversationStore) 
 
 
 @pytest.mark.parametrize("scheduled_run", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
 def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
-    conversation_store: SqlAlchemyConversationStore, scheduled_run: bool
+    conversation_store: SqlAlchemyConversationStore, scheduled_run: bool, interrupted: bool
 ) -> None:
-    """Agent output reads the row and run labels with the lock, and still latches activity."""
+    """Agent output reads the row and run labels with the lock, still latches activity,
+    and ends a run interruption."""
     from omnigent.stores.conversation_store import (
+        RUN_INTERRUPTED_AT_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     )
@@ -1346,6 +1394,10 @@ def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
     if scheduled_run:
         conversation_store.set_labels(
             conversation.id, {SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run_1"}
+        )
+    if interrupted:
+        conversation_store.set_labels(
+            conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"}
         )
     reply = NewConversationItem(
         type="message",
@@ -1370,6 +1422,70 @@ def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
     assert len(label_set_reads) == 1, reads
     labels = conversation_store.get_conversation(conversation.id).labels
     assert labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == ("run_1" if scheduled_run else None)
+    assert labels.get(RUN_INTERRUPTED_AT_LABEL_KEY) == ("" if interrupted else None)
+
+
+def test_agent_output_append_keeps_a_newer_run_interruption(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Output ends only the interruption it read, not one committed after that read."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    conversation = conversation_store.create_conversation()
+    conversation_store.set_labels(conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+    real_load = conversation_store._lock_and_load_conversation
+
+    def load_then_interrupt_again(*args: Any, **kwargs: Any) -> Any:
+        loaded = real_load(*args, **kwargs)
+        # Stands in for a disconnect committing a newer marker after the append's read.
+        args[0].execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.conversation_id == conversation.id,
+                SqlConversationLabel.key == RUN_INTERRUPTED_AT_LABEL_KEY,
+            )
+            .values(value="1700000900")
+        )
+        return loaded
+
+    monkeypatch.setattr(
+        conversation_store, "_lock_and_load_conversation", load_then_interrupt_again
+    )
+    reply = NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(
+            role="assistant", agent="agent", content=[{"type": "output_text", "text": "done"}]
+        ),
+    )
+
+    conversation_store.append(conversation.id, [reply])
+
+    labels = conversation_store.get_conversation(conversation.id).labels
+    assert labels[RUN_INTERRUPTED_AT_LABEL_KEY] == "1700000900"
+
+
+def test_user_message_append_keeps_run_interruption(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Only agent output shows an interrupted run continued; a queued user message doesn't."""
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    conversation = conversation_store.create_conversation()
+    conversation_store.set_labels(conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+    message = NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(role="user", content=[{"type": "input_text", "text": "hello"}]),
+    )
+
+    conversation_store.append(conversation.id, [message])
+
+    labels = conversation_store.get_conversation(conversation.id).labels
+    assert labels[RUN_INTERRUPTED_AT_LABEL_KEY] == "1700000000"
 
 
 def test_append_records_human_author_attribution(
@@ -3025,6 +3141,45 @@ async def test_delete_conversation_with_items(
     )
     assert await conversation_store.delete_conversation(conv.id) is True
     assert conversation_store.get_conversation(conv.id) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_conversation_scopes_policy_cleanup(
+    db_uri: str,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Session deletion constrains policy scope so it seeks ix_policies_scope_session."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlPolicy
+    from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+
+    doomed = conversation_store.create_conversation(title="doomed")
+    kept = conversation_store.create_conversation(title="kept")
+    policy_store = SqlAlchemyPolicyStore(db_uri)
+    doomed_policy = policy_store.create("1" * 32, doomed.id, "p", "python", "mod.fn")
+    kept_policy = policy_store.create("2" * 32, kept.id, "p", "python", "mod.fn")
+    default_policy = policy_store.create_default("3" * 32, "p", "python", "mod.fn")
+
+    engine = get_or_create_engine(db_uri)
+    deletes: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("DELETE FROM POLICIES"):
+            deletes.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert await conversation_store.delete_conversation(doomed.id) is True
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert len(deletes) == 1
+    assert "scope" in deletes[0]
+    with engine.begin() as connection:
+        remaining = {row[0] for row in connection.execute(select(SqlPolicy.id)).fetchall()}
+    assert remaining == {kept_policy.id, default_policy.id}
+    assert doomed_policy.id not in remaining
 
 
 # ── List conversations pagination ────────────────────
@@ -5745,10 +5900,18 @@ def test_find_conversation_by_external_session_id_returns_earliest(
     monkeypatch.setattr(store_mod, "now_epoch", lambda: 2000)
     second = conversation_store.create_conversation(title="second")
     conversation_store.set_external_session_id(second.id, "sid-dupe")
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: 500)
+    earliest = conversation_store.create_conversation(title="earliest")
+    conversation_store.set_external_session_id(earliest.id, "sid-dupe")
 
-    found = conversation_store.find_conversation_by_external_session_id("sid-dupe")
+    with recorded_statements(
+        engines=[conversation_store._conv_engine, conversation_store._engine]
+    ) as statements:
+        found = conversation_store.find_conversation_by_external_session_id("sid-dupe")
     assert found is not None
-    assert found.id == first.id
+    assert found.id == earliest.id
+    # Every duplicate hydrates through one batched conversation-row read.
+    assert len([s for s in statements if re.search(r"\bFROM conversations\b", s)]) == 1
 
 
 def test_set_external_session_id_rejects_overwrite_with_different_value(
@@ -10450,6 +10613,191 @@ def test_get_conversation_keeps_distinct_query_names(
     ], names
 
 
+def _seed_session_read_variants(store: SqlAlchemyConversationStore) -> list[str]:
+    """Seed a fully populated session, its sub-agent and a session without metadata."""
+    from sqlalchemy import delete, insert, update
+
+    from omnigent.db.db_models import (
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+
+    parent = store.create_conversation(
+        title="populated",
+        agent_id="0a" * 16,
+        runner_id="runner_populated",
+        workspace="/tmp/ws",
+        git_branch="feature/read",
+        terminal_launch_args=["--flag", "value"],
+        inference_snapshot={"model": "example-model", "provider": "example"},
+        labels={"tag": "value", "other": "kept"},
+        reasoning_effort="high",
+        model_override="example-model",
+    )
+    store.set_session_state(parent.id, {"phase": "running"})
+    store.set_session_usage(parent.id, {"total_cost_usd": 1.25})
+    store.set_session_live_status(parent.id, "waiting")
+    store.set_pending_elicitation_count(parent.id, 2)
+    store.set_background_work_running(parent.id, True)
+    store.set_task_summary(parent.id, "summarize the read")
+    child = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, sub_agent_name="helper"
+    )
+    orphan = store.create_conversation(title="no metadata", labels={"tag": "orphan"})
+    with store._session("seed_session_read_variants") as session:
+        session.execute(
+            delete(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == orphan.id,
+            )
+        )
+        # Whole-row reads must keep skipping the stored pull-request list.
+        session.execute(
+            update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == parent.id,
+            )
+            .values(pull_requests="[]")
+        )
+    with store._conv_session("seed_session_read_variants") as session:
+        session.execute(
+            insert(SqlConversationLabel).values(
+                workspace_id=current_workspace_id(),
+                conversation_id=parent.id,
+                key=RECOVERY_LABEL_PREFIX + "phase",
+                value='"stopped"',
+                updated_at=1,
+            )
+        )
+    return [parent.id, child.id, orphan.id]
+
+
+def _orm_loaded_conversation(
+    store: SqlAlchemyConversationStore,
+    conversation_id: str,
+    label_keys: tuple[str, ...] | None,
+) -> Conversation | None:
+    """Build the entity from ORM loads of its rows, as an independent reference."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store.sqlalchemy_store import _to_conversation
+
+    key = (current_workspace_id(), conversation_id)
+    with Session(store._conv_engine) as ap_session, Session(store._engine) as meta_session:
+        row = ap_session.get(SqlConversation, key)
+        if row is None:
+            return None
+        labels = {
+            label.key: label.value
+            for label in ap_session.scalars(
+                select(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == key[0],
+                    SqlConversationLabel.conversation_id == conversation_id,
+                )
+            )
+            if label_keys != ()
+            and (label_keys is None or label.key in label_keys)
+            and not label.key.startswith(RECOVERY_LABEL_PREFIX)
+        }
+        return _to_conversation(row, meta_session.get(SqlConversationMetadata, key), labels)
+
+
+@pytest.mark.parametrize("label_keys", [None, (), ("tag",), ("tag", "absent")])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_session_reads_return_what_orm_row_loads_return(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    label_keys: tuple[str, ...] | None,
+) -> None:
+    """Single and bulk session reads build the same entities as ORM loads of the rows.
+
+    Covers every field kind (JSON blobs, booleans, counts, overrides), a sub-agent, a
+    session without metadata, label-key selection, filtered recovery labels, missing and
+    duplicate ids, workspace isolation, and single- and split-database stores.
+    """
+    from omnigent.db.db_models import workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    ids = _seed_session_read_variants(store)
+    missing = uuid.uuid4().hex
+    expected = {cid: _orm_loaded_conversation(store, cid, label_keys) for cid in ids}
+    assert all(conv is not None for conv in expected.values()), expected
+    assert expected[ids[0]].labels == (  # type: ignore[union-attr]
+        {}
+        if label_keys == ()
+        else {"tag": "value"}
+        if label_keys
+        else {"tag": "value", "other": "kept"}
+    )
+    assert expected[ids[2]].runner_id is None  # type: ignore[union-attr]
+
+    for cid in ids:
+        assert store.get_conversation(cid, label_keys=label_keys) == expected[cid]
+    assert store.get_conversation(missing, label_keys=label_keys) is None
+    assert store.get_conversations([*ids, ids[0], missing], label_keys=label_keys) == expected
+
+    with workspace_scope(101):
+        assert store.get_conversation(ids[0], label_keys=label_keys) is None
+        assert store.get_conversations(ids, label_keys=label_keys) == {}
+
+
+@pytest.mark.parametrize(
+    ("read", "statements", "checkouts"),
+    [
+        ("get_conversation", 3, 1),
+        ("get_conversation_without_labels", 2, 1),
+        ("get_conversation_missing", 1, 1),
+        ("get_conversations", 3, 2),
+        ("get_conversations_missing", 1, 1),
+        ("get_conversations_empty", 0, 0),
+    ],
+)
+def test_session_reads_statement_and_checkout_counts(
+    conversation_store: SqlAlchemyConversationStore,
+    read: str,
+    statements: int,
+    checkouts: int,
+) -> None:
+    """Pin each session read's statements and pool checkouts on a single database.
+
+    SQLite adds its two per-checkout PRAGMAs on top (5 and 7 statements for one and
+    two checkouts). No read selects the deferred pull-request list.
+    """
+    store = conversation_store
+    first, _child, second = _seed_session_read_variants(store)
+    missing = uuid.uuid4().hex
+    calls: dict[str, Callable[[], object]] = {
+        "get_conversation": lambda: store.get_conversation(first),
+        "get_conversation_without_labels": lambda: store.get_conversation(first, label_keys=()),
+        "get_conversation_missing": lambda: store.get_conversation(missing),
+        "get_conversations": lambda: store.get_conversations([first, second]),
+        "get_conversations_missing": lambda: store.get_conversations([missing]),
+        "get_conversations_empty": lambda: store.get_conversations([]),
+    }
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    count, detach = _count_checkouts(*engines)
+    try:
+        with recorded_statements(engines=engines) as recorded:
+            calls[read]()
+    finally:
+        detach()
+
+    reads = [sql for sql in recorded if not sql.lstrip().upper().startswith("PRAGMA")]
+    assert len(reads) == statements, reads
+    assert count[0] == checkouts
+    assert not any("pull_requests" in sql for sql in reads), reads
+
+
 @pytest.mark.parametrize("operation", ["clear", "replace"])
 @pytest.mark.parametrize("changed", [None, "runner", "host"])
 def test_runner_write_checks_expected_binding(
@@ -10882,6 +11230,45 @@ def test_spawn_tree_read_examines_rows_through_the_root_index(
             assert "TEMP B-TREE" not in plan, plan
 
 
+def test_spawn_tree_usage_maps_public_ids(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """Guard mapped trees and usage together, which identity-only store tests cannot expose."""
+
+    class PublicIdStore(SqlAlchemyConversationStore):
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return conversation_id.removeprefix("public-")
+
+        def _public_conversation_id(self, stored: str) -> str:
+            return f"public-{stored}"
+
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id
+    )
+    for index, conversation in enumerate((root, child, grandchild), start=1):
+        conversation_store.set_session_usage(conversation.id, {"total_cost_usd": index * 0.5})
+    identity = conversation_store.list_spawn_tree_usage(root.id, limit=10)
+    store = PublicIdStore(db_uri)
+
+    page = store.list_spawn_tree_usage(f"public-{root.id}", limit=10)
+
+    assert len(page.data) == 3 and not page.has_more
+    assert [(row.id, row.parent_conversation_id, row.session_usage) for row in page.data] == [
+        (
+            f"public-{row.id}",
+            f"public-{row.parent_conversation_id}" if row.parent_conversation_id else None,
+            row.session_usage,
+        )
+        for row in identity.data
+    ]
+    assert page.first_id == f"public-{identity.first_id}"
+    assert page.last_id == f"public-{identity.last_id}"
+
+
 def test_spawn_tree_usage_reads_hierarchy_and_usage_without_labels(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -11131,6 +11518,176 @@ async def test_live_family_limit_cleans_up_rejected_creation(
     else:
         assert store.get_conversation(rejected.id) is None
     assert {member.id for member in store.get_session_family(source.id)} == retained
+
+
+def test_sibling_room_check_refuses_only_what_admission_refuses(conversation_store):
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+    )
+
+    store = conversation_store
+    source = store.create_conversation()
+    store.check_sibling_room(source.id)
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        store.check_sibling_room(source.id)
+        worker = store.create_conversation()
+        store.add_new_sibling(source.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    with pytest.raises(OmnigentError, match="Archive finished sessions") as full:
+        store.check_sibling_room(source.id)
+    assert full.value.code == ErrorCode.INVALID_INPUT
+    # An archived worker is room: admission detaches it for the newcomer.
+    store.update_conversation(workers[0], archived=True)
+    store.set_labels(workers[0], {ARCHIVED_AT_LABEL_KEY: "100"})
+    store.check_sibling_room(workers[1])
+    admitted = store.create_conversation()
+    store.add_new_sibling(workers[1], admitted.id, user_id="alice")
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
+        store.check_sibling_room(workers[1])
+    assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-database", "split-databases"])
+def test_sibling_room_check_follows_a_store_that_maps_ids_and_leaves_out_members(
+    db_uri, tmp_path, split
+):
+    # A store whose callers' session ids differ from the stored ones, and whose
+    # admission leaves out (and clears) members it finds orphaned, or refuses a caller
+    # who doesn't own every member.
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    class MappedFamilyStore(SqlAlchemyConversationStore):
+        orphans: set[str] = set()
+        non_owner = False
+
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return conversation_id.removeprefix("ext-")
+
+        def get_conversation(self, conversation_id, *args, **kwargs):
+            return super().get_conversation(
+                self._conversation_storage_id(conversation_id), *args, **kwargs
+            )
+
+        def add_new_sibling(self, source_id, session_id, *, user_id, move_existing=False):
+            super().add_new_sibling(
+                self._conversation_storage_id(source_id),
+                self._conversation_storage_id(session_id),
+                user_id=user_id,
+                move_existing=move_existing,
+            )
+
+        def _family_member_ids(self, session, family_id):
+            ids = super()._family_member_ids(session, family_id)
+            if self.non_owner:
+                raise OmnigentError(
+                    "Only the owner of every session can change the family",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            if self.orphans:
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(self.orphans),
+                    )
+                    .values(family_id=None)
+                )
+            return [member for member in ids if member not in self.orphans]
+
+    store = (
+        MappedFamilyStore(f"sqlite:///{tmp_path}/omnigent.db", f"sqlite:///{tmp_path}/conv.db")
+        if split
+        else MappedFamilyStore(db_uri)
+    )
+
+    def new_member() -> str:
+        return f"ext-{store.create_conversation().id}"
+
+    source = new_member()
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 2):
+        worker = new_member()
+        store.add_new_sibling(source, worker, user_id="alice")
+        workers.append(worker.removeprefix("ext-"))
+    # One free slot, named by the caller's id rather than the stored one.
+    store.check_sibling_room(source)
+    store.add_new_sibling(source, new_member(), user_id="alice")
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
+        store.check_sibling_room(source)
+
+    # A member admission leaves out makes room, and the check writes nothing itself.
+    store.orphans = {workers[0]}
+    store.check_sibling_room(source)
+    assert store.get_conversation(workers[0]).family_id is not None
+    store.add_new_sibling(source, new_member(), user_id="alice")
+    assert store.get_conversation(workers[0]).family_id is None
+
+    # A caller who doesn't own every member gets admission's refusal, not family-full.
+    store.orphans = set()
+    store.non_owner = True
+    with pytest.raises(OmnigentError) as refused:
+        store.check_sibling_room(source)
+    with pytest.raises(OmnigentError) as admission:
+        store.add_new_sibling(source, new_member(), user_id="alice")
+    assert refused.value.code == ErrorCode.FORBIDDEN
+    assert (refused.value.code, str(refused.value)) == (
+        admission.value.code,
+        str(admission.value),
+    )
+
+
+@pytest.mark.parametrize("change", ["detach", "archive"])
+def test_sibling_room_check_defers_when_the_source_changes_before_the_lock(
+    conversation_store, monkeypatch, change
+):
+    # A changed source must defer to admission's current-state checks.
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS, sqlalchemy_store
+
+    store = conversation_store
+    root = store.create_conversation()
+    workers = []
+    size = MAX_SESSION_FAMILY_MEMBERS - 1 if change == "detach" else MAX_SESSION_FAMILY_MEMBERS
+    for _ in range(size - 1):
+        worker = store.create_conversation()
+        store.add_new_sibling(root.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    source = workers[0]
+    locked_check = sqlalchemy_store.run_write_transaction
+    interleaved = []
+
+    def change_first(session_maker, operation, callback, **kwargs):
+        if operation == "check_sibling_room" and not interleaved:
+            interleaved.append(operation)
+            if change == "detach":
+                store.set_session_nest(source, None, user_id="alice")
+                for _ in range(2):
+                    store.add_new_sibling(root.id, store.create_conversation().id, user_id="alice")
+            else:
+                store.update_conversation(source, archived=True)
+            assert len(store.get_session_family(root.id)) == MAX_SESSION_FAMILY_MEMBERS
+        return locked_check(session_maker, operation, callback, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", change_first)
+    store.check_sibling_room(source)
+    assert interleaved
+    monkeypatch.undo()
+    joined = store.create_conversation()
+    if change == "detach":
+        store.add_new_sibling(source, joined.id, user_id="alice")
+        assert {member.id for member in store.get_session_family(source)} == {source, joined.id}
+    else:
+        with pytest.raises(OmnigentError, match="no longer available") as refused:
+            store.add_new_sibling(source, joined.id, user_id="alice")
+        assert refused.value.code == ErrorCode.CONFLICT
 
 
 @pytest.mark.parametrize("collision", [False, True], ids=["key-member", "fresh-key"])

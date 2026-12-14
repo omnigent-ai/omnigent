@@ -35,3 +35,22 @@ cp "$TMP/Assets.car" Assets.car
 cp "$TMP/AppIcon.icns" icon.icns
 rm -rf "$TMP"
 ```
+
+## Dev icon
+
+`dev/icon.png` is an amber variant that dev builds (`just electron-dev`,
+`just electron-run`) set as their Dock icon at runtime, so they stand apart
+from an installed Omnigent. Its source, `dev/AppIcon.icon`, is `AppIcon.icon`
+with only the background fill changed. To re-render it with the same margins
+as `icon.png` (Xcode 26+):
+
+```bash
+cd web/electron/icons/dev
+TMP=$(mktemp -d)
+"/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool" \
+  AppIcon.icon --export-image --output-file "$TMP/full.png" \
+  --platform macOS --rendition Default --width 1024 --height 1024 --scale 1
+sips -Z 824 "$TMP/full.png" --out "$TMP/small.png"
+sips -p 1024 1024 "$TMP/small.png" --out icon.png
+rm -rf "$TMP"
+```

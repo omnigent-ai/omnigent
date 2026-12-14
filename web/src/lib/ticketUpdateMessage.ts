@@ -70,9 +70,11 @@ const COMMENT_TURN = new RegExp(
     `\\[Ticket comment from \\k<author>\\. ${escapeRegExp(UNTRUSTED)}\\]\n${COMMENT_FENCE}\n\n` +
     `${escapeRegExp(COMMENT_REPLY)}$`,
 );
-// `relay_turn`: an agent's comment on a ticket in review, passed to the other side.
+// `relay_turn`: an agent's comment on a ticket in review, passed to the other side. Deployments
+// can plug in their own session ids (`omnigent/factory/session_ids.py`), so any id without spaces
+// of up to 128 characters fits.
 const RELAY_TURN = new RegExp(
-  `^Session \`(?<session>[0-9a-f]{32})\`, (?<role>${anyOf(Object.keys(RELAY_THEN))}), commented on ticket \`(?<ticketId>[0-9a-f]{32})\`, which is in review\\.\n\n` +
+  `^Session \`(?<session>\\S{1,128})\`, (?<role>${anyOf(Object.keys(RELAY_THEN))}), commented on ticket \`(?<ticketId>[0-9a-f]{32})\`, which is in review\\.\n\n` +
     `\\[Ticket comment from session \\k<session>\\. ${escapeRegExp(UNTRUSTED)}\\]\n${COMMENT_FENCE}\n\n` +
     `(?<then>${anyOf(Object.values(RELAY_THEN))}) Reply with omnigent_factory__ticket_comment\\.$`,
 );

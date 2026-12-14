@@ -84,6 +84,7 @@ from omnigent.util.tunnel_limits import (
     RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    tunnel_auth_retry_delay_s,
 )
 
 _logger = logging.getLogger(__name__)
@@ -112,7 +113,8 @@ _FATAL_SERVER_CLOSE_CODES = {4001, 4002, 4004, 4500}
 # Both 401 and 403 are treated as refreshable: the server may return 403
 # (not 401) when a previously-valid token expires while the machine is
 # offline or sleeping. A fresh token from the factory is obtained and the
-# connection is retried with normal backoff. After
+# connection is retried with normal backoff (a connected runner's later retries
+# wait the slower auth backoff, tunnel_auth_retry_delay_s). After
 # _HTTP_AUTH_REJECTION_FATAL_ATTEMPTS consecutive rejections a runner that
 # never upgraded gives up — a genuinely-forbidden runner must not
 # busy-reconnect forever.
@@ -145,6 +147,9 @@ _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
 # Longest server hint honored, so a bad header can't park a runner for hours.
 _RATE_LIMIT_MAX_HINT_S = 120.0
+# While a turn is in flight and the server gives a hint, the backoff stops doubling here:
+# the server holds a turn for its lost runner only through a 90 s grace.
+_IN_TURN_RATE_LIMIT_CAP_S = 10.0
 _RUNNER_TUNNEL_CLOSE_TIMEOUT_S = 0.25
 _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
 # In-flight requests can own inference; preserve their existing keepalive tolerance.
@@ -170,6 +175,9 @@ _DEFAULT_TUNNEL_RENEWAL_S = 23 * 3600.0 + 50 * 60.0
 _TUNNEL_RENEWAL_RETRY_S = 60.0
 _TUNNEL_RENEWAL_REASON = "scheduled tunnel renewal"
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
+# Cap on the rejected-upgrade body quoted in logs: an edge or proxy
+# can answer with a multi-KB HTML page. Matches the host tunnel's cap.
+_REJECTION_BODY_MAX_CHARS = 300
 # Raised instead of the rejection above when the runner had no credential
 # to send, so the message names the local cause rather than the server.
 RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX = "runner tunnel has no credential available "
@@ -268,6 +276,9 @@ async def dispatch_via_asgi(
         WebSocket back to the server (typically ``ws.send_text``).
     """
     body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+    from omnigent.runner.session_instructions_refresh import refresh_only
+
+    app = refresh_only(app)
 
     scope: Scope = {
         "type": "http",
@@ -416,6 +427,7 @@ async def serve_tunnel(
     direct_attach_port: int | None = None,
     direct_attach_token: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    turn_in_flight: Callable[[], bool] | None = None,
 ) -> None:
     """Keep a runner WebSocket tunnel connected to a server.
 
@@ -468,6 +480,11 @@ async def serve_tunnel(
         active connection, just before the graceful drain begins. Used to
         enqueue the ``[DONE]`` sentinel onto every session stream so the
         awaited dispatch tasks actually complete.
+    :param turn_in_flight: Optional sync callback that reports whether a turn
+        is running on this runner. While one is, or *event_dispatcher* still
+        holds events for the server, a rate-limited redial that carries a
+        server hint backs off to at most ``_IN_TURN_RATE_LIMIT_CAP_S`` so the
+        runner is back before the server gives up on the turn.
     :returns: Returns when *shutdown_event* triggers a graceful shutdown;
         otherwise never returns during normal operation.
     """
@@ -485,7 +502,7 @@ async def serve_tunnel(
     ever_connected = False
     # Consecutive login-page redirects; reset by a successful upgrade.
     login_redirect_streak = 0
-    # Consecutive HTTP 401/403 rejections; reset by a successful upgrade.
+    # HTTP 401/403 rejections; only a successful upgrade resets it. Paces the auth backoff.
     http_auth_rejection_streak = 0
     connected_this_attempt = False
     connect_monotonic: float | None = None
@@ -603,6 +620,9 @@ async def serve_tunnel(
         reconnecting = ever_connected
         retry_reason = "connection closed cleanly"
         recycle = False
+        # Set when this attempt's upgrade was refused with 401/403 after the runner had
+        # connected; a runner that never connected keeps its quick fatal exit.
+        auth_refused = False
         # True only for a server-initiated recycle (close code or 502 status);
         # unlike ``recycle``, the suspend-resume case never sets this, so it
         # keeps the tight ±50% jitter instead of the wide recycle spread.
@@ -735,6 +755,7 @@ async def serve_tunnel(
             else:
                 http_status = _websocket_http_status(exc)
                 if http_status is not None and http_status in _REFRESHABLE_HTTP_STATUSES:
+                    rejection_body = _websocket_rejection_body(exc)
                     http_auth_rejection_streak += 1
                     if (
                         not ever_connected
@@ -767,6 +788,7 @@ async def serve_tunnel(
                             f"{http_auth_rejection_streak} attempts); "
                             f"{_reauth_hint(server_url)}"
                         ) from exc
+                    auth_refused = ever_connected
                     # The rejection proves the server requires auth: drop the cached token
                     # and any recoverable mint decline so the guarded loop-top refresh re-mints.
                     await asyncio.to_thread(_prepare_auth_retry, auth_token_factory)
@@ -777,9 +799,13 @@ async def serve_tunnel(
                         # the upgrade, and the base delay would retry every ~0.5s for
                         # the whole outage.
                         _logger.warning(
-                            "HTTP %d after a successful upgrade; retrying — "
-                            "check VPN/network connectivity",
+                            "HTTP %d after a successful upgrade (%d in a row); sign-in "
+                            "required if it persists: %s, or check VPN/network "
+                            "connectivity. Retrying, backing off to about every 5 minutes: %s",
                             http_status,
+                            http_auth_rejection_streak,
+                            _reauth_hint(server_url),
+                            rejection_body or "no response body",
                             extra={"session_id": runner_primary_session_id()},
                         )
                     else:
@@ -899,14 +925,26 @@ async def serve_tunnel(
             # not delay a reconnect after an abrupt drop (e.g. close 1006).
             delay_s = _INITIAL_RECONNECT_DELAY_S
             rate_limit_delay_s = 0.0
+        auth_wait_s = (
+            tunnel_auth_retry_delay_s(http_auth_rejection_streak) if auth_refused else None
+        )
         rate_limited, hint_s = websocket_rate_limit_hint(disconnect_error)
+        backoff_s = rate_limit_delay_s
         if rate_limited:
             rate_limit_delay_s = min(
                 max(rate_limit_delay_s * 2, _RATE_LIMIT_BACKOFF_BASE_S),
                 _RATE_LIMIT_BACKOFF_CAP_S,
             )
             retry_reason = f"rate limited by the server ({retry_reason})"
-            jittered = rate_limit_delay_s * (1.0 + random.random()) / 2
+            in_turn = (turn_in_flight is not None and turn_in_flight()) or (
+                event_dispatcher is not None and event_dispatcher.has_pending
+            )
+            backoff_s = (
+                min(rate_limit_delay_s, _IN_TURN_RATE_LIMIT_CAP_S)
+                if in_turn and hint_s is not None
+                else rate_limit_delay_s
+            )
+            jittered = backoff_s * (1.0 + random.random()) / 2
             if hint_s is not None:
                 # The hint is a floor: a repeated short hint still backs off.
                 jittered = max(
@@ -919,6 +957,9 @@ async def serve_tunnel(
             # spread reconnects uniformly across it instead of the ±50%
             # jitter, which clusters them into a much narrower band.
             jittered = random.uniform(_RECYCLE_RECONNECT_MIN_S, _RECYCLE_RECONNECT_MAX_S)
+        elif auth_wait_s is not None:
+            # Refused credentials: after the prompt refreshed retry, the slower auth backoff.
+            jittered = auth_wait_s
         else:
             jittered = delay_s * (
                 1.0 + random.uniform(-_RECONNECT_JITTER_FRACTION, _RECONNECT_JITTER_FRACTION)
@@ -937,7 +978,7 @@ async def serve_tunnel(
             "runner tunnel disconnected: %s; retrying in %.2fs (jittered from %.2fs)",
             retry_reason,
             jittered,
-            max(hint_s or 0.0, rate_limit_delay_s) if rate_limited else delay_s,
+            max(hint_s or 0.0, backoff_s) if rate_limited else delay_s,
             extra=debug_event(
                 "runner_tunnel_disconnected",
                 session_id=runner_primary_session_id(),
@@ -1130,6 +1171,22 @@ def _websocket_http_status(exc: BaseException) -> int | None:
     response = getattr(exc, "response", None)
     status_code = getattr(response, "status_code", None)
     return status_code if isinstance(status_code, int) else None
+
+
+def _websocket_rejection_body(exc: BaseException) -> str:
+    """Return a rejected upgrade's response body as one bounded line.
+
+    :param exc: Exception raised while opening the WebSocket.
+    :returns: The decoded body with whitespace collapsed, cut to
+        :data:`_REJECTION_BODY_MAX_CHARS`, or ``""`` when there is none.
+    """
+    raw_body = getattr(getattr(exc, "response", None), "body", None)
+    if not isinstance(raw_body, bytes | bytearray):
+        return ""
+    body = " ".join(raw_body.decode("utf-8", "replace").split())
+    if len(body) > _REJECTION_BODY_MAX_CHARS:
+        body = body[:_REJECTION_BODY_MAX_CHARS] + "…"
+    return body
 
 
 def _websocket_auth_redirect_url(exc: BaseException) -> str | None:
@@ -1408,6 +1465,10 @@ async def _serve_tunnel_once(
         downtime_s = (
             None if disconnected_monotonic is None else time.monotonic() - disconnected_monotonic
         )
+        from omnigent.inner._proc import process_age_ms
+
+        # Spawn-to-connected time of a fresh runner (fork or exec included).
+        first_connect_age_ms = None if reconnect else process_age_ms()
         await _send_hello(
             send_text,
             runner_version,
@@ -1415,14 +1476,13 @@ async def _serve_tunnel_once(
             direct_attach_token=direct_attach_token,
             connection_id=connection_id,
             event_dispatcher=event_dispatcher,
+            process_age_ms=first_connect_age_ms,
         )
         if event_dispatcher is not None:
             event_dispatcher.connected(send_text)
         # Recovery can await work sent through this tunnel, including when
         # events use HTTP. Keep receiving requests and pings while it runs.
         reconnect_task = asyncio.ensure_future(on_ready()) if on_ready is not None else None
-        from omnigent.inner._proc import process_age_ms
-
         _logger.info(
             "runner %s connected to %s",
             runner_id,
@@ -1436,8 +1496,7 @@ async def _serve_tunnel_once(
                 reconnect=reconnect,
                 attempt=attempt,
                 downtime_s=_round_seconds(downtime_s),
-                # Spawn-to-connected time of a fresh runner (fork or exec included).
-                process_age_ms=None if reconnect else process_age_ms(),
+                process_age_ms=first_connect_age_ms,
                 pid=os.getpid(),
                 **diagnostics.snapshot(),
             ),
@@ -1676,6 +1735,7 @@ async def _send_hello(
     direct_attach_token: str | None = None,
     connection_id: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    process_age_ms: int | None = None,
 ) -> None:
     """Send the runner's opening hello frame.
 
@@ -1690,6 +1750,8 @@ async def _send_hello(
         travels only alongside *direct_attach_port*.
     :param connection_id: Runner-minted id for this connection attempt,
         echoed on both ends' debug-log rows.
+    :param process_age_ms: This process's age on its first connection, e.g.
+        ``850``; ``None`` on a reconnect.
     :returns: None.
     """
     # Signal host-side telemetry opt-out to the server so it can honour
@@ -1709,6 +1771,7 @@ async def _send_hello(
         CAP_FILESYSTEM_ATTACHMENTS,
     )
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
+    from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 
     await send_text(
         encode_frame(
@@ -1723,12 +1786,14 @@ async def _send_hello(
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
+                    CAP_PROJECT_INSTRUCTION_REFRESH,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
                 telemetry_opt_out=_tel_opt_out,
                 direct_attach_port=direct_attach_port,
                 direct_attach_token=direct_attach_token,
                 connection_id=connection_id,
+                process_age_ms=process_age_ms,
                 harnesses=[
                     "claude-native",
                     "claude-sdk",

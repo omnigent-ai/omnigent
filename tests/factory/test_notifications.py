@@ -827,6 +827,57 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
 
 
 @pytest.mark.asyncio
+async def test_indented_list_mentions_reach_the_named_role(board: _Board) -> None:
+    """A visible nested-list mention keeps its explicit notification recipient."""
+    project = board.project()
+    board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Next steps:\n- Fix login\n    - @Reviewer please check")
+
+    await board.worker.run_pass()
+
+    assert board.sent.to()[0] == reviewer.active_session_id
+    assert MENTIONED in board.sent.turns[0].text
+
+
+@pytest.mark.asyncio
+async def test_wake_comment_reaches_a_custom_router_by_name(board: _Board) -> None:
+    """A Wake comment reaches a custom router by name; the name grid is in test_mentions."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    router_name = "Product Manager"
+    router = board.role(project, router_name)
+    router_session = router.active_session_id
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    builder = board.role(project, "Builder")
+    # The card's Wake text: the router's name alone on its line, then the note.
+    wake = (
+        f"@{router_name}\nWake from the board: this ticket has had no one on it for 2h. "
+        "Please find out why and get it moving."
+    )
+    ticket = tickets.create_ticket(
+        board.factory,
+        board.person(project),
+        title="Stalled work",
+        labels=[{"key": "assignee", "value": identity_assignee(builder.id)}],
+    )["id"]
+    for event in board.factory.tickets.list_events(project.id, ticket).items:
+        board.factory.tickets.set_notification_state(event, NOTIFICATION_QUEUED)
+    board.comment(project, ticket, wake)
+
+    await board.worker.run_pass()
+
+    assert board.sent.to() == [router_session]
+    assert MENTIONED in board.sent.turns[0].text
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
 async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1336,11 +1387,11 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
 
 
 @pytest.mark.asyncio
-async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
+async def test_delivered_turns_keep_their_author_but_use_the_roles_authority(
     board: _Board,
     tmp_path: Path,
 ) -> None:
-    """Delivered turns preserve their author and use current grants lowered by any level cap."""
+    """Input trust checks the author's grant, while an admitted turn uses its role's authority."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
@@ -1379,7 +1430,7 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
     assert [turn.user_id for turn in board.sent.turns] == [EDITOR]
     assert turn_level(board.factory, project, TurnActor(EDITOR)) == LEVEL_READ
     replied = await call("ticket_comment", EDITOR, ticket_id=ticket, text="Done.")
-    assert replied["isError"] and "Editor" in replied["result"]["output"]
+    assert not replied["isError"], replied
     assert not (await call("ticket_get", EDITOR, ticket_id=ticket))["isError"]
     # A cap lowers the level a turn acts at, and never raises it.
     assert turn_level(board.factory, project, TurnActor(OWNER, level_cap=LEVEL_EDIT)) == LEVEL_EDIT
@@ -1985,7 +2036,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
         with recorded_statements(engines=[sa.Engine]) as statements:
             await wait_for(checked.wait(), 2)
         assert statements == []
-        assert intervals == [60.0]
+        assert intervals == pytest.approx([60.0], abs=1e-6)
         # The callback must survive starting disabled and wake without owning the polling lease.
         board.flags = resolve_feature_flags({FEATURES_ENV_VAR: f"factory,{features}"})
         checked.clear()
@@ -2088,14 +2139,19 @@ async def test_outbox_election_statement_budget(
         queries = [s for s in statements if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
         outbox = [s for s in queries if "project_ticket_events" in s]
         lease = [s for s in queries if "beta_factory_queue" in s]
+        boards = [s for s in queries if "FROM projects" in s]
         assert len(outbox) == (0 if background_closed or state == "loser" else scans)
-        assert len(lease) == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(
-            state, 0
+        renewal = int(digests and state in {"holder", "flip-off"})
+        assert (
+            len(lease)
+            == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(state, 0)
+            + 2 * renewal
         )
-        assert len(queries) == len(outbox) + len(lease)
-        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == int(
-            db_uri.startswith("sqlite") and state in {"holder", "loser", "flip-off", "unavailable"}
-        )
+        assert len(boards) == int(digests and state in {"holder", "flip-off"})
+        assert len(queries) == len(outbox) + len(lease) + len(boards)
+        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == (
+            int(state in {"holder", "loser", "flip-off", "unavailable"}) + renewal
+        ) * int(db_uri.startswith("sqlite"))
         if state == "flip-off":
             assert worker._lease_until > clock()
             election_features = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
@@ -2110,7 +2166,7 @@ async def test_outbox_election_statement_budget(
             "flag-off-background-closed",
             "flip-off",
         }:
-            # An unleased pass issues the same SQL as legacy timed polling.
+            # Outbox polling keeps its SQL while timed board discovery has its own lease.
             with recorded_statements(engines=[sa.Engine]) as baseline:
                 await worker.run_pass()
             baseline_queries = [
@@ -2134,12 +2190,17 @@ async def test_outbox_election_statement_budget(
             with recorded_statements(engines=[sa.Engine]) as loop_statements:
                 worker.start(turn_end_enabled=lambda: not background_closed)
                 await asyncio.wait_for(checked.wait(), 5)
-            assert intervals == [5.0 if digests else 30.0]
-            assert not any("beta_factory_queue" in s for s in loop_statements)
+            assert intervals == pytest.approx([5.0 if digests else 30.0], abs=1e-6)
+            scanner_due = digests and not background_closed and state != "flip-off"
+            assert sum("beta_factory_queue" in s for s in loop_statements) == (
+                2 if scanner_due else 0
+            )
             loop_queries = [
                 s
                 for s in loop_statements
                 if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))
+                and "beta_factory_queue" not in s
+                and "FROM projects" not in s
             ]
             assert loop_queries == baseline_queries
         if state == "off":
@@ -2213,7 +2274,7 @@ async def test_unavailable_beta_preserves_legacy_cadence(
     try:
         worker.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(checked.wait(), 5)
-        assert intervals == [5.0 if digests and not scan_error else 30.0]
+        assert intervals == pytest.approx([5.0 if digests and not scan_error else 30.0], abs=1e-6)
     finally:
         await worker.stop()
         if scan_error:
@@ -3002,6 +3063,59 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
     assert board.states(project, first["id"], "created") == [NOTIFICATION_SKIPPED]
     assert board.states(project, second["id"], "created") == [NOTIFICATION_SKIPPED]
     assert len(board.sent.turns) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outage",
+    [SQLAlchemyError, envelope.EnvelopeCipherUnavailableError],
+    ids=["database", "cipher"],
+)
+async def test_an_expired_refused_digest_counts_once_its_receipt_outage_clears(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, outage: type[Exception]
+) -> None:
+    """A receipt outage holds an expired digest pending; it counts once the receipt reads."""
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
+
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    project = board.project()
+    lead = board.lead(project)
+    ticket = tickets.create_ticket(board.factory, board.person(project), title="Receipt outage")
+    [source] = board.factory.tickets.list_events(project.id, ticket["id"]).items
+    board.factory.tickets.set_notification_state(
+        source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
+    )
+    batch = board.factory.tickets.reserve_notification_batch(
+        [source], session_id=lead, text=ticket_batch_turn([source])
+    )
+    assert batch is not None
+    board.sent.refused.add(lead)
+    worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    assert await worker._deliver_digest(project, batch, batch.input_id)
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+
+    receipt = board.factory.notification_input_saved
+    storage_down = [True]
+
+    def receipt_when_storage_is_up(*args: Any) -> bool:
+        if storage_down[0]:
+            raise outage("Receipt storage unavailable")
+        return receipt(*args)
+
+    monkeypatch.setattr(board.factory, "notification_input_saved", receipt_when_storage_is_up)
+    worker._attempted_batches.clear()
+    assert await worker._deliver_digest(project, batch, batch.input_id)
+    assert board.states(project, ticket["id"], "created") == [
+        ticket_store.NOTIFICATION_BATCH_PENDING
+    ]
+    assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
+
+    storage_down[0] = False
+    worker._attempted_batches.clear()
+    assert not await worker._deliver_digest(project, batch, batch.input_id)
+    assert board.states(project, ticket["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
 
 
 @pytest.mark.asyncio

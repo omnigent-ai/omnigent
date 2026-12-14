@@ -3884,7 +3884,13 @@ export function PullRequestPanelDetails({
                 ))}
               </ul>
             )}
-            {(recovery.kind === "repo-check-failed" || recovery.kind === "unknown") &&
+            {(recovery.kind === "read-failed" ||
+              recovery.kind === "repo-check-failed" ||
+              recovery.kind === "unknown" ||
+              ((recovery.kind === "sign-in-not-working" ||
+                recovery.kind === "read-no-answer" ||
+                recovery.kind === "rate-limited") &&
+                recovery.canPickAccount)) &&
               normalized && (
                 <GithubAccountSelector conversationId={conversationId} info={normalized} />
               )}

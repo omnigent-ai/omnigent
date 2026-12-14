@@ -616,13 +616,28 @@ def framework_notice_block(source_metadata: Mapping[str, object]) -> dict[str, o
     return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "source_metadata": dict(source_metadata)}
 
 
-def framework_notices(content: object) -> list[str]:
-    """Extract transient framework notices from structured content."""
+def framework_text_notice_block(text: str) -> dict[str, object]:
+    """Carry server-written context beside a message, never inside its text."""
+    # Not ``text``: content flattening, here and on older hosts, must skip it.
+    return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "context": text}
+
+
+def framework_notices(content: object, *, written: bool = True) -> list[str]:
+    """Extract transient framework notices from structured content.
+
+    :param written: Include server-written notices, such as the sender; ``False``
+        keeps only attachment notices.
+    """
     if not isinstance(content, list):
         return []
     notices: list[str] = []
     for block in content:
         if not isinstance(block, dict) or block.get("type") != FRAMEWORK_NOTICE_BLOCK_TYPE:
+            continue
+        server_text = block.get("context")
+        if isinstance(server_text, str):
+            if written:
+                notices.append(server_text)
             continue
         text = resize_notice(block.get("source_metadata"))
         if text:

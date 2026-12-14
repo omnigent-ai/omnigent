@@ -42,6 +42,7 @@ import {
   isSessionDeleting,
   markRecentlyCreated,
   withMoveTombstone,
+  withPendingTitle,
 } from "@/hooks/useConversations";
 import { muteReadMarker, onMuteRecheck, reconcileMuteLabel } from "@/lib/sessionMute";
 import {
@@ -128,7 +129,9 @@ function applyItemsToCache(
       item.id,
       nullsToUndefined(
         reconcileMuteLabel(
-          withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          withPendingTitle(
+            withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          ),
           readMarker,
         ),
       ),
@@ -614,6 +617,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           return;
         case "hosts_changed":
           void queryClient.invalidateQueries({ queryKey: ["hosts"] });
+          void queryClient.invalidateQueries({ queryKey: ["host-file-mentions"] });
           void queryClient.invalidateQueries({ queryKey: ["session-agent"] });
           return;
         case "projects_changed":

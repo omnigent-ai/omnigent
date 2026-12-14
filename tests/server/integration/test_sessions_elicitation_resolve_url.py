@@ -1504,3 +1504,141 @@ def test_mrtr_response_no_session_id_stays_form(monkeypatch: pytest.MonkeyPatch)
     params = body["result"]["inputRequests"]["elicit_abc"]["params"]
     assert params["mode"] == "form"
     assert "url" not in params
+
+
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+@pytest.mark.parametrize("mode", ["form", "url"])
+async def test_claude_mcp_form_returns_the_users_verdict(
+    client: httpx.AsyncClient, action: str, mode: str
+) -> None:
+    agent = await create_test_agent(client, "claude-mcp-form")
+    session_id = await _create_session(client, agent["id"])
+    subscribed = asyncio.Event()
+    event_task = asyncio.create_task(
+        _drain_until_elicitation_event(session_id, subscribed=subscribed)
+    )
+    await subscribed.wait()
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string", "enum": ["dev", "prod"]}},
+    }
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "message": "Choose environment",
+        "mcp_server_name": "fixture",
+    }
+    if mode == "form":
+        payload["requested_schema"] = schema
+    else:
+        payload["url"] = "https://example.com/authorize"
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/claude-elicitation",
+            json=payload,
+            timeout=10,
+        )
+    )
+    try:
+        event = await event_task
+        assert event["params"]["mode"] == mode
+        assert event["params"]["requestedSchema"] == (schema if mode == "form" else None)
+        assert event["params"]["url"] == (None if mode == "form" else payload["url"])
+        verdict: dict[str, Any] = {"action": action}
+        if action == "accept" and mode == "form":
+            verdict["content"] = {"answer": "prod"}
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
+            json=verdict,
+        )
+        assert response.status_code == 202
+        result = await asyncio.wait_for(hook_task, 5)
+        assert result.json() == {"hookSpecificOutput": {"hookEventName": "Elicitation", **verdict}}
+    finally:
+        if not hook_task.done():
+            hook_task.cancel()
+            await asyncio.gather(hook_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "first_action,late_action", [("accept", "decline"), ("decline", "accept")]
+)
+async def test_claude_mcp_duplicate_late_verdict_does_not_replace_first(
+    client: httpx.AsyncClient, first_action: str, late_action: str
+) -> None:
+    agent = await create_test_agent(client, "mcp-duplicate-verdict")
+    session_id = await _create_session(client, agent["id"])
+    eid = "elicit_claude_" + ("a" if first_action == "accept" else "b") * 32
+    payload = {
+        "mode": "form",
+        "message": "Choose",
+        "requested_schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
+        "_omnigent_elicitation_id": eid,
+    }
+    subscribed = asyncio.Event()
+    event_task = asyncio.create_task(
+        _drain_until_elicitation_event(session_id, subscribed=subscribed)
+    )
+    await subscribed.wait()
+    url = f"/v1/sessions/{session_id}/hooks/claude-elicitation"
+    first = asyncio.create_task(client.post(url, json=payload, timeout=10))
+    await event_task
+    verdict: dict[str, Any] = {"action": first_action}
+    if first_action == "accept":
+        verdict["content"] = {"answer": "prod"}
+    await client.post(f"/v1/sessions/{session_id}/elicitations/{eid}/resolve", json=verdict)
+    assert (await first).json()["hookSpecificOutput"]["action"] == first_action
+    for _ in range(2):
+        await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{eid}/resolve", json={"action": late_action}
+        )
+        retry = await client.post(url, json=payload, timeout=5)
+        assert retry.json()["hookSpecificOutput"] == {"hookEventName": "Elicitation", **verdict}
+
+
+async def test_two_claude_mcp_forms_keep_verdicts_separate(client: httpx.AsyncClient) -> None:
+    agent = await create_test_agent(client, "two-mcp-forms")
+    session_id = await _create_session(client, agent["id"])
+    url = f"/v1/sessions/{session_id}/hooks/claude-elicitation"
+    tasks: list[asyncio.Task[httpx.Response]] = []
+    try:
+        for server, digit in [("first", "c"), ("second", "d")]:
+            subscribed = asyncio.Event()
+            event_task = asyncio.create_task(
+                _drain_until_elicitation_event(session_id, subscribed=subscribed)
+            )
+            await subscribed.wait()
+            tasks.append(
+                asyncio.create_task(
+                    client.post(
+                        url,
+                        json={
+                            "mode": "form",
+                            "message": "Choose",
+                            "mcp_server_name": server,
+                            "requested_schema": {
+                                "type": "object",
+                                "properties": {"answer": {"type": "string"}},
+                            },
+                            "_omnigent_elicitation_id": "elicit_claude_" + digit * 32,
+                        },
+                        timeout=10,
+                    )
+                )
+            )
+            event = await event_task
+            assert event["elicitation_id"] == "elicit_claude_" + digit * 32
+        for index, answer in [(1, "second-answer"), (0, "first-answer")]:
+            eid = "elicit_claude_" + ("d" if index else "c") * 32
+            await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "accept", "content": {"answer": answer}},
+            )
+            result = await asyncio.wait_for(tasks[index], 5)
+            assert result.json()["hookSpecificOutput"]["content"] == {"answer": answer}
+            if index == 1:
+                assert not tasks[0].done()
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

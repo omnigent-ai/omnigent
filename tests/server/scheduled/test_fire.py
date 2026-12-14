@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import time
@@ -111,7 +112,9 @@ class _FakeConversation:
     parent_conversation_id: str | None = None
     root_conversation_id: str = ""
     terminal_launch_args: list[str] | None = None
+    harness_override: str | None = None
     title: str | None = None
+    project_id: str | None = None
 
     def __post_init__(self) -> None:
         self.root_conversation_id = self.root_conversation_id or self.id
@@ -4482,21 +4485,191 @@ async def test_a_sandbox_continue_never_reaches_a_runner_outside_its_sandbox(
 
 
 @pytest.mark.asyncio
-async def test_continue_dispatch_failure_records_a_failed_run() -> None:
+@pytest.mark.parametrize("failure", ["unreachable", "runner-unavailable", "unexpected"])
+async def test_continue_dispatch_failure_records_a_failed_run(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
     conv_store = _ExistingConversationStore(_continued_session())
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
 
-    async def _launch(conv: Any, task: Any) -> None:
-        raise RuntimeError("runner never came up")
+    error = {
+        "unreachable": fire_mod._SessionUnreachableError("no runner can be reached or woken"),
+        "runner-unavailable": OmnigentError(
+            "runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+        ),
+        "unexpected": RuntimeError("runner never came up"),
+    }[failure]
 
-    await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
-        0, "task_1"
-    )
-    await _drain()
+    async def _launch(conv: Any, task: Any) -> None:
+        raise error
+
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
+            0, "task_1"
+        )
+        await _drain()
 
     assert [(run["status"], run["error_code"], run["conversation_id"]) for run in store.runs] == [
         ("failed", "launch_failed", "conv_prev")
     ]
+    records = [record for record in caplog.records if record.name == fire_mod._logger.name]
+    expected_level = logging.ERROR if failure == "unexpected" else logging.WARNING
+    assert [record.levelno for record in records] == [expected_level]
+    assert (records[0].exc_info is not None) == (failure == "unexpected")
+
+
+# Whether a runner that never connected makes its startup ``rate_limited``, by the
+# deployment's features, the scheduler, and what its host reports about the runner.
+_NEVER_CONNECTED_CASES = pytest.mark.parametrize(
+    ("features", "dispatch", "status", "error_code", "asked"),
+    [
+        ("serving_capacity", True, "alive", "rate_limited", 1),
+        ("serving_capacity", True, "dead", "launch_failed", 1),
+        ("serving_capacity", True, None, "launch_failed", 1),
+        ("", True, "alive", "launch_failed", 0),
+        ("serving_capacity,-automation_deferred_starts", True, "alive", "launch_failed", 0),
+        ("serving_capacity", False, "alive", "launch_failed", 0),
+    ],
+    ids=["alive", "dead", "status_unknown", "flag_off", "flag_named_off", "legacy_timers"],
+)
+
+
+def _runner_statuses(
+    monkeypatch: pytest.MonkeyPatch, status: str | None
+) -> tuple[list[str], list[str]]:
+    """Answer host runner-status queries with *status*, and accept stops.
+
+    Returns the runners asked about and the runners stopped.
+    """
+    import omnigent.server.routes.sessions as sessions_routes
+
+    asked: list[str] = []
+    stopped: list[str] = []
+
+    async def _query(host_conn: Any, host_registry: Any, runner_id: str) -> str | None:
+        asked.append(runner_id)
+        return status
+
+    async def _stop(session_id: str, host_id: str, runner_id: str, *_: Any, **__: Any) -> bool:
+        stopped.append(runner_id)
+        return True
+
+    monkeypatch.setattr(sessions_routes, "_query_host_runner_status", _query)
+    monkeypatch.setattr(sessions_routes, "_stop_session_host_runner", _stop)
+    return asked, stopped
+
+
+def _scheduler_state(features: str, dispatch: bool) -> SimpleNamespace:
+    """An ``app.state`` with *features*, on the database scheduler or legacy timers."""
+    return SimpleNamespace(
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        scheduled_task_dispatch_enabled=dispatch,
+    )
+
+
+@pytest.mark.asyncio
+@_NEVER_CONNECTED_CASES
+async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_alive(
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    dispatch: bool,
+    status: str | None,
+    error_code: str,
+    asked: int,
+) -> None:
+    import omnigent.server.routes._host_launch as host_launch
+    import omnigent.server.routes.sessions as sessions_routes
+
+    def _resolve_host_launch(**kwargs: Any) -> Any:
+        conv = kwargs["conversation_store"].get_conversation("conv_1")
+        return SimpleNamespace(conv=conv, conn=object())
+
+    async def _launch_runner_on_host(*args: Any) -> Any:
+        return SimpleNamespace(error=None, runner_id="runner_1")
+
+    async def _never_connects(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(host_launch, "resolve_host_launch", _resolve_host_launch)
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", _launch_runner_on_host)
+    monkeypatch.setattr(sessions_routes, "_wait_for_runner_client", _never_connects)
+    queried, stopped = _runner_statuses(monkeypatch, status)
+    dispatcher = fire_mod._make_connected_host_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": _task()}),
+            conversation_store=FakeConversationStore(),
+            host_store=FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}),
+            host_registry=FakeHostRegistry(online={"host_1"}),
+            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/rev1")}),
+            app_state=_scheduler_state(features, dispatch),
+        )
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        await dispatcher(_FakeConversation(id="conv_1", agent_id="ag_1"), _task(user_id=None))
+
+    assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
+    # Off, nothing asks the host; on, one status query on this failure path.
+    assert queried == ["runner_1"] * asked
+    # A deferred try launches its own runner, so this run's unused one is stopped.
+    assert stopped == (["runner_1"] if error_code == "rate_limited" else [])
+
+
+@pytest.mark.asyncio
+@_NEVER_CONNECTED_CASES
+async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_while_alive(
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    dispatch: bool,
+    status: str | None,
+    error_code: str,
+    asked: int,
+) -> None:
+    from omnigent.server.routes import sessions
+
+    async def _unreachable(*, conv: Any, **_: Any) -> tuple[None, Any]:
+        return None, conv
+
+    monkeypatch.setattr(sessions, "ensure_runner_connected", _unreachable)
+    queried, stopped = _runner_statuses(monkeypatch, status)
+    conv_store = _ExistingConversationStore(_continued_session(runner_id="runner_prev"))
+    dispatcher = fire_mod._make_reuse_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": _continuing_task()}),
+            conversation_store=conv_store,
+            host_registry=FakeHostRegistry(online={"host_1"}),
+            app_state=_scheduler_state(features, dispatch),
+        )
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        await dispatcher(conv_store.existing["conv_prev"], _continuing_task())
+
+    assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
+    assert queried == ["runner_prev"] * asked
+    # The continued session's runner is the session's own; a deferred try wakes it again.
+    assert stopped == []
+
+
+@pytest.mark.asyncio
+async def test_the_deferred_starts_gate_is_read_off_the_event_loop() -> None:
+    """A deployment's gate may block on a remote flag service, so it's read in a thread."""
+    readers: list[int] = []
+
+    class _RecordingFlags:
+        def enabled(self, feature: Any) -> bool:
+            readers.append(threading.get_ident())
+            return False
+
+    state = SimpleNamespace(feature_flags=_RecordingFlags(), scheduled_task_dispatch_enabled=True)
+    deps = _deps(FakeScheduledTaskStore(rows={}), app_state=state)
+
+    await fire_mod._raise_if_runner_alive(deps, object(), "runner_1")
+
+    assert readers
+    assert threading.get_ident() not in readers
 
 
 @pytest.mark.parametrize(
@@ -4916,7 +5089,9 @@ _SESSION_APPROVAL_SKIPPING_MODE_CASES: list[
 def test_session_approval_skipping_mode(
     labels: dict[str, str], launch_args: list[str] | None, expected: str | None
 ) -> None:
-    conv = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
+    conv = SimpleNamespace(
+        labels=labels, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+    )
 
     assert fire_mod.session_approval_skipping_mode(conv) == expected
 
@@ -4927,7 +5102,16 @@ def test_session_approval_skipping_mode(
         (["--permission-mode=bypassPermissions"], True),
         (["--permission-mode=dontAsk"], True),
         (["--ask-for-approval=never"], True),
-        (["-a", "never"], False),
+        (["-a", "never"], True),
+        # Codex's own reading: legacy Full Access, typed flags winning, and TOML comments.
+        (["-c", 'default_permissions=":danger-full-access"'], True),
+        (["-a", "never", "-c", 'approval_policy="on-request"'], True),
+        (["-c", 'approval_policy="never" # note'], True),
+        (["-a", "on-request"], False),
+        # Config too deeply nested for the parser counts as skipping, instead of raising.
+        (["-c", "network.example=" + "[" * 500 + "0" + "]" * 500], True),
+        # A file profile's policy is only known at launch, so it counts as skipping.
+        (["--profile", "open"], True),
         (["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"], True),
         (["--permission-mode=auto"], False),
         (["--append-system-prompt=--dangerously-skip-permissions"], False),
@@ -4948,7 +5132,9 @@ def test_session_approval_skipping_mode_never_misses_main() -> None:
             for needle in fire_mod._APPROVAL_SKIPPING_LAUNCH_ARGS
         )
         if main_refuses:
-            conv = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
+            conv = SimpleNamespace(
+                labels={}, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+            )
             assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
 
 
@@ -4987,6 +5173,18 @@ def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
 
 
 # ── Runs that start from a copy of a session ───────────────────────────────
+
+
+def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt() -> None:
+    """Sender facts reach a Slack manager at run time, so its saved prompt never changes."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
+
+    saved = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    text = fire_mod._task_event(_task(prompt=saved)).data["content"][0]["text"]
+    assert "omnigent-trigger" not in text
+    assert text.startswith("This automation watches Slack")
+    assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
 
 
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:
@@ -6198,3 +6396,26 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+async def test_continuation_interprets_profile_arguments_for_the_sessions_harness(
+    db_uri: str,
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    task = _task(agent_id="a" * 32, permission_mode="auto", host_id=None, workspace=None)
+    for harness, expected_code in (
+        ("claude-native", None),
+        ("codex-native", fire_mod.UNATTENDED_PERMISSION_ERROR_CODE),
+    ):
+        session = conversations.create_conversation(
+            agent_id=task.agent_id,
+            harness_override=harness,
+            terminal_launch_args=["-p", "hi"],
+        )
+        saved = conversations.get_conversation(session.id)
+        problem = fire_mod.check_continued_session(
+            task, saved, host_store=None, permission_store=None
+        )
+        assert (problem[1] if problem else None) == expected_code

@@ -39,7 +39,7 @@ import { cn } from "@/lib/utils";
 import { PANE_ZOOM_LABELS, paneCommandLabel } from "../paneCommandTable";
 import { MOVE_PANE_LABEL, NO_ROOM_TO_MOVE_REASON } from "../paneMove";
 import type { PaneMenuChoice } from "./paneMenu";
-import { useFloatingPanes } from "../useFloatingPanes";
+import { useFloatingLayout } from "../useFloatingPanes";
 import {
   PANE_STRIP_GRIP_ATTRIBUTE,
   type PaneStripZone,
@@ -264,8 +264,8 @@ export function PaneTitleStrip({
   held = false,
 }: PaneTitleStripProps) {
   const movable = onDragStart !== undefined;
-  // With floating panes only the title moves the pane; the rest of the row's space maximizes it.
-  const titleGrip = useFloatingPanes();
+  // In the floating design only the title moves the pane; the rest of the row's space maximizes it.
+  const titleGrip = useFloatingLayout();
   // A movable pane's title is the grip it's dragged by; a compact row's is its icon alone, while
   // the row has room for it.
   const gripShown = movable && layout.icon;
@@ -353,13 +353,13 @@ export function PaneTitleStrip({
             <span aria-hidden data-pane-strip-window-inset="" className="pane-strip-window-inset" />
           ) : null}
           {focused && focusLine ? (
-            // The split's focused pane: a 2 px accent line along its toolbar's top, drawn over the
-            // session header's glass (z-30), which reaches down over the top row, and under the
-            // surfaces that float above the page.
+            // The split's focused pane: a faint neutral line along its toolbar's top, drawn over
+            // the session header's glass (z-30), which reaches down over the top row, and under
+            // the surfaces that float above the page. The other panes' dimming does the rest.
             <span
               aria-hidden
               data-pane-strip-focus-line=""
-              className="pointer-events-none absolute inset-x-0 top-0 z-[31] h-0.5 bg-primary"
+              className="pointer-events-none absolute inset-x-0 top-0 z-[31] h-px bg-foreground/20"
             />
           ) : null}
           <span

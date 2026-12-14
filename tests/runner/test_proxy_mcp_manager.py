@@ -24,7 +24,7 @@ import httpx
 import pytest
 
 from omnigent.runner import mcp_execution_registry as mcp_execution_registry_mod
-from omnigent.runner import pending_approvals
+from omnigent.runner import pending_approvals, proxy_mcp_manager
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -33,7 +33,9 @@ from omnigent.runner.mcp_execution_registry import (
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.spec.types import AgentSpec, MCPServerConfig
+from omnigent.util import http_retry
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -125,6 +127,164 @@ def _make_manager(transport: _StubTransport) -> ProxyMcpManager:
     """
     client = httpx.AsyncClient(transport=transport, base_url="http://ap-server")
     return ProxyMcpManager(session_id="conv_test", ap_client=client)
+
+
+def _virtual_clock(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, float], list[float]]:
+    """Make rate-limit waits instant; return the clock and the pauses taken."""
+    clock = {"now": 0.0}
+    pauses: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock["now"])
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+    monkeypatch.setattr(proxy_mcp_manager, "monotonic", lambda: clock["now"])
+    return clock, pauses
+
+
+def _rate_limited() -> httpx.Response:
+    return httpx.Response(429, headers={"Retry-After": "2"})
+
+
+@pytest.mark.asyncio
+async def test_call_tool_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429 means the server didn't take the call: send it again once the limit allows."""
+    _, pauses = _virtual_clock(monkeypatch)
+    ok = _json_resp(
+        {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "done"}]}}
+    )
+    transport = _StubTransport([_rate_limited(), ok])
+
+    output = await _make_manager(transport).call_tool(None, "sys_timer_cancel", {"timer_id": "t"})
+
+    assert output == "done"
+    assert len(transport.calls) == 2
+    assert transport.calls[0].body == transport.calls[1].body
+    assert pauses and pauses[0] >= 2
+
+
+@pytest.mark.asyncio
+async def test_call_tool_rate_limited_past_the_budget_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A limit that outlasts the wait fails with a clear rate-limited error."""
+    clock, pauses = _virtual_clock(monkeypatch)
+    transport = _StubTransport([_rate_limited() for _ in range(100)])
+
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="rate limiting"):
+        await _make_manager(transport).call_tool(None, "sys_timer_cancel", {"timer_id": "t"})
+
+    assert len(transport.calls) == len(pauses) + 1
+    assert clock["now"] <= 60
+    [record] = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "mcp_proxy_call_failed"
+    ]
+    assert record.attributes["http_status"] == 429
+    assert record.attributes["failure_phase"] == "http_status"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_by", ["detached_response", "transport_error"])
+async def test_call_tool_rate_limited_reattach_does_not_say_not_run(
+    monkeypatch: pytest.MonkeyPatch, lost_by: str
+) -> None:
+    """A limit that outlasts a reattach can't vouch for the first send, which may have run."""
+    _virtual_clock(monkeypatch)
+    sends = 0
+
+    class _LoseThenRateLimit(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal sends
+            sends += 1
+            if sends > 1:
+                return _rate_limited()
+            # The first send reaches the server, then its server goes away.
+            pending_approvals.notify_server_reconnect()
+            if lost_by == "transport_error":
+                raise httpx.ReadError("server went away", request=request)
+            body = json.loads(request.content)
+            return _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {"code": RUNNER_MCP_EXECUTION_DETACHED_CODE, "message": "detached"},
+                }
+            )
+
+    pending_approvals.reset_for_tests()
+    try:
+        async with httpx.AsyncClient(
+            transport=_LoseThenRateLimit(), base_url="http://ap-server"
+        ) as client:
+            manager = ProxyMcpManager(
+                session_id="conv_test", ap_client=client, execution_registry=McpExecutionRegistry()
+            )
+            with pytest.raises(RuntimeError) as raised:
+                await manager.call_tool(None, "sys_os_write", {"content": "x"})
+    finally:
+        pending_approvals.reset_for_tests()
+
+    assert sends > 2
+    assert "wasn't run" not in str(raised.value)
+    assert "Try again" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_schemas_for_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429 on tools/list is waited out, so the session keeps its tools."""
+    _, pauses = _virtual_clock(monkeypatch)
+    listed = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tools": [{"name": "github__search", "inputSchema": {"type": "object"}}]},
+        }
+    )
+    transport = _StubTransport([_rate_limited(), listed])
+
+    result = await _make_manager(transport).schemas_for(_make_spec("github"))
+
+    assert result.failures == {}
+    assert "github__search" in result.tool_names
+    assert pauses and pauses[0] >= 2
+
+
+@pytest.mark.asyncio
+async def test_schemas_for_waits_out_a_sustained_limit_once_per_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under a sustained limit, discovery waits one budget in total, then fails open."""
+    clock, _ = _virtual_clock(monkeypatch)
+    sends: list[str] = []
+
+    class _AlwaysLimited(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            return _rate_limited()
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="http://mcp/github"),
+            MCPServerConfig(name="jira", transport="registry"),
+            MCPServerConfig(name="tracker", transport="registry"),
+        ],
+    )
+    async with httpx.AsyncClient(
+        transport=_AlwaysLimited(), base_url="http://ap-server"
+    ) as client:
+        result = await ProxyMcpManager(session_id="conv_test", ap_client=client).schemas_for(spec)
+
+    # The session route and both registry services each fail open with their 429.
+    assert set(result.failures) == {"proxy", "jira", "tracker"}
+    assert result.tool_names == set()
+    # One 60 s budget for the pass, not one per service.
+    assert clock["now"] <= 60
+    # Once it's spent, each remaining service is sent once.
+    assert sends[-2:] == ["/v1/mcp/jira", "/v1/mcp/tracker"]
 
 
 # ── schemas_for ────────────────────────────────────────────────────────────
@@ -371,6 +531,63 @@ async def test_call_tool_happy_path_returns_text() -> None:
     assert call.body["method"] == "tools/call"
     assert call.body["params"]["name"] == "github__search"
     assert call.body["params"]["arguments"] == {"query": "asyncio"}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_raises_relay_budget_to_the_servers_own_timeout() -> None:
+    """A relayed call to an MCP server with ``timeout: 900`` may run 900 s plus margin."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    transport = _StubTransport([_json_resp(result), _json_resp(result)])
+    manager = _make_manager(transport)
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="slow", transport="stdio", command="slow-mcp", timeout=900),
+            MCPServerConfig(name="fast", transport="stdio", command="fast-mcp"),
+        ],
+    )
+    slow = ToolCallDeadline(300, margin=15, limit=7215)
+    fast = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(slow):
+        await manager.call_tool(spec, "slow__wait", {})
+    with bind_tool_call_deadline(fast):
+        await manager.call_tool(spec, "fast__wait", {})
+
+    assert slow.seconds == 915
+    assert fast.seconds == 300
+
+
+@pytest.mark.parametrize(
+    ("servers", "tool_name", "expected"),
+    [
+        ([("team", 900), ("team__fast", None)], "team__fast__wait", 300),
+        ([("team", None), ("team__slow", 900)], "team__slow__wait", 915),
+        ([("team_", 900)], "team___wait", 915),
+    ],
+)
+@pytest.mark.asyncio
+async def test_call_tool_takes_the_timeout_of_the_server_routing_picks(
+    servers: list[tuple[str, int | None]], tool_name: str, expected: int
+) -> None:
+    """As in runner routing, the longest ``<server>__`` prefix owns the tool, timeout or not."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    manager = _make_manager(_StubTransport([_json_resp(result)]))
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name=name, transport="stdio", command=f"{name}-mcp", timeout=timeout)
+            for name, timeout in servers
+        ],
+    )
+    deadline = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(deadline):
+        await manager.call_tool(spec, tool_name, {})
+
+    assert deadline.seconds == expected
 
 
 @pytest.mark.asyncio
@@ -769,6 +986,7 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
 
 def test_proxy_call_timeout_exceeds_forward_timeout() -> None:
     """The outer MCP proxy timeout must exceed the AP→runner timeout."""
+    from omnigent.harnesses.claude_native.bridge import _TOOL_CALL_MAX_TIMEOUT_S
     from omnigent.runner.tool_dispatch import (
         _OS_ENV_SHELL_DEFAULT_TIMEOUT_S,
         _RUNNER_EXECUTION_TIMEOUT_S,
@@ -788,6 +1006,10 @@ def test_proxy_call_timeout_exceeds_forward_timeout() -> None:
     assert MCP_PROXY_FORWARD_TIMEOUT_S < MCP_PROXY_CALL_TIMEOUT_S, (
         "Runner→AP outer timeout must exceed AP→runner forwarding timeout so "
         "the inner hop fails first with the useful runner-side error."
+    )
+    assert _RUNNER_EXECUTION_TIMEOUT_S < _TOOL_CALL_MAX_TIMEOUT_S < MCP_PROXY_FORWARD_TIMEOUT_S, (
+        "A native relay call raised to its tool's own timeout must still end "
+        "before the runner forwarding hop, after the runner's own execution limit."
     )
 
 

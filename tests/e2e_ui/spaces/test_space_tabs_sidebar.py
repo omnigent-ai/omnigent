@@ -19,6 +19,8 @@ from tests.e2e_ui.spaces.space_setup import (
     STORY,
     kept_page_space,
     parked_space_frames,
+    published_space,
+    show_in_session,
     shown_in,
     space_frame,
     space_with_session,
@@ -113,6 +115,41 @@ def test_a_space_is_a_tab_of_the_tabs_sidebar_and_fills_the_window(
     assert hide.value.ok
     expect(_space_tab(page, name)).to_have_count(0, timeout=_UI_MS)
     assert shown_in(base, session_id) == []
+
+
+def test_a_link_to_a_sessions_second_space_keeps_that_space_full_screen(
+    page: Page, tabs_spaces_server: str
+) -> None:
+    """A ``?space=`` link to the session's second space opens that one, not the first."""
+    base = tabs_spaces_server
+    first_name = f"Board {secrets.token_hex(3)}"
+    second_name = f"Report {secrets.token_hex(3)}"
+    _first_id, session_id = space_with_session(base, first_name)
+    second_id = published_space(base, second_name)
+    show_in_session(base, second_id, session_id)
+    shown = shown_in(base, session_id)
+    assert len(shown) == 2 and second_id in shown
+    # The link names whichever of the two the session lists second.
+    linked_id = shown[1]
+    linked_name = second_name if linked_id == second_id else first_name
+    page.set_viewport_size(_DESKTOP)
+
+    page.goto(f"{base}/c/{session_id}?space={linked_id}")
+    # Full screen shows the space alone, with its controls and Open session in the strip.
+    expect(page.get_by_test_id("space-toolbar-slot")).to_be_visible(timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    # Once both space tabs have opened, the link's space is still the one shown.
+    page.wait_for_timeout(1_000)
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={linked_id}")
+    expect(page.get_by_test_id("space-toolbar-slot")).to_be_visible()
+    _shot(page, "second-space-link")
+
+    # Open session shows both tabs, with the link's space selected.
+    page.get_by_role("button", name="Open session").click()
+    expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
+    expect(_space_tab(page, linked_name)).to_have_attribute(
+        "aria-selected", "true", timeout=_UI_MS
+    )
 
 
 def test_a_new_space_starts_from_the_new_tab_page_and_cancel_closes_it(

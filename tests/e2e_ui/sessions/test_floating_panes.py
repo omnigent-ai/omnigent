@@ -1,8 +1,8 @@
 """E2E: the ``floating_panes`` flag floats a session's panes as cards on the sidebar's color.
 
 The flag is turned on by answering ``/v1/info`` with it added to the server's own features,
-alongside ``workspace_sidebar_v2``; the server side, where it follows ``workspace_sidebar_v2``
-until a deployment names it, is covered by ``tests/server/test_feature_flags.py``. Pixels are
+alongside ``workspace_sidebar_v2``; the server side, where it's off unless a deployment names
+it, is covered by ``tests/server/test_feature_flags.py``. Pixels are
 read as painted: rows run from inside the sidebar across its edge to the chat's card, and one
 surface has no step along them. Set ``OMNIGENT_E2E_CAPTURES`` to a directory to keep the
 screenshots.
@@ -811,7 +811,8 @@ _TOP_ROW_JS = """() => {
 }"""
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
+# Light only: every check is geometry, which the color scheme doesn't change.
+@pytest.mark.parametrize("scheme", ["light"])
 @pytest.mark.parametrize("zoom", [None, 1.0, 1.25], ids=["older-preload", "zoom-100", "zoom-125"])
 def test_the_mac_top_row_is_the_title_bar_beside_the_window_buttons(
     page: Page, seeded_session: tuple[str, str], zoom: float | None, scheme: str

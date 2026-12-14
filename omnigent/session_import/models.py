@@ -68,6 +68,8 @@ class LocalSessionImport:
     # Whether the harness had archived the session (Codex ``threads.archived`` or
     # an ``archived_sessions/`` rollout); the import lands archived in Omnigent too.
     archived: bool = False
+    # Whether the loader cut the history to its last compaction to fit the import caps.
+    trimmed: bool = False
 
     @property
     def title(self) -> str | None:

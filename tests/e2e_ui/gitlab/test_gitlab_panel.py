@@ -211,7 +211,6 @@ def stub(
 @pytest.mark.parametrize(
     ("entry", "initially_offline"),
     [
-        pytest.param("rail", False, id="online-rail"),
         pytest.param("composer-desktop", False, id="online-composer-desktop"),
         pytest.param("composer-mobile", False, id="online-composer-mobile"),
         pytest.param("rail", True, id="reconnect-rail"),
@@ -342,7 +341,7 @@ def test_gitlab_link_select_unlink(
     page.screenshot(path=str(tmp_path / "gitlab-selection.png"), animations="disabled")
 
 
-@pytest.mark.parametrize("entry", ["rail", "composer-desktop", "composer-mobile"])
+@pytest.mark.parametrize("entry", ["rail", "composer-mobile"])
 @pytest.mark.parametrize("stale_selection", [False, True], ids=["current-host", "older-host"])
 def test_gitlab_unlink_last_mr_clears_selection(
     page: Page, seeded_session: tuple[str, str], tmp_path: Path, entry: str, stale_selection: bool

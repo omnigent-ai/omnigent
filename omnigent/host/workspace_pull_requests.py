@@ -39,11 +39,14 @@ class PullRequestCall:
         stores none of the session's PRs yet, so this host's own record decides.
     :param account_rights: Whether the server asked for the host account's rights in a
         review read, which it does only for the session's owner.
+    :param github_read_budget: The server's ``github_read_budget`` flag, or ``None`` from an
+        older server, which counts as on.
     """
 
     session_id: str
     vouch: PullRequestVouch | None = None
     account_rights: bool = False
+    github_read_budget: bool | None = None
 
 
 # One pull request method: the reader, the call and the request, to the REST payload.
@@ -401,7 +404,10 @@ def run_pull_request_stream_op(
 
 def _under_vouch(call: PullRequestCall, operation: Callable[[], _Result]) -> _Result:
     vouch = call.vouch or PullRequestVouch()
-    with pr_resource.server_tracking(vouch.server_tracked is True, vouch.default_pr_url):
+    with (
+        pr_resource.server_tracking(vouch.server_tracked is True, vouch.default_pr_url),
+        pr_resource.github_read_budget_scope(call.github_read_budget),
+    ):
         try:
             return operation()
         except ValueError as exc:

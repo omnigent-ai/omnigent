@@ -175,11 +175,18 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertNotIn("First question", prompt)
 
     def test_resumed_session_compact_is_a_separate_prompt(self):
+        from omnigent.server.message_sender import runner_message_content
+
         executor = self._make_executor()
         for compact_content in (
             "/compact",
             [{"type": "text", "text": "/compact"}],
             [{"type": "input_text", "text": "/compact"}],
+            # What a Factory session sends live and replays: the sender line must not
+            # turn the command into an ordinary prompt.
+            runner_message_content(
+                [{"type": "input_text", "text": "/compact"}], "bob@example.com", "claude-sdk"
+            ),
         ):
             with self.subTest(content=compact_content):
                 # The runner dispatches pending input before the compact control.
@@ -6478,6 +6485,10 @@ def test_claude_auth_failure_text_matches_claude_code_wording(result_text: str) 
         "Credit balance too low · Run /login to switch accounts",
         "Run /login to enroll it as a trusted device",
         "Please run `/login` to enroll this device",
+        # Signing in again can't fix a full disk, so this must not point at /login.
+        "Failed to refresh OAuth token: the disk that holds the Claude Code config directory "
+        "(~/.claude by default), or your disk quota on it, is full. Delete files you no longer "
+        "need on that disk and retry; signing in again won't help",
     ],
 )
 def test_claude_auth_failure_text_ignores_other_failures(result_text: str) -> None:
@@ -6544,7 +6555,49 @@ async def _only_executor_error(executor, fake_sdk):
 
 
 @pytest.mark.asyncio
-async def test_result_message_auth_failure_names_the_fix() -> None:
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    ("result", "errors", "subtype", "expected"),
+    [
+        (
+            None,
+            ["Reached maximum number of turns (1)"],
+            "error_max_turns",
+            "Reached maximum number of turns (1)",
+        ),
+        (
+            "fallback",
+            ["First error", "Second error"],
+            "error_during_execution",
+            "First error; Second error",
+        ),
+        ("failure details", [], "error_during_execution", "failure details"),
+        (None, ["", "  "], "error_max_turns", "error_max_turns"),
+        (None, None, "success", "claude-sdk harness error"),
+    ],
+)
+async def test_result_error_preserves_cli_diagnostics(result, errors, subtype, expected):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    fake_sdk = _failed_result_sdk(result)
+    fake_sdk.messages[0].errors = errors
+    fake_sdk.messages[0].subtype = subtype
+    error = await _only_executor_error(ClaudeSDKExecutor(), fake_sdk)
+    assert error.message == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+        # An expired login whose refresh waited out another process's refresh lock.
+        "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited "
+        "mid-refresh. This is usually transient; retry in a minute, and if it persists close "
+        "other Claude Code processes or sign in again",
+    ],
+)
+async def test_result_message_auth_failure_names_the_fix(failure: str) -> None:
     """Claude Code's own login failure surfaces with a headline and a next step.
 
     Without a gateway the harness runs on Claude Code's claude.ai login, so the
@@ -6556,7 +6609,6 @@ async def test_result_message_auth_failure_names_the_fix() -> None:
         ClaudeSDKExecutor,
     )
 
-    failure = "Failed to authenticate: OAuth session expired and could not be refreshed"
     error = await _only_executor_error(ClaudeSDKExecutor(), _failed_result_sdk(failure))
 
     assert error.code == CLAUDE_AUTH_FAILED_CODE
@@ -8679,6 +8731,58 @@ def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> Non
         assert metadata == {"call_id": "toolu_1", "internally_executed": internal}, name
 
 
+@pytest.mark.parametrize("mode", ["form", "url"])
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_inherited_mcp_elicitation_preserves_the_user_verdict(mode, action):
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string", "enum": ["dev", "prod"]}},
+    }
+    content = {"answer": "prod"} if action == "accept" and mode == "form" else None
+    executor = _default_executor()
+    handler = AsyncMock(return_value=ElicitationResult(action=action, content=content))
+    executor._form_elicitation_handler = handler
+    payload = {"mode": mode, "message": "Which environment?"}
+    if mode == "form":
+        payload["requested_schema"] = schema
+    else:
+        payload["url"] = "https://auth.example.com/confirm"
+
+    result = await executor._handle_mcp_elicitation(payload)
+
+    elicitation_id, params = handler.await_args.args
+    assert elicitation_id.startswith("elicit_")
+    assert params == ElicitationRequestParams(
+        mode=mode,
+        message=payload["message"],
+        requestedSchema=schema if mode == "form" else None,
+        url=payload.get("url"),
+        policy_name="claude_sdk_mcp_elicitation" if mode == "url" else None,
+    )
+    assert result == {"action": action, **({"content": content} if content is not None else {})}
+
+
+@pytest.mark.parametrize("failure", ["unwired", "invalid", "raised", "cancelled"])
+async def test_inherited_mcp_elicitation_never_fabricates_an_answer(failure):
+    executor = _default_executor()
+    handler = AsyncMock(
+        side_effect=asyncio.CancelledError() if failure == "cancelled" else RuntimeError()
+    )
+    if failure != "unwired":
+        executor._form_elicitation_handler = handler
+    payload = {} if failure == "invalid" else {"message": "Which environment?"}
+
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await executor._handle_mcp_elicitation(payload)
+    else:
+        assert await executor._handle_mcp_elicitation(payload) == {"action": "cancel"}
+    if failure in ("unwired", "invalid"):
+        handler.assert_not_awaited()
+
+
 class TestAskUserQuestionHook(unittest.TestCase):
     """The in-process PreToolUse hook that renders AskUserQuestion as a
     clickable form and feeds answers back via ``updatedInput``."""
@@ -9423,3 +9527,31 @@ async def test_safety_check_retry_hook_is_only_installed_in_auto_mode() -> None:
         options = sdk.ClaudeAgentOptions()
         ClaudeSDKExecutor(permission_mode=mode)._install_safety_check_retry_hook(sdk, options, "s")
         assert bool((options.hooks or {}).get("PermissionDenied")) is installed
+
+
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_inherited_mcp_url_consent_reaches_turn_event_and_returns(action):
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import ElicitationResult
+
+    executor = _default_executor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    queue = asyncio.Queue()
+    ctx = TurnContext("resp_url", queue, asyncio.Event())
+    adapter._current_ctx = ctx
+    executor._form_elicitation_handler = adapter._stable_form_elicitation_handler
+    task = asyncio.create_task(
+        executor._handle_mcp_elicitation(
+            {"mode": "url", "message": "Authorize", "url": "https://example.com/authorize"}
+        )
+    )
+    event = await asyncio.wait_for(queue.get(), 5)
+    assert event.params.policy_name == "claude_sdk_mcp_elicitation"
+    assert event.params.mode == "url"
+    assert event.params.url == "https://example.com/authorize"
+    ctx._pending_elicitations[event.elicitation_id].set_result(ElicitationResult(action=action))
+    assert await asyncio.wait_for(task, 5) == {"action": action}
+    resolved = await asyncio.wait_for(queue.get(), 5)
+    assert resolved.elicitation_id == event.elicitation_id
+    assert resolved.action == action

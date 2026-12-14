@@ -9,7 +9,9 @@ it is terminal, so callers must not retry it, refresh credentials or sign in aga
 from __future__ import annotations
 
 import math
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -146,6 +148,37 @@ class _RateLimitPacer:
         return delay
 
 
+def send_waiting_out_rate_limits(
+    send: Callable[[], httpx.Response],
+    *,
+    resendable: Callable[[httpx.Response], bool] = lambda response: response.status_code == 429,
+    stop: threading.Event | None = None,
+) -> httpx.Response:
+    """Send with *send*, and again after each 429 while the retry budget lasts.
+
+    :param send: Sends the request once, e.g. ``lambda: httpx.get(url)``.
+    :param resendable: Whether *send* may run again after this response; any 429 by
+        default.
+    :param stop: Once set, e.g. when the user interrupts a batch, the wait ends at once and
+        the last 429 is returned, closed, instead of being sent again.
+    :returns: The first response that is not a re-sendable 429, else the last 429.
+    """
+    pacer: _RateLimitPacer | None = None
+    while True:
+        response = send()
+        if not resendable(response) or (stop is not None and stop.is_set()):
+            return response
+        pacer = pacer or _RateLimitPacer()
+        delay = pacer.next_delay(response)
+        if delay is None:
+            return response
+        response.close()
+        if stop is None:
+            time.sleep(delay)
+        elif stop.wait(delay):
+            return response
+
+
 def _resendable_rate_limit(request: httpx.Request, response: httpx.Response) -> bool:
     """Whether *response* is a 429 for a request whose body can be sent again.
 
@@ -174,14 +207,8 @@ class RateLimitRetryingClient(httpx.Client):
         :param kwargs: :meth:`httpx.Client.send` options, e.g. ``stream=True``.
         :returns: The first response that is not a re-sendable 429, else the last 429.
         """
-        pacer: _RateLimitPacer | None = None
-        while True:
-            response = super().send(request, **kwargs)
-            if not _resendable_rate_limit(request, response):
-                return response
-            pacer = pacer or _RateLimitPacer()
-            delay = pacer.next_delay(response)
-            if delay is None:
-                return response
-            response.close()
-            time.sleep(delay)
+        send_once = super().send
+        return send_waiting_out_rate_limits(
+            lambda: send_once(request, **kwargs),
+            resendable=lambda response: _resendable_rate_limit(request, response),
+        )

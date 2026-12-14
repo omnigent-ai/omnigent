@@ -81,6 +81,7 @@ from omnigent.models.claude_model_vocabulary import (
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.json_serialization import json_dumps_transport_safe
@@ -197,6 +198,8 @@ _CLAUDE_AUTH_FAILURE_MARKERS = (
     "credential is expired or revoked",
     "invalid api key",
     "disabled api key authentication",
+    # The refresh timed out on another process's refresh lock; signing in again clears it.
+    "another claude code process is refreshing it",
 )
 
 # Claude Code ends its failure lines with "." or a " \u00b7 Run /login" clause.
@@ -248,6 +251,9 @@ ToolExecutor: TypeAlias = Callable[[str, ToolArgs], Awaitable[ToolResult]]
 ElicitationHandler: TypeAlias = Callable[
     [str, ToolArgs],
     Awaitable[bool],
+]
+FormElicitationHandler: TypeAlias = Callable[
+    [str, ElicitationRequestParams], Awaitable[ElicitationResult]
 ]
 
 # Adapter bridge: shows AskUserQuestion as a form; returns input+``answers`` or a deny reason.
@@ -2768,6 +2774,7 @@ class ClaudeSDKExecutor(Executor):
         # the Omnigent elicitation system rather than silently allowed.
         # ``None`` until the adapter installs it on first use.
         self._elicitation_handler: ElicitationHandler | None = None
+        self._form_elicitation_handler: FormElicitationHandler | None = None
         # AskUserQuestion bridge installed by ExecutorAdapter; None until wired.
         self._ask_question_handler: AskQuestionHandler | None = None
         # Retry-status bridge installed by ExecutorAdapter; None until wired.
@@ -3047,7 +3054,10 @@ class ClaudeSDKExecutor(Executor):
                     settings["apiKeyHelper"] = helper
                     options.settings = json.dumps(settings, separators=(",", ":"))
                 client = sdk.ClaudeSDKClient(
-                    options, transport=compaction_transport(options, transcript)
+                    options,
+                    transport=compaction_transport(
+                        options, transcript, elicitation_handler=self._handle_mcp_elicitation
+                    ),
                 )
             except BaseException:
                 options.stderr = original_stderr
@@ -3529,6 +3539,9 @@ class ClaudeSDKExecutor(Executor):
 
         transport = getattr(client, "_transport", None)
         if transport is not None:
+            cancel_elicitations = getattr(transport, "cancel_pending_elicitations", None)
+            if cancel_elicitations is not None:
+                await cancel_elicitations()
             # The SDK's stderr reader changed shape across revs: current
             # claude-agent-sdk (>=0.2.x) exposes a single ``_stderr_task``
             # TaskHandle with ``cancel()``; older revs an anyio
@@ -4053,6 +4066,26 @@ class ClaudeSDKExecutor(Executor):
     # The SDK awaits hook callbacks with no cap, so this is the human-answer
     # ceiling; it matches the native path's 24h permission-hook timeout.
     _ASK_QUESTION_HOOK_TIMEOUT_S: float = 86400.0
+
+    async def _handle_mcp_elicitation(self, payload: Message) -> Message:
+        """Forward CLI-owned MCP prompts through the active Omnigent turn."""
+        handler = self._form_elicitation_handler
+        if handler is None:
+            return {"action": "cancel"}
+        try:
+            params = ElicitationRequestParams(
+                mode=payload.get("mode", "form"),
+                message=payload["message"],
+                requestedSchema=payload.get("requested_schema"),
+                url=payload.get("url"),
+                policy_name="claude_sdk_mcp_elicitation" if payload.get("mode") == "url" else None,
+            )
+            async with asyncio.timeout(self._ASK_QUESTION_HOOK_TIMEOUT_S):
+                result = await handler(f"elicit_{uuid.uuid4().hex}", params)
+            return result.model_dump(exclude_none=True)
+        except Exception:
+            logger.exception("MCP elicitation failed; cancelling the request")
+            return {"action": "cancel"}
 
     def _install_ask_user_question_hook(
         self,
@@ -4861,21 +4894,7 @@ class ClaudeSDKExecutor(Executor):
         transcript = client_state.transcript
         compaction_generation = transcript.generation
 
-        notice_messages = messages
-        if resume_session:
-            notice_messages = []
-            for message in reversed(without_tool_history(messages)):
-                if message.get("role") != "user":
-                    break
-                notice_messages.insert(0, message)
-                if is_interruption_marker(message):
-                    break
-        self._pending_framework_context[session_key] = "\n\n".join(
-            notice
-            for message in notice_messages
-            if message.get("role") == "user"
-            for notice in framework_notices(message.get("content"))
-        )
+        self._pending_framework_context[session_key] = _current_turn_notices(messages)
         if client_state is not None:
             client_state.interrupted = False
             client_state.interrupt_requested.clear()
@@ -5167,7 +5186,27 @@ class ClaudeSDKExecutor(Executor):
                         if getattr(result_msg, "is_error", None):
                             # Harness-level failure (e.g. expired login). Surface
                             # as an executor error rather than assistant content.
-                            failure_text = result_msg.result or "claude-sdk harness error"
+                            errors = getattr(result_msg, "errors", None)
+                            error_messages = (
+                                [
+                                    error.strip()
+                                    for error in errors
+                                    if isinstance(error, str) and error.strip()
+                                ]
+                                if isinstance(errors, list)
+                                else []
+                            )
+                            subtype = getattr(result_msg, "subtype", None)
+                            failure_text = (
+                                "; ".join(error_messages)
+                                or result_msg.result
+                                or (
+                                    subtype
+                                    if isinstance(subtype, str) and subtype != "success"
+                                    else None
+                                )
+                                or "claude-sdk harness error"
+                            )
                             logger.error(
                                 "claude-sdk ResultMessage is_error=True for agent %r: %s",
                                 self._agent_name,
@@ -5683,14 +5722,7 @@ class ClaudeSDKExecutor(Executor):
         trailing: list[Message] = []
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                content = msg.get("content")
-                if content == "/compact" or (
-                    isinstance(content, list)
-                    and len(content) == 1
-                    and isinstance(content[0], dict)
-                    and content[0].get("type") in {"text", "input_text"}
-                    and content[0].get("text") == "/compact"
-                ):
+                if _is_compact_message(msg):
                     # The runner dispatches earlier input before a compact control.
                     # Compaction may emit no assistant text; keep it out of later prompts.
                     if not trailing:
@@ -5742,3 +5774,34 @@ class ClaudeSDKExecutor(Executor):
                 if block.get("type") == "text" and isinstance(text, str) and text:
                     texts.append(text)
         return "\n\n".join(texts)
+
+
+def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
+    """Framework context for this turn: only the trailing user messages' notices.
+
+    Earlier turns' notices, such as who sent them, would misattribute this turn,
+    so a fresh session replaying history uses the same window as a resumed one.
+    """
+    turn: list[dict[str, Any]] = []
+    for message in reversed(without_tool_history(messages)):
+        # The prompt stops at a /compact control too, so its notices stay with it.
+        if message.get("role") != "user" or _is_compact_message(message):
+            break
+        turn.insert(0, message)
+        if is_interruption_marker(message):
+            break
+    return "\n\n".join(
+        notice for message in turn for notice in framework_notices(message.get("content"))
+    )
+
+
+def _is_compact_message(message: Message) -> bool:
+    """Whether a user message is the bare ``/compact`` control, which ends a prompt window."""
+    content = message.get("content")
+    return content == "/compact" or (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("type") in {"text", "input_text"}
+        and content[0].get("text") == "/compact"
+    )

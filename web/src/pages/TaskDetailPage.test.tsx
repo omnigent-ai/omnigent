@@ -107,7 +107,9 @@ vi.mock("@/components/ui/toast", () => ({ showToast: (...args: unknown[]) => sho
 const defaultSessionSnapshot = (sessionId: string | null | undefined) =>
   sessionId ? { title: "Weekly rubric copy" } : null;
 const sessionSnapshot = vi.fn(defaultSessionSnapshot);
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (sessionId: string | null | undefined) => ({
     session: sessionSnapshot(sessionId),
     isLoading: false,
@@ -918,14 +920,46 @@ describe("header actions", () => {
     renderPage();
     // Clicking the Switch fires onCheckedChange → handlePauseToggle.
     fireEvent.click(screen.getByTestId("task-detail-pause-toggle"));
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
   });
 
   it("toggling the Switch on resumes a paused task (update to active)", () => {
     setTask(task({ state: "paused" }));
     renderPage();
     fireEvent.click(screen.getByTestId("task-detail-pause-toggle"));
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "active" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "active" } },
+      expect.anything(),
+    );
+  });
+
+  it.each([
+    [
+      "pause",
+      "active",
+      "update",
+      "Couldn't pause the automation: rate limited. Try again shortly.",
+    ],
+    [
+      "delete",
+      "active",
+      "delete",
+      "Couldn't delete the automation: rate limited. Try again shortly.",
+    ],
+  ])("a %s the server refuses says so", (_action, state, mutation, message) => {
+    setTask(task({ state: state as "active" }));
+    const mutate = mutation === "update" ? updateMutate : deleteMutate;
+    mutate.mockImplementation((_vars: unknown, opts?: { onError?: (err: unknown) => void }) =>
+      opts?.onError?.(new ScheduledTaskApiError("Too many requests", 429, "rate_limited")),
+    );
+    renderPage();
+    fireEvent.click(
+      screen.getByTestId(mutation === "update" ? "task-detail-pause-toggle" : "task-detail-delete"),
+    );
+    expect(showToast).toHaveBeenCalledWith(message, expect.anything());
   });
 
   // An automation that starts from a session deletes right away, like any other.
@@ -959,7 +993,10 @@ describe("header actions", () => {
         .flatMap((group) => group.commands)
         .find((candidate) => candidate.label === label)!;
     act(() => command("Pause automation").run());
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
     act(() => command("Edit automation…").run());
     expect(screen.getByTestId("edit-dialog-open")).toHaveAttribute("data-editing-id", "st_1");
     usePaletteCommandsStore.setState({ groups: {} });

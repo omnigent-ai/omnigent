@@ -1,5 +1,4 @@
-import { WRONG_REPLICA_CODE } from "@/lib/identity";
-import { ApiError } from "@/lib/sessionsApi";
+import { ApiError, WRONG_REPLICA_CODE } from "@/lib/apiError";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
 
 // Pacing for automatic query retries. The delay doubles from 1 s up to 30 s and

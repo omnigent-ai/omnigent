@@ -141,7 +141,7 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
       };
     }
     case "pulls":
-      return { kind: "pulls" };
+      return value.chosen === true ? { kind: "pulls", chosen: true } : { kind: "pulls" };
     case "pull": {
       if (!nonEmptyString(value.url)) return null;
       const view = PULL_REQUEST_VIEWS.find((candidate) => candidate === value.view) ?? "summary";
@@ -154,6 +154,7 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         ...optional("path", path),
         ...(path === undefined ? {} : optional("line", parseLine(value.line))),
         ...(value.list === true ? { list: true as const } : {}),
+        ...(value.app === true ? { app: true as const } : {}),
       };
     }
     case "terminal":
