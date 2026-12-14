@@ -228,6 +228,13 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
             {"title": "v2"}
         ]
         assert (await owned.get(base, headers=_as(ALICE))).json()["name"] == "Elsewhere"
+        # A frame-error report writes no space storage, so it is still taken.
+        reported = await owned.post(
+            f"{base}/frame-errors",
+            json={"category": "script_error", "detail": "TypeError"},
+            headers=_as(ALICE),
+        )
+        assert reported.status_code == 204, reported.text
         refused_rename = await owned.patch(base, json={"name": "Refused"}, headers=_as(ALICE))
         refused_create = await owned.post(
             rpc,

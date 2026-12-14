@@ -310,9 +310,9 @@ class _SpaceRoute(APIRoute):
             note(space_caller=_caller(request), space_id=space_id)
             try:
                 decision = self._owner_gate(request, space_id)
-                if decision.unknown and request.method not in {"GET", "HEAD"}:
-                    if not (request.url.path.endswith("/rpc")):
-                        raise _ownership_unknown()
+                # An RPC's method is in its body: its handler refuses the writes among them.
+                if decision.unknown and _may_commit(request):
+                    raise _ownership_unknown()
                 cache_for_request = decision.cache
                 if decision.catch_up is not None and space_id is not None:
                     # The loop retires the reservation when the worker reports, even if cancelled.
@@ -499,9 +499,6 @@ def _limit(request: Request, default: int) -> int:
     return int(raw)
 
 
-# Timing assumptions, all asserted or documented: the write deadline is shorter than the owner's
-# grace (checked when the router is built), and a flag change reaches every process within the
-# warm-up and the drain, which are each at least five minutes.
 # Changes applied per event-loop callback: a rebalance's backlog is applied a batch at a time.
 SPACE_OWNERSHIP_CHANGES_PER_CALLBACK = 64
 
