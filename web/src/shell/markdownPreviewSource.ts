@@ -88,6 +88,32 @@ function isOpaque(element: HastElement): boolean {
   });
 }
 
+// A raw HTML block (`<div>…</div>`, `<details>`) that rehype-raw turned into
+// elements: the editor keeps such a block as one atomic node without document
+// text, so a comment on its text can't be restored there. The element's source
+// begins with its own tag, which tells it from Markdown that renders the same
+// tag (an autolink's `<https://…>` is not `<a`). Inline raw HTML inside a
+// paragraph is not a block and stays commentable.
+const BLOCK_PARENT_TAGS = new Set([...CONTAINER_TAGS, "li"]);
+
+function isRawHtmlBlock(
+  element: HastElement,
+  parent: HastParent,
+  range: [number, number] | null,
+  source: string,
+): boolean {
+  if (!range || !source) return false;
+  const underBlock =
+    parent.type !== "element" || BLOCK_PARENT_TAGS.has((parent as HastElement).tagName);
+  if (!underBlock) return false;
+  const opening = `<${element.tagName}`;
+  const head = source.slice(range[0], range[0] + opening.length + 1);
+  return (
+    head.slice(0, opening.length).toLowerCase() === opening &&
+    /[\s/>]/.test(head.charAt(opening.length) || ">")
+  );
+}
+
 // rehype-github-alerts rebuilds a `> [!NOTE]` quote without positions, so its
 // rebuilt text is located within the source between the neighbouring blocks.
 function isAlert(element: HastElement): boolean {
@@ -234,7 +260,7 @@ export function rehypeSourceOffsets() {
             place(range[0]);
             cursor = range[1];
           }
-          if (isOpaque(element)) continue;
+          if (isOpaque(element) || isRawHtmlBlock(element, parent, range, source)) continue;
           const childBlock = BLOCK_TAGS.has(element.tagName) ? ++blockCount : block;
           const alert = inAlert || isAlert(element);
           let childRange = range;

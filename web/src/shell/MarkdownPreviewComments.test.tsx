@@ -387,6 +387,51 @@ describe("commenting on a selection in the Markdown preview", () => {
   });
 
   it.each([
+    ["an HTML block", "Same review text.\n\n<div>Same review text.</div>\n", 1],
+    ["a details block", "Intro\n\n<details>\n<summary>Sum</summary>\n\nBody\n\n</details>\n", 0],
+  ])("offers no button for text in %s", (_name, content, occurrence) => {
+    renderPreview(content);
+    const root = previewRoot();
+    const rendered = root.textContent ?? "";
+    const word = content.includes("Same") ? "review" : "Sum";
+    const index = occurrence === 1 ? rendered.lastIndexOf(word) : rendered.indexOf(word);
+    const range = document.createRange();
+    range.setStart(...domPoint(root, index));
+    range.setEnd(...domPoint(root, index + word.length));
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseDown(root);
+    fireEvent.mouseUp(root);
+
+    expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+  });
+
+  it("offers no button for a selection crossing into an HTML block", () => {
+    renderPreview("Same review text.\n\n<div>Same review text.</div>\n");
+    const root = previewRoot();
+    const rendered = root.textContent ?? "";
+    const range = document.createRange();
+    range.setStart(...domPoint(root, rendered.indexOf("review")));
+    range.setEnd(...domPoint(root, rendered.lastIndexOf("text")));
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseDown(root);
+    fireEvent.mouseUp(root);
+
+    expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+  });
+
+  it("still anchors text beside inline raw HTML in a paragraph", () => {
+    const onSetActiveSelection = vi.fn();
+    renderPreview("Press <kbd>Ctrl</kbd> twice\n", { onSetActiveSelection });
+
+    selectRendered("twice");
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+
+    expect(onSetActiveSelection).toHaveBeenCalledOnce();
+  });
+
+  it.each([
     ["an image between mapped text", "left ![alt](picture.png) right\n", "left", "right"],
     ["math at the start", "Area $$x^2$$ grows fast\n", "x^2", "grows"],
     ["an alert title before its body", "> [!NOTE]\n> Body text here\n", "Note", "Body"],
