@@ -2105,7 +2105,9 @@ def create_spaces_router(
         the sequence ``seq`` it reflects), ``changed`` (a coalesced burst of writes after that
         sequence, scope ``shared`` or ``viewer``), ``revoked``, and ``heartbeat``.
         Close codes: 4404 when the feature is off, or the space is unknown or unreadable to a
-        new subscriber, 4403 when an established subscription's read access ends, 4409 when this
+        new subscriber, 4403 for an agent's connection (agents read through HTTP, which checks
+        their source session on every call) or when an established subscription's read access
+        ends, 4409 when this
         process loses the space (reconnect with the routing key), and 4429 past the per-viewer
         socket cap. Revoking a grant revokes only the viewers who can no longer read the space;
         other sockets stay connected. A publish reconnects the space's sockets (the new
@@ -2119,6 +2121,11 @@ def create_spaces_router(
         state = websocket.app.state
         if not (spaces_enabled(state) and space_owner_cache_enabled(state)):
             await websocket.close(code=4404)
+            return
+        if ORCHESTRATION_SOURCE_HEADER in websocket.headers:
+            # An agent's source session can be shared after it connects, which only a check on
+            # every read would see; its HTTP reads make that check, a socket would not.
+            await websocket.close(code=4403)
             return
         # Off the loop: a grant-backed identity reads its revocation list from the database.
         user_id = (
@@ -2136,24 +2143,13 @@ def create_spaces_router(
                 return
 
             # Authorize off the loop before registering, so an unreadable viewer pins no
-            # capacity. An agent connects only from the caller's own private session, and the
-            # identity and access checks share one registration read.
+            # capacity. The identity and access checks share one registration read.
             def admit() -> tuple[SpaceViewer | None, bool]:
                 with one_registration_read():
                     try:
                         viewer = _viewer(user_id or RESERVED_USER_LOCAL)
                     except OmnigentError:
                         return None, False
-                    try:
-                        require_named_source_private(
-                            websocket,
-                            viewer.user_id,
-                            conversation_store,
-                            permission_store,
-                            owner_private=True,
-                        )
-                    except (OmnigentError, ValueError, NotFound):
-                        return viewer, False
                     readable = SpaceService(
                         space_store, space_access, viewer, None, _display_names
                     ).can_read(app_id)

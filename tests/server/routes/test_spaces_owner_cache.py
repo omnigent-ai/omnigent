@@ -32,7 +32,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.space_data_stream import SpaceUpdateHub
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.spaces import (
     SPACE_UPDATES_MAX_IDS_PER_COLLECTION,
@@ -3882,12 +3882,12 @@ def test_a_republish_without_read_ends_the_old_sockets(
         assert refused.value.code == 4404  # R2 does not approve data.read
 
 
-def test_an_agent_socket_only_from_a_private_session(
+def test_an_agent_connection_is_refused_while_the_owner_s_own_socket_works(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    # The socket applies the same private-source-session restriction as the agent's HTTP
-    # reads: an agent connection from a session shared with an editor is refused, while
-    # the owner's own socket and a private-session agent's socket both work.
+    # An agent's source session can be shared with an editor after it connects, which only a
+    # check on every read would see. So an agent's socket is refused, even from its owner's
+    # private session, and the agent reads through HTTP, which checks its session each time.
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 
     session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
@@ -3897,27 +3897,25 @@ def test_an_agent_socket_only_from_a_private_session(
     agent_headers[RUNNER_TUNNEL_TOKEN_HEADER] = _TOKEN
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
+        record = _create(client, space, "Ship", "c1")
 
-        # The owner's own socket works.
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as own:
             own.send_json(_subscribe(space))
             assert own.receive_json()["type"] == "snapshot"
 
-        # An agent's socket from its owner's private session works.
-        with client.websocket_connect(_socket_path(space), headers=agent_headers) as private_agent:
-            private_agent.send_json(_subscribe(space))
-            assert private_agent.receive_json()["type"] == "snapshot"
-
-        # Once BOB can edit the session, he could steer ALICE's agent: the agent's socket
-        # is refused as its HTTP reads are.
-        stores.permissions.grant(BOB, session.id, LEVEL_EDIT)
         with pytest.raises(WebSocketDisconnect) as refused:
-            with client.websocket_connect(
-                _socket_path(space), headers=agent_headers
-            ) as shared_agent:
-                shared_agent.send_json(_subscribe(space))
-                shared_agent.receive_json()
-        assert refused.value.code == 4404
+            with client.websocket_connect(_socket_path(space), headers=agent_headers) as agent:
+                agent.send_json(_subscribe(space))
+                agent.receive_json()
+        read = client.post(
+            f"/v1/spaces/{space['id']}/rpc",
+            json=_rpc(space, "get", id=record["id"]),
+            headers=agent_headers,
+        )
+
+    assert refused.value.code == 4403
+    assert read.status_code == 200, read.text
+    assert read.json()["result"]["value"] == {"title": "Ship"}
 
 
 def test_a_socket_admission_reads_the_viewers_registration_once(
