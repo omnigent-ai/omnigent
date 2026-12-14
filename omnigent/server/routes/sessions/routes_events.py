@@ -815,14 +815,14 @@ def _sandbox_starting_message(provider_hint: str | None) -> str:
 
 
 async def _await_managed_launch_for_send[LaunchResult](
-    launch_wait: Awaitable[LaunchResult], *, request: Request
+    launch_wait: Awaitable[LaunchResult], *, headers: Mapping[str, str]
 ) -> LaunchResult:
     """
     Await a managed-launch rendezvous; for a client that holds sends, map a wait that
     ran out on a launch still running to ``sandbox_starting``.
 
     :param launch_wait: The rendezvous to await.
-    :param request: The message POST, whose headers say whether the client holds sends.
+    :param headers: The message POST's headers, which say whether the client holds sends.
     :returns: The rendezvous result.
     :raises OmnigentError: 503 ``sandbox_starting`` when the client holds sends and the
         rendezvous timed out; otherwise the rendezvous error, unchanged.
@@ -831,7 +831,7 @@ async def _await_managed_launch_for_send[LaunchResult](
         return await launch_wait
     except ManagedLaunchWaitTimeoutError as timeout:
         # Only the timeout converts: a launch that failed keeps its own error.
-        if not _client_holds_host_offline_sends(request.headers):
+        if not _client_holds_host_offline_sends(headers):
             raise
         raise OmnigentError(
             _sandbox_starting_message(timeout.provider_hint), code=ErrorCode.SANDBOX_STARTING
@@ -4013,7 +4013,7 @@ def register_events_routes(
                     conversation_store=conversation_store,
                     request=request,
                 ),
-                request=request,
+                headers=request.headers,
             )
         ):
             # A resumable managed wake may have re-launched the runner and
@@ -4045,7 +4045,7 @@ def register_events_routes(
             if _managed_launch is not None:
                 await _await_managed_launch_for_send(
                     _await_settled_managed_launch(_managed_launch),
-                    request=request,
+                    headers=request.headers,
                 )
                 # The launch bound host_id / workspace / runner_id to
                 # the row after this handler's fetch — re-read so the
@@ -4229,7 +4229,7 @@ def register_events_routes(
                             conversation_store=conversation_store,
                             request=request,
                         ),
-                        request=request,
+                        headers=request.headers,
                     ):
                         conv_after_relaunch = await asyncio.to_thread(
                             conversation_store.get_conversation, session_id
