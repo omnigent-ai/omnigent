@@ -670,18 +670,11 @@ def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_de
 def test_writes_past_the_batch_bound_run_in_further_batches_and_all_land(
     scope: LocalSpaceFiles,
 ) -> None:
-    # Five writers arrive while a flush is held, with at most two per batch: they wait in
-    # further batches, none larger than the bound, and every write lands once.
+    # Five writers arrive one at a time while a flush is held, with at most two per batch: the
+    # open batch never holds more than two, a third writer opens the next one, and every write
+    # lands once.
     scope.mkdirs("data/cards")
     commit = GroupCommit(linger_seconds=2.0, max_batch=2)
-    sizes: list[int] = []
-    real_execute = commit._execute
-
-    def recorded(batch: list[Any]) -> None:
-        sizes.append(len(batch))  # observed only; the batch runs as it would
-        real_execute(batch)
-
-    commit._execute = recorded  # type: ignore[method-assign]
     started, release = threading.Event(), threading.Event()
 
     def holds_the_flush() -> None:
@@ -695,16 +688,24 @@ def test_writes_past_the_batch_bound_run_in_further_batches_and_all_land(
     def write(index: int) -> None:
         commit.run(lambda: scope.create_json(f"data/cards/{index}.json", {"n": index}))
 
-    writers = [threading.Thread(target=write, args=(index,)) for index in range(5)]
-    for writer in writers:
+    writers: list[threading.Thread] = []
+    open_sizes: list[int] = []
+    for index, expected in enumerate([1, 2, 1, 2, 1]):
+        writer = threading.Thread(target=write, args=(index,))
+        writers.append(writer)
         writer.start()
+        # This writer is admitted once the open batch, read under the batch's own lock, holds
+        # the number this order of arrivals gives.
+        deadline = time.monotonic() + 10
+        while _batch_size(commit) != expected and time.monotonic() < deadline:
+            time.sleep(0.001)
+        open_sizes.append(_batch_size(commit))
     for writer in writers:
         writer.join(timeout=10)
     release.set()
     holder.join(timeout=10)
 
-    assert max(sizes) <= 2 and sum(sizes) == 6  # the held flush and the five writes
-    assert len(sizes) >= 4  # five writes at two a batch take at least three batches
+    assert open_sizes == [1, 2, 1, 2, 1]  # never past the bound; the third writer opened anew
     assert [scope.read_json(f"data/cards/{index}.json") for index in range(5)] == [
         {"n": index} for index in range(5)
     ]
