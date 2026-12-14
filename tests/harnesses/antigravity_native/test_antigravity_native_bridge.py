@@ -34,6 +34,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     ensure_agy_feedback_survey_disabled,
     ensure_agy_onboarding_complete,
     inject_user_message_via_tui,
+    interrupt_turn_via_tui,
     prepare_bridge_dir,
     read_bridge_state,
     read_tmux_info,
@@ -4461,6 +4462,68 @@ def test_agy_turn_on_screen_reads_the_running_footer(
 def test_agy_no_turn_command_knows_only_agys_own_commands(text: str, command: bool) -> None:
     """Only agy's built-in commands run no turn; a skill or a path is a prompt."""
     assert agy_no_turn_command(text) is command
+
+
+# ---------------------------------------------------------------------------
+# Turn interrupt through agy's cancel key (interrupt_turn_via_tui)
+# ---------------------------------------------------------------------------
+
+_AGY_ESCAPE = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]
+
+
+@pytest.mark.parametrize(
+    ("screen", "reactions", "stopped", "typed"),
+    [
+        (_AGY_RUNNING_PANE, {"Escape": _AGY_IDLE_COMPOSER_PANE}, True, [_AGY_ESCAPE]),
+        (_AGY_IDLE_COMPOSER_PANE, {}, True, []),
+        (_AGY_RUNNING_PANE, {}, False, [_AGY_ESCAPE]),
+        (_AGY_TOOL_APPROVAL_PANE, {}, False, []),
+    ],
+    ids=["running-stops", "idle", "running-ignores-key", "approval-menu"],
+)
+def test_interrupt_turn_via_tui_presses_cancel_only_into_a_running_turn(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    screen: str,
+    reactions: dict[str, str],
+    stopped: bool,
+    typed: list[list[str]],
+) -> None:
+    """
+    Escape goes only into a running turn, and success needs agy's idle footer back.
+
+    An idle agy is already stopped. A permission menu is the interaction bridge's
+    to answer, so it gets no key and the turn counts as not stopped.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = screen
+    agy_pane.reactions = reactions
+
+    assert interrupt_turn_via_tui(bridge_dir, timeout_s=0.05) is stopped
+    assert agy_pane.typed == typed
+
+
+def test_interrupt_turn_via_tui_never_answers_the_trust_menu(
+    tmp_path: Path, agy_pane: _FakeAgyPane
+) -> None:
+    """Escape on agy's trust menu could answer it, so the interrupt refuses and types nothing."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TRUST_MENU_PANE
+
+    with pytest.raises(RuntimeError, match="agy is asking whether to trust"):
+        interrupt_turn_via_tui(bridge_dir)
+
+    assert agy_pane.typed == []
+
+
+def test_interrupt_turn_via_tui_has_nothing_to_stop_without_an_agy_terminal(
+    tmp_path: Path,
+) -> None:
+    """No advertised agy terminal means no turn to stop, which is not a failure."""
+    assert interrupt_turn_via_tui(tmp_path / "bridge") is None
 
 
 def _agy_settings_path(home: Path) -> Path:

@@ -36,6 +36,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     InjectionDeliveryAmbiguous,
+    TurnCancelled,
     TurnComplete,
 )
 from omnigent.inner.native_attachments import attachment_cache_dir
@@ -877,125 +878,152 @@ def test_enqueue_session_message_failure_after_submit_is_not_resent(
 
 
 # ---------------------------------------------------------------------------
-# interrupt_session (real interrupt via CancelCascadeSteps)
+# interrupt_session (agy's cancel key, typed into its TUI)
 # ---------------------------------------------------------------------------
 
 
-def test_interrupt_session_cancels_and_returns_true(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.fixture
+def cancel_key(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """
+    Stub the TUI cancel-key stop, recording each bridge dir it is pressed for.
+
+    :param monkeypatch: pytest monkeypatch fixture.
+    :returns: Bridge dirs, one per stop; the stub reports agy stopped.
+    """
+    presses: list[Path] = []
+
+    def _interrupt(bridge_dir: Path) -> bool | None:
+        presses.append(bridge_dir)
+        return True
+
+    monkeypatch.setattr(executor_mod, "interrupt_turn_via_tui", _interrupt)
+    return presses
+
+
+def test_interrupt_ends_the_running_turn_as_cancelled(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
 ) -> None:
     """
-    ``interrupt_session`` resolves the port + cascade id and cancels, returning True.
-
-    A successful ``cancel_cascade_steps`` against the discovered agy means the
-    running cascade was asked to stop, so the executor reports the interrupt
-    succeeded.
+    An interrupt presses agy's cancel key once and ends the waiting turn as cancelled.
     """
     _seed_state(tmp_path)
-    seen: dict[str, object] = {}
+    agy_status.entries = [_summary("RUNNING")]
+    executor = _executor(tmp_path)
 
-    def _resolve_port(conversation_id: str) -> int | None:
-        seen["resolved_for"] = conversation_id
-        return _PORT
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "count to a thousand"))
+        await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        assert not turn.done(), "the turn completed while agy was still running"
+        stopped = await executor.interrupt_session("main")
+        return await asyncio.wait_for(turn, timeout=10), stopped
 
-    def _cancel(port: int, cascade_id: str) -> bool:
-        seen["cancel"] = {"port": port, "cascade_id": cascade_id}
-        return True
-
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", _resolve_port)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is True
-    assert seen["resolved_for"] == _CONVERSATION_ID
-    assert seen["cancel"] == {"port": _PORT, "cascade_id": _CONVERSATION_ID}
+    events, stopped = asyncio.run(_drive())
+    assert stopped is True
+    assert cancel_key == [tmp_path]
+    assert len(events) == 1
+    assert isinstance(events[0], TurnCancelled)
 
 
-def test_interrupt_session_rpc_failure_returns_false(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "outcome",
+    [False, RuntimeError("could not read the agy terminal")],
+    ids=["still-running", "terminal-unreadable"],
+)
+def test_interrupt_reports_a_turn_agy_did_not_stop(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: bool | Exception,
 ) -> None:
     """
-    A failed ``cancel_cascade_steps`` makes ``interrupt_session`` return False.
+    An interrupt agy did not take, or that could not reach its terminal, returns False.
 
-    ``cancel_cascade_steps`` fails open (returns False) on any RPC/transport
-    error, and the executor must honestly relay that the interrupt did not land
-    rather than claiming success.
+    The key is pressed once, never again, and the turn still ends as cancelled.
     """
     _seed_state(tmp_path)
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: _PORT)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", lambda _port, _cid: False)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is False
+    agy_status.entries = [_summary("RUNNING")]
+    presses: list[Path] = []
+
+    def _interrupt(bridge_dir: Path) -> bool | None:
+        presses.append(bridge_dir)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(executor_mod, "interrupt_turn_via_tui", _interrupt)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "count to a thousand"))
+        await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        stopped = await executor.interrupt_session("main")
+        return await asyncio.wait_for(turn, timeout=10), stopped
+
+    events, stopped = asyncio.run(_drive())
+    assert stopped is False
+    assert presses == [tmp_path]
+    assert isinstance(events[0], TurnCancelled)
 
 
-def test_interrupt_session_no_port_returns_false(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_interrupt_without_a_running_turn_presses_nothing(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
 ) -> None:
     """
-    With no resolvable agy port, ``interrupt_session`` returns False without cancelling.
+    An interrupt with no turn running here is a no-op, and the next turn still completes.
 
-    A turn cannot be interrupted on an agy that cannot be located, so the
-    executor reports failure and never calls cancel.
+    The adapter also interrupts after a failed delivery; agy may then be running a
+    turn typed into its TUI, which is the runner's to stop, not this executor's.
     """
     _seed_state(tmp_path)
-    called = {"cancel": False}
-
-    def _cancel(_port: int, _cid: str) -> bool:
-        called["cancel"] = True
-        return True
-
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: None)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is False
-    assert called["cancel"] is False
+    executor = _executor(tmp_path)
+    assert asyncio.run(executor.interrupt_session("main")) is True
+    events = asyncio.run(_run(executor, "next task"))
+    assert cancel_key == []
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
 
 
-def test_interrupt_session_placeholder_returns_false(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_interrupt_never_presses_the_key_over_a_message_being_typed(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    On a placeholder (no real conversation yet), interrupt returns False, no cancel.
-
-    There is no live cascade to cancel before agy has minted its real id, so the
-    executor must not RPC against the ``agy_conv_*`` placeholder.
+    An interrupt during delivery waits for the message to be typed, then stops agy.
     """
-    _seed_state(tmp_path, conversation_id=_PLACEHOLDER_ID)
-    called = {"resolve": False, "cancel": False}
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING")]
+    typing = threading.Event()
+    release = threading.Event()
 
-    def _resolve_port(_conv: str) -> int | None:
-        called["resolve"] = True
-        return _PORT
+    def _inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
+        typing.set()
+        assert release.wait(timeout=10)
 
-    def _cancel(_port: int, _cid: str) -> bool:
-        called["cancel"] = True
-        return True
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
 
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", _resolve_port)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is False
-    assert called["cancel"] is False
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        assert await asyncio.to_thread(typing.wait, 10)
+        interrupt = asyncio.create_task(executor.interrupt_session("main"))
+        await asyncio.sleep(0.2)
+        assert cancel_key == [], "the cancel key was pressed while the message was typed"
+        release.set()
+        return await asyncio.wait_for(turn, timeout=10), await interrupt
 
-
-def test_interrupt_session_missing_state_returns_false(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    With no bridge state, ``interrupt_session`` returns False without cancelling.
-
-    No bridge state means no cascade id to address, so the interrupt is a no-op
-    reported as failure.
-    """
-    called = {"cancel": False}
-
-    def _cancel(_port: int, _cid: str) -> bool:
-        called["cancel"] = True
-        return True
-
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is False
-    assert called["cancel"] is False
+    events, stopped = asyncio.run(_drive())
+    assert stopped is True
+    assert cancel_key == [tmp_path]
+    assert isinstance(events[0], TurnCancelled)
 
 
 # ---------------------------------------------------------------------------

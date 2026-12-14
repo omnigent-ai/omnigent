@@ -5,8 +5,8 @@ HTTP-path tests in ``test_app_sessions_native_events_lifecycle.py`` /
 ``test_app_sessions_native_supervision.py`` (which POST to ``/events`` and patch
 the bridge-module control functions). The focus here is the registry dispatch
 and the descriptor-collapsed uniform handlers: which harnesses route where, the
-opencode interrupt (native ``/interrupt``) dispatch, the antigravity no-handler
-fall-through contract, and the 503 mapping.
+opencode interrupt (native ``/interrupt``) dispatch, the antigravity cancel-key
+stop and its fall-through to the in-process turn cancel, and the 503 mapping.
 """
 
 from __future__ import annotations
@@ -23,10 +23,12 @@ import httpx
 import pytest
 from fastapi.responses import Response
 
+from omnigent.harnesses.antigravity_native import bridge as antigravity_bridge
 from omnigent.harnesses.opencode_native import app_server as opencode_app_server
 from omnigent.harnesses.opencode_native import bridge as opencode_bridge
 from omnigent.harnesses.opencode_native.client import OpenCodeClientError
 from omnigent.runner.native.interrupt import NativeInterruptRunner
+from tests._helpers.native_bridge import isolate_native_bridge_roots
 
 
 @dataclass
@@ -141,12 +143,85 @@ def test_native_cancel_capability_follows_stop_registry() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["antigravity-native", "claude-sdk", None])
+@pytest.mark.parametrize("harness", ["claude-sdk", None])
 async def test_no_handler_harnesses_return_none(harness: str | None) -> None:
     """Harnesses without an interrupt/stop handler return None (caller falls through)."""
     runner, _ = _make_runner()
     assert await runner.interrupt(harness, "conv_x") is None
     assert await runner.stop(harness, "conv_x") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "status"),
+    [(True, None), (None, None), (False, 503), (RuntimeError("pane unreadable"), 503)],
+    ids=["stopped-or-idle", "no-terminal", "still-running", "terminal-unreadable"],
+)
+async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: bool | Exception | None,
+    status: int | None,
+) -> None:
+    """
+    The runner stops agy in the session's labeled bridge before the in-process cancel.
+
+    ``None`` lets the caller also end the in-process turn as interrupted; a turn agy
+    did not stop is reported as a 503 instead.
+    """
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("shared-bridge")
+    antigravity_bridge.write_bridge_state(
+        bridge_dir,
+        antigravity_bridge.AntigravityNativeBridgeState(
+            session_id="conv_agy", conversation_id="cascade-1"
+        ),
+    )
+    pressed: list[Path] = []
+
+    def _interrupt(target: Path) -> bool | None:
+        pressed.append(target)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(antigravity_bridge, "interrupt_turn_via_tui", _interrupt)
+    labels = {antigravity_bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "shared-bridge"}
+    client = SimpleNamespace(
+        get=AsyncMock(return_value=httpx.Response(200, json={"labels": labels}))
+    )
+    runner, _ = _make_runner(server_client=client)
+
+    response = await runner.interrupt("antigravity-native", "conv_agy")
+
+    assert pressed == [bridge_dir]
+    assert (response.status_code if response is not None else None) == status
+    if response is not None:
+        assert json.loads(bytes(response.body))["error"] == "antigravity_native_interrupt_failed"
+    assert await runner.stop("antigravity-native", "conv_agy") is None
+
+
+@pytest.mark.asyncio
+async def test_antigravity_interrupt_never_types_into_another_sessions_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bridge owned by another session gets no key; the in-process cancel still runs."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    antigravity_bridge.write_bridge_state(
+        antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"),
+        antigravity_bridge.AntigravityNativeBridgeState(
+            session_id="conv_fork", conversation_id="cascade-1"
+        ),
+    )
+    monkeypatch.setattr(
+        antigravity_bridge,
+        "interrupt_turn_via_tui",
+        lambda _dir: pytest.fail("typed into another session's agy"),
+    )
+    client = SimpleNamespace(get=AsyncMock(return_value=httpx.Response(200, json={"labels": {}})))
+    runner, _ = _make_runner(server_client=client)
+
+    assert await runner.interrupt("antigravity-native", "conv_agy") is None
 
 
 _OPENCODE_STATE = SimpleNamespace(
