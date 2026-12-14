@@ -171,10 +171,8 @@ def _resolve_source(
     except ValueError as exc:
         return [], {"session": str(exc)}
     if effective_launch_env is None and configured:
-        # Interpolation must never fall back to the runner's own environment: a
-        # variable the session's launch does not carry is unknown to it, and the
-        # runner's value could hold a credential the launch strips. Without the
-        # launch environment the whole listing declines.
+        # Interpolation must never fall back to the runner's own environment;
+        # without the launch environment the whole listing declines.
         return [], {"session": "launch environment of the session is unknown"}
     try:
         allow_entries, deny_entries = (
@@ -602,10 +600,8 @@ async def list_harness_tools(
                 finally:
                     await _close_quietly(connection)
     except TimeoutError:
-        # Eight servers cannot chain twenty-second opens past the server's own
-        # deadline: the whole operation, cleanup included, shares one bound,
-        # and an exhausted one leaves a thinner listing the check reads as
-        # inconclusive through its failures.
+        # The whole operation, cleanup included, shares one bound; an
+        # exhausted one declines with its reason.
         skipped["session"] = "harness discovery timed out"
         return [], skipped
     return schemas, skipped

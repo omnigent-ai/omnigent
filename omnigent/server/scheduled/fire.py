@@ -1141,9 +1141,8 @@ async def _record_prompt_accepted_once(
         return
     if pending is None:
         # No seen state is pending. The accepted poll still establishes the
-        # first trustworthy window anchor when none exists — the accepted label,
-        # a since anchor or a covered state — so the first check after enabling
-        # does not fall back to run-time stamps a refusal also advances.
+        # first trustworthy window anchor when none exists, so the first check
+        # after enabling does not fall back to run-time stamps.
         anchor_exists = (
             parse_since(conv.labels.get(since_key), fingerprint) is not None
             or valid_seen(conv.labels.get(seen_key), conv.labels.get(accepted_key), fingerprint)
@@ -1346,11 +1345,9 @@ async def _run_trigger_check_once(
         and standing[2] == 0
         and now - int(standing[0].timestamp()) < settings.check_max_skip_seconds
     ):
-        # An incomplete marker is retried at most once per safety-net window:
-        # a transient incompleteness — a source's index lag or a pagination
-        # blip — recovers on that one retry, while a window that genuinely
-        # holds more than a page keeps polling at one search per window
-        # instead of paying for discovery and a search on every interval.
+        # An incomplete marker is retried once per safety-net window: a
+        # transient blip recovers on that retry, and a window that genuinely
+        # holds more than a page polls once per window.
         return _inconclusive(task, "incomplete_marker")
     # Seen keys count as handled only once the accepted polls their check requires
     # are counted: a refused or failed dispatch leaves them unhandled, and so does
@@ -1392,10 +1389,9 @@ async def _run_trigger_check_once(
     calls = plan_calls(await asyncio.to_thread(adapter.plan, config, tools, since, check_now))
     harness_source: str | None = None
     if not calls:
-        # Only a session whose own listing genuinely lacks the source's tool falls back to
-        # the harness's MCP servers. An ambiguous or unusable listing, or an adapter that
-        # declares no tool names, stays inconclusive: the harness's answer could not say
-        # which of the session's sources the check asked about.
+        # Only a session whose own listing genuinely lacks the source's tool
+        # falls back to the harness's MCP servers; anything ambiguous stays
+        # inconclusive.
         declared = declared_search_tools(adapter, config)
         session_lacks_tool = (
             declared is not None
@@ -1502,10 +1498,8 @@ async def _run_trigger_check_once(
         return False
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
-    # The label records the poll debt and the bound this check searched from,
-    # so a later search cannot start after items the debt still holds. The
-    # write is conditional: a successor that changed the state in the
-    # meantime keeps its own, and this poll still goes out.
+    # The label records the poll debt and the searched-from bound. The write
+    # is conditional: a successor's newer state keeps its own.
     await asyncio.to_thread(
         deps.conversation_store.set_labels_if,
         conversation.id,
