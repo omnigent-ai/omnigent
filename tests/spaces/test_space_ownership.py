@@ -19,10 +19,10 @@ def test_the_routing_key_is_32_lowercase_hex_and_hashes_workspace_and_space() ->
     for workspace, space in ((1, "a" * 32), (2, "a" * 32), (1, "b" * 32)):
         expected = hashlib.sha256(f"{workspace}:{space}".encode()).hexdigest()[:32]
         assert routing_key(workspace, space) == expected
-
-
-def test_the_default_workspace_and_no_workspace_route_alike() -> None:
+    # The default workspace and no workspace hash alike.
+    default = hashlib.sha256(f":{'a' * 32}".encode()).hexdigest()[:32]
     assert routing_key(0, "a" * 32) == routing_key(None, "a" * 32) == routing_key("", "a" * 32)
+    assert routing_key(None, "a" * 32) == default
 
 
 def test_listeners_hear_only_their_own_change_and_a_failing_one_does_not_stop_the_rest() -> None:

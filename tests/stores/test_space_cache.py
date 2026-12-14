@@ -9,13 +9,20 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from omnigent.stores.space_store import Conflict, InvalidInput, NotFound, SpaceFiles
+from omnigent.stores.space_store import (
+    BatchResult,
+    Conflict,
+    CorruptData,
+    InvalidInput,
+    NotFound,
+    SpaceFiles,
+)
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.group_commit import GroupCommit
 from omnigent.stores.space_store.local import LocalSpaceFiles
@@ -539,68 +546,96 @@ def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together()
     assert sorted(results) == ["a", "b"]
 
 
-def test_an_insert_after_evicting_a_spaces_last_entry_stays_reachable(
-    scope: LocalSpaceFiles,
+@pytest.mark.parametrize("budget", ["per-space", "global"])
+def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
+    scope: LocalSpaceFiles, budget: str
 ) -> None:
     for name in ("a", "b"):
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 100})
     unit = _one_entry_bytes(scope, "data/cards/a.json")
-    # One entry per space fits, so the second read evicts the space's only other entry.
-    cache = _cache(max_bytes=10 * unit, per_space_bytes=unit + 1)
+    # One entry fits, in the space's share or in the whole cache; the other budget holds both.
+    if budget == "per-space":
+        cache = _cache(max_bytes=10 * unit, per_space_bytes=unit + 1)
+    else:
+        cache = _cache(max_bytes=unit + 1, per_space_bytes=10 * unit)
     files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
     files.read_json("data/cards/a.json")
-    files.read_json("data/cards/b.json")
-    # The store changes behind the cache; the retained entry must still answer with its old value.
+    files.read_json("data/cards/b.json")  # evicts a, the space's only entry
+    # The store changes behind the cache: the retained entry answers with its old value, and
+    # the evicted one is read again.
+    _overwrite(scope, "data/cards/a.json", {"name": "A", "pad": "x" * 100})
     _overwrite(scope, "data/cards/b.json", {"name": "B", "pad": "x" * 100})
 
     again = cache.files(DelegatingFiles(scope), SPACE, SHARED)
     assert again.read_json("data/cards/b.json")["name"] == "b"
+    assert again.read_json("data/cards/a.json")["name"] == "A"
     cache.drop_space(SPACE)
     assert cache.cached_bytes() == 0
 
 
-def test_a_global_eviction_of_a_spaces_last_entry_keeps_later_entries_reachable(
-    scope: LocalSpaceFiles,
-) -> None:
-    for name in ("a", "b"):
-        _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 100})
-    unit = _one_entry_bytes(scope, "data/cards/a.json")
-    # The global budget holds one entry; the space's own share would hold both.
-    cache = _cache(max_bytes=unit + 1, per_space_bytes=10 * unit)
-    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
-    files.read_json("data/cards/a.json")
-    # Inserting b evicts a, the space's only entry, through the global budget.
-    files.read_json("data/cards/b.json")
-    # The store changes behind the cache; the retained entry must still answer with its old value.
-    _overwrite(scope, "data/cards/b.json", {"name": "B", "pad": "x" * 100})
+class NativeBatchFiles(DelegatingFiles):
+    """A store that answers several reads in one call, as a remote store does. Each answer comes
+    from the real local files; the calls it receives are recorded at this store boundary."""
 
-    again = cache.files(DelegatingFiles(scope), SPACE, SHARED)
-    assert again.read_json("data/cards/b.json")["name"] == "b"
-    assert again.read_json("data/cards/a.json")["name"] == "a"  # a was evicted: read again
-    cache.drop_space(SPACE)
-    assert cache.cached_bytes() == 0
+    batches_reads = True
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        super().__init__(inner)
+        self.batches: list[tuple[str, list[str]]] = []
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        self.batches.append(("read", list(paths)))
+        return SpaceFiles.read_json_batch(self, paths)
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        self.batches.append(("list", list(paths)))
+        return SpaceFiles.list_paths_batch(self, paths)
 
 
+@pytest.mark.parametrize("native", [False, True], ids=["one-at-a-time", "native-batch"])
 def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_store(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, native: bool
 ) -> None:
     _write(scope, "data/cards/a.json", {"name": "a"})
     _write(scope, "data/cards/b.json", {"name": "b"})
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
+    _write(scope, "data/cards/broken.json", {"name": "broken"})
+    scope.mkdirs("data/notes")
+    inner = NativeBatchFiles(scope) if native else DelegatingFiles(scope)
+    files = _cache().files(inner, SPACE, SHARED)
+    assert files.batches_reads is native
     files.read_json("data/cards/a.json")
     # The store changes behind the cache: a hit answers with the old value, a miss with the new.
     _overwrite(scope, "data/cards/a.json", {"name": "A"})
     _overwrite(scope, "data/cards/b.json", {"name": "B"})
+    scope._resolve("data/cards/broken.json").write_text("{not json")
 
-    results = files.read_json_batch(
-        ["data/cards/a.json", "data/cards/b.json", "data/cards/gone.json"]
-    )
+    paths = ["data/cards/a.json", "data/cards/b.json", "data/cards/gone.json"]
+    results = files.read_json_batch([*paths, "data/cards/broken.json"])
 
     assert [r.value for r in results[:2]] == [{"name": "a"}, {"name": "B"}]
     assert isinstance(results[2].error, NotFound)
-    # The batch cached what it read: b now answers from memory too.
+    assert isinstance(results[3].error, CorruptData)  # one path's failure leaves the rest
+    if native:  # only the misses reached the store, in one call
+        assert inner.batches == [("read", [*paths[1:], "data/cards/broken.json"])]
+    # The batch cached what it read, but not the failure: b answers from memory, and the
+    # repaired file is read again.
     _overwrite(scope, "data/cards/b.json", {"name": "b"})
-    assert files.read_json_batch(["data/cards/b.json"])[0].value == {"name": "B"}
+    _overwrite(scope, "data/cards/broken.json", {"name": "fixed"})
+    again = files.read_json_batch(["data/cards/b.json", "data/cards/broken.json"])
+    assert [r.value for r in again] == [{"name": "B"}, {"name": "fixed"}]
+
+    # Listings are batched the same way, and a listing answered by the batch is cached.
+    listed = files.list_paths_batch(["data/cards", "data/notes"])
+    assert [r.value for r in listed] == [["a.json", "b.json", "broken.json"], []]
+    _write(scope, "data/notes/late.json", {"name": "late"})
+    assert files.list_paths_batch(["data/notes"])[0].value == []
+
+    # Inside a store lock a batch reads the store, so a lock holder sees the latest writes.
+    with files.exclusive("records"):
+        held = files.read_json_batch(["data/cards/b.json"])
+        held_listing = files.list_paths_batch(["data/notes"])
+    assert held[0].value == {"name": "b"}
+    assert held_listing[0].value == ["late.json"]
 
 
 def test_deleting_one_file_drops_its_cached_contents(scope: LocalSpaceFiles) -> None:
