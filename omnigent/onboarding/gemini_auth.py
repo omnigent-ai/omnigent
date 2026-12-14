@@ -123,48 +123,123 @@ _AGY_LINUX_KEYRING_USERNAME = "antigravity"
 # not stall on that. This is a local IPC round trip, not a network call.
 _AGY_LINUX_KEYRING_PROBE_TIMEOUT_S = 2.0
 
+# Single-flight state for the probe thread. Readiness polls periodically and
+# concurrently (one call per harness spelling, see
+# ``_harness_availability_core``'s ``ThreadPoolExecutor``), so without this a
+# keyring stuck on an unanswered unlock prompt would get a fresh thread (and a
+# fresh attempt to reach the backend) on every single poll, forever — "a
+# blocked thread behind on EVERY periodic readiness poll". Guarded by
+# :data:`_keyring_probe_lock`; only :func:`_agy_linux_keyring_has_token` and
+# the probe thread it starts touch these.
+_keyring_probe_lock = threading.Lock()
+_keyring_probe_thread: threading.Thread | None = None
+_keyring_probe_outcome: bool | None = None
+
+
+def _agy_linux_keyring_collection_locked() -> bool | None:
+    """Best-effort, prompt-free check of whether the Secret Service is locked.
+
+    Reads the default collection's ``Locked`` D-Bus property directly through
+    ``secretstorage`` (the library backing ``keyring``'s own Linux Secret
+    Service implementation) instead of going through
+    ``keyring.get_password``, which first *unlocks* the collection —
+    prompting interactively when it is locked — before searching it. A
+    property read never prompts.
+
+    :returns: ``True`` when the collection reports locked, ``False`` when it
+        reports unlocked, or ``None`` when the check itself is inconclusive
+        (``secretstorage`` not installed, no D-Bus session, a different Linux
+        keyring backend such as kwallet, or any other failure) — callers then
+        fall back to the ordinary ``keyring.get_password`` probe rather than
+        being blocked by an inconclusive lock check.
+    """
+    try:
+        import secretstorage
+
+        connection = secretstorage.dbus_init()
+        try:
+            return secretstorage.get_default_collection(connection).is_locked()
+        finally:
+            connection.close()
+    except Exception:
+        return None
+
+
+def _run_agy_linux_keyring_probe() -> None:
+    """Resolve and record the outcome of a single keyring probe.
+
+    Runs on the dedicated probe thread started by
+    :func:`_agy_linux_keyring_has_token`. Checks the locked state first
+    (:func:`_agy_linux_keyring_collection_locked`) so a locked backend reads
+    as "no credential" without triggering an interactive unlock prompt; only
+    when that check is unlocked or inconclusive does it query the credential
+    itself. Writes the boolean outcome to :data:`_keyring_probe_outcome` under
+    :data:`_keyring_probe_lock` — never the token value, and never raises.
+    """
+    global _keyring_probe_outcome
+    result = False
+    try:
+        if _agy_linux_keyring_collection_locked() is not True:
+            import keyring
+
+            token = keyring.get_password(_AGY_LINUX_KEYRING_SERVICE, _AGY_LINUX_KEYRING_USERNAME)
+            # Mirrors _file_carries_token's rule: a whitespace-only value is
+            # not a usable token.
+            result = isinstance(token, str) and bool(token.strip())
+    except Exception:
+        # Broad on purpose: a missing backend, the optional D-Bus stack not
+        # being installed, or any other keyring failure all mean "can't
+        # confirm a credential" here — never a crashed readiness poll.
+        result = False
+    with _keyring_probe_lock:
+        _keyring_probe_outcome = result
+
 
 def _agy_linux_keyring_has_token() -> bool:
     """Return whether agy's Linux Secret Service entry carries a usable token.
 
     Queries the OS keyring for the entry agy 1.5.x writes on a keyring-backed
     sign-in (:data:`_AGY_LINUX_KEYRING_SERVICE` /
-    :data:`_AGY_LINUX_KEYRING_USERNAME`) from a daemon thread bounded by
+    :data:`_AGY_LINUX_KEYRING_USERNAME`) from a daemon probe thread bounded by
     :data:`_AGY_LINUX_KEYRING_PROBE_TIMEOUT_S`. A probe that does not finish in
-    time is abandoned — the probe thread may keep running in the background,
-    but this function returns ``False`` rather than blocking the readiness
-    refresh that called it.
+    time is abandoned for THIS call, which returns ``False`` rather than
+    blocking the readiness refresh that called it — but the probe thread
+    itself is not replaced: single-flight, via :data:`_keyring_probe_thread`,
+    means a still-running probe is reused by the next call instead of a new
+    thread being started on top of it, so a keyring stuck on an unanswered
+    unlock prompt accumulates at most one background thread no matter how
+    many readiness polls land while it is stuck. Starting the thread itself
+    can fail (e.g. the process is out of OS threads); that is caught too.
 
     Only the token's presence is observed. Its value is never logged, raised,
     or returned, and the ``keyring`` import (which pulls in the optional D-Bus
     stack) is deferred to the probe thread so this never costs platforms that
     never reach this function.
 
-    :returns: ``True`` when the keyring holds a non-empty token under the agy
-        entry; ``False`` on a missing entry, a missing/locked/unavailable
-        backend, any probe error, or a probe that exceeds the timeout.
+    :returns: ``True`` when the keyring holds a non-empty, non-whitespace
+        token under the agy entry; ``False`` on a missing entry, a locked,
+        missing, or unavailable backend, any probe error, a probe that
+        exceeds the timeout, or a failure to start the probe thread.
     """
-    found: list[bool] = []
-
-    def _probe() -> None:
-        try:
-            import keyring
-
-            token = keyring.get_password(_AGY_LINUX_KEYRING_SERVICE, _AGY_LINUX_KEYRING_USERNAME)
-        except Exception:
-            # Broad on purpose: a missing backend, the optional D-Bus stack not
-            # being installed, or any other keyring failure all mean "can't
-            # confirm a credential" here — never a crashed readiness poll.
-            found.append(False)
-        else:
-            found.append(bool(token))
-
-    probe = threading.Thread(target=_probe, name="agy-keyring-probe", daemon=True)
-    probe.start()
-    probe.join(_AGY_LINUX_KEYRING_PROBE_TIMEOUT_S)
-    if probe.is_alive() or not found:
-        return False
-    return found[0]
+    global _keyring_probe_thread
+    with _keyring_probe_lock:
+        thread = _keyring_probe_thread
+        if thread is None or not thread.is_alive():
+            try:
+                thread = threading.Thread(
+                    target=_run_agy_linux_keyring_probe, name="agy-keyring-probe", daemon=True
+                )
+                thread.start()
+            except RuntimeError:
+                # Thread creation/start can itself fail (e.g. the process has
+                # hit its OS thread limit). Readiness must never raise.
+                return False
+            _keyring_probe_thread = thread
+    thread.join(_AGY_LINUX_KEYRING_PROBE_TIMEOUT_S)
+    with _keyring_probe_lock:
+        if thread.is_alive():
+            return False
+        return bool(_keyring_probe_outcome)
 
 
 def _file_carries_token(path: Path) -> bool:

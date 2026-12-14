@@ -375,14 +375,20 @@ _MCP_SERVER_NAME = "omnigent"
 _AGY_MCP_ALLOW_RULE = f"mcp({_MCP_SERVER_NAME}/*)"
 
 # Files copied from the user's real ``~/.gemini`` into the per-session isolated
-# Gemini dir for platforms whose agy auth provider uses file-backed credentials,
-# plus installation markers. Keep the OAuth credential paths in sync with
-# ``omnigent.onboarding.gemini_auth``: macOS writes ``oauth_creds.json`` while
-# Linux writes ``antigravity-cli/antigravity-oauth-token``. The OAuth credential
-# is the only secret; it is COPIED (the real file is never moved or modified).
-# Missing files are skipped (agy regenerates onboarding/migration state, and a
-# missing credential only means agy re-auths in that session — never corruption
-# of the real tree).
+# Gemini dir for platforms/logins whose agy auth provider uses file-backed
+# credentials, plus installation markers. Keep the OAuth credential paths in
+# sync with ``omnigent.onboarding.gemini_auth``: macOS through 1.0.10 writes
+# ``oauth_creds.json`` while Linux through 1.0.10 writes
+# ``antigravity-cli/antigravity-oauth-token``. The OAuth credential is the
+# only secret; it is COPIED (the real file is never moved or modified).
+# Missing files are skipped — agy regenerates onboarding/migration state, and
+# for a FILE-backed login a missing credential only means agy re-auths in
+# that session, never corruption of the real tree. A keyring-backed login
+# (macOS 1.1.7+ / Linux 1.5.x) writes neither file at all; that is not a
+# missing credential here, because ``--gemini_dir`` deliberately leaves the
+# real ``HOME`` in place (see "WHY NOT RELOCATE HOME" above), so agy still
+# finds the OS Keychain/Secret Service entry on its own without anything
+# needing to be seeded.
 _AGY_SEED_FILES = (
     Path("oauth_creds.json"),
     # Account identity agy writes beside the credential. Without it agy can hold a
