@@ -1016,12 +1016,16 @@ async def _require_scheduled_request_harness_allowed(
     from omnigent.server.server_config import (
         _normalize_harness_id,
         require_harness_in_allowlist,
+        require_wrapper_label_allowed,
         resolve_allowed_harnesses,
     )
 
     allowed = resolve_allowed_harnesses(request)
     if allowed is None:
         return
+    if conversation is not None:
+        # A native wrapper label picks the runtime ahead of the resolved harness.
+        require_wrapper_label_allowed(allowed, getattr(conversation, "labels", None))
     effective_override = (
         getattr(conversation, "harness_override", None)
         if conversation is not None and harness_override is None

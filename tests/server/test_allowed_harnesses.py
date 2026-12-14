@@ -723,6 +723,182 @@ async def test_continuing_scheduled_task_uses_continued_session_harness_override
         assert task_resp.status_code == 200, task_resp.text
 
 
+async def test_scheduled_continue_refuses_forbidden_wrapper_label_on_create_and_patch(
+    tmp_path: Path,
+) -> None:
+    """A continued session's forbidden native wrapper label is refused by create and PATCH.
+
+    The session's declared harness (codex) is allowed, so only the stored
+    ``omnigent.wrapper`` label is outside the allowlist.
+    """
+    from omnigent.native.native_coding_agents import CURSOR_NATIVE_CODING_AGENT
+    from omnigent.runtime import get_conversation_store
+
+    state: dict[str, Any] = {"allowed": ["codex"]}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"], scheduled=True)
+    store = get_conversation_store()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        clean = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agents["polly"], "harness_override": "codex", "title": "clean"},
+        )
+        labelled = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agents["polly"], "harness_override": "codex", "title": "labelled"},
+        )
+        assert clean.status_code == 201, clean.text
+        assert labelled.status_code == 201, labelled.text
+        clean_id, labelled_id = clean.json()["id"], labelled.json()["id"]
+
+        # A task saved before the label exists continues the clean session.
+        task_resp = await client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "continue-clean",
+                "agent_id": agents["polly"],
+                "session_id": clean_id,
+                "session_mode": "continue",
+                "prompt": "check progress",
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+            },
+        )
+        assert task_resp.status_code == 200, task_resp.text
+        task_id = task_resp.json()["id"]
+
+        store.set_labels(
+            labelled_id, {"omnigent.wrapper": CURSOR_NATIVE_CODING_AGENT.wrapper_label}
+        )
+
+        created = await client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "continue-labelled",
+                "agent_id": agents["polly"],
+                "session_id": labelled_id,
+                "session_mode": "continue",
+                "prompt": "check progress",
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+            },
+        )
+        assert created.status_code == 400, created.text
+        assert "cursor-native" in created.text
+
+        patched = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}", json={"session_id": labelled_id}
+        )
+        assert patched.status_code == 400, patched.text
+        assert "cursor-native" in patched.text
+
+        still_clean = await client.get(f"/v1/scheduled-tasks/{task_id}")
+        assert still_clean.status_code == 200, still_clean.text
+        assert still_clean.json()["session_id"] == clean_id
+
+
+async def test_continuing_fire_refuses_forbidden_wrapper_label_before_runner_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task saved before tightening never wakes the runner for a forbidden-label session."""
+    from omnigent.native.native_coding_agents import CURSOR_NATIVE_CODING_AGENT
+    from omnigent.runtime import get_agent_cache, get_agent_store, get_conversation_store
+    from omnigent.server.routes import sessions as routes_sessions
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.scheduled import fire as fire_module
+    from omnigent.server.scheduled.fire import FireDeps
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        SqlAlchemyScheduledTaskStore,
+    )
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"], scheduled=True)
+    store = get_conversation_store()
+    task_store = SqlAlchemyScheduledTaskStore(f"sqlite:///{tmp_path / 'chat.db'}")
+
+    runner_requests: list[httpx.Request] = []
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: (runner_requests.append(req), httpx.Response(202, json={}))[1]
+        ),
+        base_url="http://runner",
+    )
+    launches: list[str] = []
+    initializations: list[str] = []
+    real_launch = routes_sessions.ensure_runner_connected
+    real_init = routes_sessions._ensure_runner_session_initialized
+
+    async def _fake_runner_lookup(*_a: Any, **_kw: Any) -> Any:
+        return runner_client
+
+    async def _spy_launch(**kwargs: Any) -> Any:
+        launches.append(kwargs["session_id"])
+        return await real_launch(**kwargs)
+
+    async def _spy_init(*args: Any, **kwargs: Any) -> Any:
+        initializations.append("init")
+        return await real_init(*args, **kwargs)
+
+    monkeypatch.setattr(orchestration, "_get_runner_client", _fake_runner_lookup)
+    monkeypatch.setattr(routes_sessions, "ensure_runner_connected", _spy_launch)
+    monkeypatch.setattr(routes_sessions, "_ensure_runner_session_initialized", _spy_init)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            created = await client.post(
+                "/v1/sessions",
+                json={"agent_id": agents["polly"], "harness_override": "codex", "title": "fire"},
+            )
+            assert created.status_code == 201, created.text
+            sid = created.json()["id"]
+            task_resp = await client.post(
+                "/v1/scheduled-tasks",
+                json={
+                    "name": "fire-continue-codex",
+                    "agent_id": agents["polly"],
+                    "session_id": sid,
+                    "session_mode": "continue",
+                    "prompt": "check progress",
+                    "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+                },
+            )
+            assert task_resp.status_code == 200, task_resp.text
+            task_id = task_resp.json()["id"]
+
+        # The label lands after the task is saved, then the policy tightens.
+        store.set_labels(sid, {"omnigent.wrapper": CURSOR_NATIVE_CODING_AGENT.wrapper_label})
+        state["allowed"] = ["codex"]
+        items_before = store.list_items(sid).data
+
+        task = task_store.get(task_id)
+        assert task is not None
+        deps = FireDeps(
+            scheduled_task_store=task_store,
+            agent_store=get_agent_store(),
+            conversation_store=store,
+            permission_store=None,
+            host_store=None,
+            host_registry=None,
+            agent_cache=get_agent_cache(),
+            file_store=None,
+            artifact_store=None,
+            app_state=app.state,
+        )
+        await fire_module.build_run_now(deps)(task.workspace_id, task.id)
+        await asyncio.gather(*list(fire_module._PENDING_FIRES), return_exceptions=True)
+
+        assert launches == [], launches
+        assert initializations == [], initializations
+        assert runner_requests == [], [req.url for req in runner_requests]
+        assert store.list_items(sid).data == items_before
+        runs, _ = task_store.list_runs(task_id)
+        assert len(runs) == 1, runs
+        assert runs[0].status == "failed", runs[0]
+        assert runs[0].error_code == "harness_not_allowed", runs[0]
+    finally:
+        await runner_client.aclose()
+
+
 async def test_multi_app_isolation_and_explicit_unrestricted_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

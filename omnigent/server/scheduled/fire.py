@@ -2647,12 +2647,21 @@ async def _require_scheduled_harness_allowed(
     from omnigent.server.routes._sessions.orchestration import _create_resolved_harness
     from omnigent.server.server_config import (
         require_harness_in_allowlist,
+        require_wrapper_label_allowed,
         resolve_allowed_harnesses_from_state,
     )
 
     allowed = resolve_allowed_harnesses_from_state(getattr(deps, "app_state", None))
     if allowed is None:
         return agent
+    if conversation is not None:
+        # A native wrapper label picks the runtime ahead of the resolved harness.
+        try:
+            require_wrapper_label_allowed(allowed, getattr(conversation, "labels", None))
+        except OmnigentError as exc:
+            raise _CannotLaunchScheduledFire(
+                exc.message, error_code="harness_not_allowed"
+            ) from exc
     effective_override = (
         getattr(conversation, "harness_override", None)
         if conversation is not None and harness_override is None
