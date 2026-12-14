@@ -471,3 +471,24 @@ async def test_rejected_runner_id_audit_is_bounded(
         assert rejected[0]["requested_runner_id"] == runner_id
     else:
         assert "requested_runner_id" not in rejected[0]
+
+
+@pytest.mark.asyncio
+async def test_offline_host_send_refusal_logs_warning_and_keeps_response(
+    app: FastAPI, client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    async def refuse_send() -> None:
+        raise OmnigentError("The host for this session is offline.", code=ErrorCode.HOST_OFFLINE)
+
+    app.add_api_route("/v1/_probe/offline-host-send", refuse_send, methods=["POST"])
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
+        response = await client.post("/v1/_probe/offline-host-send")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "host_offline"
+    assert response.json()["error"]["message"] == "The host for this session is offline."
+    records = [record for record in caplog.records if record.name == "omnigent.server.app"]
+    assert [record.levelno for record in records] == [logging.WARNING]
+    assert records[0].getMessage().startswith("Host offline:")
+    assert records[0].exc_info is None

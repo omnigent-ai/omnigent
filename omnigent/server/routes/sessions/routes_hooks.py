@@ -9,6 +9,7 @@ import math
 import weakref
 from collections.abc import Callable
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 from fastapi import (
     APIRouter,
@@ -269,6 +270,31 @@ def _create_route_decision_id(
     return None
 
 
+# Extras that already carry a Claude prompt's whole ``tool_input`` in a tool-specific shape.
+_CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS = frozenset(
+    {"ask_user_question", "exit_plan_mode", "file_edit"}
+)
+
+
+def _claude_native_whole_tool_input(
+    extras: dict[str, Any],
+    tool_input: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """
+    The ``tool_input`` extra for a gated Claude call no structured extra describes.
+
+    ``content_preview`` stops at 1024 characters, so without it a consumer could only show
+    a long call cut off.
+
+    :param extras: The extras already chosen for this prompt, e.g. ``{"tool_name": "Bash"}``.
+    :param tool_input: The PermissionRequest ``tool_input``, e.g. ``{"command": "ls"}``.
+    :returns: The whole input, or ``None`` when it is empty or a structured extra carries it.
+    """
+    if not tool_input or extras.keys() & _CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS:
+        return None
+    return tool_input
+
+
 def register_hooks_routes(
     router: APIRouter,
     *,
@@ -508,6 +534,10 @@ def register_hooks_routes(
             and tool_input
         ):
             extras["file_edit"] = {"tool_name": tool_name, "tool_input": tool_input}
+        if is_claude:
+            whole_tool_input = _claude_native_whole_tool_input(extras, tool_input)
+            if whole_tool_input is not None:
+                extras["tool_input"] = whole_tool_input
         asking_name = native_agent.display_name if native_agent is not None else hook_label
         asking_vendor = (
             _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)
@@ -706,6 +736,76 @@ def register_hooks_routes(
         return Response(
             content=json.dumps(body),
             media_type="application/json",
+        )
+
+    @router.post(
+        "/sessions/{session_id}/hooks/claude-elicitation",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def claude_mcp_elicitation_hook(request: Request, session_id: str) -> Response:
+        """Surface a Claude-owned MCP elicitation and return its verdict to the hook."""
+        from omnigent.server.routes import sessions as _sf
+
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError as exc:
+            raise OmnigentError(
+                "Invalid JSON in Claude elicitation hook body", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        if not isinstance(payload, dict):
+            raise OmnigentError(
+                "Claude elicitation hook body must be an object", code=ErrorCode.INVALID_INPUT
+            )
+        schema = payload.get("requested_schema")
+        mode = payload.get("mode", "form")
+        url = payload.get("url")
+        if mode == "url":
+            try:
+                parsed_url = urlsplit(url) if isinstance(url, str) else None
+                valid_url = bool(
+                    parsed_url and parsed_url.scheme in {"http", "https"} and parsed_url.hostname
+                )
+            except ValueError:
+                valid_url = False
+            if not valid_url:
+                return Response(status_code=status.HTTP_200_OK)
+            schema = None
+        elif mode != "form" or not isinstance(schema, dict):
+            return Response(status_code=status.HTTP_200_OK)
+        else:
+            url = None
+        message = payload.get("message")
+        if not isinstance(message, str):
+            message = "An MCP server needs input"
+        params = ElicitationRequestParams(
+            mode=mode,
+            message=message,
+            requestedSchema=schema,
+            url=url,
+            phase="mcp_elicitation",
+            policy_name="claude_native_mcp_elicitation",
+        )
+        result = await _publish_and_wait_for_harness_elicitation(
+            request,
+            session_id=session_id,
+            params=params,
+            timeout_s=_sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S,
+            conversation_store=conversation_store,
+            elicitation_id=_client_supplied_hook_elicitation_id(payload, session_id),
+        )
+        if result is None:
+            return Response(status_code=status.HTTP_200_OK)
+        output: dict[str, Any] = {"hookEventName": "Elicitation", "action": result.action}
+        if result.action == "accept" and isinstance(result.content, dict):
+            output["content"] = result.content
+        return Response(
+            content=json.dumps({"hookSpecificOutput": output}), media_type="application/json"
         )
 
     # ── Proto event-type → validation schema, as ONE total mapping ────
@@ -1050,8 +1150,11 @@ def register_hooks_routes(
                 media_type="application/json",
             )
 
+        # A deployment's connection factory may fetch credentials over the network.
         _host_conn = (
-            _caps.policy_llm_connection_factory() if _caps.policy_llm_connection_factory else None
+            await asyncio.to_thread(_caps.policy_llm_connection_factory)
+            if _caps.policy_llm_connection_factory
+            else None
         )
 
         def _build_engine(preloaded_conv: Conversation | None = None) -> PolicyEngine:

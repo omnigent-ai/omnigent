@@ -724,6 +724,199 @@ def test_permanent_4xx_still_exhausts_at_three() -> None:
     assert tracker.record_failure("k", exc, session_id="conv_retry").exhausted is True
 
 
+def _budget_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[float], forwarder._PostRetryTracker]:
+    """A tracker with a 60 s retry budget, on a clock the test moves by hand from 100 s."""
+    now = [100.0]
+    monkeypatch.setattr(forwarder.time, "monotonic", lambda: now[0])
+    forwarder._reset_forward_health()
+    return now, forwarder._PostRetryTracker(transient_budget_s=60.0)
+
+
+_FAILED = _http_status_error(500, {"detail": "Internal Server Error"})
+_LIMITED = _http_status_error(429, {"error": {"code": "rate_limited"}})
+_UNAVAILABLE = _http_status_error(503, {"detail": "Service Unavailable"})
+_REJECTED = _http_status_error(400, {"detail": "Bad Request"})
+
+
+def _fail(tracker: forwarder._PostRetryTracker, exc: httpx.HTTPStatusError = _FAILED) -> bool:
+    return tracker.record_failure("line", exc, session_id="conv_retry").exhausted
+
+
+def _posts_get_through(
+    tracker: forwarder._PostRetryTracker, now: list[float], seconds: int
+) -> None:
+    """Other posts are confirmed once a second for *seconds*: healthy for seconds - 1."""
+    for _ in range(seconds):
+        now[0] += 1.0
+        tracker.clear("other")
+
+
+def test_a_stuck_event_is_given_up_after_its_budget_while_other_posts_get_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One event that keeps failing while other posts get through stops after the budget."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker) is False
+    _posts_get_through(tracker, now, 61)
+    now[0] += 1.0
+    decision = tracker.record_failure("line", _FAILED, session_id="conv_retry")
+    assert decision.exhausted is True
+    assert decision.permanent is False
+    assert forwarder._exhausted_cause(decision) == (
+        "transient HTTP failures that outlasted the retry budget"
+    )
+
+
+def test_an_outage_never_counts_toward_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Through an outage longer than the budget, and one failure right after it, the event
+    is never given up."""
+    now, tracker = _budget_tracker(monkeypatch)
+    for _ in range(10):  # a 300 s outage: nothing gets through
+        assert _fail(tracker) is False
+        now[0] += 30.0
+    tracker.clear("other")  # the server is back
+    now[0] += 1.0
+    assert _fail(tracker) is False
+
+
+def test_a_nearly_used_up_budget_is_not_finished_by_an_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The edges of an outage don't count: not the stretch after the last post that got
+    through before it, nor the one before the first post after it."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker) is False
+    _posts_get_through(tracker, now, 59)
+    now[0] += 1.0
+    assert _fail(tracker) is False  # 58 s of the 60 s budget used
+    now[0] += 1.0
+    tracker.clear("other")  # one more post gets through, then the outage starts
+    for _ in range(10):
+        now[0] += 30.0
+        assert _fail(tracker) is False
+    now[0] += 10.0
+    tracker.clear("other")  # the server is back, and the event fails once more
+    now[0] += 1.0
+    assert _fail(tracker) is False
+
+
+def test_an_outage_between_two_confirmed_posts_does_not_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Posts that fail between two confirmed ones break the healthy stretch, so a short outage
+    inside one of the event's retry gaps doesn't count either."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker) is False
+    _posts_get_through(tracker, now, 53)
+    now[0] += 1.0
+    assert _fail(tracker) is False  # 52 s of the 60 s budget used
+    now[0] += 1.0
+    tracker.clear("other")
+    for _ in range(3):  # then other posts fail for a few seconds
+        now[0] += 2.0
+        tracker.record_failure("other", _UNAVAILABLE, session_id="conv_retry")
+    now[0] += 2.0
+    tracker.clear("other")  # the server is back
+    now[0] += 1.0
+    assert _fail(tracker) is False
+
+
+def test_an_outage_no_post_noticed_does_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long gap between two confirmed posts isn't counted as healthy, so an outage that only
+    untracked posts saw can't finish a nearly used-up budget."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker) is False
+    _posts_get_through(tracker, now, 59)
+    now[0] += 1.0
+    assert _fail(tracker) is False  # 58 s used
+    now[0] += 1.0
+    tracker.clear("other")
+    now[0] += 28.0  # nothing tracked is posted for 28 s
+    tracker.clear("other")
+    now[0] += 1.0
+    assert _fail(tracker) is False
+
+
+def test_another_posts_rate_limit_wait_does_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429 on another post holds the session's posts back, and that wait doesn't count
+    toward this event's budget."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker) is False
+    _posts_get_through(tracker, now, 54)
+    now[0] += 1.0
+    assert _fail(tracker) is False  # 53 s used
+    now[0] += 1.0
+    tracker.clear("other")
+    now[0] += 1.0
+    tracker.record_failure("other", _LIMITED, session_id="conv_retry")
+    now[0] += 5.0
+    tracker.clear("other")  # the wait is over
+    now[0] += 1.0
+    tracker.clear("other")  # and posts are getting through again
+    now[0] += 1.0
+    assert _fail(tracker) is False  # only the last second counted: 54 s
+
+
+def test_a_rate_limit_and_its_wait_never_count_toward_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 isn't specific to one event: it's never given up, and neither the stretch up to
+    it nor its wait counts, even near the end of the budget."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker) is False
+    _posts_get_through(tracker, now, 51)
+    now[0] += 1.0
+    assert _fail(tracker) is False  # 50 s used
+    for _ in range(10):  # 300 s of 429s while other posts get through
+        _posts_get_through(tracker, now, 29)
+        now[0] += 1.0
+        assert _fail(tracker, _LIMITED) is False
+    _posts_get_through(tracker, now, 100)  # other posts get through during the last wait
+    now[0] += 1.0
+    assert _fail(tracker) is False  # the wait after the 429 didn't count
+    # The budget still runs once the event fails on its own again.
+    _posts_get_through(tracker, now, 11)
+    now[0] += 1.0
+    assert _fail(tracker) is True
+
+
+def test_time_before_a_rejection_does_not_count_toward_the_transient_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Time before a permanent rejection doesn't count toward the transient budget, so a 500
+    after two rejections isn't given up for it."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker, _REJECTED) is False
+    _posts_get_through(tracker, now, 71)
+    now[0] += 1.0
+    assert _fail(tracker, _REJECTED) is False  # 2 of 3 rejections
+    now[0] += 1.0
+    assert _fail(tracker) is False
+
+
+def test_an_unconfirmed_delivery_does_not_count_as_getting_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a confirmed delivery shows that posts are getting through."""
+    now, tracker = _budget_tracker(monkeypatch)
+    assert _fail(tracker) is False
+    for _ in range(61):
+        now[0] += 1.0
+        tracker.clear("other", delivered=False)  # sent, but its delivery wasn't confirmed
+    now[0] += 1.0
+    assert _fail(tracker) is False
+
+
+def test_the_retry_budget_reads_its_environment_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests and operators can set the budget; an unusable value falls back to 30 min."""
+    monkeypatch.setenv("OMNIGENT_NATIVE_POST_RETRY_BUDGET_S", "20")
+    assert forwarder._PostRetryTracker()._transient_budget_s == 20.0
+    monkeypatch.setenv("OMNIGENT_NATIVE_POST_RETRY_BUDGET_S", "soon")
+    assert forwarder._PostRetryTracker()._transient_budget_s == 1800.0
+
+
 def test_is_subagent_delivery_not_confirmed_classifier() -> None:
     yes = _http_status_error(503, {"error": "subagent_delivery_not_confirmed"})
     no_status = _http_status_error(500, {"error": "subagent_delivery_not_confirmed"})

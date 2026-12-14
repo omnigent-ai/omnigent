@@ -4698,6 +4698,7 @@ async def test_safety_check_retry_reaches_the_turn_as_a_tool_retry_event() -> No
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import _format_sse_event
     from omnigent.server.schemas import RetryEvent
     from omnigent.spec.types import RetryPolicy
 
@@ -4732,6 +4733,24 @@ async def test_safety_check_retry_reaches_the_turn_as_a_tool_retry_event() -> No
     )
     assert event.error.code == "safety_check_unavailable"
     assert "safety check" in event.error.message
+    # The web retry indicator keys its safety-check state off this exact frame.
+    frame = _format_sse_event(event).decode()
+    header, data_line, *_ = frame.split("\n")
+    assert header == "event: response.retry"
+    assert json.loads(data_line.removeprefix("data: ")) == {
+        "type": "response.retry",
+        "source": "tool",
+        "tool_name": "mcp__omnigent__sys_os_read",
+        "attempt": 2,
+        "max_attempts": 4,
+        "delay_seconds": event.delay_seconds,
+        "error": {
+            "code": "safety_check_unavailable",
+            "message": "Waiting for Claude Code's auto-mode safety check to approve "
+            "mcp__omnigent__sys_os_read; the check is temporarily unavailable "
+            "(for example, rate limited).",
+        },
+    }
 
 
 @pytest.mark.asyncio

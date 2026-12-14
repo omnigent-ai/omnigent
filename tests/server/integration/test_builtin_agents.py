@@ -12,6 +12,7 @@ wiring and response envelope.
 from __future__ import annotations
 
 import hashlib
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from tests.server.helpers import build_agent_bundle
+from tests.server.helpers import build_agent_bundle, record_calling_threads
 
 pytestmark = pytest.mark.asyncio
 
@@ -99,6 +100,7 @@ async def agents_client(agents_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]
 async def test_list_builtin_agents_returns_registered_templates(
     agent_store: SqlAlchemyAgentStore,
     agents_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     ``GET /v1/agents`` surfaces built-in agents registered in the store,
@@ -120,9 +122,13 @@ async def test_list_builtin_agents_returns_registered_templates(
         "01bda0a6f702a638bbee8d871441e659/bundle",
     )
 
-    resp = await agents_client.get("/v1/agents")
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, agent_store, "list")
+        resp = await agents_client.get("/v1/agents")
 
     assert resp.status_code == 200, resp.text
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
     body = resp.json()
     assert {a["id"] for a in body["data"]} == {
         "2d2cd1e48ffdf8a4c7195e954e2e912c",

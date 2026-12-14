@@ -2,9 +2,32 @@ import { ExternalLinkIcon, LinkIcon } from "lucide-react";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
 import { TicketPullRequestLink } from "./TicketPullRequestLink";
+import { FactoryTicketMedia } from "./FactoryTicketMedia";
 
 /** Output payloads remain untrusted even when an older server served them. */
-export function FactoryTicketOutputLink({ payload }: { payload: Record<string, unknown> }) {
+export function FactoryTicketOutputLink({
+  payload,
+  projectId,
+}: {
+  payload: Record<string, unknown>;
+  projectId?: string;
+}) {
+  if (
+    projectId &&
+    payload.type === "file" &&
+    payload.kind === "artifact" &&
+    typeof payload.file_id === "string" &&
+    /^[0-9a-f]{32}$/.test(payload.file_id) &&
+    ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(String(payload.content_type))
+  ) {
+    return (
+      <FactoryTicketMedia
+        projectId={projectId}
+        fileId={payload.file_id}
+        alt={typeof payload.filename === "string" ? payload.filename : "Image"}
+      />
+    );
+  }
   if (typeof payload.url !== "string") return null;
   const url = payload.url;
   if (payload.type === "link") {
