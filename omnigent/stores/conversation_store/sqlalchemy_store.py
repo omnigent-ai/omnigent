@@ -232,9 +232,6 @@ _DELETE_LABEL_BATCH_SIZE = 100
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
-# A failed fork's copied items are removed this many per transaction, up to a budget.
-_DISCARD_FORK_ITEM_BATCH_SIZE = 200
-_DISCARD_FORK_MAX_ITEM_BATCHES = 500
 _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
@@ -2031,49 +2028,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_session_immediate, "discard_unbound_conversation", write
         ):
             pass
-
-    def _discard_unpublished_fork(self, conversation_id: str) -> None:
-        """Undo a fork whose conversation committed but whose metadata write failed.
-
-        Items go in bounded batches, one transaction each, then the labels and the
-        conversation row, then the staged journal. It has no search rows yet: a fork
-        writes those only once its metadata is in.
-
-        :raises RuntimeError: When the items outlast the cleanup budget; the fork stays.
-        """
-
-        def delete_items(session: Session) -> bool:
-            item_ids = list(
-                session.scalars(
-                    select(SqlConversationItem.id)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                    )
-                    .order_by(SqlConversationItem.id)
-                    .limit(_DISCARD_FORK_ITEM_BATCH_SIZE)
-                )
-            )
-            if not item_ids:
-                return False
-            session.execute(
-                delete(SqlConversationItem).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.id.in_(item_ids),
-                )
-            )
-            return True
-
-        for _ in range(_DISCARD_FORK_MAX_ITEM_BATCHES):
-            if not run_write_transaction(
-                self._conv_session_immediate, "discard_unpublished_fork_items", delete_items
-            ):
-                break
-        else:
-            raise RuntimeError(f"unpublished fork {conversation_id} outlasted its cleanup budget")
-        self._discard_unbound_conversation(conversation_id)
-        discard_fork_journal(self._session_immediate, conversation_id)
 
     def get_conversation(
         self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
@@ -9155,7 +9109,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             file_id_map=file_id_map,
             created_by=created_by,
             side_chat_parent_id=side_chat_parent_id,
-            discard_unpublished=conversation_id is None,
         )
 
     def _fork_conversation_with_id(
@@ -9191,7 +9144,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         file_id_map: Mapping[str, str] | None = None,
         created_by: str | None = None,
         side_chat_parent_id: str | None = None,
-        discard_unpublished: bool = False,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -9735,6 +9687,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Explicit multi-row INSERTs avoid comment-sensitive MySQL
             # executemany rewriting (see _bulk_insert_conversation_items).
             _bulk_insert_conversation_items(session, prepared_item_rows)
+            insert_fts_bulk(session, fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
             return new_conv
@@ -9813,38 +9766,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             return fork_meta
 
-        try:
-            fork_meta = run_write_transaction(
-                self._session_immediate,
-                "insert_fork_metadata",
-                insert_metadata,
-            )
-        except Exception:
-            if not discard_unpublished:
-                raise
-            # The fork's conversation, items and labels are committed but unpublished;
-            # undo them rather than leave them behind.
-            try:
-                self._discard_unpublished_fork(new_conv_id)
-            except Exception as cleanup_exc:
-                raise ConversationCreateIncompleteError(new_conv_id) from cleanup_exc
-            raise
-
-        # Search rows go in only once the fork is published, so a failed fork has none
-        # to remove. The fork is complete here, so a failure only leaves it unsearchable.
-        if fts_rows:
-            try:
-                run_write_transaction(
-                    self._conv_session_immediate,
-                    "insert_fork_fts",
-                    lambda session: insert_fts_bulk(session, fts_rows),
-                )
-            except Exception:
-                _logger.warning(
-                    "fork %s: search rows were not written; its copied items won't match search",
-                    new_conv_id,
-                    exc_info=True,
-                )
+        fork_meta = run_write_transaction(
+            self._session_immediate,
+            "insert_fork_metadata",
+            insert_metadata,
+        )
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 

@@ -251,6 +251,8 @@ class _PromptSendProgress:
     started: bool = False
     # A failure a retry would only repeat, such as a wake the server is backing off from.
     retry_would_repeat: bool = False
+    # A runner this try launched may still be running, since stopping it wasn't confirmed.
+    runner_left: bool = False
 
     async def begin(self) -> None:
         """Record the dispatch, then mark the send as begun."""
@@ -3171,6 +3173,12 @@ async def _copy_source_session_for_run(
         if not await _discard_session(deps, exc.copy) and rollback is not None:
             rollback.session_left = True
         raise
+    except Exception:
+        # A fork commits the copy before its metadata, so a copy that fails may have left
+        # one this run can't name; a deferred try could leave another.
+        if rollback is not None:
+            rollback.session_left = True
+        raise
     if task.host_id is not None:
         try:
             conv = await asyncio.to_thread(
@@ -3591,11 +3599,14 @@ async def _raise_if_runner_alive(deps: FireDeps, host_conn: Any, runner_id: str 
 
 async def _stop_unused_runner(
     deps: FireDeps, session_id: str, host_id: str, runner_id: str
-) -> None:
-    """Stop the runner a run launched for its own new session that never got the prompt."""
+) -> bool:
+    """Stop the runner a run launched for its own new session that never got the prompt.
+
+    :returns: Whether the host confirmed the stop.
+    """
     from omnigent.server.routes.sessions import _stop_session_host_runner
 
-    await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
+    return await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
 
 
 class _SessionUnreachableError(RuntimeError):
@@ -3658,7 +3669,9 @@ async def _throttled_start(deps: FireDeps, exc: BaseException) -> dict[str, str]
     classifier isn't consulted at all.
     """
     progress = _PROMPT_SEND_PROGRESS.get()
-    if progress is not None and (progress.started or progress.retry_would_repeat):
+    if progress is not None and (
+        progress.started or progress.retry_would_repeat or progress.runner_left
+    ):
         return None
     if not await asyncio.to_thread(_deferred_starts_enabled, deps):
         return None
@@ -3769,8 +3782,13 @@ async def _stop_runner_if_deferred(
 
     The deferred try launches its own runner, as for one a rate limit kept from connecting.
     """
-    if await _throttled_start(deps, exc) is not None:
-        await _stop_unused_runner(deps, session_id, host_id, runner_id)
+    if await _throttled_start(deps, exc) is not None and not await _stop_unused_runner(
+        deps, session_id, host_id, runner_id
+    ):
+        # A deferred try would launch another runner beside this one, so it fails as before.
+        progress = _PROMPT_SEND_PROGRESS.get()
+        if progress is not None:
+            progress.runner_left = True
 
 
 # The first run records its session a moment before it starts the sandbox

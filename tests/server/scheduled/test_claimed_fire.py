@@ -1042,6 +1042,8 @@ async def test_an_uncertain_first_session_record_is_not_deferred(store) -> None:
         ("session_reread", True),
         ("prompt_prepare", True),
         ("not_a_throttle", False),
+        # Throttled at the client lookup, but the host doesn't confirm the stop.
+        ("stop_unconfirmed", False),
     ],
 )
 async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
@@ -1069,7 +1071,7 @@ async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
     async def wait_for_runner(*_: Any, runner_id: str, **__: Any) -> Any:
         if runner_id == "runner_1":
             # Connected; resolving its client, or the session re-read after it, fails once.
-            if where == "client_lookup":
+            if where in ("client_lookup", "stop_unconfirmed"):
                 raise throttle
             if where in ("session_reread", "not_a_throttle"):
                 _throttle_once(
@@ -1080,6 +1082,8 @@ async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
         return SimpleNamespace(runner_id=runner_id)
 
     async def stop(session_id: str, host_id: str, runner_id: str, *_: Any, **__: Any) -> bool:
+        if where == "stop_unconfirmed":
+            return False  # the host rejected the stop or never acknowledged it
         host.live.discard(runner_id)
         return True
 
@@ -1357,45 +1361,14 @@ def _fault_store_writes(monkeypatch: Any, faults: dict[str, BaseException]) -> N
     monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", faulty)
 
 
-def _conversation_items(conversations: SqlAlchemyConversationStore) -> int:
-    """How many conversation item rows the store holds."""
-    from sqlalchemy import func, select
-
-    from omnigent.db.db_models import SqlConversationItem
-
-    with conversations._conv_session("count_items") as session:
-        return session.scalar(select(func.count()).select_from(SqlConversationItem)) or 0
-
-
-def _fts_rows(conversations: SqlAlchemyConversationStore) -> int:
-    """How many rows the SQLite FTS mirror holds."""
-    from sqlalchemy import text
-
-    with conversations._conv_session("count_fts") as session:
-        return session.scalar(text("SELECT COUNT(*) FROM conversation_items_fts")) or 0
-
-
-@pytest.mark.parametrize("cleanup", ["undone", "delete_fails", "out_of_budget"])
-async def test_a_source_fork_throttled_after_its_copy_committed_defers_only_once_undone(
-    store, db_uri, tmp_path, monkeypatch, cleanup
+async def test_a_source_fork_throttled_after_its_copy_committed_is_not_deferred(
+    store, db_uri, tmp_path, monkeypatch
 ) -> None:
-    from omnigent.stores.conversation_store import sqlalchemy_store
-
     conversations = SqlAlchemyConversationStore(db_uri)
     source_id = _source_session(conversations)
-    source_items = _conversation_items(conversations)
-    source_fts = _fts_rows(conversations)
-    assert source_items > 1 and source_fts > 0
     claimed = _claim(store, source_session_id=source_id)
-    # One item per cleanup transaction, so the copy's items take several batches.
-    monkeypatch.setattr(sqlalchemy_store, "_DISCARD_FORK_ITEM_BATCH_SIZE", 1)
-    if cleanup == "out_of_budget":
-        monkeypatch.setattr(sqlalchemy_store, "_DISCARD_FORK_MAX_ITEM_BATCHES", 1)
-    # The copy's conversation, items and labels are committed when its metadata write is throttled.
-    faults: dict[str, BaseException] = {"insert_fork_metadata": _Throttled("Too many requests")}
-    if cleanup == "delete_fails":
-        faults["discard_unpublished_fork_items"] = _Throttled("Too many requests")
-    _fault_store_writes(monkeypatch, faults)
+    # The copy's conversation and items are committed when its metadata write is throttled.
+    _fault_store_writes(monkeypatch, {"insert_fork_metadata": _Throttled("Too many requests")})
     executor = ClaimedRunExecutor(
         _deps(
             store,
@@ -1408,16 +1381,10 @@ async def test_a_source_fork_throttled_after_its_copy_committed_defers_only_once
     )
     await executor.fire(claimed.task, claimed.lease)
 
+    # The run can't name the copy the fork left, so a deferred try would leave another.
     runs = [(run.status, run.error_code) for run in _runs(store, claimed.task)]
-    copies = _unpublished_conversations(conversations) - 1  # less the source
-    if cleanup == "undone":
-        assert runs == [("scheduled", None), ("failed", "rate_limited")] and copies == 0
-        assert _conversation_items(conversations) == source_items
-        # The copy's search-index rows went with it.
-        assert _fts_rows(conversations) == source_fts
-    else:
-        # The copy (or part of it) stayed, so a deferred try would leave another.
-        assert runs == [("failed", "session_create_failed")] and copies == 1
+    assert runs == [("failed", "session_create_failed")]
+    assert _unpublished_conversations(conversations) - 1 == 1  # less the source
 
 
 async def test_a_create_whose_admission_cleanup_is_throttled_is_not_deferred(
