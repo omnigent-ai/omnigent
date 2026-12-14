@@ -197,6 +197,9 @@ describe("commenting on a selection in the Markdown preview", () => {
     ["a fenced body repeating its language", "```echo\necho\n```\n", "echo", "echo", "echo"],
     ["adjacent emoji", "Done :rocket::fire: ok\n", "\u{1F525} ok", ":fire: ok", ":fire: ok"],
     ["adjacent emoji before the first", "Done :rocket::fire:\n", "\u{1F680}", ":rocket:", ":rocket:"],
+    ["multiline inline code", "Run `one\ntwo` now\n", "one", "one", "one"],
+    ["multiline inline code across the break", "Run `one\ntwo` now\n", "one two", "one two", "one\ntwo"],
+    ["multiline inline code with CRLF", "Run `one\r\ntwo` now\n", "e t", "e t", "e\r\nt"],
     ["a quote's continuation line", "> alpha\n> beta\n", "pha\nbe", "pha\nbe", "pha\n> be"],
     [
       "two paragraphs",
@@ -514,6 +517,17 @@ describe("saved comments in the Markdown preview", () => {
     renderPreview(entitySource, { comments: [after] });
 
     expect(painted.get("md-preview-comment")).toEqual(["am"]);
+  });
+
+  it.each([
+    ["LF", "Run `one\ntwo` now\n"],
+    ["CRLF", "Run `one\r\ntwo` now\n"],
+  ])("highlights part of multiline inline code (%s)", (_name, source) => {
+    const start = source.indexOf("two");
+    const saved = { ...comment("c1", source, "two"), start_index: start, end_index: start + 3 };
+    renderPreview(source, { comments: [saved] });
+
+    expect(painted.get("md-preview-comment")).toEqual(["two"]);
   });
 
   it("scrolls the chosen comment's own text into view", () => {

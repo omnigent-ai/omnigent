@@ -357,6 +357,10 @@ export function alignTextToSource(
         first;
       if (shortcode && glyph) return [glyph.length, shortcode.length];
     }
+    // Inline code renders a line ending as a space.
+    if ((char === "\n" || char === "\r") && text[index] === " ") {
+      return [1, char === "\r" && source[position + 1] === "\n" ? 2 : 1];
+    }
     return char === text[index] ? [1, 1] : null;
   };
   const zeroWidth = (index: number, at: number) => {
@@ -382,7 +386,7 @@ export function alignTextToSource(
       }
       index += rendered;
       cursor += raw;
-      lineStart = text[index - 1] === "\n";
+      lineStart = text[index - 1] === "\n" || source[cursor - 1] === "\n";
       continue;
     }
     const skipped = source[cursor];
