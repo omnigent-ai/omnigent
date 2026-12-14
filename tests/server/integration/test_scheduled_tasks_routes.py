@@ -1297,9 +1297,18 @@ async def test_profile_schedules_are_rejected_before_persistence(
 
 @pytest.mark.parametrize("auth_app", ["factory-provider"], indirect=True)
 @pytest.mark.parametrize("operation", ["create", "patch"])
-async def test_factory_schedule_project_authorization(auth_app, auth_client, db_uri, operation):
+async def test_factory_schedule_project_authorization(
+    auth_app, auth_client, db_uri, operation, monkeypatch
+):
     # Guards project privacy; missed because policy ran before ownership authorization.
+    from omnigent.factory.board_scan import BoardScan
     from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    async def no_board_scan(*_args, **_kwargs):
+        return None
+
+    # The background board scan reads every project, which would blur the read count below.
+    monkeypatch.setattr(BoardScan, "maybe_scan", no_board_scan)
 
     auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
     _make_user(db_uri, "other@example.test")
