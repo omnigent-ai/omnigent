@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import secrets
+import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -56,12 +57,9 @@ CLOSE_TOO_MANY: Final = 4429
 MAX_SUBSCRIPTIONS_PER_VIEWER: Final = 64
 # Entries a log retains. A cursor that falls further behind than this is resynced.
 RING_SIZE: Final = 1024
-# Spaces (and viewer logs) that keep a log at once. Only watched spaces may hold one.
-# A space's log and each distinct viewer's log each take one slot, so the 257th distinct
-# watched (space, viewer) pair is refused (4429) even below the per-space socket cap: it is
-# the process-wide capacity a popular deployment reaches first. The per-user socket cap
-# bounds any one user to a quarter of the slots at most; a refused socket falls back to the
-# client re-reading its collections itself.
+# Spaces (and viewer logs) that keep a log at once. Only watched spaces may hold one;
+# a space's log and each distinct viewer's log each take one slot, and the per-user socket
+# cap bounds one user to a quarter of them. A refused socket falls back to client re-reads.
 MAX_LOGGED_SPACES: Final = 256
 # Waiters woken, and sockets closed, per loop turn.
 WAKE_CHUNK: Final = 64
@@ -108,11 +106,13 @@ class Subscriber:
     """One socket's registration. Loop only, except ``notice``, which any task may wait on.
 
     ``notice`` is set when the socket must look at ``closed`` or ``revoked``; the sender
-    checks both each time it runs.
+    checks both each time it runs. ``registered_at`` is the monotonic time of the
+    registration, so an ownership change can reach only the sockets that predate it.
     """
 
     space_id: str
     user_id: str
+    registered_at: float = 0.0
     revoked: bool = False
     closed: int | None = None
     notice: asyncio.Event = field(default_factory=asyncio.Event)
@@ -209,6 +209,24 @@ class SpaceUpdateHub:
         """
         self._to_loop(self._close_space, space_id, CLOSE_MOVED, False)
 
+    def reconnect_space_registered_before(self, space_id: str, before: float) -> None:
+        """Close with 4409 only the sockets registered before *before*, so each
+        re-subscribes and is re-checked. Any thread.
+
+        A socket that arrives after an ownership notification waits out that change's
+        grace itself, so the change must not reach it.
+        """
+        self._to_loop(self._close_registered_before, space_id, before)
+
+    def _close_registered_before(self, space_id: str, before: float) -> None:
+        """Close the space's pre-*before* sockets with 4409. Loop only."""
+        older = tuple(
+            subscriber
+            for subscriber in self._by_space.get(space_id, ())
+            if subscriber.registered_at <= before
+        )
+        self._close_chunk(older, 0, CLOSE_MOVED)
+
     def _to_loop(self, function: Any, *arguments: Any) -> None:
         loop = self._loop
         if loop is None:
@@ -241,7 +259,7 @@ class SpaceUpdateHub:
         if len(self._by_space.get(space_id, ())) >= self._max_subscribers_per_space:
             # Bounds the sockets one close or revocation walks.
             return None
-        subscriber = Subscriber(space_id, user_id)
+        subscriber = Subscriber(space_id, user_id, registered_at=time.monotonic())
         self._by_space.setdefault(space_id, set()).add(subscriber)
         self._by_user.setdefault((space_id, user_id), set()).add(subscriber)
         self._spaces_of_user.setdefault(user_id, set()).add(space_id)

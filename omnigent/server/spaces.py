@@ -1053,10 +1053,10 @@ def create_spaces_router(
             generation = next(generations)
             acquired_at[change[1]] = (generation, change[2])
             held_generation[change[1]] = generation
-            # Sockets opened while ownership was unknown or before the grace sit on cursors
-            # that can miss a former owner's late commit; each re-subscribes and waits out
-            # the grace.
-            hub.reconnect_space(change[1])
+            # Sockets that predate the notification may sit on cursors that miss a former
+            # owner's late commit: each re-subscribes and waits out the grace. Sockets that
+            # arrive after it wait the grace themselves and are left alone.
+            hub.reconnect_space_registered_before(change[1], change[2])
         elif kind == "lost":
             acquired_at.pop(change[1], None)
             held_generation.pop(change[1], None)
@@ -1153,13 +1153,15 @@ def create_spaces_router(
             return False
         return permissions is not None and permissions.read
 
-    def _revoke_lost_access(space_id: str) -> None:
+    def _revoke_lost_access(space_id: str, still_enabled: Callable[[], bool]) -> None:
         """Re-check the space's watching viewers, and revoke those who can no longer read it.
 
         Only that space's own live subscribers are checked, at most its socket cap of distinct
         viewers, so no other space is touched and an unwatched one costs nothing. The pass
         loads the space once and checks each viewer once: one account lookup and one
-        permission check per viewer. It reads stores, so it runs off the event loop.
+        permission check per viewer. It reads stores, so it runs off the event loop, and it
+        stops between viewers once the feature is off: its sockets are closing anyway, and
+        the checks would only add database work after them.
         """
         try:
             space = space_store.get(space_id)
@@ -1173,6 +1175,10 @@ def create_spaces_router(
                 hub.revoke_user(space_id, user_id)
             return
         for user_id in hub.watching_users(space_id):
+            if not still_enabled():
+                # The feature went off while the pass ran: its sockets are closed or
+                # closing, so the remaining checks are only database work.
+                return
             if not _still_reads(space, user_id):
                 hub.revoke_user(space_id, user_id)
 
@@ -1191,8 +1197,13 @@ def create_spaces_router(
             return
         if not hub.watching_users(space_id):
             return
-        # A revoke: the affected viewers are found off the loop.
-        check = asyncio.ensure_future(asyncio.to_thread(_revoke_lost_access, space_id))
+        # A revoke: the affected viewers are found off the loop, and the pass stops once
+        # the feature is off: its sockets are closing, and the rest is only database work.
+        check = asyncio.ensure_future(
+            asyncio.to_thread(
+                _revoke_lost_access, space_id, lambda: space_owner_cache_enabled(request.app.state)
+            )
+        )
         access_checks.add(check)
         check.add_done_callback(_access_check_done)
 
@@ -1580,6 +1591,9 @@ def create_spaces_router(
         )
         # A replay of an earlier identical publish publishes nothing new.
         if outcome.created:
+            # Sockets authorized under the previous publication may no longer read the
+            # new one (its capability set decides): each reconnects and is re-authorized.
+            hub.reconnect_space(app_id)
             kind = "first" if body.get("if_version") is None else "republish"
             note(space_publish_kind=kind)
             _emit_space_event(
@@ -1868,9 +1882,20 @@ def create_spaces_router(
                 return
 
             # Authorized before the socket is registered: a watcher and its logs pin
-            # capacity, and a viewer that cannot read the space must not pin any. Off the
-            # loop, as every account and store read here is.
+            # capacity, and a viewer that cannot read the space must not pin any. An
+            # agent's connection must come from the caller's own private session, as every
+            # agent HTTP read must. Off the loop, as every account and store read here is.
             def may_subscribe() -> bool:
+                try:
+                    require_named_source_private(
+                        websocket,
+                        viewer.user_id,
+                        conversation_store,
+                        permission_store,
+                        owner_private=True,
+                    )
+                except (OmnigentError, ValueError, NotFound):
+                    return False
                 return SpaceService(
                     space_store, space_access, viewer, None, _display_names
                 ).can_read(app_id)
@@ -1890,6 +1915,16 @@ def create_spaces_router(
                 # The space has no sockets left: its log is dropped on the loop, where it lives.
                 hub.evict_if_idle(app_id)
 
+    def _socket_entered_loop() -> None:
+        """Bind the serving loop and apply queued ownership changes, as the HTTP gate does.
+
+        A socket can be the first Spaces request on a fresh process: without this, an
+        acquisition notified before it stays queued while readiness reads stale state.
+        """
+        if loop_box[0] is None:
+            loop_box[0] = asyncio.get_running_loop()
+        _apply_pending()
+
     async def _until_warm(app_id: str, feature_on: Callable[[], bool]) -> SpaceCache | None:
         """Waits until this process may snapshot the space for a stream, then returns its cache.
 
@@ -1899,6 +1934,7 @@ def create_spaces_router(
         catch-up are waited out as well. Checks the feature live at each step, so a snapshot or
         catch-up stops once it is off.
         """
+        _socket_entered_loop()
         while True:
             if not feature_on():
                 raise _Close(4404)
@@ -2061,6 +2097,8 @@ def create_spaces_router(
             "cursor": None,
             "snapshot_due": False,
             "resynced": False,
+            # Bumped by every replace and unsubscribe: a batch mid-flight is retired.
+            "generation": 0,
         }
         wake = asyncio.Event()
 
@@ -2187,19 +2225,26 @@ def create_spaces_router(
                 if not isinstance(message, dict):
                     continue
                 if message.get("type") == "unsubscribe":
-                    state.update(revision_id=None, collections=[], names=frozenset())
+                    state.update(
+                        revision_id=None,
+                        collections=[],
+                        names=frozenset(),
+                        generation=state["generation"] + 1,
+                    )
                     wake.set()
                     continue
                 if message.get("type") != "subscribe":
                     continue
                 revision_id, collections = _parse_subscribe(message)
-                # A subscribe replaces the set; the sender takes its snapshot next.
+                # A subscribe replaces the set; the sender takes its snapshot next. The
+                # bump retires any batch the sender is still working through.
                 state.update(
                     revision_id=revision_id,
                     collections=collections,
                     names=frozenset(name for name, _ in collections),
                     snapshot_due=True,
                     resynced=False,
+                    generation=state["generation"] + 1,
                 )
                 wake.set()
 
@@ -2250,11 +2295,21 @@ def create_spaces_router(
                     for log in (cursor.space, cursor.viewer)
                     for event in _entries_after(log, cursor.seq)
                 ]
+                # The batch belongs to this subscription: a replace or unsubscribe that
+                # lands during the awaits below retires the batch instead of indexing the
+                # new set with the old collection names.
+                batch_generation = state["generation"]
                 frames, overflowed = await asyncio.to_thread(
                     _frames_for, batch, state["names"], cursor.space.incarnation
                 )
+                if state["generation"] != batch_generation:
+                    # The subscription changed under the batch: its replacement snapshot
+                    # covers everything this batch would have delivered.
+                    continue
                 for frame in frames:
                     await raced(send(frame))
+                if state["generation"] != batch_generation:
+                    continue
                 wanted = dict(state["collections"])
                 reconciled_through = head
                 for name in sorted(overflowed):
@@ -2286,6 +2341,10 @@ def create_spaces_router(
                             reload,
                         )
                     )
+                    if state["generation"] != batch_generation:
+                        # A replacement subscribe arrived during the reconciliation: its
+                        # snapshot supersedes this one.
+                        break
                     # The cursor retreats to the reconciliation's own frontier, so changes
                     # that committed while the shared re-read ran are still delivered.
                     reconciled_through = min(reconciled_through, reload_frontier)
@@ -2300,6 +2359,8 @@ def create_spaces_router(
                             }
                         )
                     )
+                if state["generation"] != batch_generation:
+                    continue
                 state["resynced"] = False
                 state["cursor"] = Cursor(
                     space=cursor.space, viewer=cursor.viewer, seq=reconciled_through
