@@ -241,7 +241,7 @@ import {
 } from "@/hooks/useConversations";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
-import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
+import { getProject, projectByIdKey, ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -298,7 +298,7 @@ import { ProjectRowIcon } from "./ProjectPicker";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
-import { useActiveRootSessionId } from "@/hooks/useSession";
+import { sessionQueryOptions, useActiveRootSessionId } from "@/hooks/useSession";
 import { stateAsOf } from "@/hooks/useSessionPullRequests";
 import { isSessionStoppable } from "@/lib/sessionStop";
 import { SidebarEditRow } from "./SidebarEditRow";
@@ -985,14 +985,7 @@ function SidebarImpl({
   const multiUser = sidebarData.sharedAvailable;
   // Active filter from the Sessions heading's menu, seeded from the persisted
   // preference so a reload keeps the slice the viewer was last on.
-  // Only a viewer with Factory on starts on "all", which lists and refreshes shared projects.
-  const defaultOwner = multiUser && isFeatureEnabled(serverInfo, "factory") ? "all" : "mine";
-  const [ownerFilter, setOwnerFilter] = useState(() =>
-    readSidebarOwnerFilter(multiUser, defaultOwner),
-  );
-  useEffect(() => {
-    setOwnerFilter(readSidebarOwnerFilter(multiUser, defaultOwner));
-  }, [multiUser, defaultOwner]);
+  const [ownerFilter, setOwnerFilter] = useState(() => readSidebarOwnerFilter(multiUser));
   const [showArchived, setShowArchived] = useState(
     () => readSessionFilter(multiUser) === "archived",
   );
@@ -3545,6 +3538,39 @@ function ConversationList({
     ...sharedProjectLookupOptions(projectHomeName ?? ""),
     enabled: false,
   });
+  // Observe page data without fetching another session or project list.
+  const openSession = useQuery({
+    ...sessionQueryOptions(activeId ?? null),
+    enabled: false,
+  });
+  const openProjectId =
+    projectHomeName !== null
+      ? (projectHomeId ??
+        (projects.some((project) => project.name === projectHomeName)
+          ? null
+          : resolvedSharedProjectId(sharedProjectLookup)))
+      : activeId
+        ? (openSession.data?.projectId ??
+          allConversations.find((row) => row.id === activeId)?.project_id)
+        : null;
+  const openProject = useQuery({
+    queryKey: projectByIdKey(openProjectId),
+    queryFn: () => getProject(openProjectId!),
+    enabled: false,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const temporarySharedProject =
+    multiUser &&
+    ownerFilter === "mine" &&
+    !openProject.error &&
+    openProject.data?.id === openProjectId &&
+    openProject.data?.shared === true
+      ? openProject.data
+      : null;
+  const visibleSharedProjects = temporarySharedProject
+    ? [temporarySharedProject]
+    : sharedProjects.projects;
   // An id in the URL names the shared project even under a stale name.
   const sharedProjectHomeActive = (project: { name: string; id: string }) =>
     projectHomeName !== null &&
@@ -4350,7 +4376,7 @@ function ConversationList({
     sections.shared.length +
     sections.sessions.length +
     sections.projectGroups.length +
-    sharedProjects.projects.length +
+    visibleSharedProjects.length +
     sections.projectGroups.reduce((sum, g) => sum + g.conversations.length, 0);
 
   // Section structure comes from the muted micro-headers + whitespace
@@ -4666,7 +4692,7 @@ function ConversationList({
                       </SortableContext>
                       {!effectiveCollapsedSections.includes("Projects") && (
                         <>
-                          {sharedProjects.projects.map((project) => (
+                          {visibleSharedProjects.map((project) => (
                             <Link
                               key={project.id}
                               to={projectHomePath(project.name, project.id)}
@@ -4700,6 +4726,15 @@ function ConversationList({
                               />
                             </Link>
                           ))}
+                          {temporarySharedProject && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => onOwnerFilterChange("shared")}
+                            >
+                              Show projects shared with you
+                            </Button>
+                          )}
                           {sharedProjects.hasNextPage && (
                             <Button
                               variant="ghost"
@@ -4722,7 +4757,7 @@ function ConversationList({
                         </>
                       )}
                       {sections.projectGroups.length === 0 &&
-                        sharedProjects.projects.length === 0 &&
+                        visibleSharedProjects.length === 0 &&
                         !sharedProjects.hasNextPage &&
                         !sharedProjects.isFetching &&
                         !effectiveCollapsedSections.includes("Projects") && (

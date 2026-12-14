@@ -1070,6 +1070,48 @@ describe("AppShell header", () => {
     expect(getSessionSlimMock).not.toHaveBeenCalledWith("conv_manager");
   });
 
+  it("caches the open shared project's display record for an ordinary session", async () => {
+    const projectId = "a".repeat(32);
+    const project = {
+      id: projectId,
+      name: "Shared launch plan",
+      shared: true,
+      owner_id: "casey.morgan@example.test",
+    };
+    const originalFetch = globalThis.fetch;
+    const projectReads: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.origin)
+        .pathname;
+      if (path !== `/v1/projects/${projectId}`) return originalFetch(input, init);
+      projectReads.push(path);
+      return Promise.resolve(Response.json(project));
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    mockConversations([]);
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "shared_session",
+        title: "Shared review",
+        projectId,
+        permissionLevel: 1,
+        labels: {},
+        parentSessionId: null,
+        items: [],
+        pendingElicitations: [],
+      } as unknown as Session,
+      isLoading: false,
+      error: null,
+    });
+    const shell = renderShell("/c/shared_session", serverInfo({ factory_available: true }));
+    await waitFor(() =>
+      expect(shell.queryClient.getQueryData(projectByIdKey(projectId))).toEqual(project),
+    );
+    expect(projectReads).toEqual([`/v1/projects/${projectId}`]);
+  });
+
   it.each([1, 3, 4])(
     "renders authorized Factory data and cache updates for an off-window Lead (access=%s)",
     async (permissionLevel) => {
