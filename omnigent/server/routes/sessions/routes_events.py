@@ -2270,6 +2270,15 @@ def register_events_routes(
                 )
                 raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
 
+        async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
+            """Run a start a person's message would wait on, refusing a forward it fails."""
+            try:
+                return await attempt
+            except OmnigentError as error:
+                if error.code == ErrorCode.RUNNER_UNAVAILABLE:
+                    await refuse_forwarding_unavailable()
+                raise
+
         async def wait_for_startup(current: Conversation) -> dict[str, Any] | None:
             """Save this input behind *current*'s startup for its launch to deliver, if it has one."""
             if not may_wait_for_startup or startup is None:
@@ -3953,12 +3962,15 @@ def register_events_routes(
         # a replacement.
         _runner_needs_session_init = False
         # Item event (message, function_call_output, etc.).
-        if conv.host_id is not None and await _maybe_wake_stale_resumable_managed_sandbox(
-            session_id=session_id,
-            conv=conv,
-            app_state=request.app.state,
-            conversation_store=conversation_store,
-            request=request,
+        if conv.host_id is not None and await unless_forward_unavailable(
+            _maybe_wake_stale_resumable_managed_sandbox(
+                session_id=session_id,
+                conv=conv,
+                app_state=request.app.state,
+                conversation_store=conversation_store,
+                request=request,
+                unattended=forwarding_source_id is not None,
+            )
         ):
             # A resumable managed wake may have re-launched the runner and
             # updated liveness while this handler was holding an old row.
@@ -3985,7 +3997,10 @@ def register_events_routes(
                 _managed_tracker.get(session_id) if _managed_tracker is not None else None
             )
             if _managed_launch is not None:
-                await _await_settled_managed_launch(_managed_launch)
+                if not _managed_launch.settled.is_set():
+                    # The Lead is still starting: the watcher's next poll delivers the forward.
+                    await refuse_forwarding_unavailable()
+                await unless_forward_unavailable(_await_settled_managed_launch(_managed_launch))
                 # The launch bound host_id / workspace / runner_id to
                 # the row after this handler's fetch — re-read so the
                 # resolution below sees the bound runner.
@@ -4160,12 +4175,15 @@ def register_events_routes(
             if runner_client is None and _host_reg is not None:
                 _host_conn = _host_reg.get(conv.host_id)
                 if _host_conn is None:
-                    if await _maybe_relaunch_managed_sandbox(
-                        session_id=session_id,
-                        conv=conv,
-                        app_state=request.app.state,
-                        conversation_store=conversation_store,
-                        request=request,
+                    if await unless_forward_unavailable(
+                        _maybe_relaunch_managed_sandbox(
+                            session_id=session_id,
+                            conv=conv,
+                            app_state=request.app.state,
+                            conversation_store=conversation_store,
+                            request=request,
+                            unattended=forwarding_source_id is not None,
+                        )
                     ):
                         conv_after_relaunch = await asyncio.to_thread(
                             conversation_store.get_conversation, session_id
@@ -4614,20 +4632,19 @@ def register_events_routes(
             # Idle reconnects defer initialization until the next interaction.
             # The initializer coalesces completed handshakes for this generation.
             # Input is already persisted; only this forward should start its turn.
-            try:
-                native_terminal_ready = await _ensure_runner_session_initialized(
+            native_terminal_ready = await unless_forward_unavailable(
+                _ensure_runner_session_initialized(
                     session_id,
                     conv,
                     runner_client,
                     conversation_store,
                     initializer=initializer,
                     suppress_recovery_turn=True,
+                    # A forward is refused for a retry, not saved as a failed turn.
+                    require_success=forwarding_source_id is not None,
                     trigger="web_message",
                 )
-            except OmnigentError as error:
-                if error.code == ErrorCode.RUNNER_UNAVAILABLE:
-                    await refuse_forwarding_unavailable()
-                raise
+            )
         await _ensure_runner_relay_ready(
             session_id,
             conv.runner_id,
