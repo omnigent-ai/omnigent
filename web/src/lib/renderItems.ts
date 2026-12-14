@@ -878,6 +878,7 @@ function walkBubbles(
       crossBubbleResults.set(`${blk.ctx.responseId}:${blk.callId}`, blk);
     }
   }
+  const workBesideNotice = createNoticeWorkLookup(blocks);
   // A session/turn chip reads as the verdict on the message that triggered it,
   // so it renders below that message. Persistence order varies by harness:
   // native paths write the decision first, others write it after.
@@ -909,7 +910,7 @@ function walkBubbles(
     // A sub-agent notice joins the assistant work beside it so it folds with
     // that work. With no work after it yet it stands alone, and the run is one
     // re-walk region so all of it can join the work that arrives next.
-    if (isSubagentActivityBlock(b) && workBesideNotice(blocks, i, 1) === undefined) {
+    if (isSubagentActivityBlock(b) && workBesideNotice(i, 1) === undefined) {
       lastBubbleStart = i;
       lastBubbleCount = 0;
       for (; i < blocks.length && isNoticeTransparent(blocks[i]!); i += 1) {
@@ -1105,7 +1106,7 @@ function walkBubbles(
         // that has shown never reopens to show the new response streaming.
         if (
           i > groupStart &&
-          (groupOpenedOnSentinel || noticeSeparatesResponses(blocks, groupStart, i))
+          (groupOpenedOnSentinel || noticeSeparatesResponses(workBesideNotice, groupStart, i))
         ) {
           break;
         }
@@ -1584,31 +1585,54 @@ function isNoticeTransparent(b: AnyBlock): boolean {
   );
 }
 
-/**
- * The nearest assistant work beside the notice at `index`, stepping `step` and
- * never below `floor`; `undefined` when a bubble boundary (or nothing) comes
- * first. `committedOnly` skips streaming blocks to find a server item.
- */
-function workBesideNotice(
-  blocks: AnyBlock[],
+type NoticeWorkLookup = (
   index: number,
   step: 1 | -1,
-  committedOnly = false,
-  floor = 0,
-): AnyBlock | undefined {
-  for (let k = index + step; k >= floor && k < blocks.length; k += step) {
-    const b = blocks[k]!;
-    if (isNoticeTransparent(b)) continue;
-    if (
-      !isAssistantSideBlock(b) ||
-      isStandaloneSentinelBlock(b) ||
-      isUserInputElicitationBlock(b)
-    ) {
-      return undefined;
+  committedOnly?: boolean,
+  floor?: number,
+) => AnyBlock | undefined;
+
+/** Neighboring notices share skipped spans; avoid rescanning an activity burst for every notice. */
+function createNoticeWorkLookup(blocks: AnyBlock[]): NoticeWorkLookup {
+  const nextWork = new Map<number, number>();
+  const previousWork = new Map<number, number>();
+  const nextCommittedWork = new Map<number, number>();
+  const previousCommittedWork = new Map<number, number>();
+  return (index, step, committedOnly = false, floor = 0) => {
+    const cache =
+      step === 1
+        ? committedOnly
+          ? nextCommittedWork
+          : nextWork
+        : committedOnly
+          ? previousCommittedWork
+          : previousWork;
+    const skipped: number[] = [];
+    let found = -1;
+    for (let k = index + step; k >= 0 && k < blocks.length; k += step) {
+      const cached = cache.get(k);
+      if (cached !== undefined) {
+        found = cached;
+        break;
+      }
+      skipped.push(k);
+      const b = blocks[k]!;
+      if (isNoticeTransparent(b)) continue;
+      if (
+        !isAssistantSideBlock(b) ||
+        isStandaloneSentinelBlock(b) ||
+        isUserInputElicitationBlock(b)
+      ) {
+        break;
+      }
+      if (!committedOnly || isCommittedBlock(b)) {
+        found = k;
+        break;
+      }
     }
-    if (!committedOnly || isCommittedBlock(b)) return b;
-  }
-  return undefined;
+    for (const skippedIndex of skipped) cache.set(skippedIndex, found);
+    return found >= floor ? blocks[found] : undefined;
+  };
 }
 
 /**
@@ -1624,9 +1648,13 @@ function isCommittedBlock(b: AnyBlock): boolean {
  * Whether the committed work on either side of the notice at `index` belongs to
  * different responses: one stopped, and the next started after the notice.
  */
-function noticeSeparatesResponses(blocks: AnyBlock[], groupStart: number, index: number): boolean {
-  const before = workBesideNotice(blocks, index, -1, true, groupStart);
-  const after = workBesideNotice(blocks, index, 1, true);
+function noticeSeparatesResponses(
+  workBesideNotice: NoticeWorkLookup,
+  groupStart: number,
+  index: number,
+): boolean {
+  const before = workBesideNotice(index, -1, true, groupStart);
+  const after = workBesideNotice(index, 1, true);
   return (
     before !== undefined && after !== undefined && before.ctx.responseId !== after.ctx.responseId
   );
