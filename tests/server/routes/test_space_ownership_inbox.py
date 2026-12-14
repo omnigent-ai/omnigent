@@ -22,10 +22,15 @@ def test_queued_ownership_changes_are_handed_out_in_bounded_batches_oldest_first
 
 
 def test_a_spaces_queued_ownership_changes_keep_only_the_latest() -> None:
+    # A rebalance notifies a space many times before the next request; only its last change
+    # counts, so its grace period runs from the last acquisition's time.
     inbox = _OwnershipInbox()
     inbox.post(("acquired", "space-a", 1.0))
-    inbox.post(("lost", "space-a"))
     inbox.post(("acquired", "space-b", 2.0))
+    for _ in range(1000):
+        inbox.post(("lost", "space-a"))
+        inbox.post(("acquired", "space-a", 1.0))
+    inbox.post(("lost", "space-a"))
     inbox.post(("acquired", "space-a", 3.0))
 
     # A request for space-a takes its change alone; space-b stays queued for the drain.

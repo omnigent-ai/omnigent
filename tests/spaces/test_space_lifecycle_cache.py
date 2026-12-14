@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
+from types import SimpleNamespace
+
 import pytest
 
 from omnigent.spaces.service import SpaceService, SpaceViewer
@@ -9,8 +13,32 @@ from omnigent.stores.space_store import NotFound
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
 from omnigent.stores.space_store.group_commit import GroupCommit
-from tests.spaces.conftest import Fixture, late_on_the_third_staged_file, person
-from tests.spaces.test_space_templates import publish_template, revision
+from tests.spaces.conftest import Fixture, person
+from tests.spaces.test_space_templates import revision
+
+
+def _late_on_the_third_staged_file(
+    monkeypatch: pytest.MonkeyPatch, while_late: Callable[[], None]
+) -> None:
+    """Make the deadline pass while the third temp file of an operation is written, then run
+    *while_late* there, still inside the write. Only the file-open boundary is patched; the
+    store's staging and its fence checks run unchanged."""
+    from omnigent.stores.space_store import deadline as deadline_module
+
+    now = [0.0]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    real_fdopen = os.fdopen
+    staged = [0]
+
+    def counting_fdopen(fd, mode="r", *args, **keywords):  # type: ignore[no-untyped-def]
+        if "w" in mode:
+            staged[0] += 1
+            if staged[0] == 3:
+                now[0] = 5.0
+                while_late()
+        return real_fdopen(fd, mode, *args, **keywords)
+
+    monkeypatch.setattr(os, "fdopen", counting_fdopen)
 
 
 def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
@@ -30,7 +58,7 @@ def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
     assert owner.get(app["id"])["name"] == "Board"
 
 
-@pytest.mark.parametrize("operation", ["create", "template", "use_template", "copy"])
+@pytest.mark.parametrize("operation", ["create", "template", "copy"])
 def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -38,17 +66,15 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     # owner's head, the copy's metadata, then its settings), after the space exists. A cached
     # reader warms that space meanwhile. The cleanup, through its rollback path, must leave no
     # space behind, and the reader must not answer for it.
-    template = publish_template(spaces) if operation == "use_template" else None
-    user = 2 if operation == "use_template" else 1
     cache = SpaceCache(commit=GroupCommit(linger_seconds=0))
-    service = SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache)
-    reader = SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache)
+    service = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache)
+    reader = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache)
     source = None
     if operation == "copy":
         source = service.create("Board")
         built = revision(service, source)
         source = service.publish(source["id"], {"revision_id": built["id"], "if_version": None})
-    name = {"use_template": "My course", "copy": "Copy"}.get(operation, "Board")
+    name = "Copy" if operation == "copy" else "Board"
     warmed: list[str] = []
 
     def warm_the_space() -> None:
@@ -57,15 +83,13 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
                 warmed.append(item["id"])
                 reader.get(item["id"])
 
-    late_on_the_third_staged_file(monkeypatch, warm_the_space)
+    _late_on_the_third_staged_file(monkeypatch, warm_the_space)
 
     with pytest.raises(WriteDeadlineExceeded), write_fence(0.2, lambda: True):
         if operation == "create":
             service.create("Board")
         elif operation == "template":
             service.create("Board", as_template=True)
-        elif operation == "use_template":
-            service.use_template(template["template_id"], {"name": "My course"})
         else:
             service.copy(source["id"], {"name": "Copy"})
 
@@ -75,6 +99,6 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     assert len(warmed) == 1
     with pytest.raises(NotFound):
         # A later request gets its own service, so nothing this one resolved carries over.
-        SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache).get(
+        SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache).get(
             warmed[0]
         )

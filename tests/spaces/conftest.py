@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -172,31 +170,6 @@ class Fixture:
 @pytest.fixture
 def spaces(tmp_path: Path) -> Fixture:
     return Fixture(tmp_path / "spaces")
-
-
-def late_on_the_third_staged_file(
-    monkeypatch: pytest.MonkeyPatch, while_late: Callable[[], None] | None = None, nth: int = 3
-) -> None:
-    """Make the deadline pass while the *nth* temp file of an operation is written, then run
-    *while_late* there, still inside the write. Only the file-open boundary is patched; the
-    store's staging and its fence checks run unchanged."""
-    from omnigent.stores.space_store import deadline as deadline_module
-
-    now = [0.0]
-    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    real_fdopen = os.fdopen
-    staged = [0]
-
-    def counting_fdopen(fd, mode="r", *args, **keywords):  # type: ignore[no-untyped-def]
-        if "w" in mode:
-            staged[0] += 1
-            if staged[0] == nth:
-                now[0] = 5.0
-                if while_late is not None:
-                    while_late()
-        return real_fdopen(fd, mode, *args, **keywords)
-
-    monkeypatch.setattr(os, "fdopen", counting_fdopen)
 
 
 def watch(hub: SpaceUpdateHub, space_id: str, viewer: SpaceViewer) -> Cursor:

@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import bisect
 import contextlib
-import copy
 import json
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -55,9 +55,9 @@ _LISTING: Final = "l"
 _MISS: Final = object()
 # A file the store reported missing. Valid until this owner creates the file or the entry expires.
 _ABSENT: Final = object()
-# Retained Python objects are several times their JSON size; estimates stay conservative.
-_RETAINED_FACTOR: Final = 3
-_OVERHEAD_BYTES: Final = 128
+# An entry's bookkeeping beyond its key and value: its row in the LRU and per-space indexes and
+# the tuple holding its size, epoch and fill times. A generous constant, so budgets hold.
+_ENTRY_OVERHEAD_BYTES: Final = 512
 
 # (space ID, scope, directory, kind, name). A listing uses kind "l" and an empty name.
 EntryKey = tuple[str, str, str, str, str]
@@ -87,23 +87,25 @@ def _ancestors(path: str) -> list[str]:
 
 
 def _size_of(value: object) -> int:
-    """Estimated retained weight of a cached value (not a measurement of memory)."""
-    if isinstance(value, dict):
-        encoded = len(json.dumps(value, separators=(",", ":"), sort_keys=True))
-        return encoded * _RETAINED_FACTOR + _OVERHEAD_BYTES
+    """The retained size of a cached value: files are held as encoded bytes and listings as
+    tuples of names, so their size is measured, not estimated from a nested structure."""
     if isinstance(value, tuple):
-        return sum(len(name) * _RETAINED_FACTOR + 80 for name in value) + _OVERHEAD_BYTES
-    return _OVERHEAD_BYTES
+        return sys.getsizeof(value) + sum(sys.getsizeof(name) for name in value)
+    if isinstance(value, bytes):
+        return sys.getsizeof(value)
+    return 0  # a shared marker, such as a cached absence
 
 
 def _weight(key: EntryKey, value: object) -> int:
-    """Estimated retained weight of an entry: its key strings and its value."""
-    key_bytes = sum(len(part) for part in key) * _RETAINED_FACTOR
-    return key_bytes + _OVERHEAD_BYTES + _size_of(value)
+    """The retained weight of an entry: its key strings, its value and its bookkeeping."""
+    key_bytes = sys.getsizeof(key) + sum(sys.getsizeof(part) for part in key)
+    return key_bytes + _ENTRY_OVERHEAD_BYTES + _size_of(value)
 
 
 # A space keeps at most this many scoped drops; beyond it the whole space is dropped instead.
 _MAX_SCOPED_DROPS: Final = 1024
+# Entries a cache-wide drop frees per step, outside the lock, letting other threads run between.
+_RELEASE_CHUNK: Final = 1024
 
 
 def _covering_paths(directory: str, kind: str, name: str) -> list[str]:
@@ -135,9 +137,32 @@ def _monotonic() -> float:
     return time.monotonic()
 
 
-def _private(value: Any) -> Any:
-    """A copy the cache owns, so callers cannot change what it holds."""
-    return copy.deepcopy(value)
+def _encoded(value: dict) -> bytes | None:
+    """*value* as the bytes the cache holds, or ``None`` if it cannot be encoded (it is then not
+    cached). Bytes are immutable and their size is exact, and each hit decodes a fresh object,
+    so no caller can change what the cache holds."""
+    try:
+        return json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _decoded(held: bytes) -> Any:
+    return json.loads(held)
+
+
+def _release(detached: list[Any]) -> None:
+    """Free detached cache tables a bounded number of entries at a time, outside the lock."""
+    while detached:
+        table = detached.pop()
+        while table:
+            for _ in range(min(_RELEASE_CHUNK, len(table))):
+                _key, value = table.popitem()
+                if isinstance(value, OrderedDict):
+                    detached.append(value)
+            time.sleep(0)  # let other threads take the interpreter between chunks
 
 
 class SpaceCache:
@@ -277,7 +302,8 @@ class SpaceCache:
             if value == self._epoch_value:
                 return
             self._epoch_value = value
-            self.drop_all()
+            detached = self._detach_all()
+        _release(detached)
 
     def get(self, key: EntryKey) -> object:
         with self._lock:
@@ -391,10 +417,16 @@ class SpaceCache:
     def record(self, space_id: str) -> dict | None:
         """The space's cached record, as a dict, or ``None``."""
         hit = self.get(_record_key(space_id))
-        return None if hit is _MISS else _private(hit)  # type: ignore[return-value]
+        return None if hit is _MISS else _decoded(hit)  # type: ignore[arg-type]
 
     def put_record(self, space_id: str, record: dict, fill: _Fill) -> None:
-        self.put(_record_key(space_id), _private(record), fill)
+        self.put_document(_record_key(space_id), record, fill)
+
+    def put_document(self, key: EntryKey, value: dict, fill: _Fill) -> None:
+        """Cache the JSON document *value* under *key*, held as its encoded bytes."""
+        encoded = _encoded(value)
+        if encoded is not None:
+            self.put(key, encoded, fill)
 
     def forget_record(self, space_id: str) -> None:
         """Drop the cached record after the space's metadata changed."""
@@ -405,12 +437,31 @@ class SpaceCache:
                 self._evict(key)
 
     def drop_all(self) -> None:
-        """Forget every cached space, and invalidate every fill in flight."""
+        """Forget every cached space, and invalidate every fill in flight.
+
+        The entries are detached under the lock in constant time (plus one step per space with a
+        fill in flight), then freed outside it a bounded number at a time, so a transition does
+        not hold the lock for as long as the cache is large.
+        """
         with self._lock:
-            for space_id in set(self._space_entries) | set(self._filling):
-                self._bump(space_id)
-            for space_id in list(self._space_entries):
-                self.drop_space(space_id)
+            detached = self._detach_all()
+        _release(detached)
+
+    def _detach_all(self) -> list[Any]:
+        """Empty the cache under the lock and hand back what it held, for :func:`_release`."""
+        detached: list[Any] = [self._entries, self._space_entries]
+        self._entries = OrderedDict()
+        self._space_entries = {}
+        self._space_bytes = {}
+        self._bytes = 0
+        self._drops = {}
+        # Every fill runs inside :meth:`filling`, so only those spaces can hold an older epoch;
+        # the counter only grows, so no new epoch equals an old one.
+        self._epochs = {}
+        for space_id in self._filling:
+            self._epoch_counter += 1
+            self._epochs[space_id] = self._epoch_counter
+        return detached
 
     def cached_bytes(self) -> int:
         with self._lock:
@@ -459,7 +510,7 @@ class CachedSpaceFiles(SpaceFiles):
             if hit is _ABSENT:
                 results[index] = BatchResult(error=NotFound("Space file not found"))
             elif hit is not _MISS and hit is not None:
-                results[index] = BatchResult(value=_private(hit))
+                results[index] = BatchResult(value=_decoded(hit))  # type: ignore[arg-type]
             else:
                 misses.append(index)
         if misses:
@@ -471,7 +522,7 @@ class CachedSpaceFiles(SpaceFiles):
                     directory, name = _split(paths[index])
                     key = self._key(directory, _FILE, name)
                     if outcome.error is None:
-                        self._cache.put(key, _private(outcome.value), fill)
+                        self._cache.put_document(key, outcome.value, fill)
                     elif isinstance(outcome.error, NotFound):
                         self._cache.put(key, _ABSENT, fill)
         return [result for result in results if result is not None]
@@ -531,7 +582,7 @@ class CachedSpaceFiles(SpaceFiles):
         if hit is _ABSENT:
             raise NotFound("Space file not found")
         if hit is not _MISS:
-            return _private(hit)
+            return _decoded(hit)  # type: ignore[arg-type]
         with self._cache.filling(self._space_id):
             fill = self._cache.begin_fill(self._space_id)
             try:
@@ -539,7 +590,7 @@ class CachedSpaceFiles(SpaceFiles):
             except NotFound:
                 self._cache.put(key, _ABSENT, fill)
                 raise
-            self._cache.put(key, _private(value), fill)
+            self._cache.put_document(key, value, fill)
             return value
 
     def create_json(self, path: str, value: dict) -> None:
