@@ -15,6 +15,7 @@ from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
 from omnigent.harnesses.codex_native import main as codex_native
 from omnigent.inner.native_attachments import attachment_cache_dir
 from tests.harnesses.codex_native.session._support import (
+    _resume_items_page,
     _write_source_rollout,
 )
 
@@ -435,14 +436,13 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         """
         requested_urls.append(str(request.url))
         assert request.url.path == "/v1/sessions/conv_codex/items"
-        after = request.url.params.get("after")
-        if after is None:
-            return httpx.Response(
-                200,
-                json={"data": first_page, "has_more": True, "last_id": "fc_shell_1"},
-            )
-        assert after == "fc_shell_1"
-        return httpx.Response(200, json={"data": second_page, "has_more": False})
+        # Serve two-item cursor pages to split the call from its output.
+        return httpx.Response(
+            200,
+            json=_resume_items_page(
+                [*first_page, *second_page], {**dict(request.url.params), "limit": "2"}
+            ),
+        )
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -532,7 +532,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
     restored_text = json.dumps(restored_payloads)
     assert "apply risky change" not in restored_text
     assert "partially applied" not in restored_text
-    assert any("after=fc_shell_1" in url for url in requested_urls), (
+    assert any("after=fco_shell_1" in url for url in requested_urls), (
         f"history pagination was not followed; requests were {requested_urls!r}"
     )
 
@@ -1555,3 +1555,492 @@ def test_rollout_records_replay_open_call_output_before_post_compaction_messages
         ("function_call_output", "call_long"),
         ("message", None),
     ]
+
+
+def _tail_item(index: int) -> dict[str, Any]:
+    """One filler item with a stable id, for history-paging scenarios."""
+    response_id = f"codex_turn_{index // 4}"
+    if index % 4 == 3:
+        return {
+            "id": f"item_{index}",
+            "response_id": response_id,
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": f"reply {index}"}],
+        }
+    return {
+        "id": f"item_{index}",
+        "response_id": response_id,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": f"prompt {index}"}],
+    }
+
+
+def _tail_compaction(index: int, *, snapshot: object = None) -> dict[str, Any]:
+    """One compaction item, optionally without its replacement snapshot."""
+    item: dict[str, Any] = {
+        "id": f"item_{index}",
+        "response_id": f"codex_turn_{index // 4}",
+        "type": "compaction",
+        "summary": "compacted",
+    }
+    if snapshot is not None:
+        item["compacted_messages"] = snapshot
+    return item
+
+
+def _pin_rollout_timestamp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the synthesized-record timestamp so two builds compare exactly."""
+    monkeypatch.setattr(
+        codex_native, "_codex_rollout_timestamp", lambda: "2026-12-07T00:00:00.000Z"
+    )
+
+
+def _rollout_records(
+    items: list[dict[str, Any]], *, cwd: Path = Path("/workspace")
+) -> list[dict[str, Any]]:
+    """Build rollout records for the resume seam's item set."""
+    return codex_native._codex_rollout_records_from_session_items(
+        items,
+        session_id="conv_codex",
+        external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+        cwd=cwd,
+        model_provider="test_provider",
+        cli_version="0.0.0",
+    )
+
+
+async def _tail_items_via_http(
+    items: list[dict[str, Any]],
+    *,
+    stop_after_latest_compaction: bool,
+    page_limit: int | None = None,
+    replayed_payloads: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str | int | None]]]:
+    """Fetch *items* through the resume fetcher against a fake items endpoint."""
+    requests: list[dict[str, str | int | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params: dict[str, str | int | None] = {
+            key: request.url.params.get(key) for key in ("order", "limit", "after")
+        }
+        params["url"] = str(request.url)
+        requests.append(params)
+        served = dict(request.url.params)
+        if page_limit is not None:
+            served["limit"] = str(page_limit)
+        return httpx.Response(200, json=_resume_items_page(items, served))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        fetched = await codex_native._fetch_all_session_items_for_codex_resume(
+            client,
+            "conv_codex",
+            stop_after_latest_compaction=stop_after_latest_compaction,
+            replayed_payloads=replayed_payloads,
+        )
+    return fetched, requests
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_reads_the_whole_history_without_a_compaction() -> None:
+    """An uncompacted history still reads every item, newest page first."""
+    items = [_tail_item(i) for i in range(2500)]
+    fetched, requests = await _tail_items_via_http(items, stop_after_latest_compaction=True)
+    assert len(requests) == 3
+    assert [r["order"] for r in requests] == ["desc"] * 3
+    assert fetched == items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("compaction",),
+    [
+        pytest.param({"type": "compaction", "compacted_messages": []}, id="empty-snapshot"),
+        pytest.param({"type": "compaction"}, id="missing-snapshot"),
+    ],
+)
+async def test_tail_fetch_skips_compactions_without_a_snapshot(compaction: dict) -> None:
+    """A compaction without a replacement snapshot does not bound the read."""
+    items = [_tail_item(i) for i in range(2500)]
+    items[2450] = {**_tail_compaction(2450), **compaction}
+    items[1200] = _tail_compaction(1200, snapshot=[_user_message("summary")])
+    fetched, requests = await _tail_items_via_http(items, stop_after_latest_compaction=True)
+    # The snapshot-less compaction at 2450 must not stop the first page; the
+    # fetch continues to the page holding the real boundary at 1200.
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(500, 2500)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("compaction_index", "expected_pages"),
+    [
+        pytest.param(2499, 1, id="compaction-is-newest-item"),
+        pytest.param(2450, 1, id="compaction-inside-newest-page"),
+        pytest.param(1500, 1, id="compaction-on-newest-page-edge"),
+        pytest.param(1499, 2, id="compaction-just-below-newest-page"),
+    ],
+)
+async def test_tail_fetch_stops_at_either_side_of_a_page_boundary(
+    compaction_index: int, expected_pages: int
+) -> None:
+    """The stop lands on the page that contains the compaction, boundary or not."""
+    items = [_tail_item(i) for i in range(2500)]
+    items[compaction_index] = _tail_compaction(
+        compaction_index, snapshot=[_user_message("summary")]
+    )
+    fetched, requests = await _tail_items_via_http(items, stop_after_latest_compaction=True)
+    window_start = 1500 - 1000 * (expected_pages - 1)
+    assert len(requests) == expected_pages
+    assert [(r["order"], r["limit"], r["after"] is None) for r in requests] == [
+        ("desc", "1000", True)
+    ] + [("desc", "1000", False)] * (expected_pages - 1)
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(window_start, 2500)]
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_keeps_a_snapshot_straddling_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tail window rebuilds the same rollout as the full history."""
+    _pin_rollout_timestamp(monkeypatch)
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(2500)]
+    items[1600] = {**_tool_call("call_straddle", "codex_turn_400"), "id": "item_1600"}
+    items[2450] = _tail_compaction(2450, snapshot=[_user_message("summary")])
+    items[2470] = {**_tool_output("call_straddle", "codex_turn_617"), "id": "item_2470"}
+    fetched, _ = await _tail_items_via_http(items, stop_after_latest_compaction=True)
+
+    assert _rollout_records(fetched) == _rollout_records(items)
+    compacted = next(
+        record for record in _rollout_records(fetched) if record["type"] == "compacted"
+    )
+    # The call opened before the snapshot is carried into it, so its late
+    # output still pairs — the same rescue the full history provides.
+    assert any(
+        payload.get("call_id") == "call_straddle"
+        for payload in compacted["payload"]["replacement_history"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_pages_back_to_a_call_on_an_older_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An output's call one page below the snapshot page is still fetched.
+
+    A snapshot-straddling tool call can sit on an older page than the
+    compaction. The fetch must keep paging until the output's call is in the
+    window, or synthesis drops the output as an orphan.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    # 250-item pages: page 1 holds 599..350, page 2 holds 349..100.
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(600)]
+    items[350] = _tail_compaction(350, snapshot=[_user_message("summary")])
+    items[349] = {**_tool_call("call_older_page", "codex_turn_87"), "id": "item_349"}
+    items[500] = {**_tool_output("call_older_page", "codex_turn_125"), "id": "item_500"}
+    fetched, requests = await _tail_items_via_http(
+        items, stop_after_latest_compaction=True, page_limit=250
+    )
+
+    # The newest page holds the snapshot but not the call for the output at
+    # 500, so the fetch reads one more page before stopping.
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(100, 600)]
+    assert _rollout_records(fetched) == _rollout_records(items)
+    compacted = next(
+        record for record in _rollout_records(fetched) if record["type"] == "compacted"
+    )
+    assert any(
+        payload.get("call_id") == "call_older_page"
+        for payload in compacted["payload"]["replacement_history"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_pages_back_to_a_call_only_in_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post-snapshot output's call must be fetched even if the snapshot has it.
+
+    Synthesis orders a later output against the original call item — pairing
+    it and moving it back to its call's exchange — and a call that exists
+    only inside the compaction snapshot cannot provide that ordering.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    # 250-item pages: page 1 holds 599..350, page 2 holds 349..100.
+    snapshot_call = {
+        "type": "function_call",
+        "name": "shell",
+        "arguments": "{}",
+        "call_id": "call_snap",
+        "response_id": "codex_turn_87",
+    }
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(600)]
+    items[350] = _tail_compaction(350, snapshot=[snapshot_call])
+    # The original call sits immediately below the newest page.
+    items[349] = {**_tool_call("call_snap", "codex_turn_87"), "id": "item_349"}
+    items[400] = {**_user_message("after the snapshot", "codex_turn_100"), "id": "item_400"}
+    items[450] = {**_tool_output("call_snap", "codex_turn_112"), "id": "item_450"}
+    fetched, requests = await _tail_items_via_http(
+        items, stop_after_latest_compaction=True, page_limit=250
+    )
+
+    # The newest page holds the snapshot with the call copied inside it, but
+    # the original call item is still required for output ordering.
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(100, 600)]
+    assert _rollout_records(fetched) == _rollout_records(items)
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_pages_back_to_parallel_calls_below_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel outputs are ordered by their original call items.
+
+    Synthesis sorts parallel outputs into call order from the original call
+    items; with only the snapshot's copies it keeps stored order, which a
+    full-history build would not produce.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    # 250-item pages: page 1 holds 599..350, page 2 holds 349..100.
+    snapshot_calls = [
+        {
+            "type": "function_call",
+            "name": "shell",
+            "arguments": "{}",
+            "call_id": f"call_{name}",
+            "response_id": "codex_turn_87",
+        }
+        for name in ("a", "b")
+    ]
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(600)]
+    items[350] = _tail_compaction(350, snapshot=snapshot_calls)
+    # Both original calls sit immediately below the newest page.
+    items[349] = {**_tool_call("call_b", "codex_turn_87"), "id": "item_349"}
+    items[348] = {**_tool_call("call_a", "codex_turn_87"), "id": "item_348"}
+    # Outputs stored in the reverse of call order.
+    items[400] = {**_tool_output("call_b", "codex_turn_100"), "id": "item_400"}
+    items[401] = {**_tool_output("call_a", "codex_turn_100"), "id": "item_401"}
+    fetched, requests = await _tail_items_via_http(
+        items, stop_after_latest_compaction=True, page_limit=250
+    )
+
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(100, 600)]
+    assert _rollout_records(fetched) == _rollout_records(items)
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_pages_back_to_a_replayed_marker_below_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead-letter member of an interrupted group must not be restored.
+
+    A failed item post is replayed at the conversation's end, so its
+    interruption marker sits on an older page. Without the replay linkage
+    the tail fetch would stop before that marker and restore content the
+    full-history build excludes as cancelled.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    group = "codex_turn_cancelled"
+    items: list[dict[str, Any]] = [
+        # Index 0: the interrupted group's marker, one page below the window.
+        {
+            "id": "item_0",
+            "response_id": group,
+            "type": "message",
+            "role": "assistant",
+            "interrupted": True,
+            "content": [{"type": "output_text", "text": "cancelled mid-turn"}],
+        },
+        # Index 1: a usable snapshot from another response group.
+        {
+            "id": "item_1",
+            "response_id": "codex_turn_snap",
+            "type": "compaction",
+            "summary": "compacted",
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "snapshot context"}],
+                }
+            ],
+        },
+        # Index 2: the group's late member, replayed to the end of history.
+        {
+            "id": "item_2",
+            "response_id": group,
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "late cancelled partial"}],
+        },
+    ]
+    items.extend(_tail_item(i) for i in range(3, 1001))
+    replayed_payloads = [
+        {
+            "response_id": group,
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "late cancelled partial"}],
+            },
+        }
+    ]
+    fetched, requests = await _tail_items_via_http(
+        items,
+        stop_after_latest_compaction=True,
+        replayed_payloads=replayed_payloads,
+    )
+
+    # The newest 1000-item page holds the snapshot and the replayed member but
+    # not the marker, so the fetch reads one more page before stopping.
+    assert len(requests) == 2
+    assert len(fetched) == 1001
+    assert _rollout_records(fetched) == _rollout_records(items)
+    rebuilt_text = json.dumps(_rollout_records(fetched))
+    assert "late cancelled partial" not in rebuilt_text, (
+        "the interrupted group's replayed member must stay excluded"
+    )
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_keeps_a_replayed_member_of_a_completed_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replayed member of a group that was never cancelled stays restored.
+
+    The fetch pages back only far enough to establish the group's
+    interruption state — its original run shows no marker — and then keeps
+    the late member, matching the full-history build.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    group = "codex_turn_completed"
+    items: list[dict[str, Any]] = [
+        # Index 0: the group's original turn, not interrupted.
+        {
+            "id": "item_0",
+            "response_id": group,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "original group turn"}],
+        },
+        # Index 1: a usable snapshot from another response group.
+        {
+            "id": "item_1",
+            "response_id": "codex_turn_snap",
+            "type": "compaction",
+            "summary": "compacted",
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "snapshot context"}],
+                }
+            ],
+        },
+        # Index 2: the group's late member, replayed to the end of history.
+        {
+            "id": "item_2",
+            "response_id": group,
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "late completed partial"}],
+        },
+    ]
+    items.extend(_tail_item(i) for i in range(3, 1001))
+    replayed_payloads = [
+        {
+            "response_id": group,
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "late completed partial"}],
+            },
+        }
+    ]
+    fetched, requests = await _tail_items_via_http(
+        items,
+        stop_after_latest_compaction=True,
+        replayed_payloads=replayed_payloads,
+    )
+
+    assert len(requests) == 2
+    assert len(fetched) == 1001
+    assert _rollout_records(fetched) == _rollout_records(items)
+    rebuilt_text = json.dumps(_rollout_records(fetched))
+    assert "late completed partial" in rebuilt_text, (
+        "the completed group's replayed member must stay restored"
+    )
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_skips_a_snapshot_of_an_interrupted_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A snapshot the builder drops as interrupted must not bound the read.
+
+    Rollout synthesis excludes items of interrupted response groups before
+    it processes compactions, so a snapshot sharing an interrupted turn's
+    response id never becomes the baseline. The fetch must continue to the
+    older snapshot the builder would actually apply.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(2500)]
+    # Turn 612 spans items 2448..2451; an interrupted marker at 2451 makes the
+    # builder drop the whole group, including the snapshot at 2450.
+    items[2450] = _tail_compaction(2450, snapshot=[_user_message("interrupted summary")])
+    items[2451] = {
+        "id": "item_2451",
+        "response_id": "codex_turn_612",
+        "type": "message",
+        "role": "assistant",
+        "interrupted": True,
+        "content": [{"type": "output_text", "text": "cancelled mid-turn"}],
+    }
+    items[1200] = _tail_compaction(1200, snapshot=[_user_message("summary")])
+    fetched, requests = await _tail_items_via_http(items, stop_after_latest_compaction=True)
+
+    # Page 1 (2499..1500) holds only the interrupted group's snapshot, so the
+    # fetch continues to the page holding the usable boundary at 1200.
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(500, 2500)]
+    assert _rollout_records(fetched) == _rollout_records(items)
+
+
+@pytest.mark.asyncio
+async def test_cold_resume_rebuild_stops_fetching_at_the_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cold resume of a long compacted history pages only the tail."""
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(2500)]
+    items[2450] = _tail_compaction(2450, snapshot=[_user_message("summary")])
+    requests: list[str] = []
+    _pin_rollout_timestamp(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_codex/items"
+        requests.append(str(request.url))
+        return httpx.Response(200, json=_resume_items_page(items, dict(request.url.params)))
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        rollout = await codex_native._ensure_local_codex_resume_rollout(
+            client,
+            session_id="conv_codex",
+            external_session_id=thread_id,
+            codex_home=tmp_path / "codex-home",
+            workspace=tmp_path.resolve(),
+            model_provider="test_provider",
+            codex_path=None,
+        )
+
+    # One 1000-item newest page covers the whole post-compaction history.
+    assert requests == ["http://test/v1/sessions/conv_codex/items?limit=1000&order=desc"]
+    records = [json.loads(line) for line in rollout.read_text().splitlines() if line.strip()]
+    assert records == _rollout_records(items, cwd=tmp_path.resolve())

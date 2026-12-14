@@ -45,11 +45,9 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
 from omnigent.entities.conversation import CompactionData
-from omnigent.harnesses.codex_native.main import _ensure_local_codex_resume_rollout
 from tests.e2e._harness_probes import cli_unavailable_reason
 
 _THREAD_ID = "019e96aa-0be2-7343-8d3b-6f914d60936b"
@@ -288,24 +286,16 @@ async def _write_cold_resume_rollout(
     items: list[dict[str, Any]], codex_home: Path, workspace: Path
 ) -> Path:
     """Run the production cold-resume rollout refresh against stored items."""
+    from tests.e2e._codex_loopback_resume import write_cold_resume_rollout
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/v1/sessions/{_SESSION_ID}/items", request.url
-        return httpx.Response(200, json={"data": items, "has_more": False})
-
-    async with httpx.AsyncClient(
-        base_url="http://omnigent-server.invalid",
-        transport=httpx.MockTransport(handler),
-    ) as client:
-        return await _ensure_local_codex_resume_rollout(
-            client,
-            session_id=_SESSION_ID,
-            external_session_id=_THREAD_ID,
-            codex_home=codex_home,
-            workspace=workspace,
-            model_provider="loopback",
-            codex_path=shutil.which("codex"),
-        )
+    return await write_cold_resume_rollout(
+        items,
+        session_id=_SESSION_ID,
+        thread_id=_THREAD_ID,
+        codex_home=codex_home,
+        workspace=workspace,
+        codex_path=shutil.which("codex"),
+    )
 
 
 def _codex_subprocess_env(codex_home: Path) -> dict[str, str]:
