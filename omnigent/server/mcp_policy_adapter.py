@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
@@ -50,6 +50,7 @@ class McpPolicyContext:
     forwarded_cap: bool = False
     #: Caller whose Edit access was approved by authorize for this request.
     authorized_caller: str | None = None
+    ancestry: dict[str, Conversation | None] = field(default_factory=dict)
 
 
 class McpPolicyAdapter:
@@ -119,8 +120,14 @@ class McpPolicyAdapter:
         bound_runner_only: bool = False,
     ) -> McpPolicyContext:
         caller = require_user(request, self.auth_provider)
+        ancestry: dict[str, Conversation | None] = {}
         await require_access(
-            caller, session_id, LEVEL_EDIT, self.permission_store, self.conversation_store
+            caller,
+            session_id,
+            LEVEL_EDIT,
+            self.permission_store,
+            self.conversation_store,
+            ancestry=ancestry,
         )
         conv = await asyncio.to_thread(self.conversation_store.get_conversation, session_id)
         if conv is None or conv.archived:
@@ -129,7 +136,7 @@ class McpPolicyAdapter:
             context = await self._authorize_factory(
                 request, conv, caller, bound_runner_only=bound_runner_only
             )
-            return replace(context, authorized_caller=caller)
+            return replace(context, authorized_caller=caller, ancestry=ancestry)
         spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, self.agent_store)
         config = (
             next(
@@ -160,6 +167,7 @@ class McpPolicyAdapter:
             user,
             mcp_policy_actor(request, conv, caller),
             authorized_caller=caller,
+            ancestry=ancestry,
         )
 
     async def _authorize_factory(
@@ -318,6 +326,7 @@ class McpPolicyAdapter:
                         self.permission_store,
                         self.conversation_store,
                         conversation=context.conversation,
+                        ancestry=context.ancestry,
                     )
                 )
                 if (

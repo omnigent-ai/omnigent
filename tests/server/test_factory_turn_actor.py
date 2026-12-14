@@ -8,7 +8,9 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import delete
 
+from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT
@@ -91,6 +93,8 @@ async def _deliver_runner_events(
         "non-uuid4-opener",
         "access-check-cost",
         "different-author-access-check-cost",
+        "different-author-child-access-check-cost",
+        "missing-item",
         "forwarded-anonymous",
         "queued-response",
         "revoked-author",
@@ -127,7 +131,10 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
-    agent = _agent_in(db_uri, project_id)
+    parent_id = None
+    if case == "different-author-child-access-check-cost":
+        parent_id, _ = _session_of(_agent_in(db_uri, project_id))
+    agent = _agent_in(db_uri, project_id, parent_session_id=parent_id)
     session_id, _ = _session_of(agent)
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.get_conversation(session_id)
@@ -145,13 +152,22 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
     )
     opener_author = (
         "editor@example.com"
-        if case in {"revoked-author", "different-author-access-check-cost"}
+        if case
+        in {
+            "revoked-author",
+            "different-author-access-check-cost",
+            "different-author-child-access-check-cost",
+        }
         else ALICE
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
-    if case in {"revoked-author", "different-author-access-check-cost"}:
+    if case in {
+        "revoked-author",
+        "different-author-access-check-cost",
+        "different-author-child-access-check-cost",
+    }:
         permissions.ensure_user(opener_author)
-        permissions.grant(opener_author, session_id, LEVEL_EDIT)
+        permissions.grant(opener_author, parent_id or session_id, LEVEL_EDIT)
     forwarded_item_ids: list[str] = []
 
     def accept(request: httpx.Request) -> httpx.Response:
@@ -237,6 +253,14 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert not failed, before_events
             assert before_events["data"][0]["user_id"] == opener_author
             permissions.revoke(opener_author, session_id)
+        elif case == "missing-item":
+            with store._session("test_setup") as session:
+                session.execute(
+                    delete(SqlConversationItem).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.id == opening_id,
+                    )
+                )
         elif case == "forwarded-anonymous":
             item_id = await _forward_user_input(store, session_id)
             turn_id = f"resp_{uuid.uuid4().hex}"
@@ -399,8 +423,13 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             tool, arguments = "ticket_list", {}
         elif case == "file-comments-list":
             tool, arguments = "file_comments", {"action": "list", "file_id": "0" * 32}
+        baseline: list[str] = []
         baseline_reads: int | None = None
-        if case in {"access-check-cost", "different-author-access-check-cost"}:
+        if case in {
+            "access-check-cost",
+            "different-author-access-check-cost",
+            "different-author-child-access-check-cost",
+        }:
             failed, warmup = await _call(client, agent, "ticket_create", title="Warmup")
             assert not failed, warmup
             with recorded_statements(db_uri, own_work_only=True) as baseline:
@@ -450,6 +479,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                     "new-response",
                     "access-check-cost",
                     "different-author-access-check-cost",
+                    "different-author-child-access-check-cost",
                     "queued-response",
                 }
                 else BOB
@@ -457,6 +487,17 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
         if baseline_reads is not None:
             reads = [sql for sql in statements if sql.startswith("SELECT")]
             extra_reads = 1 if case == "access-check-cost" else 3
+            admin_reads = sum("FROM users" in sql for sql in reads) - sum(
+                "FROM users" in sql for sql in baseline
+            )
+            ancestor_reads = sum("FROM conversations" in sql for sql in reads) - sum(
+                "FROM conversations" in sql for sql in baseline
+            )
+            assert (admin_reads, ancestor_reads) == (int(case != "access-check-cost"), 0), (
+                admin_reads,
+                ancestor_reads,
+                len(reads) - baseline_reads,
+            )
             assert len(reads) == baseline_reads + extra_reads, (baseline_reads, reads)
         item_reads = [sql for sql in statements if "FROM conversation_items" in sql]
         expected_reads = int(
