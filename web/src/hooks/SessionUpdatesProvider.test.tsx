@@ -834,7 +834,7 @@ describe("SessionUpdatesProvider archive tombstone", () => {
   });
 });
 
-describe("SessionUpdatesProvider move-to-project in flight", () => {
+describe("SessionUpdatesProvider rename in flight", () => {
   it("keeps a pending rename's title over a stale frame, then takes a later one once it lands", async () => {
     let resolvePatch: (value: unknown) => void = () => {};
     vi.stubGlobal(
@@ -883,7 +883,9 @@ describe("SessionUpdatesProvider move-to-project in flight", () => {
     );
     expect(row()?.title).toBe("Edited elsewhere");
   });
+});
 
+describe("SessionUpdatesProvider move-to-project in flight", () => {
   it("does not let a stale changed frame move a moving row back to its old project", async () => {
     let resolvePatch: (value: unknown) => void = () => {};
     vi.stubGlobal(

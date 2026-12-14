@@ -1,14 +1,7 @@
-"""E2E: a newer rename that fails while an older one's retry is in flight stays rolled back.
+"""E2E: a failed rename stays rolled back over a list refresh while an older 429 retry is held.
 
-The user renames the session from the header menu. That ``PATCH`` gets the platform's 429
-(``Retry-After: 1``), and the page sends it again once the limit allows; the test holds that
-retry in flight. Meanwhile the user renames the session again from its sidebar row, and that
-``PATCH`` fails with a 500, so the page rolls the row back to the name the server holds and
-says so. Then the user sends a message, which refreshes the sidebar's
-session list from the server. The row should keep the rolled-back name, never the failed one,
-while the first rename's retry is still out; once the test lets that retry through, the row
-shows the name the server then holds. Everything is the real server; only the renames' answers
-come from the test.
+A header rename is refused with 429 and its retry held in flight; a sidebar-row rename then
+fails with 500, and a sent message refreshes the list. The row must never show the failed name.
 """
 
 from __future__ import annotations
@@ -108,13 +101,14 @@ def test_failed_rename_stays_rolled_back_while_an_older_retry_is_in_flight(
         f"{base_url}/v1/sessions/{session_id}", json={"title": old}, timeout=10.0
     ).raise_for_status()
 
-    list_fetches: list[float] = []
+    # When each session-list response finished loading.
+    list_responses: list[float] = []
 
-    def on_request(request: Request) -> None:
+    def on_finished(request: Request) -> None:
         if request.method == "GET" and urlparse(request.url).path == "/v1/sessions":
-            list_fetches.append(time.monotonic())
+            list_responses.append(time.monotonic())
 
-    page.on("request", on_request)
+    page.on("requestfinished", on_finished)
     held = _answer_renames(page, session_id, first, failing)
     page.goto(f"{base_url}/c/{session_id}")
     row = page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]')).first
@@ -145,11 +139,11 @@ def test_failed_rename_stays_rolled_back_while_an_older_retry_is_in_flight(
     while time.monotonic() < deadline:
         if failing in _row_text(page, session_id):
             showed_failed.append(round(time.monotonic() - failed_at, 1))
-        refreshed_at = [at for at in list_fetches if at > failed_at]
+        refreshed_at = [at for at in list_responses if at > failed_at]
         if refreshed_at and time.monotonic() - refreshed_at[0] > 4:
             break
         page.wait_for_timeout(250)
-    refreshed = [round(at - failed_at, 1) for at in list_fetches if at > failed_at]
+    refreshed = [round(at - failed_at, 1) for at in list_responses if at > failed_at]
 
     # Let the first rename's retry through: the server now holds its name.
     held[0].continue_()
@@ -161,8 +155,8 @@ def test_failed_rename_stays_rolled_back_while_an_older_retry_is_in_flight(
     while server_title() != first and time.monotonic() < landed_deadline:
         page.wait_for_timeout(250)
 
-    # Positive evidence: the list refreshed while the first rename's retry was still out.
-    assert refreshed, "the sidebar's list never refreshed after the failed rename"
+    # Positive evidence: a list response landed while the first rename's retry was still out.
+    assert refreshed, "no session-list response landed after the failed rename"
 
     failures: list[str] = []
     if showed_failed:

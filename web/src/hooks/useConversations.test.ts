@@ -1766,12 +1766,7 @@ describe("useRenameConversation cache patching", () => {
 
     // The first rename's retry is refused again, and it gives up as replaced.
     releaseRetry?.(refused());
-    await act(
-      () =>
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, 100);
-        }),
-    );
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
     await act(() => list.result.current.refetch());
     expect(title()).toBe("Old name");
   });
