@@ -39,6 +39,8 @@ import type { RightRailTab } from "./railTabs";
 import { TerminalFirstContextProvider, type TerminalFirstView } from "./TerminalFirstContext";
 import {
   type DefaultWorkspaceTab,
+  readDefaultWorkspaceTab,
+  readPinnedWorkspaceTabs,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
@@ -819,6 +821,98 @@ describe("WorkspacePanel surface presentation", () => {
     expect(screen.getByRole("menuitem", { name: "Agents" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Files" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Pull Requests" })).toBeNull();
+  });
+
+  it("unpins and sets the default tab from a pinned built-in tab's context menu", async () => {
+    writePinnedWorkspaceTabs(["files", "changes", "subagents"]);
+    writeDefaultWorkspaceTab("files");
+    renderWorkspace({});
+
+    // Default tab has "Set as default tab" disabled.
+    const filesTab = screen.getByRole("tab", { name: /^Files/ });
+    fireEvent.contextMenu(filesTab);
+    expect(await screen.findByRole("menuitem", { name: "Set as default tab" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    // Setting Changes as default updates preferences and moves it first.
+    const changesTab = screen.getByRole("tab", { name: /^Changes/ });
+    fireEvent.contextMenu(changesTab);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Set as default tab" }));
+    expect(readDefaultWorkspaceTab()).toBe("changes");
+    await waitFor(() => {
+      const tabs = screen.getAllByRole("tab");
+      expect(tabs[0]).toHaveAttribute("data-workspace-tab", "changes");
+    });
+
+    // Unpinning Agents removes it from the pinned strip and moves it to the + menu.
+    const agentsTab = screen.getByRole("tab", { name: /^Agents/ });
+    fireEvent.contextMenu(agentsTab);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Unpin tab" }));
+    expect(readPinnedWorkspaceTabs()).toEqual(["files", "changes"]);
+    await waitFor(() => expect(screen.queryByRole("tab", { name: /^Agents/ })).toBeNull());
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    expect(screen.getByRole("menuitem", { name: "Agents" })).toBeInTheDocument();
+  });
+
+  it("pins an opened unpinned built-in panel from its context menu", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    renderWorkspace({ openPanels: ["changes"], rightRailTab: "changes" });
+
+    const changesTab = screen.getByRole("tab", { name: "Changes" });
+    fireEvent.contextMenu(changesTab);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin tab" }));
+
+    expect(readPinnedWorkspaceTabs()).toEqual(["files", "changes", "subagents"]);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveAttribute(
+        "data-workspace-tab",
+        "changes",
+      ),
+    );
+  });
+
+  it("allows setting a fallback first pinned tab as the real default when the stored default is unpinned", async () => {
+    writeDefaultWorkspaceTab("files");
+    writePinnedWorkspaceTabs(["changes", "subagents"]);
+    renderWorkspace({ rightRailTab: "changes" });
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /^Changes/ }));
+    const setDefault = await screen.findByRole("menuitem", { name: "Set as default tab" });
+    expect(setDefault).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(setDefault);
+    expect(readDefaultWorkspaceTab()).toBe("changes");
+  });
+
+  it("pins an unpinned built-in panel directly from the + menu", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    renderWorkspace({ showGithubTab: true });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin Changes" }));
+
+    expect(readPinnedWorkspaceTabs()).toEqual(["files", "changes", "subagents"]);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveAttribute(
+        "data-workspace-tab",
+        "changes",
+      ),
+    );
+  });
+
+  it("does not offer Pin tab on file tabs or Unpin tab on content-search", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    renderWorkspace({ openFiles: ["README.md"], showContentSearch: true });
+
+    fireEvent.contextMenu(screen.getByTitle("README.md"));
+    expect(await screen.findByRole("menuitem", { name: "Close" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Pin tab" })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /^Content search/ }));
+    expect(screen.queryByRole("menuitem", { name: "Unpin tab" })).toBeNull();
   });
 
   it.each(["tab", "conversation"])(
