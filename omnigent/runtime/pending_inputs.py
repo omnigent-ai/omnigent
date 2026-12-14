@@ -647,10 +647,12 @@ def mark_delivery_held(
 
 
 def renew_queued(conversation_id: str) -> None:
-    """Renew every live queued input's lease while its session's running turn heartbeats."""
+    """Renew every live queued input's lease while its session's running turn heartbeats.
+
+    Metadata only: expired entries are skipped here and left to the existing eviction paths.
+    """
     with _lock:
         now = _now()
-        _evict_stale_locked(conversation_id, now)
         for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
             if not entry.interrupted:
                 entry.created_at = now
