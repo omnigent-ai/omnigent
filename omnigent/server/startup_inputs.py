@@ -435,6 +435,10 @@ class StartupInputContext:
             created_at=self.input_created_at,
         )
 
+    async def release(self, store: ConversationStore, session_id: str) -> None:
+        """Release a claim whose input was never sent, so it returns to the queue."""
+        await self._unclaim(store, session_id)
+
 
 StartupDispatch = Callable[
     [StartupInputContext, str, SessionEventInput], Coroutine[Any, Any, dict[str, bool | str]]

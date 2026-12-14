@@ -3462,3 +3462,127 @@ async def test_unrestricted_runner_launch_does_no_harness_admission(
         restricted = await _reads_for_one_launch("restricted")
     assert len(admissions) == 1
     assert restricted - unrestricted <= 1, (unrestricted, restricted)
+
+
+async def test_routing_waits_for_the_startup_claim_and_releases_it_on_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Routing an auto startup message runs only for the attempt that wins its claim.
+
+    A losing attempt, with its input already claimed elsewhere, makes no routing
+    provider request. The winning attempt routes once and forwards. A routed harness
+    the allowlist refuses releases the claim, so the input is not left incomplete.
+    """
+    from types import SimpleNamespace
+
+    from starlette.datastructures import Headers
+
+    from omnigent.errors import OmnigentError
+    from omnigent.server import smart_routing
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes._sessions.orchestration import _dispatch_session_event_to_runner
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly = agent_store.get_by_name("polly")
+    assert polly is not None
+    conv = conversation_store.create_conversation(
+        title="claim-routing", agent_id=polly.id, harness_override="auto"
+    )
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Refactor the parser."}]},
+    )
+    routed: list[str] = []
+    routed_harness: dict[str, str] = {"value": "claude-sdk"}
+
+    async def _route(text: str, **_kw: Any) -> tuple[str | None, None, None, None]:
+        routed.append(text)
+        return (routed_harness["value"], None, None, None)
+
+    monkeypatch.setattr(smart_routing, "route_session_harness", _route)
+    forwarded: list[str] = []
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: (forwarded.append(req.url.path), httpx.Response(202, json={}))[1]
+        ),
+        base_url="http://runner",
+    )
+
+    def _context(item: Any) -> StartupInputContext:
+        return StartupInputContext(
+            SimpleNamespace(state=SimpleNamespace()),
+            Headers(),
+            None,
+            item.id,
+            input_created_at=item.created_at,
+        )
+
+    async def _dispatch(item: Any, allowed: frozenset[str], session: Any = conv) -> Any:
+        return await _dispatch_session_event_to_runner(
+            session.id,
+            conversation_store.get_conversation(session.id),
+            event,
+            conversation_store,
+            runner_client,
+            agent_name=polly.name,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            startup_input=_context(item),
+            allowed_harnesses=allowed,
+        )
+
+    allowed = frozenset({"claude-sdk", "codex"})
+    try:
+        # A competing delivery claims the input first, so this attempt loses.
+        lost_item = await ManagedStartupInputs(conversation_store, HostRegistry()).enqueue(
+            conv.id, event, user_id=None, headers=Headers(), first=False
+        )
+        conversation_store.transition_pending_input(
+            conv.id,
+            lost_item.id,
+            expected="in_progress",
+            status="incomplete",
+            created_at=lost_item.created_at,
+        )
+        lost = await _dispatch(lost_item, allowed)
+        assert lost.accepted is False
+        assert routed == [] and forwarded == []
+
+        # The attempt that wins its claim routes once and forwards the message.
+        won_item = await ManagedStartupInputs(conversation_store, HostRegistry()).enqueue(
+            conv.id, event, user_id=None, headers=Headers(), first=False
+        )
+        won = await _dispatch(won_item, allowed)
+        assert won.accepted is not False
+        assert len(routed) == 1 and len(forwarded) == 1
+
+        # A routed harness the allowlist refuses releases the claim back to the queue.
+        # Routing persists the chosen harness on a session, so this uses a fresh auto session.
+        refused_conv = conversation_store.create_conversation(
+            title="claim-routing-refused", agent_id=polly.id, harness_override="auto"
+        )
+        refused_item = await ManagedStartupInputs(conversation_store, HostRegistry()).enqueue(
+            refused_conv.id, event, user_id=None, headers=Headers(), first=False
+        )
+        routed_harness["value"] = "codex"
+        with pytest.raises(OmnigentError, match="not allowed"):
+            await _dispatch(refused_item, frozenset({"claude-sdk"}), session=refused_conv)
+        released = conversation_store.get_item(refused_conv.id, refused_item.id)
+        assert released is not None and released.status == "in_progress"
+        assert len(routed) == 2 and len(forwarded) == 1
+    finally:
+        await runner_client.aclose()

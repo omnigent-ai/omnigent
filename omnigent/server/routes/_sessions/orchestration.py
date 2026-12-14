@@ -9054,6 +9054,46 @@ async def _record_turn_actor(
         )
 
 
+async def _route_auto_message(
+    session_id: str,
+    conv: Conversation,
+    body: SessionEventInput,
+    runner_client: httpx.AsyncClient,
+    *,
+    allowed_harnesses: frozenset[str],
+    host_store: HostStore | None,
+    fallback_harness: str | None,
+) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
+    """Route an ``auto`` session's text message and admit the harness it picks.
+
+    Makes the routing provider call, so callers run it only once the message is
+    their own: after a startup-input claim, or on the non-claiming path.
+    """
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.server.server_config import require_harness_in_allowlist
+    from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES, route_session_harness
+
+    auto_candidates = tuple(
+        h for h in _AUTO_ROUTING_HARNESSES if (canonicalize_harness(h) or h) in allowed_harnesses
+    )
+    auto_backed = _gateway_backed(await _session_routing_host(conv, host_store), auto_candidates)
+    result = await route_session_harness(
+        _extract_user_text_for_routing(body),
+        session_id=session_id,
+        catalog_session_id=conv.parent_conversation_id,
+        harness_candidates=auto_candidates,
+        runner_client=runner_client,
+        gateway_backed=auto_backed,
+        allow_static_fallback=auto_backed,
+    )
+    chosen = result[0]
+    if chosen is not None:
+        require_harness_in_allowlist(allowed_harnesses, chosen)
+    else:
+        require_harness_in_allowlist(allowed_harnesses, fallback_harness)
+    return result
+
+
 async def _preflight_auto_harness(
     session_id: str,
     conv: Conversation,
@@ -9063,6 +9103,7 @@ async def _preflight_auto_harness(
     allowed_harnesses: frozenset[str],
     host_store: HostStore | None = None,
     known_fallback_harness: str | None = None,
+    route: bool = True,
 ) -> tuple[
     Conversation,
     tuple[str | None, str | None, dict[str, Any] | None, str | None] | None,
@@ -9071,17 +9112,19 @@ async def _preflight_auto_harness(
 ]:
     """Validate an unresolved ``auto`` session's first message against *allowed_harnesses*.
 
-    Runs before persisting input or claiming a startup input so a disallowed
-    routing outcome or fallback fails cleanly without mutating history or
-    leaving a queued startup input stuck in ``incomplete``. Also returns the
-    declared fallback harness it resolved, so later checks in the same
-    dispatch don't resolve it again.
+    The read-only checks run before persisting input or claiming a startup input,
+    so a disallowed fallback fails cleanly without mutating history or leaving a
+    queued startup input stuck in ``incomplete``. Routing calls out to the provider,
+    so a caller that claims a startup input passes ``route=False`` and runs
+    :func:`_route_auto_message` after its claim succeeds. Also returns the declared
+    fallback harness it resolved, so later checks in the same dispatch don't resolve
+    it again.
     """
     import dataclasses
 
     from omnigent.harness_aliases import canonicalize_harness
     from omnigent.server.server_config import require_harness_in_allowlist
-    from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES, route_session_harness
+    from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
 
     auto_candidates = tuple(
         h for h in _AUTO_ROUTING_HARNESSES if (canonicalize_harness(h) or h) in allowed_harnesses
@@ -9098,25 +9141,18 @@ async def _preflight_auto_harness(
             _resolve_harness, dataclasses.replace(conv, harness_override=None)
         )
     )
-    auto_text = _extract_user_text_for_routing(body)
-    if auto_text:
-        auto_backed = _gateway_backed(
-            await _session_routing_host(conv, host_store), auto_candidates
+    if _extract_user_text_for_routing(body):
+        if not route:
+            return conv, None, False, fallback_harness
+        result = await _route_auto_message(
+            session_id,
+            conv,
+            body,
+            runner_client,
+            allowed_harnesses=allowed_harnesses,
+            host_store=host_store,
+            fallback_harness=fallback_harness,
         )
-        result = await route_session_harness(
-            auto_text,
-            session_id=session_id,
-            catalog_session_id=conv.parent_conversation_id,
-            harness_candidates=auto_candidates,
-            runner_client=runner_client,
-            gateway_backed=auto_backed,
-            allow_static_fallback=auto_backed,
-        )
-        chosen = result[0]
-        if chosen is not None:
-            require_harness_in_allowlist(allowed_harnesses, chosen)
-        else:
-            require_harness_in_allowlist(allowed_harnesses, fallback_harness)
         return conv, result, True, fallback_harness
 
     # Image-only or other textless first message skips routing and runs on the
@@ -10733,15 +10769,17 @@ async def _dispatch_session_event_to_runner_impl(
         tuple[str | None, str | None, dict[str, Any] | None, str | None] | None
     ) = None
     prefetched_auto_ran = False
+    routes_auto_message = False
     if (
         conv.harness_override == "auto"
         and body.type == "message"
         and effective_allowed_harnesses is not None
     ):
+        # Read-only admission before the claim; routing waits until this attempt wins it.
         (
             conv,
-            prefetched_auto_result,
-            prefetched_auto_ran,
+            _,
+            _,
             validated_declared_harness,
         ) = await _preflight_auto_harness(
             session_id,
@@ -10751,11 +10789,32 @@ async def _dispatch_session_event_to_runner_impl(
             allowed_harnesses=effective_allowed_harnesses,
             host_store=host_store,
             known_fallback_harness=validated_declared_harness,
+            route=False,
         )
+        routes_auto_message = bool(_extract_user_text_for_routing(body))
     if startup_input is not None and not await startup_input.claim(
         conversation_store, session_id, conversation=conv
     ):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+    if routes_auto_message and effective_allowed_harnesses is not None:
+        try:
+            prefetched_auto_result = await _route_auto_message(
+                session_id,
+                conv,
+                body,
+                runner_client,
+                allowed_harnesses=effective_allowed_harnesses,
+                host_store=host_store,
+                fallback_harness=validated_declared_harness,
+            )
+        except BaseException:
+            # Routing or its allowlist check failed after the claim: put the input back
+            # so it fails or waits as if never claimed, and surface the original error.
+            if startup_input is not None:
+                with contextlib.suppress(Exception):
+                    await startup_input.release(conversation_store, session_id)
+            raise
+        prefetched_auto_ran = True
     item_id = await _forward_event_to_runner(
         session_id,
         conv,
