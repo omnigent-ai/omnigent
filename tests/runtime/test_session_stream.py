@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any, Literal
 
@@ -710,6 +711,37 @@ async def test_receive_by_waits_through_a_stale_notification() -> None:
     assert await asyncio.wait_for(task, timeout=1.0) == {"type": "real"}
     with pytest.raises(TimeoutError):
         await entry.receive_by(loop.time() + 0.05)
+
+
+@pytest.mark.asyncio
+async def test_empty_heartbeat_wait_does_not_block_the_loop_on_producers() -> None:
+    """An idle heartbeat wait never takes the lock a producer thread may be holding."""
+    loop = asyncio.get_running_loop()
+    gen = session_stream.subscribe("conv_hb_locked", heartbeat_interval_s=0.05)
+    held = threading.Event()
+
+    def producer_holding_the_lock() -> None:
+        with session_stream._lock:
+            held.set()
+            time.sleep(0.5)
+
+    holder = threading.Thread(target=producer_holding_the_lock, daemon=True)
+    try:
+        assert await asyncio.wait_for(gen.__anext__(), timeout=1.0) == {
+            "type": "session.heartbeat"
+        }
+        holder.start()
+        assert held.wait(5)
+        started = loop.time()
+        # The empty pass and the timer-only wakeup both run while the producer holds the lock.
+        assert await asyncio.wait_for(gen.__anext__(), timeout=2.0) == {
+            "type": "session.heartbeat"
+        }
+        waited = loop.time() - started
+    finally:
+        holder.join(5)
+        await gen.aclose()
+    assert waited < 0.3, f"the idle heartbeat waited {waited:.3f}s behind a producer's lock"
 
 
 @pytest.mark.asyncio

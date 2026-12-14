@@ -123,15 +123,19 @@ class _Subscriber:
         nothing else alive.
         """
         while True:
-            with _lock:
-                if self.pending:
+            # Only this consumer pops, so an item seen here is still queued under the lock,
+            # and an empty or timer-only pass never waits on producer threads.
+            if self.pending:
+                with _lock:
                     item = self.pending.popleft()
                     if not self.pending:
                         self.ready.clear()
                         self.notified = False
                     return item
-                # Nothing queued, so ``ready`` can only be set by a wakeup or a stale notification.
-                self.ready.clear()
+            # Nothing queued, so ``ready`` was set by a wakeup or a stale notification.
+            # Clearing it without the lock is safe: producers set it only through a later
+            # loop callback (``call_soon_threadsafe``), which this clear can't overtake.
+            self.ready.clear()
             wakeup = self.wakeup
             # A timer may fire slightly before its deadline (uvloop rounds to milliseconds),
             # so the wakeup armed for this deadline firing counts as reaching it.
