@@ -10513,6 +10513,8 @@ async def test_sys_session_get_info_defaults_to_caller_session() -> None:
                     "created_at": 1,
                     "updated_at": 42,
                     "runner_id": None,
+                    # The server's liveness counts an unbound session as reachable.
+                    "runner_online": True,
                     "pending_elicitations": [],
                 },
             )
@@ -10899,16 +10901,15 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     archived: bool,
 ) -> None:
     """
-    ``sys_session_get_info`` projects ``GET /v1/sessions/{id}`` metadata
-    and folds in live runner connectivity from ``GET
-    /v1/runners/{id}/status``, host harness readiness from ``GET
-    /v1/hosts/{id}`` and the project name from ``GET /v1/projects/{id}``.
+    ``sys_session_get_info`` projects ``GET /v1/sessions/{id}`` metadata,
+    including its runner liveness, and folds in host harness readiness from
+    ``GET /v1/hosts/{id}`` and the project name from ``GET /v1/projects/{id}``.
 
     Proves the full runner-dispatch path: read the session snapshot,
     derive the effective model (a per-session ``model_override`` wins
     over the spec's ``llm_model``), count pending approval prompts, and
     attach ``runner_online``. If the projection regressed (dropped a
-    field, skipped the runner-status call, or picked the wrong model),
+    field, skipped the liveness lookup, or picked the wrong model),
     the asserted values would differ. The transcript is intentionally
     absent — get_info is metadata-only (``sys_session_get_history`` returns
     items).
@@ -10918,7 +10919,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v1/sessions/conv_target":
             assert request.url.params["include_items"] == "false"
-            assert request.url.params["include_liveness"] == "false"
+            assert request.url.params["include_liveness"] == "true"
             # Usage feeds no projected field, so the costly aggregate is skipped.
             assert request.url.params["include_usage"] == "false"
             return httpx.Response(
@@ -10933,6 +10934,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     "updated_at": 84,
                     "title": "auth flow",
                     "runner_id": "runner_1",
+                    "runner_online": True,
                     "host_id": "host_1",
                     "reasoning_effort": "high",
                     "parent_session_id": "conv_parent",
@@ -10954,8 +10956,6 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     ],
                 },
             )
-        if request.method == "GET" and request.url.path == "/v1/runners/runner_1/status":
-            return httpx.Response(200, json={"runner_id": "runner_1", "online": True})
         if request.method == "GET" and request.url.path == "/v1/hosts/host_1":
             return httpx.Response(
                 200,
@@ -10985,8 +10985,6 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     assert info["agent_id"] == "ag_xyz"
     assert info["agent_name"] == "researcher"
     assert info["runner_id"] == "runner_1"
-    # Live connectivity folded in from the runners status endpoint —
-    # None here would mean the best-effort status call was skipped.
     assert info["runner_online"] is True
     assert info["host_id"] == "host_1"
     assert info["configured_harnesses"] == {
@@ -11019,6 +11017,62 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     assert "items" not in info
     assert "total_cost_usd" not in info
     assert "usage_by_model" not in info
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot_liveness", "status_online", "expected"),
+    [
+        pytest.param(True, False, True, id="tunnel-on-another-replica"),
+        pytest.param(False, False, False, id="runner-offline"),
+        pytest.param(None, True, True, id="server-without-liveness"),
+    ],
+)
+async def test_sys_session_get_info_reports_snapshot_runner_liveness(
+    snapshot_liveness: bool | None, status_online: bool, expected: bool
+) -> None:
+    """``runner_online`` follows the snapshot's liveness, which counts other replicas' tunnels.
+
+    The status endpoint sees only the tunnels of the replica that answers it, so
+    a worker whose runner tunnel is on another replica read as offline while it
+    ran. The endpoint remains the fallback when a snapshot reports no liveness.
+    """
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    status_calls: list[httpx.Request] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_worker":
+            liveness_requested = request.url.params.get("include_liveness") == "true"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_worker",
+                    "status": "running",
+                    "runner_id": "runner_worker",
+                    "runner_online": snapshot_liveness if liveness_requested else None,
+                },
+            )
+        if request.url.path == "/v1/runners/runner_worker/status":
+            status_calls.append(request)
+            return httpx.Response(
+                200, json={"runner_id": "runner_worker", "online": status_online}
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_get_info",
+            arguments=json.dumps({"session_id": "conv_worker"}),
+            server_client=server_client,
+            conversation_id="conv_lead",
+        )
+
+    assert json.loads(output)["runner_online"] is expected
+    assert len(status_calls) == (1 if snapshot_liveness is None else 0)
 
 
 @pytest.mark.parametrize(
