@@ -734,6 +734,7 @@ _WEB_UI_ROUTE_PREFIXES = frozenset(
         "login",
         "members",
         "policies",
+        "pull-requests",
         "register",
         "settings",
         "tasks",

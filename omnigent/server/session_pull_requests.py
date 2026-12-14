@@ -430,21 +430,29 @@ class PullRequestRefresher:
         if ended is not None and requested_at >= ended:
             del self._turn_ended[key]
 
-    def request(self, session_id: str) -> None:
-        """Refresh a listed session that needs it, at most once per :data:`FRESHNESS_S`."""
+    def request(self, session_id: str) -> bool:
+        """Refresh a listed session that needs it, at most once per :data:`FRESHNESS_S`.
+
+        :returns: Whether this call started a refresh.
+        """
         key = (current_workspace_id(), session_id)
         if self._refresh is None or self._closed or key in self._running:
-            return
+            return False
         now = time.monotonic()
         last = self._attempted.get(key)
         if last is not None and now - last < FRESHNESS_S:
-            return
+            return False
         if len(self._attempted) >= _ATTEMPTS_MAX:
             self._attempted = {
                 key: value for key, value in self._attempted.items() if now - value < FRESHNESS_S
             }
         self._attempted[key] = now
         self._start(key, refresh_now=True)
+        return key in self._running
+
+    def refreshing(self, session_id: str) -> bool:
+        """Whether a refresh of the session is running or waiting to run."""
+        return (current_workspace_id(), session_id) in self._running
 
     def _start(self, key: tuple[int, str], *, refresh_now: bool) -> None:
         if key in self._running:

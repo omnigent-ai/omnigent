@@ -3539,6 +3539,86 @@ class SessionPullRequestList(BaseModel):
     synced: bool = False
 
 
+class LinkedPullRequestSession(BaseModel):
+    """
+    A session that links a listed pull request.
+
+    :param id: Session id.
+    :param title: Session title, or ``None``.
+    :param status: Session status, as the session list reports it.
+    :param updated_at: Unix epoch seconds of the session's last update.
+    :param archived: Whether the session is archived.
+    :param run_interrupted_at: Epoch seconds the session's run was interrupted,
+        or ``None`` when it wasn't or has resumed.
+    :param relationship: How the PR joined this session.
+    :param runner_online: Whether the session's runner is reachable, or ``None``
+        when unknown; known only for running sessions.
+    :param host_online: Whether the session's host is online, or ``None`` when
+        unknown; known only for running sessions.
+    """
+
+    id: str
+    title: str | None = None
+    status: Literal["idle", "running", "failed"]
+    updated_at: int
+    archived: bool = False
+    run_interrupted_at: float | None = None
+    relationship: Literal["created", "worked_on", "attached", "inferred"]
+    runner_online: bool | None = None
+    host_online: bool | None = None
+
+
+class LinkedPullRequest(BaseModel):
+    """
+    A pull request linked to one or more of the viewer's sessions.
+
+    :param url: The PR's URL.
+    :param provider: Git provider id, e.g. ``"github"``.
+    :param host: Forge host, e.g. ``"github.com"``.
+    :param repository: Base repository, e.g. ``"owner/repo"``.
+    :param number: The PR number.
+    :param title: The last title the host looked up, or ``None``.
+    :param state: ``"OPEN"``, ``"MERGED"`` or ``"CLOSED"`` as last fetched, or ``None``.
+    :param is_draft: Whether the PR was a draft when last fetched.
+    :param state_checked_at: Epoch seconds the state was last fetched, or ``None``.
+    :param last_seen_at: Epoch seconds of the PR's latest activity in any listed session.
+    :param sessions: The page's sessions that link it, most recently updated first.
+    """
+
+    url: str
+    provider: str
+    host: str
+    repository: str
+    number: int
+    title: str | None = None
+    state: Literal["OPEN", "MERGED", "CLOSED"] | None = None
+    is_draft: bool = False
+    state_checked_at: float | None = None
+    last_seen_at: float
+    sessions: list[LinkedPullRequestSession]
+
+
+class LinkedPullRequestList(BaseModel):
+    """
+    One page of the pull requests linked to the viewer's sessions.
+
+    Pages walk the viewer's sessions in session id order, which is not recency,
+    so a client sorts what it has loaded; only within a page are PRs sorted by
+    newest ``last_seen_at``. A PR linked from sessions on several pages appears
+    on each, with that page's sessions.
+
+    :param next_cursor: Pass as ``after`` to read the next page; ``None`` at the
+        end. A page may list few PRs, or none, and still have a next page.
+    :param refresh_pending: Whether a refresh of a listed session's PR states is
+        under way, so reading again shortly may show newer states.
+    """
+
+    object: Literal["list"] = "list"
+    data: list[LinkedPullRequest] = Field(default_factory=list)
+    next_cursor: str | None = None
+    refresh_pending: bool = False
+
+
 JournalEntryKind = Literal["status", "note", "dispatch", "dispatch_result", "plan", "plan_status"]
 
 

@@ -98,6 +98,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    PULL_REQUESTS_PAGE = "pull_requests_page"
 
 
 class FeatureIntent(StrEnum):
@@ -706,6 +707,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.33.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUESTS_PAGE,
+        description="The Pull requests page: the PRs linked to the viewer's sessions",
+        owner="server",
+        review_by_release="0.33.0",
     ),
 )
 
