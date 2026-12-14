@@ -154,7 +154,7 @@ export function pullRequestChosen(
 export function allPullRequestsChosen(): PlaceViewAction {
   return {
     type: "open",
-    link: { place: { kind: "pulls" } },
+    link: { place: { kind: "pulls", chosen: true } },
     options: { opener: "user", disposition: "focus" },
   };
 }
@@ -166,7 +166,12 @@ export function pullRequestSectionChosen(
   if (section === current.view) return NONE;
   return {
     type: "navigate",
-    place: { kind: "pull", url: current.url, view: section },
+    place: {
+      kind: "pull",
+      url: current.url,
+      view: section,
+      ...(current.app ? { app: true as const } : {}),
+    },
     replace: false,
   };
 }

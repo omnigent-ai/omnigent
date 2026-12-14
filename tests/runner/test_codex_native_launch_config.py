@@ -19,7 +19,7 @@ import pytest
 
 import omnigent.runner.native.orchestration as _orchestration
 from omnigent import debug_logging
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.app import _codex_native_launch_config
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitSnapshot,
@@ -41,15 +41,22 @@ def retry_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     tests that reach the config-build step don't fail for a missing-env reason.
     """
     slept: list[float] = []
+    now = [0.0]
 
     async def _fake_sleep(delay: float) -> None:
         slept.append(delay)
+        now[0] += delay
 
     # raising=False so the retry-behavior tests fail on their behavioral
     # assertion (no recovery) rather than erroring in setup when run against a
     # tree that predates the retry hook.
     monkeypatch.setattr(_orchestration, "_launch_config_retry_sleep", _fake_sleep, raising=False)
+    # The 429 wait sleeps in ``http_retry``; its clock advances only by those sleeps.
+    monkeypatch.setattr(http_retry, "_sleep", _fake_sleep)
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(_orchestration, "_launch_config_clock", lambda: now[0], raising=False)
     monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: low)
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8123")
     return slept
 
@@ -74,6 +81,9 @@ class _Resp:
         if self._json_raises:
             raise ValueError("not json")
         return self._payload
+
+    async def aclose(self) -> None:
+        pass
 
 
 class _Client:
@@ -726,21 +736,66 @@ async def test_retry_after_is_not_reused_after_transport_failure(
 
     assert cfg.workspace.name == "repo"
     assert client.calls == 3
-    assert retry_sleeps == [3.0, 1.0]
+    # The 429's 3 s, then the timeout's own backoff.
+    assert retry_sleeps == [3.0, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_short_rate_limit_is_waited_out(retry_sleeps: list[float]) -> None:
+    """Three 429s in a row no longer fail the launch; the read waits them out."""
+    limited = _Resp(429, None, headers={"Retry-After": "1"})
+    client = _SequenceClient([limited, limited, limited, _Resp(200, {"workspace": "/tmp/repo"})])
+
+    cfg = await _codex_native_launch_config(session_id="conv_1", server_client=client)
+
+    assert cfg.workspace.name == "repo"
+    assert client.calls == 4
+    assert retry_sleeps == [1.0, 1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_wait_is_shared_across_5xx_retries(retry_sleeps: list[float]) -> None:
+    """A 5xx between bursts of 429s doesn't restart the read's 5 s rate-limit wait."""
+    limited = _Resp(429, None, headers={"Retry-After": "1"})
+    failed = _Resp(500, None)
+    client = _SequenceClient(
+        [limited, limited, limited, failed] * 2
+        + [limited, limited, limited, _Resp(200, {"workspace": "/tmp/repo"})]
+    )
+
+    with pytest.raises(OmnigentError, match="rate limited by the server") as info:
+        await _codex_native_launch_config(session_id="conv_1", server_client=client)
+
+    assert info.value.code == ErrorCode.RATE_LIMITED
+    # Three 429 waits and the 500's backoff, then a 429 past what's left of the 5 s.
+    assert retry_sleeps == [1.0, 1.0, 2.0, 0.5]
+    assert client.calls == 5
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("retry_after", "attempts", "delays"),
-    [("3", 3, [3.0, 3.0]), ("3600", 1, [])],
+    ("headers", "reads", "delays", "hint"),
+    [
+        pytest.param({}, 5, [0.5, 1.0, 2.0, 1.5], None, id="no-hint-spends-the-wait"),
+        pytest.param({"Retry-After": "3"}, 2, [3.0], 3.0, id="hint-past-what-is-left"),
+        pytest.param({"Retry-After": "3600"}, 1, [], 3600.0, id="hint-past-the-wait"),
+    ],
 )
-async def test_persistent_rate_limit_stops_within_budget(
-    retry_sleeps: list[float], retry_after: str, attempts: int, delays: list[float]
+async def test_rate_limit_past_the_wait_is_named(
+    retry_sleeps: list[float],
+    headers: dict[str, str],
+    reads: int,
+    delays: list[float],
+    hint: float | None,
 ) -> None:
-    client = _SequenceClient([_Resp(429, None, headers={"Retry-After": retry_after})] * 3)
+    client = _Client(_Resp(429, None, headers=headers))
 
-    with pytest.raises(OmnigentError, match="GET /v1/sessions returned 429"):
+    with pytest.raises(OmnigentError, match="rate limited by the server") as info:
         await _codex_native_launch_config(session_id="conv_1", server_client=client)
 
-    assert client.calls == attempts
+    assert info.value.code == ErrorCode.RATE_LIMITED
+    # The last 429's own wait rides on the error, for the server's Retry-After.
+    assert getattr(info.value, "retry_after_s", None) == hint
+    assert len(client.urls) == reads
     assert retry_sleeps == delays
+    assert sum(delays) <= _orchestration._LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S

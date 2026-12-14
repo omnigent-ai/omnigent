@@ -25,9 +25,11 @@ from omnigent.factory.identity_store import (
     RETIRE_REASON_MAX_CHARS,
     REVIEWER_IDENTITY_MAX,
     SESSION_OVERRIDE_KEYS,
+    identity_key,
 )
 from omnigent.factory.module import gate
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
@@ -250,17 +252,17 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         Manager or more. Agent references and owner-only overrides need the owner in
         person, and edits to the Lead, router and Reviewer need a Manager in person.
         """
-        return await run(
-            request,
-            caller,
-            identities.update_identity,
-            identity_id,
-            **{
-                key: value
-                for key, value in body.model_dump(exclude_unset=True).items()
-                if value is not None or key == "agent_id"
-            },
-        )
+        changes = {
+            key: value
+            for key, value in body.model_dump(exclude_unset=True).items()
+            if value is not None or key == "agent_id"
+        }
+        updated = await run(request, caller, identities.update_identity, identity_id, **changes)
+        if "name" in changes or "instructions" in changes:
+            # The store accepts other spellings of an id; sessions carry its stored form.
+            stored_id = identity_key(identity_id) or identity_id
+            refresh_after_project_text_edit(request.app, caller.project, identity_id=stored_id)
+        return updated
 
     @router.delete(identity_path)
     async def delete_identity(

@@ -1490,11 +1490,14 @@ def test_fork_refused_after_source_change_with_stale_build_info(
     """Changed package source refuses a fork even when build metadata is stale."""
     source = tmp_path / "service.py"
     source.write_text("old = True\n")
+    # Pin both versions: a coarse filesystem clock can leave a same-size rewrite's mtime unchanged.
+    os.utime(source, (1, 1))
     graph_stamp = _GraphStamp(
         build=(1000.0, "stale-sha"),
         sources=_source_file_stamps([source]),
     )
     source.write_text("new = True\n")
+    os.utime(source, (2, 2))
 
     daemon, daemon_peer = socket.socketpair()
     conn, peer = socket.socketpair()

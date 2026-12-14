@@ -108,6 +108,9 @@ CAP_LONG_SESSION_MESSAGES = "long_session_messages"
 # The host's runners ship the ``import-memory`` framework skill, so the server may
 # list it; an older runner cannot load its content:
 CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# The host's runners ship the ``orchestrator`` framework skill and the
+# ``sys_trigger_subscription_update`` tool, so the server may list the skill:
+CAP_ORCHESTRATOR_SKILL = "orchestrator_skill"
 # The host accepts ``host.chrome_profile_setup_settings`` and passes the setting
 # to its runners' Chrome browser tab:
 CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
@@ -150,6 +153,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_ORCHESTRATOR_SKILL,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
     CAP_CHROME_MANUAL_SIGN_IN,
@@ -1417,6 +1421,8 @@ class HostWorkspaceCallFrame:
         server stores none of the session's PRs yet, so the host's own record decides.
     :param account_rights: Whether a review read may include what the host's account may do
         and did. The server asks only for the session's owner; an older one never asks.
+    :param github_read_budget: The server's ``github_read_budget`` flag on a pull request
+        call, or ``None`` from an older server, which counts as on.
     """
 
     request_id: str
@@ -1426,6 +1432,7 @@ class HostWorkspaceCallFrame:
     session_id: str | None = None
     vouch: PullRequestVouch | None = None
     account_rights: bool = False
+    github_read_budget: bool | None = None
 
 
 @dataclass
@@ -1542,6 +1549,7 @@ class HostSkillsFrame:
     sub_agent_name: str | None = None
     skills_filter: str | list[str] = "all"
     workflows_enabled: bool = False
+    session_triggers_enabled: bool = False
 
 
 @dataclass
@@ -2705,6 +2713,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                     else {}
                 ),
                 **({"account_rights": True} if frame.account_rights else {}),
+                **(
+                    {"github_read_budget": frame.github_read_budget}
+                    if frame.github_read_budget is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostWorkspaceCancelFrame):
@@ -2775,6 +2788,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "sub_agent_name": frame.sub_agent_name,
                 "skills_filter": frame.skills_filter,
                 "workflows_enabled": frame.workflows_enabled,
+                "session_triggers_enabled": frame.session_triggers_enabled,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -3496,6 +3510,11 @@ def _decode_known_host_frame(
                 session_id=_optional_nullable_str(msg, "session_id"),
                 vouch=_optional_pull_request_vouch(msg, "vouch"),
                 account_rights=_optional_bool(msg, "account_rights"),
+                github_read_budget=(
+                    _optional_bool(msg, "github_read_budget")
+                    if msg.get("github_read_budget") is not None
+                    else None
+                ),
             )
         case HostFrameKind.WORKSPACE_CANCEL:
             return HostWorkspaceCancelFrame(request_id=_required_str(msg, "request_id"))
@@ -3534,6 +3553,7 @@ def _decode_known_host_frame(
                 sub_agent_name=_optional_nullable_str(msg, "sub_agent_name"),
                 skills_filter=skills_filter,
                 workflows_enabled=msg.get("workflows_enabled") is True,
+                session_triggers_enabled=msg.get("session_triggers_enabled") is True,
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
