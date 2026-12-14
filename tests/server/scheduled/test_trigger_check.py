@@ -4799,6 +4799,17 @@ async def test_a_check_cadence_never_speeds_full_polls(store, monkeypatch) -> No
     assert store.get(task.id).next_run_at == base + 30, "the cadence moved the due time"
 
     # An undecided check within the base interval neither polls nor records.
+    # The fallback's store write runs off the loop thread, as the scheduler's
+    # other store writes do.
+    loop_thread = threading.get_ident()
+    write_threads: list[int] = []
+    real_skip = store.skip_scheduled_occurrence
+
+    def observing_skip(task, *, now, next_run_at):
+        write_threads.append(threading.get_ident())
+        return real_skip(task, now=now, next_run_at=next_run_at)
+
+    monkeypatch.setattr(store, "skip_scheduled_occurrence", observing_skip)
     clock["now"] = base + 30
     outcomes.append(RuntimeError("source unreachable"))
     await scheduler.poll_once()
@@ -4807,6 +4818,9 @@ async def test_a_check_cadence_never_speeds_full_polls(store, monkeypatch) -> No
     await scheduler.poll_once()
     await _drain(scheduler)
     fire.assert_not_awaited()
+    assert write_threads and all(t != loop_thread for t in write_threads), (
+        "the fallback's store write ran off the loop"
+    )
     assert store.get(task.id).next_run_at == base + 60
 
     # A new item polls at the first check that sees it.
@@ -4820,3 +4834,41 @@ async def test_a_check_cadence_never_speeds_full_polls(store, monkeypatch) -> No
     fire.assert_awaited_once()
     [run] = _occurrence_runs(store, task.id)
     assert run.scheduled_at == base + 60
+
+
+async def test_the_cadence_lookup_never_certifies_on_the_loop(store, monkeypatch) -> None:
+    # The cadence lookup certifies the prompt off the loop — the fingerprint
+    # hashes the body — and caches it by the exact prompt value, so a prompt
+    # is certified once however often its cadence is read.
+    loop_thread = threading.get_ident()
+    cert_threads: list[int] = []
+
+    real_certifiable = fire_mod.trigger_prompt_certifiable
+
+    def observing_certifiable(prompt):
+        cert_threads.append(threading.get_ident())
+        return real_certifiable(prompt)
+
+    monkeypatch.setattr(fire_mod, "trigger_prompt_certifiable", observing_certifiable)
+    import omnigent.server.scheduled.dispatch_scheduler as scheduler_mod
+
+    monkeypatch.setattr(
+        scheduler_mod, "trigger_prompt_certifiable", observing_certifiable
+    )
+    task = _task(store, prompt=GITHUB_PROMPT)
+    scheduler, clock = _scheduler(
+        store,
+        trigger_check=AsyncMock(return_value=True),
+        hook=lambda _task: TriggerPollSettings(check_seconds=30),
+    )
+    clock["now"] = task.next_run_at
+
+    cadence = await scheduler._check_seconds(task, clock["now"])
+    assert cadence == 30
+    assert cert_threads and all(t != loop_thread for t in cert_threads), (
+        "the certification ran off the loop"
+    )
+    # The cached read does no certification work at all.
+    cert_threads.clear()
+    assert await scheduler._check_seconds(task, clock["now"]) == 30
+    assert cert_threads == []
