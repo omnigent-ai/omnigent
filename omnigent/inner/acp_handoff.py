@@ -2,8 +2,9 @@
 
 An agent started fresh, after a runner restart or in a session forked from another
 harness, holds none of the conversation. The handoff carries it within a fixed budget:
-the first request verbatim, the latest turns in full with capped tool outputs, older
-turns condensed to their key tool outcomes, and a one-line index of the turns left out.
+the first request verbatim, the latest turns in full with capped tool outputs (the newest
+that doesn't fit keeps its request and reply over one-line tool outcomes), older turns
+condensed to their key tool outcomes, and a one-line index of the turns left out.
 """
 
 from __future__ import annotations
@@ -33,6 +34,10 @@ _CONDENSED_TEXT_BYTES = 300
 _CONDENSED_ARGS_BYTES = 160
 _CONDENSED_OUTPUT_BYTES = 200
 _CONDENSED_TOOL_LINES = 6
+# A turn too big in full keeps its request and reply as written up to this, each.
+_COMPACT_TEXT_BYTES = 8192
+# Held in a compact turn for the line counting the tool calls it leaves out.
+_OMITTED_LINE_BYTES = 64
 _INDEX_TEXT_BYTES = 100
 
 HISTORY_TOOL = "sys_session_get_history"
@@ -117,23 +122,37 @@ def render_handoff(
 def _place(
     turns: list[_Turn], full: list[str], first: _Turn | None, room: int
 ) -> tuple[list[str], list[str], list[_Turn], int]:
-    """Fit turns newest first: in full, then condensed, the oldest left out.
+    """Fit turns newest first: in full, then one compact, then condensed, the oldest left out.
 
     Full turns leave older turns up to a quarter of the room to be condensed into. The
-    latest turn is always kept, condensed if it cannot fit in full.
+    first turn that doesn't fit in full is made compact to fit the rest. The latest turn
+    is always kept: its reply whole while room remains, condensed only if nothing fits.
     """
     room -= _INDEX_RESERVE_BYTES
     condensed = [_render_condensed(turn, first) for turn in turns]
     # older_condensed[position]: bytes to condense every turn before *position*.
     older_condensed = list(accumulate((_size(text) + 2 for text in condensed), initial=0))
     condensed_share = room // 4
+    recent: list[str] = []
     split = len(turns)
     for position in range(len(turns) - 1, -1, -1):
+        reserve = min(older_condensed[position], condensed_share)
         cost = _size(full[position]) + 2
-        if cost + min(older_condensed[position], condensed_share) > room:
-            break
-        room -= cost
-        split = position
+        if cost + reserve <= room:
+            recent.insert(0, full[position])
+            room -= cost
+            split = position
+            continue
+        if position == len(turns) - 1:
+            # The latest reply may use the older turns' share; its tool lines leave it free.
+            compact = _render_compact(turns[position], first, room - 2, keep_free=reserve)
+        else:
+            compact = _render_compact(turns[position], first, room - reserve - 2)
+        if compact is not None:
+            recent.insert(0, compact)
+            room -= _size(compact) + 2
+            split = position
+        break
     cut = split
     for position in range(split - 1, -1, -1):
         cost = _size(condensed[position]) + 2
@@ -141,7 +160,7 @@ def _place(
             break
         room -= cost
         cut = position
-    return full[split:], condensed[cut:split], turns[:cut], room
+    return recent, condensed[cut:split], turns[:cut], room
 
 
 def _split_turns(prior: Sequence[Message]) -> list[_Turn]:
@@ -198,6 +217,56 @@ def _render_full(turn: _Turn, first: _Turn | None) -> str:
     return "\n\n".join(lines)
 
 
+def _render_compact(
+    turn: _Turn, first: _Turn | None, budget: int, *, keep_free: int | None = None
+) -> str | None:
+    """The request and final reply as written, between the latest one-line tool outcomes.
+
+    The request and reply are each capped at :data:`_COMPACT_TEXT_BYTES`. Given
+    *keep_free*, the reply is capped only by *budget*, and tool lines leave *keep_free*
+    of it unused. The oldest tool lines go first.
+
+    :returns: The turn, or ``None`` when its request and reply alone exceed *budget*.
+    """
+    head = [f"### Turn {turn.number}"]
+    if turn.request is not None:
+        request = (
+            _FIRST_REQUEST_ABOVE if turn is first else _truncate(turn.request, _COMPACT_TEXT_BYTES)
+        )
+        head.append(f"**User:**\n{request}")
+    texts = [(index, step) for index, step in enumerate(turn.steps) if isinstance(step, tuple)]
+    final = texts[-1][0] if texts else len(turn.steps)
+    # Two block separators, and the line counting what is left out.
+    room = budget - _size("\n\n".join(head)) - 4 - _OMITTED_LINE_BYTES
+    reply: list[str] = []
+    if texts:
+        role, text = texts[-1][1]
+        label = f"**{role.capitalize()}:**\n"
+        cap = _COMPACT_TEXT_BYTES if keep_free is None else room - _size(label) - 2
+        reply = [label + _truncate(text, max(cap, 0))]
+        room -= _size(reply[0]) + 2
+    if room < 0:
+        return None
+    room -= keep_free or 0
+    outcomes = [
+        (index, _tool_outcome(step))
+        for index, step in enumerate(turn.steps)
+        if isinstance(step, _ToolUse)
+    ]
+    kept: list[tuple[int, str]] = []
+    for index, line in reversed(outcomes):
+        if _size(line) + 1 > room:
+            break
+        kept.insert(0, (index, line))
+        room -= _size(line) + 1
+    before = [line for index, line in kept if index < final]
+    after = [line for index, line in kept if index > final]
+    if len(kept) < len(outcomes):
+        before.insert(0, f"- ({len(outcomes) - len(kept)} earlier tool calls not shown)")
+    blocks = ["\n".join(lines) for lines in (before, reply, after) if lines]
+    return "\n\n".join(head + blocks)
+
+
 def _render_condensed(turn: _Turn, first: _Turn | None) -> str:
     """The request, the last few tool outcomes and the final reply, each clipped to a line."""
     lines = [f"### Turn {turn.number}"]
@@ -207,11 +276,7 @@ def _render_condensed(turn: _Turn, first: _Turn | None) -> str:
     uses = turn.tool_uses
     if len(uses) > _CONDENSED_TOOL_LINES:
         lines.append(f"- ({len(uses) - _CONDENSED_TOOL_LINES} earlier tool calls not shown)")
-    for use in uses[-_CONDENSED_TOOL_LINES:]:
-        line = f"- {_tool_line(use, _CONDENSED_ARGS_BYTES)}"
-        if use.output:
-            line += f": {_inline_code(_clip(use.output, _CONDENSED_OUTPUT_BYTES))}"
-        lines.append(line)
+    lines += [_tool_outcome(use) for use in uses[-_CONDENSED_TOOL_LINES:]]
     replies = [step for step in turn.steps if isinstance(step, tuple)]
     if replies:
         role, text = replies[-1]
@@ -244,6 +309,14 @@ def _index_lines(turns: list[_Turn], first: _Turn | None, budget: int) -> list[s
         lines.insert(0, line)
         used += _size(line) + 1
     return lines
+
+
+def _tool_outcome(use: _ToolUse) -> str:
+    """A tool call as one list line: its name, clipped arguments and clipped output."""
+    line = f"- {_tool_line(use, _CONDENSED_ARGS_BYTES)}"
+    if use.output:
+        line += f": {_inline_code(_clip(use.output, _CONDENSED_OUTPUT_BYTES))}"
+    return line
 
 
 def _tool_line(use: _ToolUse, args_bytes: int) -> str:

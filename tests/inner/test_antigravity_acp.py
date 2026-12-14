@@ -783,6 +783,55 @@ async def test_a_long_fork_fits_its_handoff_to_the_budget_and_keeps_the_new_mess
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_calls", "reply_bytes"),
+    [(40, 2000), (400, 2000), (40, 20_000)],
+    ids=["tool-heavy", "more-tool-lines-than-fit", "long-reply"],
+)
+async def test_a_tool_heavy_latest_turn_keeps_its_request_and_reply_whole(
+    tmp_path: Path, tool_calls: int, reply_bytes: int
+) -> None:
+    """A latest turn too big in full keeps its request and reply, with shortened tool lines.
+
+    **What breaks if this fails**: one turn with many tool calls shrinks the whole handoff
+    to a few condensed lines and cuts agy's last reply to 300 bytes.
+    """
+    transcript = _claude_fork_transcript("plain: go on")
+    reply = "Found it: " + "r" * (reply_bytes - 10)
+    busy_turn: list[dict[str, object]] = [
+        {"type": "message", "role": "user", "content": "request 2"}
+    ]
+    for step in range(tool_calls):
+        busy_turn += [
+            {
+                "type": "function_call",
+                "call_id": f"call_step_{step}",
+                "name": "Bash",
+                "arguments": json.dumps({"command": f"step {step}"}),
+            },
+            {"type": "function_call_output", "call_id": f"call_step_{step}", "output": "o" * 3000},
+        ]
+    busy_turn.append({"type": "message", "role": "assistant", "content": reply})
+    transcript[4:4] = busy_turn
+    executor, record = _wire_executor(tmp_path)
+    resource, message = await _run_fork(executor, record, transcript)
+
+    handoff = resource["resource"]["text"]
+    assert len(handoff.encode()) <= HANDOFF_BUDGET_BYTES
+    recent = handoff.split("## Recent turns\n\n")[1]
+    assert recent.startswith("### Turn 2\n\n**User:**\nrequest 2\n\n")
+    assert f"**Assistant:**\n{reply}\n\n" in recent
+    last_step = f'- Tool `Bash` command="step {tool_calls - 1}" → completed: `{"o" * 200}…`'
+    assert last_step in recent
+    if tool_calls == 400:
+        assert "earlier tool calls not shown)" in recent
+        assert 'command="step 0"' not in recent
+    else:
+        assert 'command="step 0"' in recent
+    assert message == {"type": "text", "text": "plain: go on"}
+
+
+@pytest.mark.asyncio
 async def test_an_oversized_first_request_is_cut_so_the_handoff_stays_in_budget(
     tmp_path: Path,
 ) -> None:
