@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import queue
+import random
 import shlex
 import socket
 import subprocess
@@ -141,6 +142,14 @@ _NOT_SENT_ERRORS: tuple[type[httpx.HTTPError], ...] = (
 _IGNORED_LOGGER_PREFIXES = ("httpx", "httpcore")
 
 _HOSTNAME = socket.gethostname()
+
+# Row ids come from a generator nothing else can reseed, seeded once here.
+# uuid4() would read os.urandom for every id; that call gives up the interpreter
+# lock, so a busy server's logging thread (often the event loop) waits for it.
+_LOG_ID_RANDOM = random.Random()
+if hasattr(os, "register_at_fork"):
+    # A forked child would otherwise repeat its parent's ids.
+    os.register_at_fork(after_in_child=_LOG_ID_RANDOM.seed)
 
 _logger = logging.getLogger(__name__)
 
@@ -743,7 +752,7 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
         "app_version": VERSION,
         "stack_trace": redact_log_text(stack_trace) if stack_trace is not None else None,
         "attributes": _attributes(record, source),
-        "log_id": uuid.uuid4().hex,
+        "log_id": uuid.UUID(int=_LOG_ID_RANDOM.getrandbits(128), version=4).hex,
         "user_id": getattr(record, "user_id", None) or current_user_id(),
         "workspace_id": _clean(getattr(record, "workspace_id", None)) or workspace_id,
         "app_name": _clean(getattr(record, "app_name", None)) or app_name,
