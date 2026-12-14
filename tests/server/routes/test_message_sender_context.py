@@ -1166,13 +1166,21 @@ async def test_runner_post_without_a_verified_parent_names_no_one(
 # not bound to the child. Drives the runner's real child-message post, which sends the owner as
 # created_by and can retry without it. The owner must never be named for agent text.
 @pytest.mark.parametrize(
-    ("child_runner", "parent_runner"),
+    ("child_runner", "parent_runner", "legacy"),
     [
-        ("runner-token", "other-runner-token"),
-        ("other-runner-token", "other-runner-token"),
-        ("other-runner-token", "runner-token"),
+        ("runner-token", "other-runner-token", False),
+        ("other-runner-token", "other-runner-token", False),
+        ("other-runner-token", "runner-token", False),
+        ("other-runner-token", "other-runner-token", True),
+        ("other-runner-token", "runner-token", True),
     ],
-    ids=["child-on-poster", "parent-and-child-elsewhere", "parent-on-poster"],
+    ids=[
+        "child-on-poster",
+        "parent-and-child-elsewhere",
+        "parent-on-poster",
+        "legacy-parent-and-child-elsewhere",
+        "legacy-parent-on-poster",
+    ],
 )
 async def test_unverified_parent_claim_never_names_the_owner(
     sender_session: Any,
@@ -1180,6 +1188,7 @@ async def test_unverified_parent_claim_never_names_the_owner(
     monkeypatch: pytest.MonkeyPatch,
     child_runner: str,
     parent_runner: str,
+    legacy: bool,
 ) -> None:
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
     from omnigent.runner.tool_dispatch import _post_child_message_event
@@ -1205,24 +1214,45 @@ async def test_unverified_parent_claim_never_names_the_owner(
     permissions = SqlAlchemyPermissionStore(db_uri)
     for session in (parent, child):
         permissions.grant(ALICE, session.id, LEVEL_OWNER)
-    # The poster is the parent's runner only in the last case, and the child's runner in the first.
+    # The poster may be bound to either session, or neither.
     assert store.set_runner_id(parent.id, token_bound_runner_id(parent_runner))
     assert store.set_runner_id(child.id, token_bound_runner_id(child_runner))
+    statuses: list[int] = []
+
+    async def record_response(response: httpx.Response) -> None:
+        statuses.append(response.status_code)
+
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://server",
+        event_hooks={"response": [record_response]},
         # The runner forwards the owner's identity, so a retry without created_by stores the owner.
         headers={RUNNER_TUNNEL_TOKEN_HEADER: "runner-token", "X-Forwarded-Email": ALICE},
     ) as poster:
-        response = await _post_child_message_event(
-            poster,
-            child.id,
-            content=[{"type": "input_text", "text": "status?"}],
-            created_by=BOB,
-            from_session_id=parent.id,
-        )
+        if legacy:
+            body = {
+                "type": "message",
+                "created_by": BOB,
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "status?"}],
+                },
+            }
+            response = await poster.post(f"/v1/sessions/{child.id}/events", json=body)
+            if response.status_code == 403:
+                del body["created_by"]
+                response = await poster.post(f"/v1/sessions/{child.id}/events", json=body)
+        else:
+            response = await _post_child_message_event(
+                poster,
+                child.id,
+                content=[{"type": "input_text", "text": "status?"}],
+                created_by=BOB,
+                from_session_id=parent.id,
+            )
     assert response.is_success, response.text
-    assert framework_notices(sent[-1]["content"]) == []
+    expected_statuses = [202] if child_runner == "runner-token" else [403, 202]
+    assert (statuses, framework_notices(sent[-1]["content"])) == (expected_statuses, [])
 
 
 # The source session of a saved input is set by the server only. A client-sent value is dropped

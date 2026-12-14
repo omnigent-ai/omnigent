@@ -1394,7 +1394,7 @@ def register_events_routes(
         """
         # A person's own post, with no parent claim, is named as its owner.
         if not body.from_session_id and not _has_runner_created_by_authority(request, conv):
-            return None
+            return NO_SENDER_NOTE if _reporting_runner_id(request) is not None else None
         parent = await _verified_parent(request, conv, body, conversation_store)
         return NO_SENDER_NOTE if parent is None else parent_session_sender(parent)
 
