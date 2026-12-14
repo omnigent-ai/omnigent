@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +24,8 @@ from omnigent.stores.space_store import (
     SpaceFiles,
     is_space_id,
 )
+from omnigent.stores.space_store import deadline as deadline_module
+from omnigent.stores.space_store.deadline import write_fence
 from omnigent.stores.space_store.local import LocalSpaceStore
 
 ALICE = "alice@example.com"
@@ -345,9 +349,12 @@ def test_a_create_succeeds_when_its_cleanup_of_an_old_note_finds_a_busy_index(
     assert not note.exists() and store.get(stopped.id) is None
 
 
-def test_a_delete_succeeds_when_retiring_its_emptied_segment_finds_a_busy_index(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("after_commit", ["index-busy", "deadline-passes", "ownership-moves"])
+def test_a_delete_succeeds_whatever_retiring_its_emptied_segment_meets_after_it_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_commit: str
 ) -> None:
+    # The delete commits when its directory moves to the trash; what retiring the emptied first
+    # segment then meets must not fail the done delete or skip its cleanup.
     from omnigent.stores.space_store import local
 
     monkeypatch.setattr(local, "_OWNER_SEGMENT_SIZE", 1)
@@ -356,12 +363,27 @@ def test_a_delete_succeeds_when_retiring_its_emptied_segment_finds_a_busy_index(
     first = store.create(ALICE, "First")
     second = store.create(ALICE, "Second")
     monkeypatch.setattr(local, "_OWNER_INDEX_WAIT_S", 0.05)
+    clock, owned = [1000.0], [True]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    real_replace = os.replace
 
-    with _hold_owner_index(store, location, ALICE):
+    def replace_then_fence_fails(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+        real_replace(source, target, *args, **keywords)
+        if ".trash" in Path(target).parts:
+            clock[0] += 60 if after_commit == "deadline-passes" else 0
+            owned[0] = after_commit != "ownership-moves"
+
+    monkeypatch.setattr(os, "replace", replace_then_fence_fails)
+
+    with contextlib.ExitStack() as stack:
+        if after_commit == "index-busy":
+            stack.enter_context(_hold_owner_index(store, location, ALICE))
+        stack.enter_context(write_fence(20.0, lambda: owned[0]))
         assert store.delete(first.id) is True
 
     assert store.get(first.id) is None
     assert [space.id for space in store.iter_owned(ALICE)] == [second.id]
+    assert not list((location / ".trash").iterdir())
 
 
 def test_a_start_cleans_up_a_bounded_amount_and_never_lists_every_space(

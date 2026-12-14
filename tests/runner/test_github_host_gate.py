@@ -77,6 +77,12 @@ def gh_starts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[GhSta
     config_dir = tmp_path / "gh-config"
     config_dir.mkdir()
     monkeypatch.setenv("GH_CONFIG_DIR", str(config_dir))
+    # The test host may lack a gh CLI; the PR info read checks PATH for one before it runs gh.
+    gh_bin = tmp_path / "gh-bin"
+    gh_bin.mkdir()
+    (gh_bin / "gh").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (gh_bin / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", str(gh_bin), prepend=":")
     monkeypatch.setattr(github_provider, "_hosts_cache", None)
     monkeypatch.setattr(github, "_in_sandbox", lambda: False)
     monkeypatch.setattr(github._config, "github_account_preference", lambda _key: None)

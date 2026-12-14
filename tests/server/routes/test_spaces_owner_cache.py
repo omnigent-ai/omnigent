@@ -170,6 +170,9 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         listed = await owned.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
         assert [item["value"] for item in listed.json()["result"]["items"]] == [{"title": "v1"}]
         await owned.post(rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        owned_rename = await owned.patch(base, json={"name": "Owned"}, headers=_as(ALICE))
+        assert owned_rename.status_code == 200, owned_rename.text
+        assert (await other.get(base, headers=_as(ALICE))).json()["name"] == "Owned"
 
         # Another writer changes the record and the name behind the owner's cache.
         replaced = await other.post(
@@ -188,21 +191,39 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         renamed = await other.patch(base, json={"name": "Elsewhere"}, headers=_as(ALICE))
         assert renamed.status_code == 200, renamed.text
 
-        # Unknown: reads come from the store, so they are fresh; writes are refused.
+        # Unknown: reads come from the store, so they are fresh; writes are refused, retryably.
         owner.answer = None
         fresh = await owned.post(rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
         assert fresh.json()["result"]["value"] == {"title": "v2"}
+        fresh_list = await owned.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
+        assert [item["value"] for item in fresh_list.json()["result"]["items"]] == [
+            {"title": "v2"}
+        ]
         assert (await owned.get(base, headers=_as(ALICE))).json()["name"] == "Elsewhere"
-        refused = await owned.patch(base, json={"name": "Refused"}, headers=_as(ALICE))
-        assert refused.status_code == 503, refused.text
-        assert refused.json()["error"]["details"]["reason"] == "ownership_unknown"
+        refused_rename = await owned.patch(base, json={"name": "Refused"}, headers=_as(ALICE))
+        refused_create = await owned.post(
+            rpc,
+            json=_rpc(space, "create", value={"title": "refused"}, operation_id="c2"),
+            headers=_as(ALICE),
+        )
+        for refused in (refused_rename, refused_create):
+            assert refused.status_code == 503, refused.text
+            details = refused.json()["error"]["details"]
+            assert details["reason"] == "ownership_unknown" and details["retryable"] is True
+        # Neither refused write reached the store.
+        stored_list = await other.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
+        assert [item["value"] for item in stored_list.json()["result"]["items"]] == [
+            {"title": "v2"}
+        ]
 
-        # Not owned: refused, naming the deployment's key.
+        # Not owned: metadata and RPC reads are refused, naming the deployment's key.
         owner.answer = False
         moved = await owned.get(base, headers=_as(ALICE))
-        assert moved.status_code == 400
-        assert moved.json()["error"]["code"] == "wrong_replica"
-        assert moved.json()["error"]["details"] == {"routing_key": "f" * 32}
+        moved_rpc = await owned.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
+        for refused in (moved, moved_rpc):
+            assert refused.status_code == 400, refused.text
+            assert refused.json()["error"]["code"] == "wrong_replica"
+            assert refused.json()["error"]["details"] == {"routing_key": "f" * 32}
         stored = await other.get(base, headers=_as(ALICE))
         assert stored.json()["name"] == "Elsewhere"
 
@@ -220,19 +241,18 @@ REFUSAL_GRID = [
 ]
 
 
-@pytest.mark.parametrize("epoch", [1, 0], ids=["epoch-one", "epoch-zero"])
 @pytest.mark.parametrize(("answer", "kind", "status", "refusal"), REFUSAL_GRID)
-async def test_each_request_kind_meets_its_ownership_answer_with_its_refusal(
+async def test_a_zero_epoch_stops_caching_but_each_request_kind_still_meets_its_ownership(
     stores: SimpleNamespace,
     tmp_path: Path,
     answer,
     kind: str,
     status: int,
     refusal: str | None,
-    epoch: int,
 ) -> None:
     # A zero epoch stops caching, but ownership routing and unknown-owner refusals still apply.
-    owner = _Ownership(True, epoch=epoch)
+    # The same answers with a cache epoch are met by the ownership journey above.
+    owner = _Ownership(True, epoch=0)
     transport = httpx.ASGITransport(
         app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     )
@@ -260,14 +280,15 @@ async def test_each_request_kind_meets_its_ownership_answer_with_its_refusal(
             owner.answer = True
             stored = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
             assert stored.json()["name"] == ("Renamed" if status == 200 else space["name"])
-        if kind == "rpc-create" and status == 200:
-            # An owned write is persisted: the value it wrote reads back.
+        if kind == "rpc-create":
+            # An owned write is persisted; a refused one left nothing.
+            owner.answer = True
             readback = await client.post(
                 f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
             )
-            assert [item["value"] for item in readback.json()["result"]["items"]] == [
-                {"title": "Ship"}
-            ]
+            assert [item["value"] for item in readback.json()["result"]["items"]] == (
+                [{"title": "Ship"}] if status == 200 else []
+            )
 
     assert response.status_code == status, response.text
     if refusal == "wrong_replica":
@@ -322,6 +343,7 @@ async def test_the_off_path_makes_no_ownership_call(
                 base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
             )
             listed = await client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
+        info = (await client.get("/v1/info", headers=_as(ALICE))).json()
 
     # The same reads with the owner cache on and warm run the same database statements: the cache
     # changes where space files are read, not the permission checks each request makes.
@@ -339,6 +361,7 @@ async def test_the_off_path_makes_no_ownership_call(
 
     assert readback.json()["result"]["value"] == {"title": "v2"}
     assert "routing_key" not in readback.json()
+    assert info["space_routing_key"] is False  # clients aren't told to send a routing key
     assert [item["id"] for item in listed.json()["result"]["items"]] == [record["id"]]
     # The read and the listing went to the store's files, not to memory.
     assert any(path.endswith(".json") for path in opened)
@@ -567,6 +590,15 @@ async def test_a_delete_that_commits_then_raises_leaves_no_cached_space(
     assert after.status_code == 404
 
 
+async def _until_queued(executor: Any) -> None:
+    """Wait until exactly one job waits in *executor*'s queue (a request reached a worker step)."""
+    for _ in range(500):
+        if executor._work_queue.qsize() == 1:
+            break
+        await asyncio.sleep(0.01)
+    assert executor._work_queue.qsize() == 1
+
+
 async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_reservation(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -605,16 +637,34 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
             owner.notify_acquired(space["id"])
             offset[0] += 46  # grace is over; the next read starts the catch-up
 
-            executor.submit(release_blocker.wait, 10)
+            blocker_running = threading.Event()
+
+            def blocker() -> None:
+                blocker_running.set()
+                release_blocker.wait(10)
+
+            executor.submit(blocker)
+            assert blocker_running.wait(10)  # the worker took the blocker; the queue is empty
+            submitted: list[str] = []
+            real_submit = executor.submit
+
+            def recording_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
+                submitted.append(getattr(fn, "__name__", ""))
+                return real_submit(fn, *args, **keywords)
+
+            executor.submit = recording_submit  # type: ignore[method-assign]
             queued = asyncio.create_task(
                 owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             )
-            await asyncio.sleep(0.1)
+            # The catch-up's reset, the request's only worker job so far, waits behind the blocker.
+            await _until_queued(executor)
+            assert submitted == ["reset"]
             queued.cancel()
             release_blocker.set()
             with contextlib.suppress(asyncio.CancelledError):
                 await queued
-            await asyncio.sleep(0.1)
+            # One FIFO worker: once this job runs, the reset ran and its report reached the loop.
+            await loop.run_in_executor(None, lambda: None)
 
             await owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             await other.post(
@@ -640,27 +690,24 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
     assert cached.json()["result"]["value"] == {"title": "v1"}
 
 
-@pytest.mark.parametrize("caller", ["viewer", "agent-of-a-shared-session"])
-async def test_a_revoked_grant_is_refused_at_once_with_a_warm_owner_cache(
-    stores: SimpleNamespace, tmp_path: Path, caller: str
+@pytest.mark.parametrize("change", ["session-shared-with-an-editor", "session-access-revoked"])
+async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
+    stores: SimpleNamespace, tmp_path: Path, change: str
 ) -> None:
-    # The owner has cached the viewer's read. Revoking the grant must refuse the next request just
-    # as the same request is refused by an owner without the cache. The grant and revoke run
-    # through the real routes; their grants persist in the test store's memory, the only space
-    # grant store there is (the SQL store keeps none).
+    # The owner's agent reads her space through her private session until the owner has it
+    # cached. Then the session stops being hers alone, in the real session permission store: the
+    # next read must be refused just as an owner without the cache refuses it. The cache keeps
+    # space data, never an authorization decision.
     owner = _Ownership(True)
     owned_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
     )
     plain_app = _app(stores, tmp_path / "plain", features="spaces")
-    viewer_headers = _as(BOB)
-    if caller == "agent-of-a-shared-session":
-        session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
-        stores.permissions.grant(BOB, session.id, LEVEL_OWNER)
-        viewer_headers = _as(
-            BOB,
-            **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN},
-        )
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent_headers = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
     async with (
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=owned_app), base_url="http://test"
@@ -670,35 +717,38 @@ async def test_a_revoked_grant_is_refused_at_once_with_a_warm_owner_cache(
         ) as plain,
     ):
         space = await _published(owned)
-        base = f"/v1/spaces/{space['id']}"
-        rpc = f"{base}/rpc"
+        rpc = f"/v1/spaces/{space['id']}/rpc"
         created = await owned.post(
             rpc,
             json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
             headers=_as(ALICE),
         )
         record_id = created.json()["result"]["id"]
-        granted = await owned.put(
-            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
-        )
-        assert granted.status_code == 200, granted.text
         for _ in range(2):  # the second read is served from the owner's cache
             warm = await owned.post(
-                rpc, json=_rpc(space, "get", id=record_id), headers=viewer_headers
+                rpc, json=_rpc(space, "get", id=record_id), headers=agent_headers
             )
         assert warm.status_code == 200, warm.text
+        assert warm.json()["result"]["value"] == {"title": "v1"}
 
-        revoked = await owned.delete(f"{base}/permissions/{BOB}", headers=_as(ALICE))
-        assert revoked.status_code == 204, revoked.text
+        if change == "session-shared-with-an-editor":
+            stores.permissions.grant(BOB, session.id, LEVEL_EDIT)
+        else:
+            assert stores.permissions.revoke(ALICE, session.id) is True
         owned_after = await owned.post(
-            rpc, json=_rpc(space, "get", id=record_id), headers=viewer_headers
+            rpc, json=_rpc(space, "get", id=record_id), headers=agent_headers
         )
         plain_after = await plain.post(
-            rpc, json=_rpc(space, "get", id=record_id), headers=viewer_headers
+            rpc, json=_rpc(space, "get", id=record_id), headers=agent_headers
         )
+        # The owner herself, outside any session, still reads her space.
+        direct = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
 
-    assert owned_after.status_code == plain_after.status_code == 404
+    assert owned_after.status_code == plain_after.status_code
+    assert owned_after.status_code in {403, 404}, owned_after.text
     assert owned_after.json()["error"]["code"] == plain_after.json()["error"]["code"]
+    assert "result" not in owned_after.json()
+    assert direct.json()["result"]["value"] == {"title": "v1"}
 
 
 def _record_owner_caches(monkeypatch: pytest.MonkeyPatch) -> list[SpaceCache]:
@@ -954,11 +1004,7 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
             )
             # The write's catch-up is the only job queued, behind both blocked workers. The
             # acquisition moves only once that catch-up has reserved its generation.
-            for _ in range(500):
-                if executor._work_queue.qsize() == 1:
-                    break
-                await asyncio.sleep(0.01)
-            assert executor._work_queue.qsize() == 1
+            await _until_queued(executor)
             owner.notify_lost(space["id"])
             owner.notify_acquired(space["id"])  # a new acquisition, inside its grace period
             offset[0] += (
@@ -1105,10 +1151,10 @@ async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
     )
     other_app = _app(stores, tmp_path / "other", features="spaces")
+    held = _HeldBodies(owner_app, gate)
     async with (
         httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=_held_bodies(owner_app, gate)),
-            base_url="http://test",
+            transport=httpx.ASGITransport(app=held), base_url="http://test"
         ) as owned,
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=other_app), base_url="http://test"
@@ -1131,7 +1177,7 @@ async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
                 headers={**_as(ALICE), "X-Delay-Body": "1"},
             )
         )
-        await asyncio.sleep(0.05)
+        await held.entered.wait()  # admitted, and waiting for its body
         offset[0] += 46  # the grace period is over; the read in flight is still running
         # Cached serving is not barred by that read: this read fills the owner's cache with v1.
         await owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
@@ -1333,11 +1379,7 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
             client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
         )
         # The first catch-up is queued behind the two blocked workers, and nothing else is queued.
-        for _ in range(500):
-            if executor._work_queue.qsize() == 1:
-                break
-            await asyncio.sleep(0.01)
-        assert executor._work_queue.qsize() == 1
+        await _until_queued(executor)
         # The space is lost and taken again while the first catch-up is still queued.
         owner.notify_lost(space["id"])
         owner.notify_acquired(space["id"])
@@ -1412,11 +1454,9 @@ async def test_reads_while_a_catch_up_is_queued_serve_the_committed_name(
         assert len(started) == 2
         try:
             queued = asyncio.create_task(client.get(base, headers=_as(ALICE)))
-            for _ in range(500):  # the catch-up is reserved and queued behind both blockers
-                if executor._work_queue.qsize() == 1:
-                    break
-                await asyncio.sleep(0.01)
-            assert executor._work_queue.qsize() == 1
+            await _until_queued(
+                executor
+            )  # the catch-up is reserved and queued behind both blockers
             stores.spaces.rename(space["id"], "Gamma")
         finally:
             release.set()
@@ -2049,6 +2089,8 @@ class _HeldBodies:
     def __init__(self, app: Any, gate: asyncio.Event) -> None:
         self.app = app
         self.gate = gate
+        # Set once a held request was admitted and its handler started receiving the body.
+        self.entered = asyncio.Event()
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] == "http" and any(
@@ -2056,16 +2098,13 @@ class _HeldBodies:
         ):
 
             async def held_receive() -> dict:
+                self.entered.set()
                 await self.gate.wait()
                 return await receive()
 
             await self.app(scope, held_receive, send)
             return
         await self.app(scope, receive, send)
-
-
-def _held_bodies(app: Any, gate: asyncio.Event) -> _HeldBodies:
-    return _HeldBodies(app, gate)
 
 
 async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unknown(
@@ -2094,9 +2133,10 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
         ownership=successor_owner,
     )
     stored_app = _app(stores, tmp_path / "stored", features="spaces")
+    held = _HeldBodies(former_app, gate)
     async with (
         httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=_held_bodies(former_app, gate)),
+            transport=httpx.ASGITransport(app=held),
             base_url="http://test",
         ) as former,
         httpx.AsyncClient(
@@ -2130,7 +2170,7 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
                 headers={**_as(ALICE), "X-Delay-Body": "1"},
             )
         )
-        await asyncio.sleep(0.05)
+        await held.entered.wait()
         # 2. ownership is lost and no longer known
         former_owner.notify_lost(space["id"])
         former_owner.answer = None
@@ -2173,8 +2213,9 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    held = _HeldBodies(app, gate)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=_held_bodies(app, gate)), base_url="http://test"
+        transport=httpx.ASGITransport(app=held), base_url="http://test"
     ) as client:
         space = await _published(client)
         base = f"/v1/spaces/{space['id']}/rpc"
@@ -2198,6 +2239,7 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
                 headers={**_as(ALICE), "X-Delay-Body": "1"},
             )
         )
+        await held.entered.wait()
         await asyncio.sleep(0.8)  # longer than the deadline, measured from admission
         gate.set()
         refused = await write
@@ -2218,8 +2260,9 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    held = _HeldBodies(app, gate)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=_held_bodies(app, gate)), base_url="http://test"
+        transport=httpx.ASGITransport(app=held), base_url="http://test"
     ) as client:
         space = await _published(client)
         base = f"/v1/spaces/{space['id']}/rpc"
@@ -2243,7 +2286,7 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
                 headers={**_as(ALICE), "X-Delay-Body": "1"},
             )
         )
-        await asyncio.sleep(0.05)
+        await held.entered.wait()
         owner.notify_lost(space["id"])
         owner.notify_acquired(space["id"])
         gate.set()

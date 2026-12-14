@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,12 +15,27 @@ if TYPE_CHECKING:
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import parse_id
 
-_HEADER = re.compile(r"^<!-- omnigent-trigger v1 ([^\n]*) -->\n")
+_logger = logging.getLogger(__name__)
+
+_HEADER_PREFIX = "<!-- omnigent-trigger v1 "
+_HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
+# A manager's header is under 500 characters; a longer one is never decoded.
+_MAX_HEADER_CHARS = 4096
 
 
 def trigger_config(prompt: str) -> dict | None:
-    """Read a Slack trigger header without trusting any of its fields."""
-    match = _HEADER.match(prompt)
+    """Read a Slack trigger header without trusting any of its fields, with bounded work."""
+    if not prompt.startswith(_HEADER_PREFIX):
+        return None
+    end = prompt.find("\n", 0, _MAX_HEADER_CHARS)
+    if end < 0:
+        if len(prompt) >= _MAX_HEADER_CHARS:
+            # Debug only: an ordinary trigger with long instructions is read on every poll.
+            _logger.debug(
+                "Ignoring a Slack trigger header longer than %d characters", _MAX_HEADER_CHARS
+            )
+        return None
+    match = _HEADER.fullmatch(prompt, 0, end + 1)
     if match is None:
         return None
     try:

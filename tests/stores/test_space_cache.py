@@ -99,17 +99,67 @@ def test_a_cached_value_cannot_be_changed_by_its_caller(scope: LocalSpaceFiles) 
     assert files.read_json("data/cards/one.json") == {"title": "Ship", "tags": {"color": "red"}}
 
 
-def test_a_missing_file_is_answered_from_the_cache_until_the_owner_creates_it(
-    scope: LocalSpaceFiles,
+OWNER_MUTATIONS = [
+    # (owner write, what the cache and the store then answer, the listings both then hold)
+    pytest.param(
+        "create",
+        {"data/cards/late.json": {"title": "Late"}},
+        {"data/cards": ["late.json", "one.json", "two.json"]},
+        id="create-over-a-cached-absence",
+    ),
+    pytest.param(
+        "conflicting-create",
+        {"data/cards/two.json": {"title": "Two"}},
+        {"data/cards": ["one.json", "two.json"]},
+        id="conflicting-create",
+    ),
+    pytest.param("mkdirs", {}, {"data": ["cards", "notes"]}, id="mkdirs"),
+    pytest.param(
+        "delete", {"data/cards/two.json": NotFound}, {"data/cards": ["one.json"]}, id="delete"
+    ),
+]
+
+
+@pytest.mark.parametrize(("mutation", "reads", "listings"), OWNER_MUTATIONS)
+def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
+    scope: LocalSpaceFiles, mutation: str, reads: dict, listings: dict
 ) -> None:
+    _write(scope, "data/cards/one.json", {"title": "One"})
+    _write(scope, "data/cards/two.json", {"title": "Two"})
     files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
-    scope.mkdirs("data/cards")
+    files.read_json("data/cards/one.json")
+    files.read_json("data/cards/two.json")
+    files.list_paths("data")
+    files.list_paths("data/cards")
     with pytest.raises(NotFound):
         files.read_json("data/cards/late.json")
-    # The owner's own create replaces the cached absence.
-    files.create_json("data/cards/late.json", {"title": "Late"})
+    _write_behind_the_cache(scope, "data/cards/late.json", {"title": "Elsewhere"})
+    with pytest.raises(NotFound):  # the cached absence answers, not the store
+        files.read_json("data/cards/late.json")
+    scope._resolve("data/cards/late.json").unlink()
+    # The sibling changes behind the cache: its entry must outlive the owner's write.
+    _write_behind_the_cache(scope, "data/cards/one.json", {"title": "Elsewhere"})
 
-    assert files.read_json("data/cards/late.json") == {"title": "Late"}
+    if mutation == "create":
+        files.create_json("data/cards/late.json", {"title": "Late"})
+    elif mutation == "conflicting-create":
+        with pytest.raises(Conflict):
+            files.create_json("data/cards/two.json", {"title": "Other"})
+    elif mutation == "mkdirs":
+        files.mkdirs("data/notes")
+    else:
+        files.delete_tree("data/cards/two.json")
+
+    assert files.read_json("data/cards/one.json") == {"title": "One"}
+    for path, value in reads.items():
+        for reader in (files, scope):  # through the cache, and as stored
+            if value is NotFound:
+                with pytest.raises(NotFound):
+                    reader.read_json(path)
+            else:
+                assert reader.read_json(path) == value
+    for path, names in listings.items():
+        assert files.list_paths(path) == names == scope.list_paths(path)
 
 
 def test_listings_are_cached_and_the_owners_writes_update_them(scope: LocalSpaceFiles) -> None:
@@ -144,18 +194,6 @@ def test_list_page_pages_through_a_cached_listing_and_leaves_an_uncached_one_to_
     assert (second, more_second) == (["c.json"], False)
 
 
-def test_a_conflicting_create_leaves_the_stored_value_visible(scope: LocalSpaceFiles) -> None:
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
-    files.mkdirs("data/cards")
-    files.create_json("data/cards/one.json", {"title": "Ship"})
-    assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm before the conflict
-
-    with pytest.raises(Conflict):
-        files.create_json("data/cards/one.json", {"title": "Other"})
-    assert files.read_json("data/cards/one.json") == {"title": "Ship"}
-    assert scope.read_json("data/cards/one.json") == {"title": "Ship"}
-
-
 def test_deleting_a_tree_drops_what_was_cached_under_it(
     scope: LocalSpaceFiles, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -184,17 +222,6 @@ def test_deleting_a_tree_drops_what_was_cached_under_it(
     with pytest.raises(NotFound):
         scope.read_json("data/cards/one.json")
     assert files.list_paths("data") == scope.list_paths("data") == []
-
-
-def test_a_directory_created_by_mkdirs_refreshes_its_parent_listing(
-    scope: LocalSpaceFiles,
-) -> None:
-    scope.mkdirs("data")
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
-    assert files.list_paths("data") == []
-
-    files.mkdirs("data/cards")
-    assert files.list_paths("data") == ["cards"]
 
 
 def test_scopes_and_spaces_never_share_cached_files(
@@ -547,14 +574,20 @@ def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
 
 class NativeBatchFiles(DelegatingFiles):
     """A store that says it answers several reads in one call, as a remote store does; each
-    answer comes from the real local files."""
+    answer comes from the real local files, and each batch call's paths are recorded."""
 
     batches_reads = True
 
+    def __init__(self, inner: SpaceFiles) -> None:
+        super().__init__(inner)
+        self.batches: list[tuple[str, list[str]]] = []
+
     def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        self.batches.append(("read", list(paths)))
         return SpaceFiles.read_json_batch(self, paths)
 
     def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        self.batches.append(("list", list(paths)))
         return SpaceFiles.list_paths_batch(self, paths)
 
 
@@ -565,7 +598,8 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     _write(scope, "data/cards/b.json", {"name": "b"})
     _write(scope, "data/cards/broken.json", {"name": "broken"})
     scope.mkdirs("data/notes")
-    files = _cache().files(NativeBatchFiles(scope), SPACE, SHARED)
+    store = NativeBatchFiles(scope)
+    files = _cache().files(store, SPACE, SHARED)
     assert files.batches_reads is True
     files.read_json("data/cards/a.json")
     # The store changes behind the cache: a hit answers with the old value, a miss with the new.
@@ -579,18 +613,27 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     assert [r.value for r in results[:2]] == [{"name": "a"}, {"name": "B"}]
     assert isinstance(results[2].error, NotFound)
     assert isinstance(results[3].error, CorruptData)  # one path's failure leaves the rest
+    # One store call, for the misses only: the hit never reaches the store.
+    assert store.batches == [
+        ("read", ["data/cards/b.json", "data/cards/gone.json", "data/cards/broken.json"])
+    ]
+    store.batches.clear()
     # The batch cached what it read, but not the failure: b answers from memory, and the
     # repaired file is read again.
     _write_behind_the_cache(scope, "data/cards/b.json", {"name": "b"})
     _write_behind_the_cache(scope, "data/cards/broken.json", {"name": "fixed"})
     again = files.read_json_batch(["data/cards/b.json", "data/cards/broken.json"])
     assert [r.value for r in again] == [{"name": "B"}, {"name": "fixed"}]
+    assert store.batches == [("read", ["data/cards/broken.json"])]
+    store.batches.clear()
 
     # Listings are batched the same way, and a listing answered by the batch is cached.
     listed = files.list_paths_batch(["data/cards", "data/notes"])
     assert [r.value for r in listed] == [["a.json", "b.json", "broken.json"], []]
     _write(scope, "data/notes/late.json", {"name": "late"})
     assert files.list_paths_batch(["data/notes"])[0].value == []
+    assert store.batches == [("list", ["data/cards", "data/notes"])]
+    store.batches.clear()
 
     # Inside a store lock a batch reads the store, so a lock holder sees the latest writes.
     with files.exclusive("records"):
@@ -598,20 +641,7 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
         held_listing = files.list_paths_batch(["data/notes"])
     assert held[0].value == {"name": "b"}
     assert held_listing[0].value == ["late.json"]
-
-
-def test_deleting_one_file_drops_its_cached_contents(scope: LocalSpaceFiles) -> None:
-    _write(scope, "data/claims/one.json", {"claim": 1})
-    _write(scope, "data/claims/two.json", {"claim": 2})
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
-    files.read_json("data/claims/one.json")
-    files.read_json("data/claims/two.json")
-
-    files.delete_tree("data/claims/one.json")
-
-    with pytest.raises(NotFound):
-        files.read_json("data/claims/one.json")
-    assert files.read_json("data/claims/two.json") == {"claim": 2}
+    assert store.batches == [("read", ["data/cards/b.json"]), ("list", ["data/notes"])]
 
 
 def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_rejected(

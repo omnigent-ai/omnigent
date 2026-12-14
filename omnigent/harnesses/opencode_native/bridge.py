@@ -31,7 +31,6 @@ import json
 import logging
 import os
 import secrets
-import sqlite3
 import tempfile
 import urllib.parse
 from collections.abc import Iterable, Mapping
@@ -506,6 +505,11 @@ def snapshot_opencode_database(source: Path, dest_bridge_dir: Path) -> bool:
         behind) when the source DB is missing or its schema is unrecognized.
     """
     if not source.is_file():
+        return False
+    try:
+        # Lazy import: some Python builds lack ``_sqlite3``.
+        import sqlite3
+    except ImportError:
         return False
     dest = opencode_db_path_for_bridge_dir(dest_bridge_dir)
     try:

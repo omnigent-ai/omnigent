@@ -30,19 +30,25 @@ def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
     assert owner.get(app["id"])["name"] == "Board"
 
 
-@pytest.mark.parametrize("operation", ["create", "template", "use_template"])
+@pytest.mark.parametrize("operation", ["create", "template", "use_template", "copy"])
 def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    # The deadline passes while the third staged file of the creation is written, after the space
-    # exists. A cached reader warms that space meanwhile. The cleanup, through its rollback path,
-    # must leave no space behind, and the reader must not answer for it.
+    # The deadline passes while the third staged file of the creation is written (for a copy: the
+    # owner's head, the copy's metadata, then its settings), after the space exists. A cached
+    # reader warms that space meanwhile. The cleanup, through its rollback path, must leave no
+    # space behind, and the reader must not answer for it.
     template = publish_template(spaces) if operation == "use_template" else None
     user = 2 if operation == "use_template" else 1
     cache = SpaceCache(commit=GroupCommit(linger_seconds=0))
     service = SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache)
     reader = SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache)
-    name = "My course" if operation == "use_template" else "Board"
+    source = None
+    if operation == "copy":
+        source = service.create("Board")
+        built = revision(service, source)
+        source = service.publish(source["id"], {"revision_id": built["id"], "if_version": None})
+    name = {"use_template": "My course", "copy": "Copy"}.get(operation, "Board")
     warmed: list[str] = []
 
     def warm_the_space() -> None:
@@ -58,10 +64,14 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
             service.create("Board")
         elif operation == "template":
             service.create("Board", as_template=True)
-        else:
+        elif operation == "use_template":
             service.use_template(template["template_id"], {"name": "My course"})
+        else:
+            service.copy(source["id"], {"name": "Copy"})
 
-    assert service.list_owned()["items"] == []
+    # Only a copy's source, made before the deadline, is left.
+    left = [item["name"] for item in service.list_owned()["items"]]
+    assert left == (["Board"] if operation == "copy" else [])
     assert len(warmed) == 1
     with pytest.raises(NotFound):
         # A later request gets its own service, so nothing this one resolved carries over.

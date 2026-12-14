@@ -19,11 +19,12 @@ import logging
 import time
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import omnigent.server.routes.sessions as sessions_routes
 from omnigent.db.utils import get_or_create_engine
@@ -139,6 +140,7 @@ def _seed_session(
     *,
     owner: str,
     title: str,
+    runner_id: str | None = None,
 ) -> str:
     """Create a session-shaped conversation (non-null ``agent_id``) owned
     by ``owner`` and return its id."""
@@ -152,7 +154,7 @@ def _seed_session(
             bundle_location="087b7cb7ac30abf4debfaa578d052ec6/bundle",
         )
     conv = conversation_store.create_conversation(
-        title=title, agent_id="087b7cb7ac30abf4debfaa578d052ec6"
+        title=title, agent_id="087b7cb7ac30abf4debfaa578d052ec6", runner_id=runner_id
     )
     permission_store.ensure_user(owner)
     permission_store.grant(owner, conv.id, LEVEL_OWNER)
@@ -990,9 +992,10 @@ def test_pull_requests_a_side_chat_reports_are_linked_to_its_editable_sources(
 
 
 def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
-    stores, liveness_state, comment_store, db_uri: str
+    stores, liveness_state, comment_store, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Never-imported sessions and stale open PRs are refreshed; fresh ones are not."""
+    """Never-imported sessions and stale open PRs are refreshed when this replica
+    holds their runner; fresh ones, and sessions whose runner is elsewhere, are not."""
     import time
 
     from omnigent.server.session_pull_requests import PullRequestRefresher
@@ -1024,9 +1027,17 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
         ),
         prefix="/v1",
     )
+
+    class _RunnerRouter:
+        def runner_is_online(self, runner_id: str) -> bool:
+            return runner_id == "runner-here"
+
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: _RunnerRouter())
     never_imported, fresh, stale = (
-        _seed_session(stores, owner=ALICE, title=title) for title in ("new", "fresh", "stale")
+        _seed_session(stores, owner=ALICE, title=title, runner_id="runner-here")
+        for title in ("new", "fresh", "stale")
     )
+    elsewhere = _seed_session(stores, owner=ALICE, title="elsewhere", runner_id="runner-away")
     url = "https://github.com/example/one/pull/42"
     report = PullRequestReport(
         url=url,
@@ -1052,6 +1063,7 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
     items = {item["id"]: item for item in listed.json()["data"]}
     assert items[never_imported]["pull_requests_synced"] is False
     assert items[fresh]["pull_requests_synced"] is True
+    assert items[elsewhere]["pull_requests_synced"] is False
     assert sorted(spy.requested) == sorted([never_imported, stale])
 
 
@@ -1254,3 +1266,22 @@ def test_projects_changed_event_forwards_to_client(
         sessions_routes.user_session_stream.publish(ALICE, {"type": "projects_changed"})
         frame = _recv_until(ws, {"projects_changed"})
         assert frame["type"] == "projects_changed"
+
+
+def test_updates_disconnect_does_not_close_a_socket_the_client_left(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pre-handshake client disconnect can leave the protocol without its data task.
+    close = AsyncMock(
+        side_effect=AttributeError(
+            "'WebSocketProtocol' object has no attribute 'transfer_data_task'"
+        )
+    )
+    monkeypatch.setattr(WebSocket, "close", close)
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as socket:
+            socket.send_json({"type": "watch", "session_ids": []})
+            assert socket.receive_json()["type"] == "snapshot"
+    close.assert_not_awaited()
