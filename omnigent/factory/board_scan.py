@@ -242,8 +242,8 @@ class BoardScan:
             attempts = deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
             unreadable_tickets: list[int | None] = []
-            active_attempted = router_loaded = False
-            router_session = None
+            active_attempted = router_loaded = follow_up_loaded = False
+            router_session = follow_up_router = None
             resume_after = after
             # Merge reminders go only to tickets in the project's review stage.
             review_at = review_stage(configured, stage_list)
@@ -479,13 +479,14 @@ class BoardScan:
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
                         return
                     if reminded:
-                        # Read the router once per pass, even when it is offline.
-                        if not router_loaded:
-                            router_session = await asyncio.to_thread(
+                        # Read the router once per pass, even when it is offline. Its own memo:
+                        # unlike the triage lookup, this one skips a retired router.
+                        if not follow_up_loaded:
+                            follow_up_router = await asyncio.to_thread(
                                 self._role_session, project, roles.router, roles
                             )
-                            router_loaded = True
-                        target = router_session
+                            follow_up_loaded = True
+                        target = follow_up_router
                         if target is None:
                             continue
                         event_id = follow_up_id
