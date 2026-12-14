@@ -4194,11 +4194,8 @@ def _find_claude_native_subagent_child(
     # existing child id.
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4228,11 +4225,8 @@ def _find_acp_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4772,11 +4766,8 @@ def _find_codex_native_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
@@ -5075,11 +5066,8 @@ def _find_devin_native_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
