@@ -259,6 +259,35 @@ async def test_a_rate_limited_question_waits_out_the_limit(persistent, monkeypat
         assert result.content == {"answer": "prod"}
 
 
+@pytest.mark.parametrize("failure", ["server_error", "dropped_connection", "no_elicitation_id"])
+async def test_a_question_that_cannot_reach_the_user_is_an_error_not_a_decline(failure) -> None:
+    """Nobody was asked, so the MCP server must not hear the user's "no"."""
+    posts: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        if failure == "server_error":
+            return httpx.Response(500, json={"error": {"code": "internal_error"}})
+        if failure == "dropped_connection":
+            raise httpx.ConnectError("connection reset", request=request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        manager = RunnerMcpManager(server_client=client)
+        callback = manager._build_elicitation_callback()
+        params = ElicitRequestFormParams(
+            message="Which environment?", requestedSchema=cast(Any, ENV_SCHEMA)
+        )
+        result = await callback(SESSION, params)
+
+    assert len(posts) == 1
+    assert isinstance(result, ErrorData)
+    assert "Couldn't reach the user" in result.message
+    assert not pending_approvals._pending
+
+
 async def test_reconnect_republishes_the_same_question_with_a_fresh_id() -> None:
     """A restart recreates presentation state without replaying the MCP tool."""
 

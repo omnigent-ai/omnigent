@@ -4,9 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 
+import { receiveLaunchNote } from "@/shell/floatingComposer/floatingLaunch";
+
 import { useFloatingComposerSupport } from "./useFloatingComposerSupport";
 
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: vi.fn() }));
+vi.mock("@/shell/floatingComposer/floatingLaunch", () => ({ receiveLaunchNote: vi.fn() }));
 
 const announceSupport = vi.fn();
 let getDesktopFeatures: ReturnType<typeof vi.fn>;
@@ -134,34 +137,29 @@ describe("useFloatingComposerSupport", () => {
     );
   });
 
-  it("subscribes to launch offers only after announcing, forwards each offer, and unsubscribes on unmount", async () => {
+  it("subscribes to launch notes only after announcing, forwards each event, and unsubscribes on unmount", async () => {
     const order: string[] = [];
     announceSupport.mockImplementation(() => order.push("announce"));
     const unsubscribe = vi.fn();
-    const onLaunchOffer = vi.fn(() => {
+    const onLaunchNote = vi.fn(() => {
       order.push("subscribe");
       return unsubscribe;
     });
-    const takeLaunchOffer = vi.fn().mockResolvedValue(null);
     stubShell({
       kind: "electron",
       getDesktopFeatures,
-      floatingComposer: {
-        announceSupport,
-        onLaunchOffer,
-        takeLaunchOffer,
-        confirmLaunchOffer: vi.fn(),
-      },
+      floatingComposer: { announceSupport, onLaunchNote },
     });
     const { unmount } = renderHook(() => useFloatingComposerSupport());
-    await waitFor(() => expect(onLaunchOffer).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onLaunchNote).toHaveBeenCalledTimes(1));
     expect(order).toEqual(["announce", "subscribe"]);
-    // The offer reaches the take, through the shell's bridge.
-    const [deliverOffer] = onLaunchOffer.mock.calls[0] as unknown as [
-      (offer: { offerId: number; sessionId: string }) => void,
+    // Each event the shell sends reaches the window's launch-note handling.
+    const [deliver] = onLaunchNote.mock.calls[0] as unknown as [
+      (event: { kind: "withdraw"; sessionId: string; stableId: string }) => void,
     ];
-    deliverOffer({ offerId: 3, sessionId: "conv_1" });
-    await waitFor(() => expect(takeLaunchOffer).toHaveBeenCalledWith(3));
+    const event = { kind: "withdraw" as const, sessionId: "conv_1", stableId: "d".repeat(32) };
+    deliver(event);
+    expect(receiveLaunchNote).toHaveBeenCalledWith(event);
     unmount();
     expect(unsubscribe).toHaveBeenCalledTimes(1);
   });

@@ -9,20 +9,22 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 from cachetools import LRUCache
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.schedule import (
     fire_offset_seconds,
     host_ownership_key,
+    is_event_trigger_key,
     is_queued_trigger_key,
     is_trigger_automation,
     manual_trigger_key,
@@ -170,8 +172,14 @@ class StartupLease:
         now: Callable[[], float],
         lease_seconds: int,
         target: str | None = None,
+        followers: Sequence[ScheduledTaskRun] = (),
+        on_delivered: Callable[[float], None] | None = None,
     ) -> None:
         self.run = run
+        # Told when the executor reports the prompt delivered, before that is recorded.
+        self._on_delivered = on_delivered
+        # Event runs claimed with *run*: they share its lease and get its outcome.
+        self.followers = list(followers)
         self._store = store
         self._now = now
         self._lease_seconds = lease_seconds
@@ -179,14 +187,66 @@ class StartupLease:
         self._lock = asyncio.Lock()
         self._writes: set[asyncio.Task[None]] = set()
 
+    def _followers(self) -> dict[str, Any]:
+        """The ``followers`` argument for a store write, left out when there are none.
+
+        Only an event group passes it, so a store written before it serves other runs.
+        """
+        return {"followers": [run.id for run in self.followers]} if self.followers else {}
+
     async def check(self) -> None:
         """Confirm and renew the lease before advancing startup; raise if it was lost."""
         await self._write(
             lambda: self._store.renew_starting_run(
-                self.run.id, now=self._now, lease_seconds=self._lease_seconds
+                self.run.id,
+                now=self._now,
+                lease_seconds=self._lease_seconds,
+                **self._followers(),
             ),
             renewing=True,
         )
+
+    async def leave_out(
+        self, runs: Sequence[ScheduledTaskRun], *, error: str, error_code: str
+    ) -> None:
+        """Finish *runs*, some of this startup's runs but not all of them, as ``skipped``.
+
+        When the run the lease is for is among them, the first remaining one takes its
+        place, so the startup goes on for the rest. All of it happens under the lease
+        lock, against the runs' snapshots as the latest renewal left them.
+
+        :raises StartupLeaseLost: If the lease no longer matches.
+        """
+        dropped = {run.id for run in runs}
+
+        async def apply() -> None:
+            group = [self.run, *self.followers]
+            leaving = [run for run in group if run.id in dropped]
+            remaining = [run for run in group if run.id not in dropped]
+            if not remaining:
+                raise ValueError("leave_out must leave at least one of the startup's runs")
+
+            def skip_all() -> list[ScheduledTaskRun | None]:
+                return [
+                    self._store.transition_starting_run(
+                        run, now=self._now, status="skipped", error=error, error_code=error_code
+                    )
+                    for run in leaving
+                ]
+
+            with workspace_scope(self.run.workspace_id):
+                results = await asyncio.to_thread(skip_all)
+            for run, result in zip(leaving, results, strict=True):
+                if run.id == self.run.id and (result is None or result.status != "skipped"):
+                    # The lease moved on; recovery checks the runs.
+                    raise StartupLeaseLost(
+                        f"Cannot leave run {run.id} out of its startup: its lease has "
+                        "changed or expired."
+                    )
+                # A run claimed with it that recovery already took is no longer this one's.
+            self.run, self.followers = remaining[0], remaining[1:]
+
+        await self._locked(apply)
 
     async def attach_session(self, conversation_id: str) -> None:
         """Persist the session before dispatch so crash recovery can inspect it."""
@@ -217,7 +277,11 @@ class StartupLease:
         """
         await self._write(
             lambda: self._store.renew_starting_run(
-                self.run.id, now=self._now, lease_seconds=self._lease_seconds, dispatching=True
+                self.run.id,
+                now=self._now,
+                lease_seconds=self._lease_seconds,
+                dispatching=True,
+                **self._followers(),
             ),
             renewing=True,
         )
@@ -248,6 +312,10 @@ class StartupLease:
             )
 
         finished_at = self._now()
+        on_delivered = self._on_delivered
+        if status in ("succeeded", "running") and on_delivered is not None:
+            # The prompt is in; recording it can take a while, or fail.
+            _log_safely(lambda: on_delivered(finished_at))
         await self._transition(
             status,
             conversation_id=conversation_id,
@@ -335,6 +403,7 @@ class StartupLease:
                 error=error,
                 error_code=error_code,
                 retryable=retryable,
+                **self._followers(),
             ),
             committed=committed,
         )
@@ -347,27 +416,43 @@ class StartupLease:
         committed: Callable[[ScheduledTaskRun], None] | None = None,
     ) -> None:
         async def apply() -> None:
+            previous = self.run
+            with workspace_scope(self.run.workspace_id):
+                run = await asyncio.to_thread(operation)
+            if run is None or (
+                renewing
+                and (
+                    run.status != "starting"
+                    or run.lease_expires_at is None
+                    or run.lease_expires_at <= self._now()
+                )
+            ):
+                raise StartupLeaseLost(
+                    f"Cannot update startup for run {self.run.id}: the run or its lease "
+                    "has changed or expired. Stop further startup actions and let recovery "
+                    "check the run."
+                )
+            self.run = run
+            if run.status != "starting":
+                self.followers = []
+            elif self.followers:
+                # They share its lease; the session reaches them only with the outcome.
+                self.followers = [
+                    replace(follower, lease_expires_at=run.lease_expires_at)
+                    for follower in self.followers
+                ]
+            # Runs even if the caller was cancelled, so committed outcomes are logged.
+            if committed is not None:
+                _log_safely(lambda: committed(previous))
+
+        await self._locked(apply)
+
+    async def _locked(self, body: Callable[[], Awaitable[None]]) -> None:
+        """Run *body* under the lease lock, to the end even if the caller is cancelled."""
+
+        async def apply() -> None:
             try:
-                previous = self.run
-                with workspace_scope(self.run.workspace_id):
-                    run = await asyncio.to_thread(operation)
-                if run is None or (
-                    renewing
-                    and (
-                        run.status != "starting"
-                        or run.lease_expires_at is None
-                        or run.lease_expires_at <= self._now()
-                    )
-                ):
-                    raise StartupLeaseLost(
-                        f"Cannot update startup for run {self.run.id}: the run or its lease "
-                        "has changed or expired. Stop further startup actions and let recovery "
-                        "check the run."
-                    )
-                self.run = run
-                # Runs even if the caller was cancelled, so committed outcomes are logged.
-                if committed is not None:
-                    _log_safely(lambda: committed(previous))
+                await body()
             finally:
                 self._lock.release()
 
@@ -425,6 +510,29 @@ SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
 # With a busy check, the server tries to poll a trigger automation this often instead of
 # following the trigger's saved schedule.
 TRIGGER_POLL_SECONDS = 2 * 60
+# Events wait while the session their automation continues is busy, but no longer than
+# this after they were recorded; then they're delivered anyway.
+EVENT_HOLD_MAX_SECONDS = 5 * 60
+# The most of a task's pending events one claim takes, which one prompt delivers.
+EVENT_GROUP_LIMIT = 50
+# After a group's prompt reaches its continued session, the task's other events wait
+# this long at most for the session to show the turn, before they're held only while it
+# shows busy.
+EVENT_HANDOFF_SECONDS = 30
+
+
+@dataclass
+class _Delivery:
+    """A group of a task's events on its way into the session the task continues.
+
+    :param leader: The id of the run the group was claimed through, which owns this
+        reservation: only its own startup changes or ends it.
+    :param handoff_ends: ``None`` while the group prepares, until its prompt is reported
+        delivered or its startup ends; then when the handoff ends.
+    """
+
+    leader: str
+    handoff_ends: float | None = None
 
 
 class FireIdentityRevoked(Exception):
@@ -453,6 +561,11 @@ class ScheduledTaskDispatchHooks:
 
     Leave ``on_fire`` and ``on_expired`` unset to use the built-in executor,
     which acts as the owner through ``fire_identity`` when one is given.
+
+    The built-in executor delivers a task's pending events together: a claim takes the
+    others with the claimed run (``StartupLease.followers``), and they get its outcome.
+    A custom ``on_fire`` gets one event run per claim, as before, unless it sets
+    ``delivers_event_groups`` to say it sends every follower's event too.
     """
 
     on_fire: ClaimedFire | None = None
@@ -462,6 +575,12 @@ class ScheduledTaskDispatchHooks:
     dispatch_enabled: DispatchEnabled = _always_enabled
     poll_interval: PollInterval | None = None
     fire_stagger: FireStagger | None = None
+    delivers_event_groups: bool = False
+
+    @property
+    def groups_events(self) -> bool:
+        """Whether the scheduler may claim a task's events together for this executor."""
+        return self.on_fire is None or self.delivers_event_groups
 
     def __post_init__(self) -> None:
         if (self.on_fire is None) != (self.on_expired is None):
@@ -491,6 +610,7 @@ class PersistentTaskScheduler:
         fire_stagger: FireStagger | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
+        groups_events: bool = False,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -519,6 +639,13 @@ class PersistentTaskScheduler:
         self._fire_stagger = fire_stagger
         self._busy_until = busy_until
         self._session_busy = session_busy
+        # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
+        # otherwise each event run is claimed alone.
+        self._groups_events = groups_events
+        # Tasks this replica is delivering a group of events into their continued session,
+        # one group at a time; see _event_run_held. This replica owns the host, so it makes
+        # every claim of them.
+        self._delivering: dict[tuple[int, str], _Delivery] = {}
         self._now = now
         self._poll_seconds = config.poll_seconds
         self._renewal_seconds = config.renewal_seconds
@@ -530,11 +657,16 @@ class PersistentTaskScheduler:
         self._recovery: asyncio.Task[None] | None = None
         self._startups: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._last_observed_due: LRUCache[tuple[int, str], int] = LRUCache(maxsize=4096)
+        # Rules that passed validation. A rule's verdict never changes.
+        self._valid_rules: LRUCache[str, None] = LRUCache(maxsize=4096)
         # (occurrence, window, claimable at) of occurrences waiting out their stagger offset.
         self._stagger_deferred: LRUCache[tuple[int, str], tuple[int, float, int]] = LRUCache(
             maxsize=4096
         )
         self._poll_lock = asyncio.Lock()
+        # Set to cut the wait before the next poll short; see :meth:`wake`.
+        self._wake = asyncio.Event()
+        self._wake_loop: asyncio.AbstractEventLoop | None = None
         self._stopped = False
         self._initialization_cursor: TaskCursor | None = None
         self._cleanup_cursor: DeletedTaskCursor | None = None
@@ -551,7 +683,24 @@ class PersistentTaskScheduler:
         async with self._poll_lock:
             if self._loop is None:
                 self._stopped = False
+                self._wake_loop = asyncio.get_running_loop()
                 self._loop = asyncio.create_task(self._run(), name="scheduled-task-poller")
+
+    def wake(self) -> None:
+        """Claim pending runs now, e.g. once a held event can go out.
+
+        Safe from any thread. A wake runs one pass of :meth:`_claim_pending`, one page of
+        pending runs as a poll reads, and nothing else: due tasks, recovery and
+        initialization stay on the periodic poll, whose time a wake doesn't move. Passes
+        and polls stay serialized, and a wake while one is under way starts one pass
+        after it.
+        """
+        loop = self._wake_loop
+        if loop is None or self._stopped:
+            return
+        with contextlib.suppress(RuntimeError):
+            # A closed loop is a stopped server.
+            loop.call_soon_threadsafe(self._wake.set)
 
     async def stop(self) -> None:
         """Stop polling and cancel local startups; unfinished claims remain recoverable."""
@@ -567,6 +716,7 @@ class PersistentTaskScheduler:
             task.cancel()
         await asyncio.gather(*startups, return_exceptions=True)
         self._startups.clear()
+        self._delivering.clear()
         self._loop = None
         self._recovery = None
         self._recovery_cursor = None
@@ -574,15 +724,40 @@ class PersistentTaskScheduler:
         self._pending_cursor = None
 
     async def _run(self) -> None:
+        clock = asyncio.get_running_loop()
+        next_poll = clock.time()
         while True:
-            try:
-                await self.poll_once()
-            except Exception:
-                _logger.exception(
-                    "Could not check scheduled tasks for work; will check again on the next poll",
-                    extra=debug_event("scheduled_task_operation_failed", operation="poll"),
-                )
-            await asyncio.sleep(self._next_poll_delay())
+            if clock.time() >= next_poll:
+                try:
+                    await self.poll_once()
+                except Exception:
+                    _logger.exception(
+                        "Could not check scheduled tasks for work; "
+                        "will check again on the next poll",
+                        extra=debug_event("scheduled_task_operation_failed", operation="poll"),
+                    )
+                next_poll = clock.time() + self._next_poll_delay()
+                continue
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), next_poll - clock.time())
+            if self._wake.is_set():
+                self._wake.clear()
+                try:
+                    await self._claim_pending_once()
+                except Exception:
+                    _logger.exception(
+                        "Could not claim pending runs after a wake; the next poll does",
+                        extra=debug_event("scheduled_task_operation_failed", operation="wake"),
+                    )
+
+    async def _claim_pending_once(self) -> None:
+        """A wake's pass: one page of pending runs, as a poll claims them, under its lock."""
+        async with self._poll_lock:
+            # Only trigger events wake the scheduler; one queued before they were turned
+            # off reads nothing, and the periodic poll carries on as before.
+            if self._stopped or not self._dispatching() or not session_triggers.enabled():
+                return
+            await self._claim_pending()
 
     def _next_poll_delay(self) -> float:
         """Return the live poll interval, or the configured one if it is unusable."""
@@ -670,6 +845,10 @@ class PersistentTaskScheduler:
             [host_ownership_key(run.workspace_id, run.host_id) for run in runs],
             operation="claim",
         )
+        # Whether each task's continued session is busy, read once per poll.
+        busy: dict[tuple[int, str], bool] = {}
+        # Runs this poll already claimed with another, which need no claim of their own.
+        grouped: set[tuple[int, str]] = set()
         for run in runs:
             if self._stopped or len(self._startups) >= self._max_startups:
                 # Resume here next poll, so no request is skipped.
@@ -682,6 +861,21 @@ class PersistentTaskScheduler:
                 # it retries, a deferred one after its backoff. So it starts once due, not early.
                 if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
                     continue
+                if (
+                    self._groups_events
+                    and is_event_trigger_key(run.trigger_key)
+                    and session_triggers.enabled()
+                ):
+                    if (run.workspace_id, run.id) in grouped:
+                        continue
+                    if not await self._event_run_held(run, busy):
+                        grouped.update(
+                            (follower.workspace_id, follower.id)
+                            for follower in await self._start_events(run)
+                        )
+                    continue
+                # With triggers off, or a fire that sends one run's event, an event run
+                # is claimed alone, as before; while off, its fire skips it.
                 waits, queued_task = False, None
                 if is_queued_trigger_key(run.trigger_key):
                     waits, queued_task = await self._queued_run_waits(run)
@@ -719,6 +913,78 @@ class PersistentTaskScheduler:
             task.id,
             extra=_claimed_event(task, run, claimed_at=now),
         )
+
+    async def _event_run_held(
+        self, run: ScheduledTaskRun, busy: dict[tuple[int, str], bool]
+    ) -> bool:
+        """Whether an event run waits for the session its automation continues to be free.
+
+        It waits while that session is busy, but at most :data:`EVENT_HOLD_MAX_SECONDS`
+        from when it was recorded. Typed into a busy native session, the prompt would
+        queue ahead of what its user types next.
+
+        A task starts one group at a time: while one of its groups prepares, until its
+        prompt is reported delivered or its startup ends, the rest wait whatever their
+        age. The startup is bounded by its lease. After that, the handoff counts as busy
+        until the session shows the turn or :data:`EVENT_HANDOFF_SECONDS` pass. The
+        5-minute limit lets events past a busy session and the handoff, not past the
+        task's own startup.
+        """
+        key = (run.workspace_id, run.scheduled_task_id)
+        delivery = self._delivering.get(key)
+        if delivery is not None and delivery.handoff_ends is None:
+            return True
+        if self._session_busy is None or run.scheduled_at <= self._now() - EVENT_HOLD_MAX_SECONDS:
+            return False
+        if delivery is not None and self._now() >= (delivery.handoff_ends or 0):
+            self._end_handoff(key, delivery)
+            delivery = None
+        if key not in busy:
+            with workspace_scope(run.workspace_id):
+                task = await asyncio.to_thread(self._store.get_run_task, run)
+                busy[key] = task is not None and await self._session_busy(task)
+        if delivery is not None and busy[key]:
+            # The session shows the turn: the hold goes on as an ordinary busy one.
+            self._end_handoff(key, delivery)
+        return busy[key] or delivery is not None
+
+    def _end_handoff(self, key: tuple[int, str], delivery: _Delivery) -> None:
+        """Forget *delivery*, unless a newer group's reservation has taken its place."""
+        if self._delivering.get(key) is delivery:
+            del self._delivering[key]
+
+    async def _start_events(self, run: ScheduledTaskRun) -> list[ScheduledTaskRun]:
+        """Claim an event run with its task's other pending events, and start them as one.
+
+        :returns: The runs claimed with it.
+        """
+        now = int(self._now())
+        with workspace_scope(run.workspace_id):
+            claimed = await asyncio.to_thread(
+                self._store.claim_pending_event_runs,
+                run,
+                now=now,
+                lease_seconds=self._lease_seconds,
+                limit=EVENT_GROUP_LIMIT,
+            )
+        if claimed is None:
+            return []
+        task, run, followers = claimed
+        reservation = None
+        if task.session_mode == "continue" and task.session_id is not None:
+            # Until the session shows this turn, the task's other events must not go in too.
+            reservation = (run.workspace_id, run.scheduled_task_id)
+            self._delivering[reservation] = _Delivery(leader=run.id)
+        self._start(task, run, followers, reservation=reservation)
+        _log_event(
+            _logger.info,
+            "Claimed event run %s with %d more for task %s",
+            run.id,
+            len(followers),
+            task.id,
+            extra=_claimed_event(task, run, claimed_at=now),
+        )
+        return followers
 
     async def _initialize(self) -> None:
         tasks = await asyncio.to_thread(
@@ -938,13 +1204,14 @@ class PersistentTaskScheduler:
             if task.kind == "timer":
                 # A timer keeps its own whole-second interval, not an automation's minimum.
                 timer_interval(task.rrule)
-            else:
+            elif task.rrule not in self._valid_rules:
                 await asyncio.to_thread(
                     validate_rrule,
                     task.rrule,
                     # COUNT counts from creation here, so a one-time rule fires once.
                     allow_single_fire=True,
                 )
+                self._valid_rules[task.rrule] = None
         except RRuleSearchError:
             raise
         except RRuleValidationError:
@@ -1302,17 +1569,27 @@ class PersistentTaskScheduler:
                         _CLAIM_FAILURE_MESSAGE, task.id, extra=_claim_failure_event(task)
                     )
 
-    def _start(self, task: ScheduledTask, run: ScheduledTaskRun) -> None:
-        """Start a claimed run; once stopping, leave it for recovery.
+    def _start(
+        self,
+        task: ScheduledTask,
+        run: ScheduledTaskRun,
+        followers: Sequence[ScheduledTaskRun] = (),
+        *,
+        reservation: tuple[int, str] | None = None,
+    ) -> None:
+        """Start a claimed run, with any claimed with it; once stopping, leave it for recovery.
 
         Callers log the claim afterwards, so a failing log cannot keep the run
         from starting.
         """
-        if not self._stopped:
-            key = (run.workspace_id, run.id)
-            startup = asyncio.create_task(self._execute(task, run))
-            self._startups[key] = startup
-            startup.add_done_callback(lambda _, key=key: self._startups.pop(key, None))
+        if self._stopped:
+            if reservation is not None:
+                self._release(reservation, run.id)
+            return
+        key = (run.workspace_id, run.id)
+        startup = asyncio.create_task(self._execute(task, run, followers, reservation=reservation))
+        self._startups[key] = startup
+        startup.add_done_callback(lambda _, key=key: self._startups.pop(key, None))
 
     async def _owned_host_keys(
         self, keys: list[str], *, operation: str, timeout: float | None = None
@@ -1333,13 +1610,38 @@ class PersistentTaskScheduler:
             )
             return set()
 
-    async def _execute(self, task: ScheduledTask, run: ScheduledTaskRun) -> None:
+    async def _execute(
+        self,
+        task: ScheduledTask,
+        run: ScheduledTaskRun,
+        followers: Sequence[ScheduledTaskRun] = (),
+        *,
+        reservation: tuple[int, str] | None = None,
+    ) -> None:
+        delivered = False
+        # The reservation this startup owns, claimed through its first leader.
+        leader = run.id
+
+        def on_delivered(at: float) -> None:
+            nonlocal delivered
+            delivered = True
+            delivery = self._delivering.get(reservation) if reservation is not None else None
+            if (
+                delivery is not None
+                and delivery.leader == leader
+                and delivery.handoff_ends is None
+            ):
+                # The handoff runs from when the prompt went in, not from the write.
+                delivery.handoff_ends = at + EVENT_HANDOFF_SECONDS
+
         lease = StartupLease(
             self._store,
             run,
             now=self._now,
             lease_seconds=self._lease_seconds,
             target=task.execution_target,
+            followers=followers,
+            on_delivered=on_delivered if reservation is not None else None,
         )
         # Logged only if startup ends without a final status from the executor.
         outcome = "unfinished"
@@ -1380,6 +1682,8 @@ class PersistentTaskScheduler:
                 fire.cancel()
                 heartbeat.cancel()
                 await asyncio.gather(fire, heartbeat, return_exceptions=True)
+                if reservation is not None:
+                    self._end_delivery(reservation, leader, lease.run, delivered=delivered)
 
                 def log_unfinished() -> None:
                     if lease.run.status == "starting":
@@ -1398,6 +1702,38 @@ class PersistentTaskScheduler:
 
                 # A cancelled finish can still commit; log only if it did not.
                 lease._when_writes_settle(log_unfinished)
+
+    def _end_delivery(
+        self,
+        reservation: tuple[int, str],
+        leader: str,
+        run: ScheduledTaskRun,
+        *,
+        delivered: bool,
+    ) -> None:
+        """End a group's startup, whose prompt may have gone in, on its own reservation.
+
+        A prompt the executor reported delivered started its handoff then, which this
+        leaves as it is: running out at :data:`EVENT_HANDOFF_SECONDS` after delivery, or
+        already ended by the session showing the turn. A startup whose dispatch began
+        without that report may have delivered anyway: the session may have taken the
+        prompt before the send timed out or the lease was lost. Its handoff starts now.
+        Only a startup that never began dispatch is known to have sent nothing, and
+        releases at once. A reservation a newer group holds is left alone.
+        """
+        delivery = self._delivering.get(reservation)
+        if delivered or delivery is None or delivery.leader != leader:
+            return
+        if run.status in ("succeeded", "running") or run.prompt_dispatch != "not_started":
+            delivery.handoff_ends = self._now() + EVENT_HANDOFF_SECONDS
+        else:
+            del self._delivering[reservation]
+
+    def _release(self, reservation: tuple[int, str], leader: str) -> None:
+        """Drop the reservation *leader*'s group holds, if it still holds it."""
+        delivery = self._delivering.get(reservation)
+        if delivery is not None and delivery.leader == leader:
+            del self._delivering[reservation]
 
     async def _fire(self, task: ScheduledTask, lease: StartupLease) -> None:
         await lease.check()

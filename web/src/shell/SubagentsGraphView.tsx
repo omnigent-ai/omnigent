@@ -5,7 +5,12 @@ import { useLocation, useNavigate } from "@/lib/routing";
 import { RunningDot } from "@/components/RunningDot";
 import { Badge } from "@/components/ui/badge";
 import { GraphZoomControls } from "@/components/GraphZoomControls";
-import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  MAX_TREE_DEPTH,
+  treePollArgs,
+  useChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import type { AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
 import { cn } from "@/lib/utils";
@@ -105,7 +110,10 @@ function ChildCollector({
   depth: number;
   onCollected: (parentId: string, children: ChildSessionInfo[]) => void;
 }) {
-  const { children } = useChildSessions(depth < MAX_TREE_DEPTH ? parentId : null);
+  const { children } = useChildSessions(
+    depth < MAX_TREE_DEPTH ? parentId : null,
+    ...treePollArgs(),
+  );
 
   useEffect(() => {
     onCollected(parentId, children);

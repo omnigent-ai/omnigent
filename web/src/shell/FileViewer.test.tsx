@@ -2626,16 +2626,26 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
   });
 
-  it("restores the chosen markdown mode across a remount (persistence)", () => {
-    // Mirror the diff/layout refresh test for the tri-state previewable mode:
-    // pick Source, tear the tree down, remount with no URL params, and confirm
-    // the seed-on-mount read restores Source rather than the preview default.
+  it("opens Markdown in the editor on every visit, keeping a picked mode only for that visit", () => {
     const first = render(viewerTree({ open: true, path: "notes.md" }));
     selectMode("Source");
     expect(viewModeOf()).toBe("source");
     first.unmount();
-    render(viewerTree({ open: true, path: "notes.md" }));
+    const second = render(viewerTree({ open: true, path: "notes.md" }));
+    expect(viewModeOf()).toBe("editor");
+    selectMode("Preview");
+    second.rerender(viewerTree({ open: true, path: "other.md" }));
+    expect(viewModeOf()).toBe("editor");
+  });
+
+  it("does not let an HTML Source choice open Markdown in source or get overwritten by it", () => {
+    const view = render(viewerTree({ open: true, path: "page.html" }));
+    fireEvent.click(screen.getByRole("button", { name: "View source" }));
     expect(viewModeOf()).toBe("source");
+    view.rerender(viewerTree({ open: true, path: "notes.md" }));
+    expect(viewModeOf()).toBe("editor");
+    selectMode("Preview");
+    expect(readFileViewPreferences().previewableViewMode).toBe("source");
   });
 
   it.each(["preview", "source"] as const)(
@@ -3724,7 +3734,8 @@ describe("file position navigation", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /Preview/ }));
     unmount();
     renderViewer(props);
-    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "preview");
+    // The picked mode lasts one visit; the dismissed citation must not force source again.
+    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "editor");
   });
 
   it("opens source instead of a preferred Markdown preview and allows switching back", () => {
@@ -3924,7 +3935,7 @@ describe("large Markdown file routing", () => {
       wrapLines: false,
       stickyScroll: true,
     });
-  const selectMode = (mode: "Preview" | "Edit") => {
+  const selectMode = (mode: "Preview" | "Edit" | "Source") => {
     fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
     fireEvent.click(screen.getByRole("menuitem", { name: mode }));
   };
@@ -3932,7 +3943,7 @@ describe("large Markdown file routing", () => {
   it.each([
     { preference: "editor", opensIn: "preview" },
     { preference: "preview", opensIn: "preview" },
-    { preference: "source", opensIn: "source" },
+    { preference: "source", opensIn: "preview" },
   ] as const)(
     "opens in $opensIn for a $preference preference without changing it",
     ({ preference, opensIn }) => {
@@ -3943,7 +3954,7 @@ describe("large Markdown file routing", () => {
       expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-markdown-source", "true");
       setContent("# Small");
       view.rerender(viewerTree({ open: true, path: "small.md" }));
-      expect(viewModeOf()).toBe(preference);
+      expect(viewModeOf()).toBe("editor");
       expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-markdown-source", "false");
     },
   );
@@ -3975,6 +3986,21 @@ describe("large Markdown file routing", () => {
     setContent(large);
     view.rerender(viewerTree({ open: true, path: "large.md" }));
     expect(viewModeOf()).toBe("preview");
+  });
+
+  it("guards unsaved edits after Edit was chosen before the file size resolved", () => {
+    setContent(undefined);
+    const view = render(viewerTree({ open: true, path: "late.md" }));
+    selectMode("Source");
+    selectMode("Edit");
+    setContent(large);
+    view.rerender(viewerTree({ open: true, path: "late.md" }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    selectMode("Preview");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(viewModeOf()).toBe("source");
   });
 
   it("guards unsaved source edits when returning to Preview", () => {
@@ -4030,16 +4056,11 @@ describe("large Markdown file routing", () => {
     { size: "large", content: large, monaco: true },
     { size: "small", content: "# Small", monaco: false },
   ])("offers Wrap lines in $size Markdown source only when it opens in Monaco", (c) => {
-    writeFileViewPreferences({
-      diffActive: false,
-      diffLayout: "unified",
-      previewableViewMode: "source",
-      hideWhitespace: false,
-      wrapLines: false,
-      stickyScroll: true,
-    });
     setContent(c.content);
     render(viewerTree({ open: true, path: `${c.size}.md` }));
+    // Large Markdown's "Edit" opens source; small Markdown has a separate Source option.
+    fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: c.monaco ? "Edit" : "Source" }));
     expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
     fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
     expect(screen.getByRole("menuitem", { name: "Find in file" })).toBeInTheDocument();

@@ -2287,6 +2287,14 @@ def test_list_items_before_cursor(
     # asc order: [0, 1, 2, 3, 4]; before item[3] should give [0, 1, 2]
     page = conversation_store.list_items(conv.id, before=items[3].id, order="asc")
     assert [it.id for it in page.data] == [items[i].id for i in range(3)]
+    assert conversation_store.list_items(conv.id, before_position=3).data == page.data
+    assert (
+        conversation_store.list_items(conv.id, before=items[3].id, before_position=2).data
+        == items[:2]
+    )
+    assert conversation_store.list_items(conv.id, before_position=3, order="desc").data == list(
+        reversed(page.data)
+    )
 
 
 def test_list_items_cursor_scoped_to_conversation(
@@ -2301,15 +2309,21 @@ def test_list_items_cursor_scoped_to_conversation(
     items"), and must never silently use the other conversation's
     position as a cutoff.
     """
+    from omnigent.db.db_models import workspace_scope
+
     conv = conversation_store.create_conversation()
     other = conversation_store.create_conversation()
-    _make_5_items(conversation_store, conv.id)
+    items = _make_5_items(conversation_store, conv.id)
     other_items = _make_5_items(conversation_store, other.id)
 
     with pytest.raises(StaleCursorError):
         conversation_store.list_items(conv.id, after=other_items[1].id)
     with pytest.raises(StaleCursorError):
         conversation_store.list_items(conv.id, before=other_items[1].id)
+    with workspace_scope(17):
+        assert conversation_store.list_items(conv.id).data == []
+        with pytest.raises(StaleCursorError):
+            conversation_store.list_items(conv.id, after=items[1].id)
 
 
 def _captured_item_statement_limits(store: SqlAlchemyConversationStore, run) -> list[int]:
@@ -2377,16 +2391,30 @@ def test_list_items_large_page_reads_in_bounded_statements(
     bounded per-statement reads, while the returned page stays identical:
     complete, ordered, and correctly flagged ``has_more``.
     """
+    from omnigent.db.db_models import SqlConversationItem
+
     conv = conversation_store.create_conversation()
     items = _append_n_messages(conversation_store, conv.id, 550)
 
     pages = []
-    limits = _captured_item_statement_limits(
-        conversation_store,
-        lambda: pages.append(conversation_store.list_items(conv.id, limit=500)),
-    )
+    materialized_item_ids: list[str] = []
+
+    def record_item_load(row: SqlConversationItem, _context: object) -> None:
+        materialized_item_ids.append(row.id)
+
+    event.listen(SqlConversationItem, "load", record_item_load)
+    try:
+        limits = _captured_item_statement_limits(
+            conversation_store,
+            lambda: pages.append(conversation_store.list_items(conv.id, limit=500)),
+        )
+    finally:
+        event.remove(SqlConversationItem, "load", record_item_load)
     [page] = pages
 
+    assert materialized_item_ids == [], (
+        f"Item pages must not allocate ORM instances; loaded {len(materialized_item_ids)}"
+    )
     assert limits, "expected at least one conversation_items SELECT"
     oversized = [lim for lim in limits if lim > _DEPLOYED_SAFE_READ_ROWS]
     assert not oversized, (
@@ -2396,7 +2424,7 @@ def test_list_items_large_page_reads_in_bounded_statements(
     )
 
     # The stitched page is byte-for-byte what one big read used to return.
-    assert [it.id for it in page.data] == [it.id for it in items[:500]]
+    assert page.data == items[:500]
     assert page.has_more is True
     assert page.first_id == items[0].id
     assert page.last_id == items[499].id
@@ -2436,20 +2464,39 @@ def test_list_items_small_page_stays_single_statement(
     conv = conversation_store.create_conversation()
     _append_n_messages(conversation_store, conv.id, 12)
 
-    limits = _captured_item_statement_limits(
-        conversation_store,
-        lambda: conversation_store.list_items(conv.id, limit=10),
-    )
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        limits = _captured_item_statement_limits(
+            conversation_store,
+            lambda: conversation_store.list_items(conv.id, limit=10),
+        )
     assert limits == [11], limits  # limit + 1 sentinel row, one statement
+    [item_query] = [statement for statement in statements if statement.startswith("SELECT")]
+    projection = item_query.split("FROM", 1)[0]
+    assert "search_text" not in projection
+    assert "workspace_id" not in projection
+    assert "conversation_id" not in projection
 
 
 # ── Conversation ID / response ID lookups ────────────
 
 
-def test_search(conversation_store: SqlAlchemyConversationStore, db_uri: str) -> None:
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("force_fallback", [False, True], ids=["default", "fallback"])
+def test_search(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    force_fallback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conversation_store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    if force_fallback:
+        monkeypatch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store._supports_fts5",
+            lambda _dialect: False,
+        )
     conv = conversation_store.create_conversation()
-    _grant_search_access(db_uri, conv.id)
-    conversation_store.append(
+    _grant_search_access(conversation_store.storage_location, conv.id)
+    persisted = conversation_store.append(
         conv.id,
         [
             NewConversationItem(
@@ -2459,6 +2506,7 @@ def test_search(conversation_store: SqlAlchemyConversationStore, db_uri: str) ->
                     role="user",
                     content=[{"type": "input_text", "text": "weather in Paris"}],
                 ),
+                created_by=_SEARCHER,
             ),
             NewConversationItem(
                 type="message",
@@ -2471,12 +2519,27 @@ def test_search(conversation_store: SqlAlchemyConversationStore, db_uri: str) ->
             ),
         ],
     )
-    results = conversation_store.search("Paris", accessible_by=_SEARCHER)
-    assert len(results) == 1
-    assert results[0].type == "message"
+    with recorded_statements(
+        engines=[conversation_store._engine, conversation_store._conv_engine]
+    ) as statements:
+        results = conversation_store.search("Paris", accessible_by=_SEARCHER)
+    assert results == persisted[:1]
+    reads = [
+        statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(reads) == 4, reads
+    payload_reads = [
+        statement
+        for statement in reads
+        if "conversation_items.data" in statement.partition("FROM")[0]
+    ]
+    assert len(payload_reads) == 1, reads
+    projection = payload_reads[0].partition("FROM")[0]
+    assert "search_text" not in projection
+    assert "position" not in projection
 
     results = conversation_store.search("sunny", accessible_by=_SEARCHER)
-    assert len(results) == 1
+    assert results == persisted[1:]
 
     assert conversation_store.search("nonexistent", accessible_by=_SEARCHER) == []
 
@@ -10044,7 +10107,9 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
        compatible index. The equivalent
        ``ts < :ts OR (ts = :ts AND id < :id)`` form is left as a residual
        filter, so a deep cursor reads and discards every row above it, at a
-       cost that grows with cursor depth.
+       cost that grows with cursor depth. MySQL is the reverse: it filters on
+       the row values and seeks on the expanded form, so there the expanded
+       form is the one asserted.
 
     The SQL shape is asserted for both sort columns. The PLAN assertion is
     limited to ``updated_at``, which has an existing compatible index; a
@@ -10055,11 +10120,12 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
     first row-values attempt fail only on PostgreSQL.
 
     Plan assertions are dialect-specific by nature (PostgreSQL EXPLAIN JSON,
-    SQLite EXPLAIN QUERY PLAN); other dialects keep the behavioural coverage
-    from the cursor-walk and row-set tests, which run everywhere.
+    SQLite EXPLAIN QUERY PLAN). MySQL gets the SQL-shape assertions without
+    them; other dialects keep the behavioural coverage from the cursor-walk
+    and row-set tests, which run everywhere.
     """
-    if conversation_store._conv_engine.dialect.name not in ("postgresql", "sqlite"):
-        pytest.skip("plan-shape assertions are written for PostgreSQL and SQLite EXPLAIN output")
+    if conversation_store._conv_engine.dialect.name not in ("postgresql", "sqlite", "mysql"):
+        pytest.skip("SQL-shape assertions are written for PostgreSQL, SQLite and MySQL")
     _acl_perms(db_uri)
     # Tied timestamps: with one row per timestamp the cursor's tiebreaker term
     # is decorative and dropping it loses nothing, so the walk below could not
@@ -10173,7 +10239,7 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
                             **{direction: cursor_id},
                         )
                 where = f"{sort_by}/{order}/{direction}"
-                if sort_by == "updated_at":
+                if sort_by == "updated_at" and dialect != "mysql":
                     # With the existing compatible index, the row value must
                     # become a range condition rather than a residual filter.
                     cursor_plan = _plan_of(driver_captured, sort_by)
@@ -10199,9 +10265,21 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
                 )
                 descending_scan = (order == "desc") if direction == "after" else (order == "asc")
                 comparison = "<" if descending_scan else ">"
-                assert f"(conversations.{sort_by}, {tiebreaker}) {comparison}" in " ".join(
-                    str(listing).split()
-                ), (where, tiebreaker, str(listing))
+                emitted = " ".join(str(listing).split())
+                if dialect == "mysql":
+                    assert re.search(
+                        rf"conversations\.{sort_by} {comparison} :\w+ OR "
+                        rf"conversations\.{sort_by} = :\w+ AND "
+                        rf"{re.escape(tiebreaker)} {comparison} :\w+",
+                        emitted,
+                    ), (where, tiebreaker, emitted)
+                    assert f"(conversations.{sort_by}, " not in emitted, (where, emitted)
+                else:
+                    assert f"(conversations.{sort_by}, {tiebreaker}) {comparison}" in emitted, (
+                        where,
+                        tiebreaker,
+                        emitted,
+                    )
 
                 # Keep the descending created_at/after pages for the walk below.
                 if sort_by == "created_at" and order == "desc" and direction == "after":

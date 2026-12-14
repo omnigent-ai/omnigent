@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -35,7 +35,7 @@ from sqlalchemy import (
     tuple_,
     update,
 )
-from sqlalchemy.engine import CursorResult
+from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
@@ -162,6 +162,7 @@ from omnigent.stores.conversation_store import (
     LabelChange,
     LoopSessionSupersededError,
     ProfileHostBinding,
+    ProjectTextRefreshPage,
     SessionActivity,
     SessionConnectivity,
     SessionTodosUpdate,
@@ -209,6 +210,9 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Children one sub-agent label lookup statement examines, and matches one hydration reads.
+_CHILD_LABEL_WINDOW = 500
+_CHILD_LABEL_HYDRATE_BATCH_SIZE = 100
 # Runners show agents only the first 200 characters of an error body; this fits.
 FAMILY_FULL_MESSAGE = (
     f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
@@ -841,6 +845,7 @@ def _row_columns(model: type[Any]) -> list[Any]:
 _CONVERSATIONS = SqlConversation.__table__
 _CONVERSATION_METADATA = SqlConversationMetadata.__table__
 _CONVERSATION_LABELS = SqlConversationLabel.__table__
+_CONVERSATION_ITEMS = SqlConversationItem.__table__
 
 # Session reads run on nearly every request. Building their selects on each call,
 # and loading them as ORM rows, costs more than the queries, so these are built
@@ -878,6 +883,20 @@ _SELECT_BULK_LABELS = select(
 )
 _SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABELS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
+)
+_SELECT_ITEM_ROWS = select(
+    _CONVERSATION_ITEMS.c.id,
+    _CONVERSATION_ITEMS.c.response_id,
+    _CONVERSATION_ITEMS.c.created_at,
+    _CONVERSATION_ITEMS.c.status,
+    _CONVERSATION_ITEMS.c.position,
+    _CONVERSATION_ITEMS.c.type,
+    _CONVERSATION_ITEMS.c.data,
+    _CONVERSATION_ITEMS.c.created_by,
+).where(
+    _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
+    _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
 )
 
 
@@ -1253,14 +1272,13 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
         session.execute(insert(SqlConversationItem).values(chunk))
 
 
-def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
+def _to_item(row: SqlConversationItem | Row[Any], data_json: str) -> ConversationItem:
     """
-    Convert a :class:`SqlConversationItem` ORM row to a
-    :class:`ConversationItem` entity.
+    Convert an item row to a :class:`ConversationItem` entity.
 
     Parses *data_json* into the appropriate typed data model.
 
-    :param row: The SQLAlchemy ORM row to convert.
+    :param row: An item row with the projected fields needed for the entity.
     :param data_json: The row's already-decoded ``data`` JSON. Callers decode a
         page of rows up front via
         :meth:`SqlAlchemyConversationStore._decode_item_data_batch` (identity by
@@ -2284,6 +2302,148 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).all()
             ]
 
+    # The window read below queries the tables directly. A subclass whose listing
+    # translates ids or filters rows would get children its listing doesn't
+    # return, so it serves only a class that sets this in its own body.
+    _CHILD_LABEL_WINDOW_READ: ClassVar[bool] = True
+
+    def find_sub_agent_children_by_label_page(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        *,
+        after: str | None = None,
+    ) -> PagedList[Conversation]:
+        """Examine the next window of the parent's children and hydrate its matches.
+
+        One window SELECT, plus a cursor lookup on later pages, then the matches'
+        hydration in batches. A subclass gets the listing-based
+        default until it sets ``_CHILD_LABEL_WINDOW_READ = True`` in its own class
+        body.
+        """
+        # SQLite's listing breaks creation-time ties by rowid, which the parent index
+        # does not serve, so a bounded window cannot follow its order.
+        if (
+            not type(self).__dict__.get("_CHILD_LABEL_WINDOW_READ", False)
+            or self._conv_engine.dialect.name == "sqlite"
+        ):
+            return super().find_sub_agent_children_by_label_page(
+                parent_conversation_id, label_values, after=after
+            )
+        matched_ids, last_id, has_more = self._sub_agent_child_label_window(
+            parent_conversation_id, label_values, after
+        )
+        children: dict[str, Conversation] = {}
+        for batch_ids in batched(matched_ids, _CHILD_LABEL_HYDRATE_BATCH_SIZE):
+            children.update(self.get_conversations(list(batch_ids)))
+        # A match archived or deleted since the window was read is not listed either.
+        data = [
+            children[child_id]
+            for child_id in matched_ids
+            if child_id in children and not children[child_id].archived
+        ]
+        return PagedList(
+            data=data,
+            first_id=data[0].id if data else None,
+            last_id=last_id,
+            has_more=has_more,
+        )
+
+    def _sub_agent_child_label_window(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        after: str | None,
+    ) -> tuple[list[str], str | None, bool]:
+        """
+        Match labels over the next ``_CHILD_LABEL_WINDOW`` children of a parent.
+
+        One window SELECT, plus a cursor lookup on later pages; nothing is hydrated
+        here. The window is an index range on ``idx_conversations_parent``
+        with no residual filter, so it examines at most the window's rows however
+        many of them are archived; ``archived`` and the label probe (on the
+        ``conversation_labels`` primary key) apply to the window's rows only.
+
+        :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
+        :param label_values: Accepted values per label key; keys with no values
+            are ignored.
+        :param after: Id of the last child the previous window examined, or ``None``.
+        :returns: The window's unarchived matching child ids in ``list_conversations``
+            order, the last child id examined (``None`` for an empty window), and
+            whether children remain after it.
+        :raises StaleCursorError: If *after* no longer exists.
+        """
+        wanted = {key: list(values) for key, values in label_values.items() if values}
+        if not wanted:
+            return [], None, False
+        with self._conv_session("find_sub_agent_children_by_label_page") as session:
+            window_stmt: Any = select(
+                SqlConversation.workspace_id,
+                SqlConversation.id,
+                SqlConversation.archived,
+                SqlConversation.created_at,
+                self._tiebreaker_col.label("tiebreaker"),
+            ).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.parent_conversation_id == parent_conversation_id,
+            )
+            if after:
+                window_stmt = self._apply_cursor(
+                    session,
+                    window_stmt,
+                    after,
+                    SqlConversation.created_at,
+                    True,
+                    tiebreaker_col=self._tiebreaker_col,
+                    forward=True,
+                )
+            # A derived table, since MySQL rejects LIMIT inside IN (subquery).
+            window = (
+                window_stmt.order_by(desc(SqlConversation.created_at), desc(self._tiebreaker_col))
+                .limit(_CHILD_LABEL_WINDOW + 1)
+                .subquery("child_window")
+            )
+            # MySQL collations usually ignore case and trailing spaces. The plain key
+            # comparison stays beside the exact one so the probe seeks the primary key.
+            exact: Callable[[Any], Any] = (
+                _mysql_byte_exact
+                if self._conv_engine.dialect.name == "mysql"
+                else lambda expression: expression
+            )
+            label_match = (
+                select(SqlConversationLabel.conversation_id)
+                .where(
+                    SqlConversationLabel.workspace_id == window.c.workspace_id,
+                    SqlConversationLabel.conversation_id == window.c.id,
+                    or_(
+                        *(
+                            and_(
+                                SqlConversationLabel.key == key,
+                                exact(SqlConversationLabel.key) == exact(literal(key)),
+                                exact(SqlConversationLabel.value).in_(
+                                    [exact(literal(value)) for value in values]
+                                ),
+                            )
+                            for key, values in wanted.items()
+                        )
+                    ),
+                )
+                .exists()
+            )
+            rows = session.execute(
+                select(
+                    window.c.id,
+                    case((and_(window.c.archived.is_(False), label_match), 1), else_=0),
+                ).order_by(desc(window.c.created_at), desc(window.c.tiebreaker))
+            ).all()
+        has_more = len(rows) > _CHILD_LABEL_WINDOW
+        rows = rows[:_CHILD_LABEL_WINDOW]
+        return (
+            [child_id for child_id, matched in rows if matched],
+            rows[-1][0] if rows else None,
+            has_more,
+        )
+
     def list_project_conversation_ids_page(
         self,
         project_id: str,
@@ -2302,6 +2462,67 @@ class SqlAlchemyConversationStore(ConversationStore):
             stmt = stmt.where(meta.id >= after if include_after else meta.id > after)
         with self._session("list_project_conversation_ids_page") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
+
+    def project_text_refresh_page(
+        self,
+        project_id: str,
+        *,
+        identity_id: str | None,
+        after: str | None,
+        examined_budget: int,
+    ) -> ProjectTextRefreshPage:
+        """Examine up to *examined_budget* project rows and keep the matching session ids.
+
+        The metadata rows come from the project index in id order, with the runner
+        binding read alongside them. Conversation and label rows, which may live in the
+        conversations database, are then read for just those ids.
+        """
+        if examined_budget <= 0:
+            raise ValueError("examined_budget must be positive")
+        meta = SqlConversationMetadata
+        conversation = SqlConversation
+        label = SqlConversationLabel
+        workspace = current_workspace_id()
+        bound = select(meta.id, meta.runner_id).where(
+            meta.workspace_id == workspace, meta.project_id == project_id
+        )
+        if after is not None:
+            bound = bound.where(meta.id > after)
+        with self._session("project_text_refresh_metadata_page") as session:
+            rows = list(session.execute(bound.order_by(meta.id).limit(examined_budget)))
+        if not rows:
+            return ProjectTextRefreshPage(candidates=[], examined=0, next_after=None)
+        ids = [session_id for session_id, _runner_id in rows]
+        bound_ids = {session_id for session_id, runner_id in rows if runner_id is not None}
+        with self._conv_session("project_text_refresh_conversation_page") as session:
+            live = set(
+                session.scalars(
+                    select(conversation.id).where(
+                        conversation.workspace_id == workspace,
+                        conversation.id.in_(bound_ids),
+                        conversation.agent_id.is_not(None),
+                        conversation.archived.is_(False),
+                    )
+                )
+            )
+            if identity_id is not None:
+                live &= set(
+                    session.scalars(
+                        select(label.conversation_id).where(
+                            label.workspace_id == workspace,
+                            label.conversation_id.in_(live),
+                            label.key == PROJECT_IDENTITY_LABEL_KEY,
+                            label.value == identity_id,
+                        )
+                    )
+                )
+        candidates = [session_id for session_id in ids if session_id in live]
+        full_page = len(rows) == examined_budget
+        return ProjectTextRefreshPage(
+            candidates=candidates,
+            examined=len(rows),
+            next_after=ids[-1] if full_page else None,
+        )
 
     def list_side_chat_ids(
         self,
@@ -3625,7 +3846,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return []
             rows = (
                 session.execute(
-                    select(SqlConversationItem).where(
+                    select(SqlConversationItem)
+                    .options(
+                        load_only(
+                            SqlConversationItem.conversation_id,
+                            SqlConversationItem.id,
+                            SqlConversationItem.response_id,
+                            SqlConversationItem.created_at,
+                            SqlConversationItem.status,
+                            SqlConversationItem.type,
+                            SqlConversationItem.data,
+                            SqlConversationItem.created_by,
+                        )
+                    )
+                    .where(
                         SqlConversationItem.workspace_id == workspace_id,
                         tuple_(
                             SqlConversationItem.conversation_id,
@@ -4214,48 +4448,31 @@ class SqlAlchemyConversationStore(ConversationStore):
             # column (roughly mirrors the message body) that this read path never
             # touches; on Postgres it is TOAST-ed, so omitting it skips a detoast
             # and roughly halves the bytes pulled per row on a chatty conversation.
-            stmt = (
-                select(SqlConversationItem)
-                .options(
-                    load_only(
-                        SqlConversationItem.id,
-                        SqlConversationItem.type,
-                        SqlConversationItem.status,
-                        SqlConversationItem.response_id,
-                        SqlConversationItem.created_at,
-                        SqlConversationItem.data,
-                        SqlConversationItem.created_by,
-                        # position stitches chunked reads below; loading it here
-                        # avoids a per-chunk lazy refresh that would pull the
-                        # wide search_text column back in.
-                        SqlConversationItem.position,
-                    )
-                )
-                .where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
-                )
-            )
+            stmt = _SELECT_ITEM_ROWS
+            parameters = {
+                "workspace_id": current_workspace_id(),
+                "conversation_id": conversation_id,
+            }
+            item_columns = _CONVERSATION_ITEMS.c
             if before_position is not None:
-                stmt = stmt.where(SqlConversationItem.position < before_position)
+                stmt = stmt.where(item_columns.position < before_position)
             if type is not None:
-                stmt = stmt.where(SqlConversationItem.type == encode_item_type(type))
+                stmt = stmt.where(item_columns.type == encode_item_type(type))
             if after:
                 after_pos = self._resolve_item_cursor_position(session, conversation_id, after)
                 # "after" = further in sort direction
                 stmt = stmt.where(
-                    SqlConversationItem.position > after_pos
+                    item_columns.position > after_pos
                     if is_asc
-                    else SqlConversationItem.position < after_pos
+                    else item_columns.position < after_pos
                 )
             if before:
                 before_pos = self._resolve_item_cursor_position(session, conversation_id, before)
                 # "before" = opposite of sort direction
                 stmt = stmt.where(
-                    SqlConversationItem.position < before_pos
+                    item_columns.position < before_pos
                     if is_asc
-                    else SqlConversationItem.position > before_pos
+                    else item_columns.position > before_pos
                 )
             # Never ask the backend for more than the per-statement row cap:
             # deployed managed Postgres failed one oversized read of a large
@@ -4263,20 +4480,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             # statements. Chunks stitch on position (unique per conversation
             # via the append counter); pages at or under the cap remain the
             # single statement they always were.
-            stmt = stmt.order_by(sort_fn(SqlConversationItem.position))
+            stmt = stmt.order_by(sort_fn(item_columns.position))
             target = limit + 1  # one sentinel row decides has_more
-            rows: list[SqlConversationItem] = []
+            rows: list[Row[Any]] = []
             last_position: int | None = None
             while len(rows) < target:
                 chunk_stmt = stmt
                 if last_position is not None:
                     chunk_stmt = chunk_stmt.where(
-                        SqlConversationItem.position > last_position
+                        item_columns.position > last_position
                         if is_asc
-                        else SqlConversationItem.position < last_position
+                        else item_columns.position < last_position
                     )
                 chunk_size = min(target - len(rows), _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
-                chunk = list(session.execute(chunk_stmt.limit(chunk_size)).scalars().all())
+                chunk = list(session.execute(chunk_stmt.limit(chunk_size), parameters).all())
                 rows.extend(chunk)
                 if len(chunk) < chunk_size:
                     break
@@ -4285,7 +4502,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             if has_more:
                 rows = rows[:limit]
             decoded = self._decode_item_data_batch([r.data for r in rows])
-            items = [_to_item(r, d) for r, d in zip(rows, decoded, strict=True)]
+            items = [
+                _to_item(row, data_json) for row, data_json in zip(rows, decoded, strict=True)
+            ]
             return PagedList(
                 data=items,
                 first_id=items[0].id if items else None,
@@ -6082,6 +6301,23 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         cursor_row_values = tuple_(literal(sort_val, sort_col.type), cursor_tiebreaker)
         descending_scan = is_desc if forward else not is_desc
+        if session.get_bind().dialect.name == "mysql":
+            # MySQL is the reverse of PostgreSQL: it filters on the row-values form, reading
+            # every row before the cursor, and seeks only when given the bounds spelled out.
+            sort_bound = literal(sort_val, sort_col.type)
+            if descending_scan:
+                return stmt.where(
+                    or_(
+                        sort_col < sort_bound,
+                        and_(sort_col == sort_bound, tiebreaker_col < cursor_tiebreaker),
+                    )
+                )
+            return stmt.where(
+                or_(
+                    sort_col > sort_bound,
+                    and_(sort_col == sort_bound, tiebreaker_col > cursor_tiebreaker),
+                )
+            )
         return stmt.where(row < cursor_row_values if descending_scan else row > cursor_row_values)
 
     def update_conversation_with_changes(

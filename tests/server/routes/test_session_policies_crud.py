@@ -8,7 +8,11 @@ a ``policy_store``. These tests use the shared policy app with a route-only clie
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from collections.abc import AsyncIterator
+from typing import Any
 from unittest.mock import patch
 
 import httpx
@@ -21,6 +25,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 
 
 @pytest_asyncio.fixture()
@@ -80,6 +85,46 @@ async def test_create_session_policy_duplicate_name(
         f"/v1/sessions/{session_id}/policies", json=_policy_payload(name="dup")
     )
     assert resp.status_code == 409
+
+
+async def test_concurrent_creates_of_one_name_get_one_policy_and_conflicts(
+    client: httpx.AsyncClient, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same-name creates in flight together are written one at a time.
+
+    The store checks that the name is free before it inserts, and on a non-SQLite
+    database two overlapping writes could both pass that check. On the event loop
+    they never overlapped, and the routes keep that while writing in a worker:
+    exactly one create succeeds, the rest get 409, and only one policy is stored.
+    """
+    in_flight = peak = 0
+    counter = threading.Lock()
+    real_create = SqlAlchemyPolicyStore.create
+
+    def slow_create(self: SqlAlchemyPolicyStore, *args: Any, **kwargs: Any) -> Any:
+        nonlocal in_flight, peak
+        with counter:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        try:
+            time.sleep(0.2)
+            return real_create(self, *args, **kwargs)
+        finally:
+            with counter:
+                in_flight -= 1
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "create", slow_create)
+    responses = await asyncio.gather(
+        *(
+            client.post(f"/v1/sessions/{session_id}/policies", json=_policy_payload(name="same"))
+            for _ in range(3)
+        )
+    )
+
+    assert sorted(r.status_code for r in responses) == [200, 409, 409]
+    assert peak == 1
+    listed = await client.get(f"/v1/sessions/{session_id}/policies")
+    assert [p["name"] for p in listed.json()["data"] if p["name"] == "same"] == ["same"]
 
 
 async def test_create_session_policy_nonexistent_session(

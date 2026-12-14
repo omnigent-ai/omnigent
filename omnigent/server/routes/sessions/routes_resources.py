@@ -134,6 +134,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _stored_file_to_resource,
     require_filesystem_attachment_runtime,
+    tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
@@ -4410,27 +4411,10 @@ def register_resources_routes(
             await _store_unlink(session_id, url)
         return await _with_server_pull_requests(session_id, result, requested_at)
 
-    def _tunnel_is_local(conv: Conversation) -> bool:
-        """Whether this replica holds the session's runner or host tunnel."""
-        from omnigent.runtime import get_runner_router
-
-        routing = get_runner_router()
-        if (
-            conv.runner_id is not None
-            and routing is not None
-            and routing.runner_is_online(conv.runner_id)
-        ):
-            return True
-        return (
-            conv.host_id is not None
-            and host_registry is not None
-            and host_registry.get(conv.host_id) is not None
-        )
-
     async def _refresh_session_pull_requests(session_id: str) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
         conv = await _validate_session(session_id)
-        if not _tunnel_is_local(conv):
+        if not tunnel_is_local(conv, host_registry):
             return
         stored = (
             await asyncio.to_thread(pull_request_store.read, session_id)

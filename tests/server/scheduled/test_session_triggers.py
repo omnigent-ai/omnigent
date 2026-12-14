@@ -8,6 +8,8 @@ IDs-only prompt a run sends.
 from __future__ import annotations
 
 import hashlib
+import re
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -86,7 +88,9 @@ class _Stores:
 
 
 @pytest.fixture()
-def stores(db_uri: str) -> Iterator[_Stores]:
+def stores(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Stores]:
+    # Each event is written as it is matched; batching has its own tests.
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 0)
     stores = _Stores(db_uri)
     session_triggers.configure(stores.tasks, stores.conversations, stores.permissions)
     try:
@@ -134,7 +138,7 @@ def test_one_tasks_recording_failure_leaves_later_matches_their_run(
 ) -> None:
     first, second = stores.task(), stores.task()
     conv = stores.session()
-    record = stores.tasks.record_event_run
+    record = stores.tasks.record_event_runs
     failed: list[str] = []
 
     def fail_first(task: ScheduledTask, **kwargs: Any) -> Any:
@@ -143,7 +147,7 @@ def test_one_tasks_recording_failure_leaves_later_matches_their_run(
             raise RuntimeError("store unavailable")
         return record(task, **kwargs)
 
-    monkeypatch.setattr(stores.tasks, "record_event_run", fail_first)
+    monkeypatch.setattr(stores.tasks, "record_event_runs", fail_first)
     _notify("turn.completed", conv.id, occurrence="r1")
     [failed_id] = failed
     [recorded] = [t for t in (first, second) if t.id != failed_id]
@@ -972,19 +976,25 @@ def test_configuring_triggers_while_off_makes_no_worker(db_uri: str) -> None:
     session_triggers.configure(
         stores.tasks, stores.conversations, stores.permissions, is_enabled=lambda: enabled
     )
+    wakes: list[None] = []
+    session_triggers.install_scheduler_wake(lambda: wakes.append(None))
     try:
         conv = stores.session()
+        stores.task(session_mode="continue", session_id=conv.id)
         assert session_triggers.notify("turn.completed", conv.id, occurrence="r1") is None
-        assert session_triggers._executor is None
+        # Going idle and shutting down do nothing either.
+        session_triggers.notify_session_idle(conv.id)
+        session_triggers.flush()
+        assert (session_triggers._worker, wakes) == (None, [])
         # Turned on live, the first event makes the worker.
         enabled = True
         future = session_triggers.notify("turn.completed", conv.id, occurrence="r2")
         assert future is not None
         future.result(timeout=10)
-        assert session_triggers._executor is not None
+        assert session_triggers._worker is not None
     finally:
         session_triggers.configure(None)
-    assert session_triggers._executor is None
+    assert session_triggers._worker is None
 
 
 def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated() -> None:
@@ -1008,3 +1018,284 @@ def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated()
     assert SessionTriggerConfig.model_validate(
         {"provider": "omnigent", "events": ["turn.completed"] * 3}
     ).events == ["turn.completed"]
+
+
+def test_events_matched_together_are_recorded_in_one_write_per_task(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores, db_uri: str
+) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 0.5)
+    first, second = stores.task(), stores.task()
+    conv = stores.session()
+    with recorded_statements(db_uri) as statements:
+        futures = [
+            session_triggers.notify("turn.completed", conv.id, occurrence=f"r{i}")
+            for i in range(3)
+        ]
+        for future in futures:
+            assert future is not None
+            future.result(timeout=10)
+    # One insert per task, each of its three events, and a run for every event.
+    inserts = [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith("INSERT INTO SCHEDULED_TASK_RUNS")
+    ]
+    assert len(inserts) == 2, inserts
+    assert len(stores.events(first)) == len(stores.events(second)) == 3
+
+
+def test_a_shutdown_records_the_events_the_worker_holds(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 600)
+    task = stores.task()
+    conv = stores.session()
+    future = session_triggers.notify("turn.completed", conv.id, occurrence="r1")
+    assert future is not None
+    session_triggers.flush(timeout=10)
+    assert future.done()
+    assert len(stores.events(task)) == 1
+
+
+def test_a_continued_session_going_idle_wakes_the_scheduler(stores: _Stores) -> None:
+    watched = stores.session()
+    other = stores.session()
+    task = stores.task(session_mode="continue", session_id=watched.id)
+    wakes: list[None] = []
+    woken = threading.Event()
+
+    def wake() -> None:
+        wakes.append(None)
+        woken.set()
+
+    session_triggers.install_scheduler_wake(wake)
+    try:
+        # Nothing is known before the worker has listed the tasks.
+        session_triggers.notify_session_idle(watched.id)
+        assert wakes == []
+        # Recording the event's run wakes it too, so the run goes out without a wait.
+        _notify("turn.completed", other.id, occurrence="r1")
+        assert [e["session_id"] for e in stores.events(task)] == [other.id]
+        # The worker wakes it after it finishes the event's future.
+        assert woken.wait(10)
+        assert wakes == [None]
+        wakes.clear()
+        # Now the task list is cached: only the session the task continues wakes it.
+        session_triggers.notify_session_idle(other.id)
+        assert wakes == []
+        session_triggers.notify_session_idle(watched.id)
+        assert wakes == [None]
+        # A task edit drops what this replica knew, until the list is read again.
+        session_triggers.invalidate_tasks()
+        session_triggers.notify_session_idle(watched.id)
+        assert wakes == [None]
+    finally:
+        session_triggers.install_scheduler_wake(None)
+
+
+def test_the_batch_is_written_on_time_while_other_events_keep_coming(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 0.2)
+    task = stores.task()
+    conv = stores.session()
+    matched = session_triggers.notify("turn.completed", conv.id, occurrence="r1")
+    assert matched is not None
+    # Events that match nothing keep the worker's queue from running empty for a while.
+    unmatched = [
+        session_triggers._submit(time.sleep, 0.05)  # type: ignore[arg-type]
+        for _ in range(40)
+    ]
+    matched.result(timeout=10)
+    # The batch went out at its deadline, with most of them still queued.
+    assert len(stores.events(task)) == 1
+    assert sum(1 for future in unmatched if future is not None and not future.done()) > 10
+    # A job that held nothing is done at once, not with the batch.
+    for future in unmatched:
+        assert future is not None
+        future.result(timeout=10)
+
+
+def test_an_event_that_matches_nothing_is_done_before_the_batch(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 600)
+    stores.task()
+    conv = stores.session()
+    held = session_triggers.notify("turn.completed", conv.id, occurrence="r1")
+    other = session_triggers.notify("session.renamed", conv.id)
+    assert held is not None and other is not None
+    other.result(timeout=10)
+    assert not held.done()
+    session_triggers.flush(timeout=10)
+    assert held.done()
+
+
+def test_events_of_one_session_read_its_grant_once_per_render(
+    stores: _Stores, db_uri: str
+) -> None:
+    from omnigent.server.scheduled.session_triggers import render_events_prompt
+    from tests._helpers.statements import recorded_statements
+
+    conv = stores.session(title="Deploy")
+    child = stores.conversations.create_conversation(
+        agent_id=AGENT, parent_conversation_id=conv.id
+    )
+    keys = [
+        f"event:omnigent:{conv.id}:turn.completed:r1",
+        f"event:omnigent:{child.id}:turn.failed:r2",
+        f"event:omnigent:{conv.id}:turn.completed:r3",
+    ]
+    with recorded_statements(db_uri) as statements:
+        rendered, left_out = render_events_prompt("Review.", keys, owner_user_id=ALICE)
+    # The session and its sub-agent share one access root: its grant is read once.
+    grant_reads = [sql for sql in statements if "FROM session_permissions" in sql]
+    assert len(grant_reads) == 1, grant_reads
+    # Each event reads as it would alone.
+    alone = [
+        render_events_prompt("Review.", [key], owner_user_id=ALICE)[0].split("\n")[-2]
+        for key in keys
+    ]
+    assert rendered.split("\n")[-4:-1] == alone
+    # The grant was found, so the details the owner can read are there.
+    assert rendered.count('"title": "Deploy"') == 2
+    assert left_out == []
+
+
+def test_only_the_first_listed_tasks_sessions_wake_the_scheduler(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "_MAX_WAKE_TASKS", 1)
+    first, second = stores.session(), stores.session()
+    tasks = sorted(
+        (
+            stores.task(session_mode="continue", session_id=conv.id, events=["session.renamed"])
+            for conv in (first, second)
+        ),
+        key=lambda task: task.id,
+    )
+    wakes: list[None] = []
+    session_triggers.install_scheduler_wake(lambda: wakes.append(None))
+    try:
+        # Any event lists the tasks; this one matches neither.
+        _notify("turn.completed", stores.session().id, occurrence="r1")
+        listed_first = {first.id: first, second.id: second}[tasks[0].session_id or ""]
+        listed_second = second if listed_first is first else first
+        # Past the bound, a session doesn't wake the scheduler; the next poll delivers.
+        session_triggers.notify_session_idle(listed_second.id)
+        assert wakes == []
+        session_triggers.notify_session_idle(listed_first.id)
+        assert wakes == [None]
+    finally:
+        session_triggers.install_scheduler_wake(None)
+
+
+def test_tickets_of_one_project_read_it_once_per_render(stores: _Stores, db_uri: str) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory import tickets
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.scheduled.session_triggers import render_events_prompt
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    created = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        conversation_store=stores.conversations,
+        # The beta gate caches the project for a few seconds; a stopped clock keeps a slow
+        # run's gate from reading it again, so only the render's reads are counted.
+        monotonic=lambda: 0.0,
+    )
+    try:
+        project = factory.settings.update(
+            created.id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        assert project is not None
+        level = factory.project_level(project, ALICE)
+        assert level is not None
+        caller = FactoryCaller(ALICE, project, level, None)
+        ids = [
+            tickets.create_ticket(factory, caller, title=title)["id"]
+            for title in ("Fix the flake", "Ship the docs")
+        ]
+        keys = [
+            f"event:omnigent:ticket:{project.id}:{ticket_id}:1:ticket.created" for ticket_id in ids
+        ]
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=factory,
+            is_enabled=lambda: True,
+        )
+        # Only the render's own reads: Factory work in other threads can read the project
+        # meanwhile, as it can on a slow run.
+        reads: list[tuple[str, str]] = []
+
+        def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if re.search(r"FROM projects\b", statement):
+                reads.append((threading.current_thread().name, statement))
+
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record)
+        try:
+            rendered, _ = render_events_prompt("Watch tickets.", keys, owner_user_id=ALICE)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+    finally:
+        session_triggers.configure(None)
+        factory.close()
+    # Both tickets' details, from one read of their project.
+    assert '"ticket_title": "Fix the flake"' in rendered
+    assert '"ticket_title": "Ship the docs"' in rendered
+    rendering = threading.current_thread().name
+    assert [name for name, _ in reads].count(rendering) == 1, reads
+
+
+@pytest.mark.parametrize(
+    ("target", "groups_events", "recorded"),
+    [
+        # Its events go out together: the cap leaves room for a burst.
+        ("connected_host", True, 11),
+        # Each event gets a fresh sandbox of its own, so each is a run to start.
+        ("managed_sandbox", True, 10),
+        # The server's executor sends one event per run, so none go out together.
+        ("connected_host", False, 10),
+    ],
+    ids=["grouped", "fresh-sandbox", "executor-without-groups"],
+)
+def test_a_task_whose_events_go_out_alone_keeps_the_lower_cap(
+    stores: _Stores, target: str, groups_events: bool, recorded: int
+) -> None:
+    task = stores.tasks.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review the session.",
+        EVENT_TRIGGER_RULE,
+        ALICE,
+        AGENT,
+        "UTC",
+        execution_target=target,
+        **({"host_id": uuid.uuid4().hex} if target == "connected_host" else {}),
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    session_triggers.invalidate_tasks()
+    conv = stores.session()
+    session_triggers.install_scheduler_wake(lambda: None, groups_events=groups_events)
+    try:
+        for index in range(11):
+            _notify("turn.completed", conv.id, occurrence=f"r{index}")
+    finally:
+        session_triggers.install_scheduler_wake(None)
+    runs, _ = stores.tasks.list_runs(task.id)
+    assert len([run for run in runs if run.status == "scheduled"]) == recorded
+    skips = [run.error_code for run in runs if run.status == "skipped"]
+    assert skips == ([] if recorded == 11 else ["rate_limited"])
