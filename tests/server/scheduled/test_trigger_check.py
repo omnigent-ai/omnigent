@@ -4164,6 +4164,7 @@ async def test_a_late_check_write_never_overwrites_its_successor(
 
     write_started = threading.Event()
     release = threading.Event()
+    late_write_done = threading.Event()
     order: list[str] = []
     real_write = conversation_store.set_labels_if
 
@@ -4178,7 +4179,10 @@ async def test_a_late_check_write_never_overwrites_its_successor(
         write_started.set()
         release.wait(10)
         order.append("cancelled-check")
-        return real_write(conversation_id_, expected, updates, deletes)
+        try:
+            return real_write(conversation_id_, expected, updates, deletes)
+        finally:
+            late_write_done.set()
 
     conversation_store.set_labels(
         conversation_id, {accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1)}
@@ -4194,12 +4198,10 @@ async def test_a_late_check_write_never_overwrites_its_successor(
     # its thread; A is cancelled at its deadline, with no fence to wait on.
     await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
     pending.cancel()
-    release.set()
     with pytest.raises(asyncio.CancelledError):
         await pending
 
-    # The successor runs and writes its own state; A's late write, whenever
-    # it landed, is a no-op against it.
+    # The successor runs and writes its own state; A's write lands only after.
     monkeypatch.setattr(
         route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=None)
     )
@@ -4208,6 +4210,9 @@ async def test_a_late_check_write_never_overwrites_its_successor(
     store.update(task_id, last_run_at=NOW - 60)
     check_b = _build_trigger_check_real(deps)
     assert await check_b(store.get(task_id), NOW + 60) is False
+    release.set()
+    assert await asyncio.to_thread(late_write_done.wait, 10)
+    assert order == ["successor", "cancelled-check"]
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(since_key, seen_key)
     ).labels

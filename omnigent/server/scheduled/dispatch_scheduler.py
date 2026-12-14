@@ -576,9 +576,6 @@ class PersistentTaskScheduler:
         self._trigger_checks: LRUCache[tuple[int, str], _TriggerCheckRun] = LRUCache(maxsize=4096)
         self._now = now
         self._poll_seconds = config.poll_seconds
-        # The last time each trigger's check answered or its poll went out;
-        # a check cadence counts from it.
-        self._last_check_at: dict[tuple[int, str], int] = {}
         self._renewal_seconds = config.renewal_seconds
         self._lease_seconds = config.lease_seconds
         self._batch_size = config.batch_size
@@ -871,7 +868,6 @@ class PersistentTaskScheduler:
         actual poll (or the trigger never polled); otherwise nothing is sent
         and nothing recorded, and the next cadence tick looks again.
         """
-        self._last_check_at[(task.workspace_id, task.id)] = now
         if not self._check_seconds(task, now):
             return "send"
         if task.last_run_at is None or now - task.last_run_at >= TRIGGER_POLL_SECONDS:
@@ -954,7 +950,6 @@ class PersistentTaskScheduler:
             _logger.exception("Trigger check for task %s failed; sending its prompt", task.id)
             return self._undecided(task, now)
         if not unchanged:
-            self._last_check_at[(task.workspace_id, task.id)] = now
             return "send"
         with workspace_scope(task.workspace_id):
             advanced = await asyncio.to_thread(
@@ -977,7 +972,6 @@ class PersistentTaskScheduler:
             ),
         )
         # A task that changed since it was listed is re-read on the next poll.
-        self._last_check_at[(task.workspace_id, task.id)] = now
         return "skip"
 
     async def _skip_busy_occurrence(self, task: ScheduledTask, *, now: int, next_run: int) -> bool:
