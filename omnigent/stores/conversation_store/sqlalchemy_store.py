@@ -84,7 +84,6 @@ from omnigent.db.utils import (
     _supports_fts5,
     build_search_snippet,
     delete_fts_by_conversation_ids,
-    delete_fts_by_item_ids,
     ensure_fts_table,
     extract_search_text,
     generate_conversation_id,
@@ -2037,7 +2036,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """Undo a fork whose conversation committed but whose metadata write failed.
 
         Items go in bounded batches, one transaction each, then the labels and the
-        conversation row, then the staged journal.
+        conversation row, then the staged journal. Its search-index rows stay (see below).
 
         :raises RuntimeError: When the items outlast the cleanup budget; the fork stays.
         """
@@ -2056,7 +2055,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if not item_ids:
                 return False
-            delete_fts_by_item_ids(session, item_ids)
+            # The SQLite FTS mirror is left as is: its ids are unindexed, so any delete
+            # there scans the whole table, and search checks every candidate against
+            # conversation_items by primary key, so rows for these items never surface.
             session.execute(
                 delete(SqlConversationItem).where(
                     SqlConversationItem.workspace_id == current_workspace_id(),
