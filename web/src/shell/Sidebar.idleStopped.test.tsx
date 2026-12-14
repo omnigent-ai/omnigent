@@ -97,25 +97,52 @@ afterEach(() => {
 
 describe("sidebar idle-stopped row", () => {
   it("dims with the muted style on same-row liveness updates, live → runner down → host down", () => {
-    mockConversations([asleepRow(true)]);
+    // A working row and an unread row ride along to pin the state precedence:
+    // neither ever dims, whatever the asleep row's liveness does.
+    const working = conv("conv_working", "Working session", {
+      status: "running" as const,
+      runner_online: false,
+      host_online: true,
+    });
+    const unread = asleepRow(false, { id: "conv_unread", title: "Unread session" });
+    mockConversations([asleepRow(true), working, unread]);
     seedRead({ id: CONV_ID, updated_at: 1_700_000_000 });
+    seedRead(working);
+    seedRead(unread);
+    markConversationUnread(unread.id, unread.updated_at);
     const { setOpen } = renderSidebar();
+
+    const assertUntreated = (row: HTMLElement, title: string, state: string) => {
+      expect(
+        row.querySelector(`[data-testid="session-state-badge"][data-state="${state}"]`),
+      ).not.toBeNull();
+      expect(isDimmed(row, title)).toBe(false);
+      expect(idleStoppedText(row, title)).toBeNull();
+    };
 
     // Live idle: a live runner never dims.
     const row = rowFor(TITLE);
     expect(isDimmed(row, TITLE)).toBe(false);
     expect(idleStoppedText(row)).toBeNull();
+    assertUntreated(rowFor("Working session"), "Working session", "running");
+    assertUntreated(rowFor("Unread session"), "Unread session", "unseen");
 
     // The runner's idle shutdown changes only the row's liveness fields.
-    mockConversations([asleepRow(false)]);
+    mockConversations([asleepRow(false), working, unread]);
     act(() => setOpen(false));
     act(() => setOpen(true));
 
     expect(isDimmed(row, TITLE)).toBe(true);
     expect(idleStoppedText(row)).toHaveTextContent("Agent stopped after being idle");
+    assertUntreated(rowFor("Working session"), "Working session", "running");
+    assertUntreated(rowFor("Unread session"), "Unread session", "unseen");
 
     // A host-offline update must clear the treatment the same way.
-    mockConversations([conv(CONV_ID, TITLE, { runner_online: false, host_online: false })]);
+    mockConversations([
+      conv(CONV_ID, TITLE, { runner_online: false, host_online: false }),
+      working,
+      unread,
+    ]);
     act(() => setOpen(false));
     act(() => setOpen(true));
 
@@ -215,32 +242,21 @@ describe("sidebar idle-stopped row", () => {
     expect(idleStoppedText(row)).toHaveTextContent("Agent stopped after being idle");
   });
 
-  it("yields to working and unread states", () => {
-    const working = conv("conv_working", "Working session", {
-      status: "running" as const,
-      runner_online: false,
-      host_online: true,
-    });
-    const unread = asleepRow(false, { id: "conv_unread", title: "Unread session" });
-    mockConversations([working, unread]);
-    seedRead(working);
-    seedRead(unread);
-    markConversationUnread(unread.id, unread.updated_at);
-    renderSidebar();
+  it("leaves an archived session's deliberate stop untreated", () => {
+    // Archiving stops the runner on purpose after its Undo window; the
+    // Archived slice renders the same row renderer.
+    window.localStorage.setItem("omnigent:session-filter", "archived");
+    try {
+      mockConversations([asleepRow(false, { archived: true })]);
+      seedRead({ id: CONV_ID, updated_at: 1_700_000_000 });
+      renderSidebar();
 
-    const workingRow = rowFor("Working session");
-    expect(
-      workingRow.querySelector('[data-testid="session-state-badge"][data-state="running"]'),
-    ).not.toBeNull();
-    expect(isDimmed(workingRow, "Working session")).toBe(false);
-    expect(idleStoppedText(workingRow, "Working session")).toBeNull();
-
-    const unreadRow = rowFor("Unread session");
-    expect(
-      unreadRow.querySelector('[data-testid="session-state-badge"][data-state="unseen"]'),
-    ).not.toBeNull();
-    expect(isDimmed(unreadRow, "Unread session")).toBe(false);
-    expect(idleStoppedText(unreadRow, "Unread session")).toBeNull();
+      const row = rowFor(TITLE);
+      expect(isDimmed(row, TITLE)).toBe(false);
+      expect(idleStoppedText(row)).toBeNull();
+    } finally {
+      window.localStorage.removeItem("omnigent:session-filter");
+    }
   });
 
   it("leaves an already-muted row to its own treatment", () => {

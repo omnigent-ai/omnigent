@@ -42,6 +42,8 @@ describe("isSessionIdleStopped", () => {
     expect(isSessionIdleStopped(row({ labels: { [IMPORT_SOURCE_LABEL_KEY]: "1" } }), now)).toBe(
       false,
     );
+    // Archiving deliberately stops the runner; that isn't an idle timeout.
+    expect(isSessionIdleStopped(row({ archived: true }), now)).toBe(false);
     // A runner never observed online is cold boot, not idle-stopped, until the
     // startup grace lapses; a row without a usable created_at can't be timed.
     expect(isSessionIdleStopped(row({ created_at: Math.floor(now / 1000) - 10 }), now)).toBe(false);

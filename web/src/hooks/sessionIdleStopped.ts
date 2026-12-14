@@ -22,10 +22,13 @@ export function resetRunnerEverOnlineForTests(): void {
 /** The list fields the idle-stopped check reads. */
 type IdleStoppedRow = Pick<
   Conversation,
-  "id" | "runner_online" | "host_online" | "created_at" | "labels"
+  "id" | "archived" | "runner_online" | "host_online" | "created_at" | "labels"
 >;
 
 function isIdleStoppedCandidate(row: IdleStoppedRow): boolean {
+  // Archiving deliberately stops the runner after its Undo window; that stop
+  // is intended, not an idle timeout the next message undoes.
+  if (row.archived) return false;
   if (row.runner_online !== false || row.host_online !== true) return false;
   // An imported transcript has no live runner anywhere; its row can still
   // read offline while bound to a host.

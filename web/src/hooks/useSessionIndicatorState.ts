@@ -84,12 +84,7 @@ export function useSessionIndicatorState(
   ) {
     sessionState = { kind: "starting" };
   }
-  // The agent stopped after being idle. Eligible only when no other state
-  // claims the row, it isn't muted (already visually set apart, unread hidden),
-  // and it has no draft: those all tell the more urgent story. The grace
-  // expiry hook runs first and both reads share one clock sample: if
-  // eligibility read the clock just before the deadline and the timer hook
-  // just after, the row would get neither the dimming nor a pending update.
+  // Share one clock sample so crossing the deadline cannot lose the expiry update.
   const hasDraft = useHasSessionDraft(conversation.id);
   const now = Date.now();
   useRenderWhenGraceEnds(idleStoppedGraceEndsAt(conversation), 0, now);

@@ -7539,7 +7539,6 @@ function ConversationRowImpl({
         >
           {label}
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
-          {/* The dimming is visual only; name the reason for screen readers. */}
           {isIdleStopped && <span className="sr-only">Agent stopped after being idle</span>}
         </span>
         {familyMenuCount !== undefined && (
