@@ -1086,8 +1086,9 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
 async def test_an_uncached_rpc_bars_cached_serving_only_until_its_body_shows_a_read(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # An RPC's method is in its body, so one admitted uncached holds the write barrier until
-    # its body arrives: before that it could still be a write. Once it shows a read, the barrier
+    # A request that may write and is admitted uncached holds the write barrier from its
+    # admission: a read right after it is served fresh, not from the cache. An RPC's method is in
+    # its body, so one holds the barrier until its body arrives; once it shows a read, the barrier
     # goes back and cached serving resumes, while that read is still running.
     offset = _shifted_clock(monkeypatch, process_wide=True)
     real_open = io.open
@@ -2118,72 +2119,6 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
     # A lasting entry per ID would retain tens of kilobytes more in either.
     assert distinct_over_http - one_over_http < 4096, (distinct_over_http, one_over_http)
     assert distinct_at_the_gate - one_at_the_gate < 4096, (distinct_at_the_gate, one_at_the_gate)
-
-
-async def test_a_write_admitted_uncached_bars_cached_serving_from_the_step_that_admits_it(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # V is admitted uncached in the space's grace; U, a second write, is admitted uncached
-    # because V is in flight. V then ends before U has run any step: U already counts, so a read
-    # admitted now is not served or filled from the cache while U may still write.
-    from starlette.requests import Request
-
-    from omnigent.server import spaces as spaces_routes
-
-    offset = _shifted_clock(monkeypatch, process_wide=True)
-    owner = _Ownership(True)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        space = await _published(client)
-    [gate] = {
-        type(route)._owner_gate
-        for route in app.routes
-        if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
-        is not spaces_routes._no_owner_gate
-    }
-
-    def admitted(method: str) -> tuple[Request, Any]:
-        request = Request(
-            {
-                "type": "http",
-                "app": app,
-                "method": method,
-                "path": f"/v1/spaces/{space['id']}",
-                "headers": [],
-                "query_string": b"",
-                "path_params": {"app_id": space["id"]},
-            }
-        )
-        return request, gate(request, space["id"])
-
-    def end(request: Request) -> Awaitable[None] | None:
-        # As the route ends a request that ran no worker: its count, then its admission.
-        admission = getattr(request.state, "space_admission", None)
-        if admission is not None:
-            admission()
-        release = getattr(request.state, "space_release", None)
-        return release() if release is not None else None
-
-    owner.notify_acquired(space["id"])
-    v, v_decision = admitted("PATCH")
-    offset[0] += 46  # the grace is over
-    u, u_decision = admitted("PATCH")
-    ended_v = end(v)
-    assert ended_v is not None
-    await ended_v
-    r, r_decision = admitted("GET")
-    end(r)
-    ended_u = end(u)
-    assert ended_u is not None
-    await ended_u
-    after, after_decision = admitted("GET")
-    end(after)
-
-    assert v_decision.cache is None and u_decision.cache is None
-    assert r_decision.cache is None  # U counted from its admission, before any await of its own
-    assert after_decision.cache is not None  # with U ended, cached serving resumes
 
 
 @pytest.mark.parametrize("admitted", ["before-the-notification", "while-it-is-stalled"])
