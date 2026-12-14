@@ -55,6 +55,28 @@ def transient_failure(
     return status in TRANSIENT_STATUSES
 
 
+def transient_retries_enabled() -> bool:
+    """Whether this process's ``OMNIGENT_FEATURES`` turns on ``transient_error_retries``."""
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    try:
+        return resolve_feature_flags().enabled(Feature.TRANSIENT_ERROR_RETRIES)
+    except ValueError:
+        return False  # an unreadable OMNIGENT_FEATURES leaves the feature off
+
+
+def transient_wait_reason(response: httpx.Response | None) -> str:
+    """Say why a CLI request waits before it is sent again, e.g. ``"Rate limited by the server"``.
+
+    :param response: The failed response, or ``None`` for a transport failure.
+    """
+    if response is None:
+        return "Couldn't reach the server"
+    if response.status_code == 429:
+        return "Rate limited by the server"
+    return f"Server temporarily unavailable ({response.status_code})"
+
+
 async def retry_unaccepted[T](
     operation: Callable[[float], Awaitable[T]],
     *,

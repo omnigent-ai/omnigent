@@ -22,7 +22,12 @@ import time
 
 import httpx
 
-from omnigent.util.http_retry import retry_wait_seconds, transient_failure
+from omnigent.util.http_retry import (
+    retry_wait_seconds,
+    transient_failure,
+    transient_retries_enabled,
+    transient_wait_reason,
+)
 
 #: How long one request keeps being re-sent before its last 429 is returned.
 RATE_LIMIT_RETRY_BUDGET_S = 60.0
@@ -66,7 +71,7 @@ class RateLimitRetryTransport(httpx.AsyncBaseTransport):
     def __init__(self, transport: httpx.AsyncBaseTransport) -> None:
         self._transport = transport
         self._backoff_s = _INITIAL_BACKOFF_S
-        self._transient = _transient_retries_enabled()
+        self._transient = transient_retries_enabled()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Send *request*, waiting out each 429 while the retry budget lasts.
@@ -115,7 +120,7 @@ class RateLimitRetryTransport(httpx.AsyncBaseTransport):
                 await response.aclose()
             if not _quiet.get():
                 print(
-                    f"{_wait_reason(response)}; retrying in {math.ceil(delay)} s.",
+                    f"{transient_wait_reason(response)}; retrying in {math.ceil(delay)} s.",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -124,21 +129,3 @@ class RateLimitRetryTransport(httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         """Close the wrapped transport."""
         await self._transport.aclose()
-
-
-def _wait_reason(response: httpx.Response | None) -> str:
-    if response is None:
-        return "Couldn't reach the server"
-    if response.status_code == 429:
-        return "Rate limited by the server"
-    return f"Server temporarily unavailable ({response.status_code})"
-
-
-def _transient_retries_enabled() -> bool:
-    """Whether this process's ``OMNIGENT_FEATURES`` turns on transient-error retries."""
-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
-
-    try:
-        return resolve_feature_flags().enabled(Feature.TRANSIENT_ERROR_RETRIES)
-    except ValueError:
-        return False  # an unreadable OMNIGENT_FEATURES leaves the feature off

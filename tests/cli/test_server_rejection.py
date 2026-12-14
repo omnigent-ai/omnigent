@@ -309,3 +309,51 @@ def test_cli_help_documents_the_rejection_exit_codes() -> None:
     assert result.exit_code == 0, result.output
     assert f"{RATE_LIMITED_EXIT_CODE}  Rate limited for longer than" in result.output
     assert f"{BANNED_EXIT_CODE}  An administrator has disabled execution" in result.output
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["feature-on", "feature-off"])
+def test_a_read_rides_out_a_gateway_error_only_with_the_feature(
+    virtual_time: _VirtualTime,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    on: bool,
+) -> None:
+    if on:
+        monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    else:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    client, bodies = _scripted_client((502, {}), (503, {}))
+
+    response = client.get("/v1/sessions/s1")
+
+    assert (response.status_code, len(bodies)) == ((200, 3) if on else (502, 1))
+    err = capsys.readouterr().err
+    assert err.count("Server temporarily unavailable (") == (2 if on else 0)
+
+
+def test_with_the_feature_an_unkeyed_write_is_not_resent_after_a_gateway_error(
+    virtual_time: _VirtualTime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    client, bodies = _scripted_client((502, {}))
+
+    response = client.post("/v1/sessions/s1/events", json={"text": "hi"})
+
+    assert (response.status_code, len(bodies)) == (502, 1)
+
+
+def test_with_the_feature_a_reset_lookup_is_sent_again(
+    virtual_time: _VirtualTime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    sent: list[int] = []
+
+    def send() -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:
+            raise httpx.RemoteProtocolError("Server disconnected")
+        return httpx.Response(200)
+
+    response = send_waiting_out_rate_limits(send, method="GET")
+
+    assert (response.status_code, len(sent)) == (200, 2)
