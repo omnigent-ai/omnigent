@@ -217,13 +217,36 @@ def test_injected_client_does_not_require_optional_sdk(monkeypatch: pytest.Monke
     assert client.get_store().name == "memory-stores/support-memory"
 
 
-@pytest.mark.parametrize("store_id", ["", "   "])
+@pytest.mark.parametrize("store_id", ["", "   ", ".", ".."])
 def test_store_id_is_required(store_id: str) -> None:
-    with pytest.raises(ValueError, match="managed_memory_store_id is required"):
+    # "." and ".." would collapse into parent paths in the store's URL.
+    with pytest.raises(ValueError, match=r"managed_memory_store_id (is required|must not be)"):
         DatabricksManagedMemoryClient(
             store_id,
             workspace_client=cast("WorkspaceClient", _RecordingWorkspaceClient()),
         )
+
+
+@pytest.mark.parametrize("entry_id", [".", ".."])
+def test_dot_entry_ids_are_rejected_before_any_request(
+    client_and_api_client: tuple[DatabricksManagedMemoryClient, _RecordingApiClient],
+    entry_id: str,
+) -> None:
+    """Dot-only entry IDs must not escape the entry's URL path segment."""
+    client, api_client = client_and_api_client
+    entry = cast("ManagedMemoryEntry", object())
+    operations = {
+        "create": lambda: client.create_entry(entry, entry_id=entry_id),
+        "get": lambda: client.get_entry(entry_id),
+        "update": lambda: client.update_entry(entry_id, entry, update_mask="content"),
+        "delete": lambda: client.delete_entry(entry_id),
+    }
+
+    for operation in operations.values():
+        with pytest.raises(ValueError, match=r"entry_id must not be '\.' or '\.\.'"):
+            operation()
+
+    assert api_client.calls == []
 
 
 def test_update_mask_is_required(
