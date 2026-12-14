@@ -127,6 +127,8 @@ ANTIGRAVITY_PERMISSION_STANCE = AcpPermissionStance(
     },
     read_tool_names=frozenset({"read_file", "list_dir", "grep_search", "view_file"}),
     auto_edit_modes=frozenset({"acceptEdits"}),
+    # agy's edit tools name their file TargetFile; AbsolutePath is its file-path argument.
+    edit_path_arguments=frozenset({"TargetFile", "AbsolutePath"}),
 )
 
 ANTIGRAVITY_ACP_EXTENSION = AcpExtension(

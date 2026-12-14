@@ -1621,13 +1621,15 @@ _STANCE = AcpPermissionStance(
     },
     read_tool_names=frozenset({"view_file"}),
     auto_edit_modes=frozenset({"acceptEdits"}),
+    edit_path_arguments=frozenset({"TargetFile"}),
 )
 
 
-def _stance_executor(mode: str) -> AcpExecutor:
+def _stance_executor(mode: str, cwd: Path | None = None) -> AcpExecutor:
     """An executor whose vendor stance serves ``mode``, with no policy wired."""
     extension = AcpExtension(name="test", permission_stance=_STANCE)
-    return AcpExecutor(AcpAgentConfig(command="x", permission_mode=mode), extension=extension)
+    config = AcpAgentConfig(command="x", permission_mode=mode)
+    return AcpExecutor(config, cwd=None if cwd is None else str(cwd), extension=extension)
 
 
 @pytest.mark.asyncio
@@ -1666,19 +1668,109 @@ async def test_stance_still_asks_for_commands(mode: str) -> None:
     ex._elicitation_handler.assert_awaited_once()
 
 
+def _workspace_edit(path: str) -> dict[str, object]:
+    """An agy-shaped edit request naming *path* in both its location and its input."""
+    return {
+        "toolCall": {
+            "title": "Edit a.txt",
+            "kind": "edit",
+            "locations": [{"path": path}],
+            "rawInput": {"TargetFile": path},
+        }
+    }
+
+
 @pytest.mark.asyncio
-async def test_edits_ask_by_default_and_are_answered_under_accept_edits() -> None:
+async def test_edits_ask_by_default_and_are_answered_under_accept_edits(tmp_path: Path) -> None:
     """File edits keep their card until the user picks accept-edits."""
-    edit = {"toolCall": {"title": "Edit a.txt", "kind": "edit"}}
-    asked = _stance_executor("default")
+    edit = _workspace_edit(str(tmp_path / "a.txt"))
+    asked = _stance_executor("default", tmp_path)
     asked._elicitation_handler = AsyncMock(return_value=False)
     assert await asked._decide_permission(edit) == (False, None)
     asked._elicitation_handler.assert_awaited_once()
 
-    accepting = _stance_executor("acceptEdits")
+    accepting = _stance_executor("acceptEdits", tmp_path)
     accepting._elicitation_handler = AsyncMock(return_value=False)
     assert await accepting._decide_permission(edit) == (True, None)
     accepting._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_call", "answered"),
+    [
+        (
+            {"locations": [{"path": "{cwd}/src/a.py"}], "rawInput": {"TargetFile": "src/a.py"}},
+            True,
+        ),
+        ({"locations": [{"path": "{cwd}/a.txt"}, {"path": "{outside}/b.txt"}]}, False),
+        ({"rawInput": {"TargetFile": "{outside}/b.txt"}}, False),
+        ({"rawInput": {"TargetFile": "../b.txt"}}, False),
+        ({"rawInput": {"TargetFile": "{cwd}/.git/config"}}, False),
+        ({"locations": [{"path": "{cwd}/sub/.GIT/hooks/pre-commit"}]}, False),
+        ({"rawInput": {"TargetFile": "{cwd}/escape/b.txt"}}, False),
+        ({"rawInput": {"TargetFile": "file://{cwd}/a.txt"}}, True),
+        ({"rawInput": {"TargetFile": "https://example.com/a.txt"}}, False),
+        ({"rawInput": {"TargetFile": "~/a.txt"}}, False),
+        ({"locations": [{}], "rawInput": {"TargetFile": "{cwd}/a.txt"}}, False),
+        ({}, False),
+    ],
+    ids=[
+        "inside",
+        "one-location-outside",
+        "outside",
+        "relative-escape",
+        "git-dir",
+        "nested-git-dir-any-case",
+        "symlink-out",
+        "file-uri-inside",
+        "other-scheme",
+        "home",
+        "location-without-path",
+        "no-path",
+    ],
+)
+async def test_accept_edits_answers_only_edits_inside_the_workspace(
+    tmp_path: Path, tool_call: dict[str, object], answered: bool
+) -> None:
+    """Accept edits writes without a card only inside the session's cwd, outside ``.git``.
+
+    **What breaks if this fails**: under Accept edits, agy rewrites a file anywhere, or
+    a git hook, with no card.
+    """
+    cwd = tmp_path / "work"
+    outside = tmp_path / "outside"
+    cwd.mkdir()
+    outside.mkdir()
+    (cwd / "escape").symlink_to(outside)
+    filled = json.loads(
+        json.dumps(tool_call).replace("{cwd}", str(cwd)).replace("{outside}", str(outside))
+    )
+    ex = _stance_executor("acceptEdits", cwd)
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    request = {"toolCall": {"title": "Edit", "kind": "edit", **filled}}
+    assert await ex._decide_permission(request) == (answered, None)
+    assert ex._elicitation_handler.await_count == int(not answered)
+
+
+@pytest.mark.asyncio
+async def test_a_bare_edit_request_is_judged_by_the_paths_its_tool_call_announced(
+    tmp_path: Path,
+) -> None:
+    """A request carrying only its id takes its locations and input from its ``tool_call``."""
+    ex = _stance_executor("acceptEdits", tmp_path)
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-9",
+            "kind": "edit",
+            "locations": [{"path": "/etc/hosts"}],
+            "rawInput": {"TargetFile": str(tmp_path / "a.txt")},
+        }
+    )
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": {"toolCallId": "tc-9"}}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
 
 
 def _bridged_stance_executor(mode: str) -> AcpExecutor:
@@ -1977,13 +2069,15 @@ async def test_session_mode_is_not_sent_when_unneeded(modes: object) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["error-reply", "transport"])
-async def test_refused_session_mode_does_not_fail_the_session(failure: str) -> None:
+async def test_refused_session_mode_does_not_fail_the_session(
+    tmp_path: Path, failure: str
+) -> None:
     """A refused mode only changes what the agent asks about, so the session carries on.
 
-    The session still opens, the Omnigent mode is unchanged, and edits are still
-    answered client-side under it.
+    The session still opens, the Omnigent mode is unchanged, and workspace edits are
+    still answered client-side under it.
     """
-    ex = _stance_executor("acceptEdits")
+    ex = _stance_executor("acceptEdits", tmp_path)
     modes = {"currentModeId": "default", "availableModes": [{"id": "accept-edits"}]}
     refusal: object = (
         {"error": {"code": -32602, "message": "no mode"}}
@@ -1998,8 +2092,7 @@ async def test_refused_session_mode_does_not_fail_the_session(failure: str) -> N
     ]
     assert ex._config.permission_mode == "acceptEdits"
     ex._elicitation_handler = AsyncMock(return_value=False)
-    edit = {"toolCall": {"title": "Edit a.txt", "kind": "edit"}}
-    assert await ex._decide_permission(edit) == (True, None)
+    assert await ex._decide_permission(_workspace_edit(str(tmp_path / "a.txt"))) == (True, None)
     ex._elicitation_handler.assert_not_awaited()
 
 
