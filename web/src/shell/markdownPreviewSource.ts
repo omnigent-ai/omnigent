@@ -141,6 +141,28 @@ function locate(
   return null;
 }
 
+// Text a shortcode rendered as an emoji glyph, possibly followed by literal text,
+// starts at the shortcode in the source: a literal copy of the glyph further on
+// (or the shortcode's own letters) must not be mistaken for it.
+function locateEmoji(
+  source: string,
+  value: string,
+  cursor: number,
+  limit: number,
+): [number, number] | null {
+  SHORTCODE_PATTERN.lastIndex = cursor;
+  const shortcode = SHORTCODE_PATTERN.exec(source)?.[0];
+  if (!shortcode || cursor + shortcode.length > limit) return null;
+  const glyph = firstGrapheme(value);
+  EMOJI_PATTERN.lastIndex = 0;
+  if (!glyph || EMOJI_PATTERN.exec(glyph)?.[0] !== glyph) return null;
+  const rest = value.slice(glyph.length);
+  const after = cursor + shortcode.length;
+  if (!rest) return [cursor, after];
+  const tail = source.indexOf(rest, after);
+  return tail !== -1 && tail + rest.length <= limit ? [cursor, tail + rest.length] : null;
+}
+
 // An opening code fence with its info string, through the line break.
 const FENCE_LINE = /^[ \t>]*(?:`{3,}|~{3,})[^\n]*\n/;
 
@@ -224,7 +246,8 @@ export function rehypeSourceOffsets() {
           // between two bold words, say) is part of the selected quote.
           if (!text.value.trim() && (!range || !holdsInlineWhitespace(parent))) continue;
           if (!range && parentRange && source) {
-            range = locate(source, text.value, cursor, parentRange[1]);
+            range = locateEmoji(source, text.value, cursor, parentRange[1]);
+            range ??= locate(source, text.value, cursor, parentRange[1]);
             if (!range) {
               unplaced.push({ index, start: cursor });
               continue;
@@ -499,7 +522,7 @@ function quoteOf(piece: { span: SourceSpan; from: number; to: number }, source: 
   const { alignment, text } = piece.span;
   if (!alignment) return text.data.slice(piece.from, piece.to);
   let quote = "";
-  for (let index = piece.from; index < piece.to; ) {
+  for (let index = piece.from; index < piece.to;) {
     const start = alignment.starts[index];
     const end = alignment.ends[index];
     let next = index + 1;

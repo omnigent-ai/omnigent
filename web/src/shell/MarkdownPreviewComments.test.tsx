@@ -196,10 +196,30 @@ describe("commenting on a selection in the Markdown preview", () => {
     ["indented code in a quote", "> ```\n> a\n>  b\n> ```\n", "a\n b", "a\n b", "a\n>  b"],
     ["a fenced body repeating its language", "```echo\necho\n```\n", "echo", "echo", "echo"],
     ["adjacent emoji", "Done :rocket::fire: ok\n", "\u{1F525} ok", ":fire: ok", ":fire: ok"],
-    ["adjacent emoji before the first", "Done :rocket::fire:\n", "\u{1F680}", ":rocket:", ":rocket:"],
+    [
+      "adjacent emoji before the first",
+      "Done :rocket::fire:\n",
+      "\u{1F680}",
+      ":rocket:",
+      ":rocket:",
+    ],
     ["multiline inline code", "Run `one\ntwo` now\n", "one", "one", "one"],
-    ["multiline inline code across the break", "Run `one\ntwo` now\n", "one two", "one two", "one\ntwo"],
+    [
+      "multiline inline code across the break",
+      "Run `one\ntwo` now\n",
+      "one two",
+      "one two",
+      "one\ntwo",
+    ],
     ["multiline inline code with CRLF", "Run `one\r\ntwo` now\n", "e t", "e t", "e\r\nt"],
+    [
+      "a shortcode before a literal glyph",
+      ":rocket: \u{1F680}\n",
+      "\u{1F680}",
+      ":rocket:",
+      ":rocket:",
+    ],
+    ["letters after a shortcode", "Ship :fire:fi\n", "fi", "fi", "fi"],
     ["a quote's continuation line", "> alpha\n> beta\n", "pha\nbe", "pha\nbe", "pha\n> be"],
     [
       "two paragraphs",
@@ -517,6 +537,28 @@ describe("saved comments in the Markdown preview", () => {
     renderPreview(entitySource, { comments: [after] });
 
     expect(painted.get("md-preview-comment")).toEqual(["am"]);
+  });
+
+  it("places a shortcode glyph and the letters after it at exact offsets", () => {
+    const onSetActiveSelection = vi.fn();
+    renderPreview("Ship :fire:fi\n", { onSetActiveSelection });
+
+    selectRendered("fi");
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+
+    const anchor = onSetActiveSelection.mock.calls[0][0] as ActiveSelection;
+    expect([anchor.start_index, anchor.end_index]).toEqual([11, 13]);
+  });
+
+  it("anchors a leading shortcode glyph to the shortcode, not a later literal glyph", () => {
+    const onSetActiveSelection = vi.fn();
+    renderPreview(":rocket: \u{1F680}\n", { onSetActiveSelection });
+
+    selectRendered("\u{1F680}");
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+
+    const anchor = onSetActiveSelection.mock.calls[0][0] as ActiveSelection;
+    expect([anchor.start_index, anchor.end_index]).toEqual([0, 8]);
   });
 
   it.each([
