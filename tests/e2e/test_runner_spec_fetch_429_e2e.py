@@ -1,8 +1,8 @@
 """E2E: a turn whose agent-spec fetch is rate limited is answered once the limit lifts.
 
 A host-launched runner fetches its session's agent spec
-(``GET /v1/sessions/{id}/agent/contents``) for a turn when it holds no copy, as on
-the turn after the message a session was created with. When the server, or a
+(``GET /v1/sessions/{id}/agent/contents``) for a turn when it holds no current copy,
+as on the first turn after the session's agent is reinstalled. When the server, or a
 proxy in front of it, rate limits that fetch with HTTP 429, the runner must wait
 the limit out and run the turn, rather than fail the turn and leave the message
 unanswered.
@@ -12,8 +12,9 @@ real host daemon through it, so the host and its runner reach the server only
 through the proxy. The proxy forwards every plain HTTP request with
 ``Connection: close``, so it sees each request's head, and pipes WebSocket
 upgrades (the tunnels) unchanged. While a limit lasts, it answers the spec fetch
-with 429 and ``Retry-After: 1``. A first turn shows the path works; a second
-turn is sent while the spec fetch is limited for 20 s.
+with 429 and ``Retry-After: 1``. A first turn shows the path works; then the
+agent is edited and reinstalled, and a second turn is sent while the spec fetch is
+limited for 20 s.
 
 Run with::
 
@@ -39,17 +40,17 @@ import pytest
 from tests._helpers.host import isolated_host
 from tests._helpers.polling import poll_until
 from tests.e2e.conftest import (
+    build_agent_bundle,
     configure_mock_llm,
-    lookup_agent_id,
     poll_session_until_terminal,
     send_user_message_to_session,
-    upload_agent,
 )
 from tests.e2e.helpers import final_assistant_text
 from tests.e2e.test_runner_token_mint_429_e2e import _runner_log_tail
 
 # Runners wait out a rate-limited spec fetch from 0.26.0; the runner-compat CI pins older ones.
-pytestmark = pytest.mark.min_runner_version("0.26.0")
+# Reinstalling an agent through ``POST /v1/agents`` needs a 0.18.0 server.
+pytestmark = [pytest.mark.min_runner_version("0.26.0"), pytest.mark.min_server_version("0.18.0")]
 
 _LIMIT_S = 20.0
 _RETRY_AFTER_S = 1
@@ -186,6 +187,16 @@ def _write_agent(root: Path) -> Path:
     return agent_dir
 
 
+def _install(http_client: httpx.Client, agent_dir: Path) -> str:
+    """Install, or reinstall, *agent_dir* as the user's agent, as ``omnigent agent add`` does."""
+    response = http_client.post(
+        "/v1/agents",
+        files={"bundle": ("agent.tar.gz", build_agent_bundle(agent_dir), "application/gzip")},
+    )
+    assert response.is_success, f"install failed: HTTP {response.status_code} {response.text}"
+    return str(response.json()["id"])
+
+
 def _message(marker: str) -> dict[str, object]:
     text = f"Reply with exactly the literal string {marker} and nothing else."
     return {
@@ -234,14 +245,15 @@ def test_turn_with_a_rate_limited_spec_fetch_is_answered_after_the_limit(
             env={"OPENAI_BASE_URL": f"{mock_llm_server_url}/v1", "OPENAI_API_KEY": "mock-key"},
             ready=lambda host: host.wait_online(http_client, timeout=60),
         ) as host:
-            agent_name = upload_agent(http_client, _write_agent(tmp_path))
+            agent_dir = _write_agent(tmp_path)
+            agent_id = _install(http_client, agent_dir)
             workspace = tmp_path / "workspace"
             workspace.mkdir()
             # The session starts with its first message, as the web composer's new chat does.
             created = http_client.post(
                 "/v1/sessions",
                 json={
-                    "agent_id": lookup_agent_id(http_client, agent_name),
+                    "agent_id": agent_id,
                     "host_id": host.host_id,
                     "workspace": str(workspace),
                     "initial_items": [_message(markers["WARM"])],
@@ -252,6 +264,12 @@ def test_turn_with_a_rate_limited_spec_fetch_is_answered_after_the_limit(
 
             # Positive control: that first turn, whose spec fetch goes through, is answered.
             poll_until(lambda: _replied(http_client, session_id, markers["WARM"]), timeout_s=120)
+
+            # The runner keeps the spec it loaded for that turn. Reinstalling the edited agent
+            # gives the next turn a new revision, so the runner must fetch the spec again.
+            spec = agent_dir / f"{agent_dir.name}.yaml"
+            spec.write_text(spec.read_text().replace("exactly.", "exactly and briefly.", 1))
+            assert _install(http_client, agent_dir) == agent_id
 
             proxy.limit(_LIMIT_S)
             limited_at = time.monotonic()
