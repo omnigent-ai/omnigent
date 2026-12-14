@@ -531,6 +531,85 @@ async def test_reconnecting_session_stream_replays_only_unanswered_forms() -> No
             pending_elicitations.reset_for_tests()
 
 
+@pytest.mark.parametrize("successor", [False, True])
+async def test_dead_sdk_harness_drops_only_its_own_pending_forms(successor: bool) -> None:
+    from omnigent.runner import create_runner_app
+    from omnigent.runtime import pending_elicitations
+    from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
+    from tests.runner.helpers import NullServerClient
+
+    def prompt(elicitation_id: str) -> dict[str, Any]:
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {"mode": "form", "message": "Choose", "requestedSchema": ENV_SCHEMA},
+        }
+
+    dead = prompt("elicit_claude_mcp_dead")
+    runner_owned = prompt("elicit_runner_approval")
+    next_turn = prompt("elicit_claude_mcp_successor")
+
+    class DeadHarness(_ScriptedHarnessClient):
+        @asynccontextmanager
+        async def stream(self, *_args: Any, **_kwargs: Any) -> Any:
+            async def frames() -> Any:
+                yield _sse({"type": "response.created", "response": {"id": "resp_dead"}})
+                yield _sse(dead)
+                pending_elicitations.record_publish(SESSION, runner_owned)
+                if successor:
+                    app.state.begin_turn_slot(SESSION)
+                    app.state.live_response_id[SESSION] = "resp_successor"
+                    pending_elicitations.record_publish(SESSION, next_turn)
+                # A killed process cannot emit its scaffold's finally/resolve event.
+                raise httpx.ReadError("harness process exited")
+
+            yield SimpleNamespace(status_code=200, aiter_text=frames)
+
+    app = create_runner_app(
+        process_manager=cast(Any, _FakeProcessManager(DeadHarness([]))),
+        server_client=cast(Any, NullServerClient()),
+    )
+    pending_elicitations.reset_for_tests()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            response = await client.post(
+                f"/v1/sessions/{SESSION}/events?stream=true",
+                json={"type": "message", "role": "user", "model": "fixture", "content": "Ask"},
+            )
+        assert ("response.failed" in response.text) is not successor
+        if successor:
+            assert app.state.live_response_id[SESSION] == "resp_successor"
+        expected = [runner_owned, next_turn] if successor else [runner_owned]
+        assert pending_elicitations.snapshot_for(SESSION) == expected
+        queue = app.state.session_event_queues[SESSION]
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        assert {
+            "type": "response.elicitation_resolved",
+            "elicitation_id": dead["elicitation_id"],
+            "reason": "unanswered",
+        } in events
+        # A fresh server must receive only prompts whose awaiters survived.
+        app.state.drain_session_streams()
+        endpoint = next(
+            route.endpoint
+            for route in app.routes
+            if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream"
+        )
+        stream = (await endpoint(SESSION)).body_iterator
+        await anext(stream)
+        for pending in expected:
+            frame = await anext(stream)
+            assert json.loads(frame.decode().removeprefix("data: ")) == pending
+        assert await anext(stream) == b"data: [DONE]\n\n"
+        await stream.aclose()
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
 async def _elicit_with_schema(schema: dict[str, Any], resolve: Any) -> Any:
     """Drive the real inline callback against *schema*, resolving mid-park."""
     manager = RunnerMcpManager(server_client=cast(Any, _StubServerClient()))
