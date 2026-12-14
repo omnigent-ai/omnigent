@@ -916,9 +916,9 @@ class TriggerCheckRunner:
         self._deps = deps
         self._settings = settings
         self._fire_identity = fire_identity
-        self._abandoned: set[asyncio.Task[bool]] = set()
+        self._abandoned: set[asyncio.Task[bool | None]] = set()
 
-    async def __call__(self, task: ScheduledTask, now: int) -> bool:
+    async def __call__(self, task: ScheduledTask, now: int) -> bool | None:
         lifecycle = asyncio.create_task(self._lifecycle(task, now))
         try:
             done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
@@ -939,7 +939,7 @@ class TriggerCheckRunner:
         except Exception:  # noqa: BLE001
             return _inconclusive(task, "error")
 
-    async def _lifecycle(self, task: ScheduledTask, now: int) -> bool:
+    async def _lifecycle(self, task: ScheduledTask, now: int) -> bool | None:
         # Bound here, so the conversation read, runner routing and label writes all act in the
         # task's workspace. The owner's identity is entered first, as a fire enters it.
         with workspace_scope(task.workspace_id):
@@ -950,7 +950,7 @@ class TriggerCheckRunner:
                     return _inconclusive(task, "not_authorized")
                 return await _run_trigger_check(self._deps, task, now, self._settings)
 
-    def _abandon(self, lifecycle: asyncio.Task[bool]) -> None:
+    def _abandon(self, lifecycle: asyncio.Task[bool | None]) -> None:
         """Cancel a lifecycle task that has not answered, and keep it until it finishes."""
         lifecycle.cancel()
         self._abandoned.add(lifecycle)
@@ -983,8 +983,8 @@ def build_trigger_check(
 # The conversation labels a check reads, in one projected read with the routing keys.
 
 
-def _inconclusive(task: ScheduledTask, reason: str) -> bool:
-    """Log why a check gave no definite answer, so its poll is sent. Always returns False."""
+def _inconclusive(task: ScheduledTask, reason: str) -> None:
+    """Log why a check gave no definite answer; ``None`` leaves the poll to the fallback."""
     _logger.info(
         "Trigger check for task %s was inconclusive (%s); sending its prompt",
         task.id,
@@ -996,7 +996,6 @@ def _inconclusive(task: ScheduledTask, reason: str) -> bool:
             reason=reason,
         ),
     )
-    return False
 
 
 async def _runner_result(response: Any) -> dict[str, Any] | None:
@@ -1255,12 +1254,14 @@ async def _run_trigger_check(
     task: ScheduledTask,
     now: int,
     resolver: TriggerPollResolver,
-) -> bool:
+) -> bool | None:
     """Whether a trigger automation's source has nothing new since its last check.
 
-    Returns ``True`` only for a definite "nothing new", and then stores the check time. A
-    "new" answer stores its keys as seen when the poll goes out, so the next check does
-    not report them again. Labels written under another trigger configuration are ignored.
+    Returns ``True`` only for a definite "nothing new", and then stores the check time;
+    ``False`` for definite new items (or a poll that is due anyway), and ``None`` when the
+    check cannot decide. A "new" answer stores its keys as seen when the poll goes out,
+    so the next check does not report them again. Labels written under another trigger
+    configuration are ignored.
     The runner is read without being woken; with no live runner the poll is sent as usual.
 
     The check runs inside one agent-read scope, so the admission read and the
@@ -1275,7 +1276,7 @@ async def _run_trigger_check_once(
     task: ScheduledTask,
     now: int,
     resolver: TriggerPollResolver,
-) -> bool:
+) -> bool | None:
     from omnigent.server.routes.sessions import _get_runner_client
 
     # A store without conditional label writes cannot safely run checks.
@@ -1293,7 +1294,7 @@ async def _run_trigger_check_once(
     config = parse_trigger_config(task.prompt)
     adapter = trigger_check_adapter(config.get("source")) if config is not None else None
     if config is None or adapter is None or task.session_id is None:
-        return False
+        return None
     # Bounded by the header and body caps; hashed off the event loop.
     reason = await asyncio.to_thread(trigger_prompt_certifiable, task.prompt)
     if reason is not None:
@@ -1475,7 +1476,10 @@ async def _run_trigger_check_once(
             fingerprint,
             polls_needed=0,
         )
-        return False
+        # An unseen item on the page is new; a page of handled items decides nothing.
+        if any(item_key_hash(key) not in handled for key in result.keys):
+            return False
+        return _inconclusive(task, "incomplete_page")
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
     accepted = parse_accepted(accepted_label, fingerprint)
     polls_needed = max(1, -(-len(unseen) // TRIGGER_CHECK_MAX_HANDLED_PER_POLL))

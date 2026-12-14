@@ -33,6 +33,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.scheduled import fire as fire_mod
 from omnigent.server.scheduled import trigger_check as trigger_check_module
 from omnigent.server.scheduled.dispatch_scheduler import (
+    TRIGGER_POLL_SECONDS,
     FireIdentityRevoked,
     PersistentTaskScheduler,
 )
@@ -754,7 +755,7 @@ async def test_a_deployment_adapter_returning_an_oversized_part_declines(
     register_trigger_check_adapter("fake", _Unbounded())
     caplog.set_level(logging.INFO)
 
-    assert await check(store.get(task_id), NOW) is False
+    assert await check(store.get(task_id), NOW) is None
     assert _inconclusive_reasons(caplog) == ["result_unknown"]
 
     saved = conversation_store.get_conversation(
@@ -867,7 +868,7 @@ async def test_a_long_template_body_still_checks_but_an_oversized_header_does_no
     )
     assert parse_trigger_config(versioned) == {"source": "fake", "event": "new"}
     assert trigger_prompt_certifiable(versioned) == "prompt_version_unsupported"
-    assert await check(_task(store, seed="enormous-version", prompt=versioned), NOW) is False
+    assert await check(_task(store, seed="enormous-version", prompt=versioned), NOW) is None
 
     # A body longer than the certification bound is never hashed: the check is
     # inconclusive with its own reason and the poll is sent, before any
@@ -884,7 +885,7 @@ async def test_a_long_template_body_still_checks_but_an_oversized_header_does_no
     )
     assert parse_trigger_config(task.prompt) is not None
     assert trigger_prompt_certifiable(task.prompt) == "prompt_oversized"
-    assert await check(task, NOW) is False
+    assert await check(task, NOW) is None
 
 
 async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
@@ -902,7 +903,7 @@ async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
     _connect(monkeypatch, runner)
     conversations = _Conversations()
 
-    assert await _check(store, conversations, _task(store), adapter_answer=False) is False
+    assert await _check(store, conversations, _task(store), adapter_answer=False) is None
 
     assert [call["method"] for call in runner.calls] == ["tools/list"]
     assert conversations.writes == []
@@ -922,7 +923,7 @@ async def test_an_unusable_answer_sends_the_poll_and_keeps_the_cursor(
     _connect(monkeypatch, runner)
     conversations = _Conversations()
 
-    assert await _check(store, conversations, _task(store), adapter_answer) is False, reason
+    assert await _check(store, conversations, _task(store), adapter_answer) is None, reason
     assert conversations.writes == []
 
 
@@ -965,7 +966,7 @@ async def test_an_adapter_error_sends_the_poll(store, monkeypatch) -> None:
 
     assert (
         await anchored_trigger_check(_deps(conversations, task_store=store))(_task(store), NOW)
-        is False
+        is None
     )
     assert conversations.writes == []
 
@@ -984,7 +985,7 @@ async def test_a_partial_tool_discovery_sends_the_poll_without_a_search(
     connect = _connect(monkeypatch, runner)
     conversations = _Conversations()
 
-    assert await _check(store, conversations, _task(store), adapter_answer=False) is False
+    assert await _check(store, conversations, _task(store), adapter_answer=False) is None
 
     assert [call["method"] for call in runner.calls] == ["tools/list"]
     assert conversations.writes == []
@@ -1675,7 +1676,7 @@ async def test_an_offline_runner_logs_one_reason_and_sends(
         await anchored_trigger_check(deps)(
             _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id), NOW
         )
-        is False
+        is None
     )
 
     saved = conversation_store.get_conversation(conversation_id, label_keys=None)
@@ -2039,7 +2040,7 @@ async def test_disabling_the_feature_stops_a_check_before_its_call_and_writes(st
     enabled["on"] = False
     gate.set()
 
-    assert await pending is False
+    assert await pending is None
     assert runner.calls == []
     assert conversations.writes == []
 
@@ -2065,7 +2066,7 @@ async def test_disabling_a_trigger_through_the_hook_stops_its_check_before_its_r
     enabled["on"] = False
     gate.set()
 
-    assert await pending is False
+    assert await pending is None
     assert not any(call["method"] == "tools/call" for call in runner.calls)
     assert conversations.writes == []
 
@@ -2168,7 +2169,7 @@ async def test_an_owner_whose_automations_gate_is_off_is_refused_before_any_runn
         store, monkeypatch, _Permissions(), app_state=SimpleNamespace(automations=False)
     )
 
-    assert result is False
+    assert result is None
     lookup.assert_not_awaited()
     assert runner.calls == []
     assert conversations.writes == []
@@ -2182,7 +2183,7 @@ async def test_a_revoked_owner_registration_is_refused_before_any_runner_call(
         store, monkeypatch, _Permissions(owner_exists=False)
     )
 
-    assert result is False
+    assert result is None
     lookup.assert_not_awaited()
     assert runner.calls == []
     assert conversations.writes == []
@@ -2195,7 +2196,7 @@ async def test_a_lost_manager_session_ownership_is_refused_before_any_runner_cal
         store, monkeypatch, _Permissions(may_own_session=False)
     )
 
-    assert result is False
+    assert result is None
     lookup.assert_not_awaited()
     assert runner.calls == []
     assert conversations.writes == []
@@ -2208,7 +2209,7 @@ async def test_a_revoked_fire_identity_is_refused_before_any_runner_call(
         store, monkeypatch, _Permissions(), fire_identity=_RevokedIdentity()
     )
 
-    assert result is False
+    assert result is None
     lookup.assert_not_awaited()
     assert runner.calls == []
     assert conversations.writes == []
@@ -2329,7 +2330,7 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
         edited = store.get(task.id)
         assert (
             await anchored_trigger_check(_deps(conversations, task_store=store))(edited, NOW)
-            is False
+            is None
         )
         assert conversations.labels == {}
 
@@ -2374,7 +2375,7 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
         store.update(task.id, last_run_at=NOW - 60)
         edited = store.get(task.id)
         result = await anchored_trigger_check(_deps(conversations, task_store=store))(edited, NOW)
-        assert result is False  # no trustworthy window: the poll goes out
+        assert result is None  # no trustworthy window: the poll goes out
         # The old-scope acceptance is not evidence for the new scope — its
         # fingerprint does not match — so the check has no window at all: no
         # search runs, and the old unhandled item is left for the poll the
@@ -2465,7 +2466,7 @@ async def test_disabling_while_the_call_is_held_writes_no_label(
     enabled["on"] = False
     gate.set()
 
-    assert await pending is False
+    assert await pending is None
     assert conversations.writes == []
 
 
@@ -2565,7 +2566,7 @@ async def test_admission_refuses_the_manager_it_refuses_on_a_real_store(
             deps = replace(deps, agent_store=_SdkAgents(), agent_cache=_SdkAgentCache())
 
         # Refused, so the poll is sent: no runner lookup, no call, and no label written.
-        assert await anchored_trigger_check(deps)(store.get(task.id), NOW) is False
+        assert await anchored_trigger_check(deps)(store.get(task.id), NOW) is None
         lookup.assert_not_awaited()
         stored = conversation_store.get_conversation(conversation.id).labels
         written = [
@@ -2585,7 +2586,7 @@ async def test_a_capped_task_is_not_checked_when_a_policy_store_is_configured(
     task = replace(_task(store, prompt=GITHUB_PROMPT), max_cost_usd=2.0)
     deps = replace(_deps(_Conversations(), task_store=store), policy_store=Mock())
 
-    assert await anchored_trigger_check(deps)(task, NOW) is False
+    assert await anchored_trigger_check(deps)(task, NOW) is None
     lookup.assert_not_awaited()
 
 
@@ -2602,7 +2603,7 @@ async def test_a_manager_with_more_repositories_than_the_projection_is_not_autho
     register_builtin_trigger_check_adapters()
     task = _task(store, prompt=GITHUB_PROMPT)
 
-    assert await anchored_trigger_check(_deps(conversations, task_store=store))(task, NOW) is False
+    assert await anchored_trigger_check(_deps(conversations, task_store=store))(task, NOW) is None
     lookup.assert_not_awaited()
 
 
@@ -2631,7 +2632,9 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
         page = [{"html_url": f"https://example.test/owner/repo/issues/{n}"} for n in range(5)]
     runner.reply = {"result": {"output": json.dumps({"total_count": 25, "items": page})}}
     _record_poll(store, task_id, NOW + 60, conversation=conversations)
-    assert await _check_stored(store, conversations, task_id, NOW + 120) is False
+    # A page showing an unseen item is new; one of handled items decides nothing.
+    expected = None if already_seen else False
+    assert await _check_stored(store, conversations, task_id, NOW + 120) is expected
     marker_state = {k: v for k, v in conversations.labels.items() if k != ACCEPTED_LABEL}
     assert SEEN_LABEL in marker_state
 
@@ -2641,7 +2644,7 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
     # source call at all.
     searches_before = len(runner.calls)
     _record_poll(store, task_id, NOW + 180, conversation=conversations)
-    assert await _check_stored(store, conversations, task_id, NOW + 240) is False
+    assert await _check_stored(store, conversations, task_id, NOW + 240) is None
     assert len(runner.calls) == searches_before, "the marker is not retried"
     later = {k: v for k, v in conversations.labels.items() if k != ACCEPTED_LABEL}
     assert later == marker_state, "the standing marker is left unchanged"
@@ -2801,7 +2804,7 @@ async def test_a_slow_check_times_out_and_sends_the_poll(
         _deps(conversations, task_store=store), _resolver(True), identity
     )
 
-    assert await check(_task(store), NOW) is False
+    assert await check(_task(store), NOW) is None
 
     assert _inconclusive_reasons(caplog) == ["timeout"]
     if stall == "slow-call":
@@ -3164,7 +3167,7 @@ async def test_a_failed_call_makes_the_whole_check_inconclusive_and_records_noth
     conversations = _Conversations()
     task = _task(store, prompt=_scoped_prompt("a, b"))
 
-    assert await anchored_trigger_check(_deps(conversations, task_store=store))(task, NOW) is False
+    assert await anchored_trigger_check(_deps(conversations, task_store=store))(task, NOW) is None
 
     # The first call answered, but its result is not recorded.
     assert conversations.writes == []
@@ -3184,7 +3187,7 @@ async def test_a_plan_over_the_call_bound_is_declined_without_any_call(
     conversations = _Conversations()
     task = _task(store, prompt=_scoped_prompt(scopes))
 
-    assert await anchored_trigger_check(_deps(conversations, task_store=store))(task, NOW) is False
+    assert await anchored_trigger_check(_deps(conversations, task_store=store))(task, NOW) is None
 
     assert _tool_calls(runner) == []
     assert conversations.writes == []
@@ -3208,7 +3211,7 @@ async def test_disabling_between_calls_makes_no_further_call_and_writes_nothing(
         _deps(conversations, task_store=store), _resolver(lambda: enabled["on"])
     )
 
-    assert await check(task, NOW) is False
+    assert await check(task, NOW) is None
 
     assert _tool_calls(runner) == ["a"]
     assert conversations.writes == []
@@ -3802,7 +3805,7 @@ async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = anchored_trigger_check(_deps(conversation_store, task_store=store))
 
-    assert await check(store.get(task_id), NOW) is False
+    assert await check(store.get(task_id), NOW) is None
     # Parsing was never entered — observed outside the check, where the
     # inconclusive fallback cannot swallow the proof — and no state moved.
     assert json_reads == []
@@ -3842,7 +3845,7 @@ async def test_an_old_runner_answers_the_harness_fallback_with_its_own_listing(
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = anchored_trigger_check(_deps(conversation_store, task_store=store))
 
-    assert await check(store.get(task_id), NOW) is False
+    assert await check(store.get(task_id), NOW) is None
     # The fallback listing was asked for and answered with the session's own.
     assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list"]
     saved = conversation_store.get_conversation(
@@ -4070,7 +4073,7 @@ async def test_an_unrecordable_result_keeps_its_search_window(
         await anchored_trigger_check(_deps(conversation_store, task_store=store))(
             store.get(task_id), NOW + 120
         )
-        is False
+        is None
     ), "the marker's poll is sent, never a skip"
     assert len(runner.calls) == searches_before, "the window is not retried"
     still = marker_of(conversation_id, task_id)
@@ -4100,7 +4103,7 @@ async def test_a_failed_check_and_refused_delivery_keep_the_accepted_window(
         await anchored_trigger_check(_deps(conversation_store, task_store=store))(
             store.get(task.id), NOW
         )
-        is False
+        is None
     )
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=trigger_check_label_keys(task.id)
@@ -4347,7 +4350,7 @@ async def test_an_edited_trigger_anchors_only_on_its_own_acceptance(
     # B's first check has no trustworthy window — A's acceptance does not
     # transfer — so it polls without skipping, and B's older item is not
     # silently covered by an empty answer.
-    assert await check(store.get(task_id), NOW + 60) is False
+    assert await check(store.get(task_id), NOW + 60) is None
     assert runner.calls == [], "no window, no source search to trust"
 
     # An accepted poll under B replaces the accepted label with B's own.
@@ -4516,7 +4519,7 @@ async def test_an_incomplete_marker_is_retried_once_per_safety_window(
         await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
             store.get(task_id), NOW + 60
         )
-        is False
+        is None
     )
     assert len(search_calls()) == searches, "no retry inside the safety window"
 
@@ -4545,7 +4548,7 @@ async def test_an_incomplete_marker_is_retried_once_per_safety_window(
         await _build_trigger_check_real(_deps(conversation_store, task_store=store))(
             store.get(task_id), after_window + 60
         )
-        is False
+        is None
     )
     assert len(search_calls()) == searches + 1, "the refreshed clock holds the next window"
 
@@ -4605,7 +4608,7 @@ async def test_a_store_without_conditional_writes_never_checks(
         outcome = await _build_trigger_check_real(_deps(target, task_store=store))(
             store.get(task_id), NOW
         )
-        assert outcome is False
+        assert outcome is None
         lookup.assert_not_awaited()
         assert runner.calls == [], "no runner request was made"
         saved = conversation_store.get_conversation(
@@ -4782,6 +4785,48 @@ async def test_an_overflow_markers_owed_polls_survive_a_smaller_answer(
     replaced = marker_state()
     assert replaced is not None
     assert replaced[1] == {item_key_hash(f"{scope}#0") for scope in ("a", "b", "c", "d")}
+
+
+@pytest.mark.parametrize("failure", ["http-error", "timeout"])
+async def test_a_failing_real_check_never_polls_faster_than_the_base_interval(
+    store, monkeypatch, github_builtin, failure: str
+) -> None:
+    # The real checker answers a runner HTTP failure or a timeout as undecided,
+    # not as new items: under a 30-second cadence over the 120-second base, no
+    # full poll goes out until the base interval has passed since the last one.
+    runner = _github_runner(_search())
+    if failure == "http-error":
+        runner.status = 500
+    else:
+        monkeypatch.setattr(fire_mod, "TRIGGER_CHECK_TIMEOUT_SECONDS", 0.2)
+        runner.delay = 1.0
+    _connect(monkeypatch, runner)
+    last_poll = NOW + 520
+    task = _task(store, prompt=GITHUB_PROMPT, last_run_at=last_poll)
+    scheduler, clock = _scheduler(
+        store, trigger_check=None, hook=lambda _task: TriggerPollSettings(check_seconds=30)
+    )
+    scheduler._trigger_check = anchored_trigger_check(
+        _deps(_Conversations(), task_store=store), scheduler._trigger_poll
+    )
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+
+    fired_at = None
+    clock["now"] = task.next_run_at
+    for _ in range(6):
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        await _settle_checks(scheduler)
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        if fire.await_count:
+            fired_at = clock["now"]
+            break
+        clock["now"] = store.get(task.id).next_run_at
+    assert fired_at is not None, "the undecided checks still poll once the interval passes"
+    assert fired_at - last_poll >= TRIGGER_POLL_SECONDS, "no full poll before the base interval"
+    assert runner.calls, "the real check reached the runner and failed there"
 
 
 async def test_a_check_cadence_never_speeds_full_polls(store, monkeypatch) -> None:

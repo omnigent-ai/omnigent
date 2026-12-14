@@ -530,9 +530,10 @@ FireStagger = Callable[[], float]
 # Given the current time, when a trigger automation's busy session should next be checked,
 # skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
 BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
-# Given a due trigger automation and the time, whether nothing new arrived since its last check,
-# so the poll can be skipped. Asked only for trigger automations whose check is enabled.
-TriggerCheck = Callable[[ScheduledTask, int], Coroutine[Any, Any, bool]]
+# Given a due trigger automation and the time: True when nothing new arrived since its last
+# check (skip the poll), False for new items (poll now), None when it cannot decide (the
+# fallback polls at the base interval). Asked only for triggers whose check is enabled.
+TriggerCheck = Callable[[ScheduledTask, int], Coroutine[Any, Any, bool | None]]
 # Whether the session an automation continues is still busy with an earlier prompt. Asked
 # only for automations whose ``overlap_mode`` isn't ``allow`` and that have no unfinished run.
 SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
@@ -572,7 +573,7 @@ class _TriggerCheckRun:
     occurrence: int
     fingerprint: str
     session_id: str | None
-    check: asyncio.Task[bool]
+    check: asyncio.Task[bool | None]
     task: ScheduledTask
     started_at: int
 
@@ -1228,6 +1229,8 @@ class PersistentTaskScheduler:
             unchanged = run.check.result()
         except Exception:
             _logger.exception("Trigger check for task %s failed; sending its prompt", task.id)
+            return await self._undecided(task, now)
+        if unchanged is None:
             return await self._undecided(task, now)
         if not unchanged:
             return "send"

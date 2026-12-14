@@ -1411,12 +1411,7 @@ class McpServerConnection:
             # full parent env, so strip the runner tunnel binding token
             # first: an MCP server command is spec-author code.
             env=(
-                # An exact environment is never merged with the runner's: the
-                # caller resolved the owning session's environment, and a
-                # variable that session unset must stay unset in the child. The
-                # SDK would fill any of its default variables the environment
-                # omits, so an exact environment with a gap cannot reproduce the
-                # session and was refused above.
+                # An exact env is the session's own; never merge the runner's.
                 dict(self.config.env)
                 if self.exact_env
                 else (
