@@ -44,10 +44,11 @@ Code has the same Keychain split). A non-empty ``access_token`` /
 counts as a completed login. When no file carries one, macOS asks the CLI
 itself via :func:`omnigent.onboarding.harness_install.harness_cli_logged_in`,
 which runs ``agy models`` (exit 0 only when signed in) and so reads the
-credential wherever agy stored it, Keychain included; Linux instead queries
-the OS keyring directly (:func:`_agy_linux_keyring_has_token`) rather than
-paying for an ``agy models`` round trip (which fetches the model list over the
-network) on every readiness refresh.
+credential wherever agy stored it, Keychain included; Linux instead checks
+the OS keyring *for presence only* (:func:`_agy_linux_keyring_has_token`) —
+never reading the token's value — rather than paying for an ``agy models``
+round trip (which fetches the model list over the network) on every
+readiness refresh.
 
 The macOS fallback asks the CLI rather than inspecting
 ``~/.gemini/antigravity-cli/settings.json`` because omnigent's own CLI launch
@@ -68,7 +69,8 @@ remains the authoritative check.
 
 This module feeds a readiness path that must never raise, so every probe turns
 failure — an unreadable home, a missing ``agy`` binary, a hung or non-zero
-``agy models``, or an unavailable/locked/slow OS keyring — into ``False``.
+``agy models``, or an unavailable, slow, or killed-on-timeout OS keyring probe
+— into ``False``.
 """
 
 from __future__ import annotations
@@ -77,9 +79,9 @@ import json
 import os
 import subprocess
 import sys
-import threading
 from pathlib import Path
 
+from omnigent.inner._proc import run_isolated
 from omnigent.onboarding import harness_install
 from omnigent.onboarding.provider_config import GEMINI_FAMILY
 
@@ -111,135 +113,112 @@ _GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
 #     label: "Password for 'antigravity' on 'gemini'"
 #
 # — which is the Linux Secret Service naming convention both zalando/go-keyring
-# and Python's ``keyring`` package use, so
-# ``keyring.get_password(_AGY_LINUX_KEYRING_SERVICE, _AGY_LINUX_KEYRING_USERNAME)``
-# reads the same entry agy itself loads.
+# and the ``secretstorage``/``keyring`` packages use, so searching for these
+# two attributes (:func:`_agy_linux_keyring_present_sync`) matches the same
+# entry agy itself loads.
 _AGY_LINUX_KEYRING_SERVICE = "gemini"
 _AGY_LINUX_KEYRING_USERNAME = "antigravity"
 
-# Bounds the Secret Service probe. Neither ``keyring`` nor the underlying D-Bus
-# call takes a timeout, and a locked backend can block on an interactive unlock
-# prompt that nobody is there to answer; readiness runs periodically and must
-# not stall on that. This is a local IPC round trip, not a network call.
+# Bounds the probe subprocess (see :func:`_agy_linux_keyring_has_token`).
+# ``search_items`` itself is a fast local D-Bus round trip (confirmed live:
+# sub-millisecond — see that function's docstring for why it cannot prompt or
+# block on user input), so this is defense against a wedged D-Bus daemon, not
+# against an interactive prompt. Not a network call.
 _AGY_LINUX_KEYRING_PROBE_TIMEOUT_S = 2.0
 
-# Single-flight state for the probe thread. Readiness polls periodically and
-# concurrently (one call per harness spelling, see
-# ``_harness_availability_core``'s ``ThreadPoolExecutor``), so without this a
-# keyring stuck on an unanswered unlock prompt would get a fresh thread (and a
-# fresh attempt to reach the backend) on every single poll, forever — "a
-# blocked thread behind on EVERY periodic readiness poll". Guarded by
-# :data:`_keyring_probe_lock`; only :func:`_agy_linux_keyring_has_token` and
-# the probe thread it starts touch these.
-_keyring_probe_lock = threading.Lock()
-_keyring_probe_thread: threading.Thread | None = None
-_keyring_probe_outcome: bool | None = None
+# The subprocess entry point: import the tested function below and translate
+# its boolean into an exit code, so the parent never has to parse stdout (and
+# so nothing — not even a non-secret value — crosses the process boundary).
+_AGY_LINUX_KEYRING_PROBE_COMMAND = (
+    "import sys\n"
+    "from omnigent.onboarding.gemini_auth import _agy_linux_keyring_present_sync\n"
+    "sys.exit(0 if _agy_linux_keyring_present_sync() else 1)\n"
+)
 
 
-def _agy_linux_keyring_collection_locked() -> bool | None:
-    """Best-effort, prompt-free check of whether the Secret Service is locked.
+def _agy_linux_keyring_present_sync() -> bool:
+    """Return whether agy's Linux Secret Service entry exists — never its value.
 
-    Reads the default collection's ``Locked`` D-Bus property directly through
-    ``secretstorage`` (the library backing ``keyring``'s own Linux Secret
-    Service implementation) instead of going through
-    ``keyring.get_password``, which first *unlocks* the collection —
-    prompting interactively when it is locked — before searching it. A
-    property read never prompts.
+    Calls :func:`secretstorage.search_items` directly with the agy entry's
+    attributes (:data:`_AGY_LINUX_KEYRING_SERVICE` /
+    :data:`_AGY_LINUX_KEYRING_USERNAME`). This is the raw Secret Service
+    ``SearchItems`` D-Bus method, which matches items by attribute across
+    *both* locked and unlocked collections and never unlocks anything —
+    confirmed against both package sources: ``secretstorage``'s own
+    ``Item``/``Collection`` property reads (``is_locked``, ``get_attributes``,
+    ``get_label``, and the plain ``SearchItems`` call this function makes) do
+    not call ``unlock()``; only ``keyring``'s *own* Linux backend
+    (``keyring.backends.SecretService.Keyring.get_preferred_collection``)
+    explicitly calls ``collection.unlock()`` when locked, which is what
+    prompts interactively — a step this function never takes, and
+    ``get_secret()`` (the one call that would read the token's value) is
+    never made either. Confirmed live: for the real agy entry on a
+    keyring-backed host, ``search_items`` with these two attributes returns
+    the matching item in under a millisecond, locked or not.
 
-    :returns: ``True`` when the collection reports locked, ``False`` when it
-        reports unlocked, or ``None`` when the check itself is inconclusive
+    This function has no process-specific behavior, so tests call it
+    in-process; :func:`_agy_linux_keyring_has_token` is the one that runs it
+    inside a bounded, killable subprocess.
+
+    Never raises.
+
+    :returns: ``True`` when a matching Secret Service item exists (locked or
+        unlocked); ``False`` on no match, a missing/unavailable backend
         (``secretstorage`` not installed, no D-Bus session, a different Linux
-        keyring backend such as kwallet, or any other failure) — callers then
-        fall back to the ordinary ``keyring.get_password`` probe rather than
-        being blocked by an inconclusive lock check.
+        keyring backend such as kwallet), or any other failure.
     """
     try:
         import secretstorage
 
         connection = secretstorage.dbus_init()
         try:
-            return secretstorage.get_default_collection(connection).is_locked()
+            items = secretstorage.search_items(
+                connection,
+                {"service": _AGY_LINUX_KEYRING_SERVICE, "username": _AGY_LINUX_KEYRING_USERNAME},
+            )
+            return next(items, None) is not None
         finally:
             connection.close()
     except Exception:
-        return None
-
-
-def _run_agy_linux_keyring_probe() -> None:
-    """Resolve and record the outcome of a single keyring probe.
-
-    Runs on the dedicated probe thread started by
-    :func:`_agy_linux_keyring_has_token`. Checks the locked state first
-    (:func:`_agy_linux_keyring_collection_locked`) so a locked backend reads
-    as "no credential" without triggering an interactive unlock prompt; only
-    when that check is unlocked or inconclusive does it query the credential
-    itself. Writes the boolean outcome to :data:`_keyring_probe_outcome` under
-    :data:`_keyring_probe_lock` — never the token value, and never raises.
-    """
-    global _keyring_probe_outcome
-    result = False
-    try:
-        if _agy_linux_keyring_collection_locked() is not True:
-            import keyring
-
-            token = keyring.get_password(_AGY_LINUX_KEYRING_SERVICE, _AGY_LINUX_KEYRING_USERNAME)
-            # Mirrors _file_carries_token's rule: a whitespace-only value is
-            # not a usable token.
-            result = isinstance(token, str) and bool(token.strip())
-    except Exception:
         # Broad on purpose: a missing backend, the optional D-Bus stack not
-        # being installed, or any other keyring failure all mean "can't
-        # confirm a credential" here — never a crashed readiness poll.
-        result = False
-    with _keyring_probe_lock:
-        _keyring_probe_outcome = result
+        # being installed, or any other failure all mean "can't confirm a
+        # credential" here — never a crashed readiness poll.
+        return False
 
 
 def _agy_linux_keyring_has_token() -> bool:
-    """Return whether agy's Linux Secret Service entry carries a usable token.
+    """Return whether agy's Linux Secret Service entry exists.
 
-    Queries the OS keyring for the entry agy 1.5.x writes on a keyring-backed
-    sign-in (:data:`_AGY_LINUX_KEYRING_SERVICE` /
-    :data:`_AGY_LINUX_KEYRING_USERNAME`) from a daemon probe thread bounded by
-    :data:`_AGY_LINUX_KEYRING_PROBE_TIMEOUT_S`. A probe that does not finish in
-    time is abandoned for THIS call, which returns ``False`` rather than
-    blocking the readiness refresh that called it — but the probe thread
-    itself is not replaced: single-flight, via :data:`_keyring_probe_thread`,
-    means a still-running probe is reused by the next call instead of a new
-    thread being started on top of it, so a keyring stuck on an unanswered
-    unlock prompt accumulates at most one background thread no matter how
-    many readiness polls land while it is stuck. Starting the thread itself
-    can fail (e.g. the process is out of OS threads); that is caught too.
+    Runs :func:`_agy_linux_keyring_present_sync` — a presence-only check that
+    structurally cannot prompt or read a secret (see its docstring) — inside
+    a short-lived subprocess via :func:`omnigent.inner._proc.run_isolated`,
+    which kills the whole process tree on timeout. Unlike a thread (which
+    Python cannot forcibly stop once blocked), this means the probe is
+    *genuinely* bounded: nothing from it keeps running past
+    :data:`_AGY_LINUX_KEYRING_PROBE_TIMEOUT_S`, whatever the backend does.
 
-    Only the token's presence is observed. Its value is never logged, raised,
-    or returned, and the ``keyring`` import (which pulls in the optional D-Bus
-    stack) is deferred to the probe thread so this never costs platforms that
-    never reach this function.
+    The subprocess's stdout/stderr are captured and discarded unread; the
+    only signal that crosses the process boundary is the exit code.
 
-    :returns: ``True`` when the keyring holds a non-empty, non-whitespace
-        token under the agy entry; ``False`` on a missing entry, a locked,
-        missing, or unavailable backend, any probe error, a probe that
-        exceeds the timeout, or a failure to start the probe thread.
+    :returns: ``True`` when the subprocess confirms the entry exists (exit
+        0); ``False`` on no match (exit 1), a failure to start the
+        subprocess, a timeout (the tree is killed), or any other error —
+        every unknown state fails closed to "not ready".
     """
-    global _keyring_probe_thread
-    with _keyring_probe_lock:
-        thread = _keyring_probe_thread
-        if thread is None or not thread.is_alive():
-            try:
-                thread = threading.Thread(
-                    target=_run_agy_linux_keyring_probe, name="agy-keyring-probe", daemon=True
-                )
-                thread.start()
-            except RuntimeError:
-                # Thread creation/start can itself fail (e.g. the process has
-                # hit its OS thread limit). Readiness must never raise.
-                return False
-            _keyring_probe_thread = thread
-    thread.join(_AGY_LINUX_KEYRING_PROBE_TIMEOUT_S)
-    with _keyring_probe_lock:
-        if thread.is_alive():
-            return False
-        return bool(_keyring_probe_outcome)
+    try:
+        result = run_isolated(
+            [sys.executable, "-c", _AGY_LINUX_KEYRING_PROBE_COMMAND],
+            timeout=_AGY_LINUX_KEYRING_PROBE_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+        )
+    except Exception:
+        # Broad on purpose, matching this module's "readiness must never
+        # raise" contract: OSError (couldn't spawn), TimeoutExpired (killed),
+        # or anything run_isolated's teardown itself raises all read as
+        # "can't confirm a credential right now".
+        return False
+    return result.returncode == 0
 
 
 def _file_carries_token(path: Path) -> bool:
@@ -290,27 +269,28 @@ def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
     token, falls back to a platform-specific probe: macOS asks the CLI itself
     (:func:`omnigent.onboarding.harness_install.harness_cli_logged_in`, which
     runs ``agy models``), because agy 1.1.7+ keeps the credential in the
-    Keychain and writes no token file; Linux instead queries the OS keyring
-    directly (:func:`_agy_linux_keyring_has_token`), because agy 1.5.x can
-    likewise keep the credential in the Secret Service and write no token
+    Keychain and writes no token file; Linux instead checks the OS keyring for
+    presence only (:func:`_agy_linux_keyring_has_token`), because agy 1.5.x
+    can likewise keep the credential in the Secret Service and write no token
     file. With *creds_path* set, checks only that file — the caller named the
     signal it wants, so no fallback runs.
 
     A file counts as a completed login when it parses as a JSON object with a
     non-empty ``access_token`` / ``refresh_token`` string, flat or nested under
     ``token``. The file check cannot detect server-side revocation; the macOS
-    CLI fallback can (the Linux keyring fallback, like the file check, cannot).
+    CLI fallback can (the Linux keyring fallback, like the file check, cannot —
+    it never reads the token's value in the first place, so staleness is moot).
 
     Never raises — an unreadable file or home directory, a missing ``agy``
-    binary, a hung or failing ``agy models``, and an unavailable, locked, or
-    slow-to-respond OS keyring all read as ``False``.
+    binary, a hung or failing ``agy models``, and an unavailable, slow, or
+    killed-on-timeout OS keyring probe all read as ``False``.
 
     :param creds_path: A specific credential file to check; ``None`` checks all
         of :data:`GEMINI_OAUTH_CRED_PATHS`, then the platform fallback.
     :returns: ``True`` when a usable Gemini credential is present — an ambient
         API key, a token file on any platform, a Keychain credential seen
-        through the macOS CLI fallback, or a Secret Service credential seen
-        through the Linux keyring fallback. ``False`` when none is available.
+        through the macOS CLI fallback, or a Secret Service entry seen through
+        the Linux keyring fallback. ``False`` when none is available.
     """
     api_key = os.environ.get(_GEMINI_API_KEY_ENV)
     if api_key is not None and api_key.strip():
@@ -331,8 +311,9 @@ def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
             return False
     if sys.platform.startswith("linux"):
         # agy 1.5.x on Linux can likewise keep OAuth in the Secret Service and
-        # write no token file; query the keyring directly rather than paying
-        # for an ``agy models`` network round trip on every readiness refresh.
+        # write no token file; check the keyring for presence only, rather
+        # than paying for an ``agy models`` network round trip on every
+        # readiness refresh.
         return _agy_linux_keyring_has_token()
     return False
 
@@ -352,7 +333,7 @@ def gemini_login_detected() -> bool:
         ``~/.gemini/antigravity-cli/antigravity-oauth-token``) carries a
         usable credential, or — on macOS, where agy 1.1.7+ stores OAuth in the
         Keychain — ``agy models`` reports a signed-in CLI, or — on Linux,
-        where agy 1.5.x can store OAuth in the Secret Service — the OS keyring
-        carries the agy entry; ``False`` otherwise.
+        where agy 1.5.x can store OAuth in the Secret Service — the agy
+        keyring entry exists; ``False`` otherwise.
     """
     return gemini_auth_has_credential()
