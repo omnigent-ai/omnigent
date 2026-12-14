@@ -1,11 +1,25 @@
 import { type ReactElement, type ReactNode, useState } from "react";
-import { act, fireEvent, render as renderUi, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render as renderUi,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
 import { markConversationUnread } from "@/hooks/useUnseenConversations";
+import * as sessionsApi from "@/lib/sessionsApi";
+
+vi.mock("@/lib/sessionsApi", async (importActual) => ({
+  ...(await importActual<typeof sessionsApi>()),
+  getSession: vi.fn(),
+  approve: vi.fn(),
+}));
 
 import {
   requestSpaceCreateSessionMenu,
@@ -143,7 +157,9 @@ function hoverOpen(button: HTMLElement) {
 describe("SpaceOpenSessionButton", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    queryClient = new QueryClient();
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.mocked(sessionsApi.getSession).mockReset();
+    vi.mocked(sessionsApi.approve).mockReset();
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -511,6 +527,7 @@ describe("SpaceOpenSessionButton", () => {
       listSession({ id: "conv_run", status: "running" });
       renderButton({ sessionId: "conv_run" });
       expect(badge()).toHaveAttribute("data-state", "running");
+      expect(badge()?.tagName).toBe("SPAN");
     });
 
     it("shows new messages the viewer hasn't read", () => {
@@ -529,6 +546,270 @@ describe("SpaceOpenSessionButton", () => {
     it("shows a session New session just created as starting", () => {
       renderButton({ sessionId: null, starting: true });
       expect(badge()).toHaveAttribute("data-state", "starting");
+    });
+
+    it("opens a dropdown with the session's waiting options when Needs response is clicked, and submits the answer", async () => {
+      vi.useRealTimers();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        id: "conv_wait",
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_q1",
+            params: {
+              message: "Pick an output format",
+              mode: "form",
+              requested_schema: { type: "object", properties: {} },
+              ask_user_question: {
+                questions: [
+                  {
+                    question: "Which format should we export?",
+                    header: "Format",
+                    multiSelect: false,
+                    options: [
+                      { label: "Parquet", description: "Columnar file" },
+                      { label: "CSV", description: "Plain text" },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      } as never);
+      vi.mocked(sessionsApi.approve).mockResolvedValue(undefined as never);
+      listSession({ id: "conv_wait", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_wait" });
+
+      const trigger = badge()!;
+      expect(trigger.tagName).toBe("BUTTON");
+      // Does not fetch session prompts until the viewer clicks the chip.
+      expect(sessionsApi.getSession).not.toHaveBeenCalled();
+
+      fireEvent.click(trigger);
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      expect(
+        await within(popover).findByText("Which format should we export?"),
+      ).toBeInTheDocument();
+      expect(sessionsApi.getSession).toHaveBeenCalledWith("conv_wait");
+
+      fireEvent.click(within(popover).getByRole("radio", { name: /Parquet/i }));
+      fireEvent.click(within(popover).getByRole("button", { name: "Submit" }));
+      await waitFor(() =>
+        expect(sessionsApi.approve).toHaveBeenCalledWith(
+          "conv_wait",
+          "eli_q1",
+          expect.objectContaining({
+            action: "accept",
+            content: { "Which format should we export?": "Parquet" },
+          }),
+        ),
+      );
+    });
+
+    it("offers Open session in the dropdown for a terminal-only prompt", async () => {
+      vi.useRealTimers();
+      const onOpenSession = vi.fn();
+      listSession({
+        id: "conv_term",
+        status: "running",
+        pending_elicitations_count: 0,
+        blocked_on: "terminal_prompt",
+      });
+      renderButton({ sessionId: "conv_term", onOpenSession });
+
+      const trigger = badge()!;
+      expect(trigger.tagName).toBe("BUTTON");
+      fireEvent.click(trigger);
+
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      expect(popover).toHaveTextContent(/Waiting for you in the agent's terminal/i);
+      expect(sessionsApi.getSession).not.toHaveBeenCalled();
+      const openBtn = within(popover).getByRole("button", { name: "Open session" });
+      fireEvent.click(openBtn);
+      expect(onOpenSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not reopen automatically when the next prompt arrives after awaiting ends", async () => {
+      vi.useRealTimers();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        id: "conv_cycle",
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_1",
+            params: { message: "Approve run?", mode: "form", requested_schema: {} },
+          },
+        ],
+      } as never);
+      listSession({ id: "conv_cycle", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_cycle" });
+
+      fireEvent.click(badge()!);
+      expect(await screen.findByTestId("space-needs-response-popover")).toBeInTheDocument();
+
+      // Prompt resolves: session returns to running and unmounts the awaiting popover.
+      act(() => {
+        listSession({ id: "conv_cycle", status: "running", pending_elicitations_count: 0 });
+      });
+      await waitFor(() => expect(screen.queryByTestId("space-needs-response-popover")).toBeNull());
+
+      // Next prompt arrives: badge returns, but dropdown stays closed until clicked again.
+      vi.mocked(sessionsApi.getSession).mockClear();
+      act(() => {
+        listSession({ id: "conv_cycle", status: "running", pending_elicitations_count: 1 });
+      });
+      await waitFor(() => expect(badge()).toHaveAttribute("data-state", "awaiting"));
+      expect(screen.queryByTestId("space-needs-response-popover")).toBeNull();
+      expect(sessionsApi.getSession).not.toHaveBeenCalled();
+    });
+
+    it("keeps the dropdown open on Escape while an editor suggestions menu is open", async () => {
+      vi.useRealTimers();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        id: "conv_esc",
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_esc",
+            params: { message: "Approve run?", mode: "form", requested_schema: {} },
+          },
+        ],
+      } as never);
+      listSession({ id: "conv_esc", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_esc" });
+
+      fireEvent.click(badge()!);
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      expect(await within(popover).findByText("Approve run?")).toBeInTheDocument();
+
+      // Simulate an open editor suggestions menu inside the dropdown.
+      const suggestions = document.createElement("div");
+      suggestions.setAttribute("data-suggestions-open", "true");
+      popover.firstElementChild!.appendChild(suggestions);
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.getByTestId("space-needs-response-popover")).toBeInTheDocument();
+
+      // Once suggestions close, Escape closes the dropdown.
+      suggestions.remove();
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-needs-response-popover")).toBeNull());
+    });
+
+    it("shows a fallback with Open session when loading pending prompts fails", async () => {
+      vi.useRealTimers();
+      const onOpenSession = vi.fn();
+      vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      listSession({ id: "conv_err", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_err", onOpenSession });
+
+      fireEvent.click(badge()!);
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      expect(await within(popover).findByText("Couldn’t load what’s waiting.")).toBeInTheDocument();
+      fireEvent.click(within(popover).getByRole("button", { name: "Open session" }));
+      expect(onOpenSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("still dismisses on Escape and outside click after expanding Show request on a file-edit approval", async () => {
+      vi.useRealTimers();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        id: "conv_edit",
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_edit",
+            params: {
+              message: "Claude wants to call Edit",
+              mode: "form",
+              requested_schema: {},
+              file_edit: {
+                tool_name: "Edit",
+                tool_input: {
+                  file_path: "src/app.ts",
+                  old_string: "oldValue",
+                  new_string: "newValue",
+                },
+              },
+            },
+          },
+        ],
+      } as never);
+      listSession({ id: "conv_edit", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_edit" });
+
+      // Expand "Show request", then verify Escape still dismisses the dropdown.
+      fireEvent.click(badge()!);
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      const showRequest = await within(popover).findByRole("button", { name: "Show request" });
+      fireEvent.click(showRequest);
+      expect(showRequest).toHaveAttribute("aria-expanded", "true");
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-needs-response-popover")).toBeNull());
+
+      // Reopen, expand again, and verify an outside pointerdown dismisses the dropdown too.
+      fireEvent.click(badge()!);
+      const reopened = await screen.findByTestId("space-needs-response-popover");
+      fireEvent.click(await within(reopened).findByRole("button", { name: "Show request" }));
+      // Radix attaches its outside-pointerdown listener on a macrotask after open.
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      fireEvent.pointerDown(document.body, { button: 0 });
+      fireEvent.click(document.body);
+      await waitFor(() => expect(screen.queryByTestId("space-needs-response-popover")).toBeNull());
+    });
+
+    it("supports numeric selection and Enter submission for a question inside the dropdown", async () => {
+      vi.useRealTimers();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        id: "conv_keys",
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_keys",
+            params: {
+              message: "Pick an output format",
+              mode: "form",
+              requested_schema: { type: "object", properties: {} },
+              ask_user_question: {
+                questions: [
+                  {
+                    question: "Which format should we export?",
+                    header: "Format",
+                    multiSelect: false,
+                    options: [
+                      { label: "Parquet", description: "Columnar file" },
+                      { label: "CSV", description: "Plain text" },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      } as never);
+      vi.mocked(sessionsApi.approve).mockResolvedValue(undefined as never);
+      listSession({ id: "conv_keys", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_keys" });
+
+      fireEvent.click(badge()!);
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      const firstRadio = await within(popover).findByRole("radio", { name: /Parquet/i });
+      firstRadio.focus();
+
+      // Press "2" to pick CSV, then Enter to submit it.
+      fireEvent.keyDown(firstRadio, { key: "2" });
+      const csvRadio = within(popover).getByRole("radio", { name: /CSV/i });
+      expect(csvRadio).toBeChecked();
+
+      fireEvent.keyDown(csvRadio, { key: "Enter" });
+      await waitFor(() =>
+        expect(sessionsApi.approve).toHaveBeenCalledWith(
+          "conv_keys",
+          "eli_keys",
+          expect.objectContaining({
+            action: "accept",
+            content: { "Which format should we export?": "CSV" },
+          }),
+        ),
+      );
     });
   });
 

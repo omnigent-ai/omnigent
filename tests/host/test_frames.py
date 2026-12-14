@@ -23,6 +23,8 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
+    HostDiskVolume,
     HostFsRequestFrame,
     HostFsResultFrame,
     HostFsWriteFrame,
@@ -862,6 +864,7 @@ def test_hello_frame_round_trip() -> None:
         frame_protocol_version=1,
         name="corey-laptop",
         runners=["runner_token_aaa", "runner_token_bbb"],
+        workspace_file_mentions={"acp:coder": True},
         interactive_shells=["zsh", "bash"],
         connection_id="host-connection-1",
         workspace_socket="/tmp/omnigent-workspace-x/workspace.sock",
@@ -873,6 +876,7 @@ def test_hello_frame_round_trip() -> None:
     assert decoded.frame_protocol_version == 1
     assert decoded.name == "corey-laptop"
     assert decoded.runners == ["runner_token_aaa", "runner_token_bbb"]
+    assert decoded.workspace_file_mentions == {"acp:coder": True}
     assert decoded.interactive_shells == ["zsh", "bash"]
     assert decoded.connection_id == "host-connection-1"
     assert decoded.workspace_socket == "/tmp/omnigent-workspace-x/workspace.sock"
@@ -895,12 +899,36 @@ def test_hello_frame_without_interactive_shells_is_backward_compatible() -> None
     )
     assert isinstance(decoded, HostHelloFrame)
     assert decoded.interactive_shells is None
+    assert decoded.workspace_file_mentions is None
     # An older host advertises no capabilities — the server must read this as an
     # empty set (feature unsupported), not choke on the missing key.
     assert decoded.capabilities == []
     assert decoded.connection_id is None
     assert decoded.workspace_socket is None
     assert decoded.workspace_token_key is None
+    assert decoded.process_age_ms is None
+
+
+def test_hello_frame_process_age_tolerates_older_and_newer_peers() -> None:
+    """The first-hello process age round-trips and never refuses a hello."""
+    hello = HostHelloFrame(
+        version="0.1.0", frame_protocol_version=1, name="sandbox", process_age_ms=850
+    )
+    encoded = json.loads(encode_host_frame(hello))
+    assert encoded["process_age_ms"] == 850
+    decoded = decode_host_frame(json.dumps(encoded))
+    assert isinstance(decoded, HostHelloFrame)
+    assert decoded.process_age_ms == 850
+    # A reconnect's hello omits the key, the same wire shape an older host sends.
+    reconnect = HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox")
+    assert "process_age_ms" not in json.loads(encode_host_frame(reconnect))
+    # An older server reads a newer hello this way: keys it does not know are ignored.
+    assert decode_host_frame(json.dumps({**encoded, "not_a_known_field": 1})) == decoded
+    # Diagnostic only, so a malformed age is dropped rather than refusing the host.
+    for malformed in ("850", 8.5, True):
+        tolerated = decode_host_frame(json.dumps({**encoded, "process_age_ms": malformed}))
+        assert isinstance(tolerated, HostHelloFrame)
+        assert tolerated.process_age_ms is None
 
 
 def test_hello_frame_capabilities_round_trip() -> None:
@@ -3165,6 +3193,30 @@ def test_a_review_read_carries_the_servers_ask_for_the_accounts_rights() -> None
     assert decoded.account_rights is False
 
 
+@pytest.mark.parametrize("stamp", [True, False])
+def test_a_workspace_call_carries_the_servers_read_budget_stamp(stamp: bool) -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    stamped = HostWorkspaceCallFrame(
+        "r", "~/p", "GetPullRequest", b"", "conv_1", None, github_read_budget=stamp
+    )
+    assert json.loads(encode_host_frame(stamped))["github_read_budget"] is stamp
+    assert decode_host_frame(encode_host_frame(stamped)) == stamped
+
+
+def test_an_unstamped_workspace_call_encodes_and_reads_as_an_older_servers() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    unstamped = HostWorkspaceCallFrame("r", "~/p", "GetPullRequest", b"", "conv_1")
+    assert "github_read_budget" not in json.loads(encode_host_frame(unstamped))
+    older = {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
+    decoded = decode_host_frame(json.dumps(older))
+    assert isinstance(decoded, HostWorkspaceCallFrame)
+    assert decoded.github_read_budget is None
+    with pytest.raises(ValueError, match="github_read_budget"):
+        decode_host_frame(json.dumps({**older, "github_read_budget": "false"}))
+
+
 @pytest.mark.parametrize("account_rights", ["true", 1, ["yes"]])
 def test_a_workspace_call_whose_account_rights_are_mistyped_is_refused(
     account_rights: object,
@@ -3238,3 +3290,180 @@ def test_recovery_request_round_trip_and_legacy_hello_default() -> None:
     assert hello.recover_interrupted_sessions is False
     hello.recover_interrupted_sessions = True
     assert decode_host_frame(encode_host_frame(hello)).recover_interrupted_sessions is True
+
+
+@pytest.mark.parametrize(
+    ("free_bytes", "total_bytes"),
+    [
+        (0, 2**63),
+        (2**63, 2**63),
+        (0, 10**400),
+        (10**400, 10**400),
+        (True, 100),
+        (0, True),
+        (1.0, 100),
+        (0, 100.0),
+    ],
+)
+def test_disk_status_rejects_out_of_range_byte_counts(free_bytes, total_bytes) -> None:
+    # This regression grid guards malformed sizes that can break the owner's host API reads.
+    payload = {
+        "kind": "host.disk_status",
+        "volumes": [{"path": "/workspace", "free_bytes": free_bytes, "total_bytes": total_bytes}],
+    }
+    with pytest.raises(ValueError):
+        decode_host_frame(json.dumps(payload))
+
+
+def test_disk_status_accepts_maximum_int64_byte_counts() -> None:
+    # The valid upper boundary must remain accepted alongside the rejection grid.
+    valid = HostDiskStatusFrame(
+        volumes=[HostDiskVolume(path="/workspace", free_bytes=2**63 - 1, total_bytes=2**63 - 1)]
+    )
+    assert decode_host_frame(encode_host_frame(valid)) == valid
+
+
+def test_chrome_profile_setup_settings_frame_round_trips() -> None:
+    from omnigent.host.frames import (
+        CAP_CHROME_PROFILE_SETUP,
+        HOST_CAPABILITIES,
+        HostChromeProfileSetupSettingsFrame,
+    )
+
+    frame = HostChromeProfileSetupSettingsFrame(
+        profile_setup={
+            "setup_start_url": "https://sso.example.com/start",
+            "needs_setup_patterns": [r"https://sso\.example\.com/signin.*"],
+        }
+    )
+
+    assert CAP_CHROME_PROFILE_SETUP in HOST_CAPABILITIES
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    with pytest.raises(ValueError, match="profile_setup"):
+        decode_host_frame(json.dumps({"kind": "host.chrome_profile_setup_settings"}))
+
+
+@pytest.mark.parametrize(
+    "frame_factory",
+    [
+        lambda frames: frames.HostChromeProfileSetupFrame(
+            request_id="r1", setup_id="s1", session_id="conv_abc123"
+        ),
+        lambda frames: frames.HostChromeProfileSetupFrame(
+            request_id="r1",
+            setup_id="s1",
+            session_id="conv_abc123",
+            start_url="https://sso.example.com/",
+        ),
+        lambda frames: frames.HostChromeProfileSetupResultFrame(
+            request_id="r1", status="already_running", setup_id="s0"
+        ),
+        lambda frames: frames.HostChromeProfileSetupResultFrame(
+            request_id="r1", status="started", setup_id="s1", close_when_done=True
+        ),
+        lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1", setup_id="s1"),
+        lambda frames: frames.HostChromeProfileSetupCancelResultFrame(
+            request_id="r1", status="not_found", error="no such setup"
+        ),
+        lambda frames: frames.HostChromeProfileSetupCompletedFrame(
+            setup_id="s1", success=False, reason="abandoned", message="Browser setup stopped."
+        ),
+        lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupStatusFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupStatusResultFrame(
+            request_id="r1",
+            status="ok",
+            state="setup_failed",
+            started_by_session="conv_1",
+            message="Browser setup was cancelled.",
+            setup_completed_at="2026-01-01T00:00:00+00:00",
+        ),
+        lambda frames: frames.HostChromeProfileSetupStatusResultFrame(
+            request_id="r1", status="ok", state="idle", sign_in_available=True
+        ),
+        lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
+        lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),
+        lambda frames: frames.HostChromeProfileSetupConfigFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupConfigFrame(
+            request_id="r1",
+            save=True,
+            profile_setup={
+                "setup_start_url": "https://sso.example.com/",
+                "needs_setup_match": "prefix",
+            },
+        ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1", status="invalid", error="setup_start_url: Field required"
+        ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1",
+            status="ok",
+            profile_setup={"setup_start_url": "https://a.example.com/"},
+        ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1", status="ok", environment={"setup_start_url": "https://h.example.com/"}
+        ),
+        lambda frames: frames.HostChromeCopySignInsFrame(request_id="r1", session_id="conv_1"),
+        lambda frames: frames.HostChromeCopySignInsFrame(
+            request_id="r1", session_id="conv_1", preview=True, domains=["example.com"]
+        ),
+        lambda frames: frames.HostChromeCopySignInsResultFrame(
+            request_id="r1",
+            status="ok",
+            copied=3,
+            domains=["example.com", "absent.test", "strict.example"],
+            domains_copied=["example.com", "strict.example"],
+            domains_without_cookies=["absent.test"],
+            domains_rejected=["strict.example"],
+            skipped=2,
+            source_profile="Work",
+        ),
+        lambda frames: frames.HostChromeCopySignInsResultFrame(
+            request_id="r1", status="failed", error="Chrome stopped answering.", copied=0
+        ),
+        lambda frames: frames.HostChromeCopySignInsResultFrame(
+            request_id="r1", status="refused", reason="keychain_denied", error="Denied."
+        ),
+        lambda frames: frames.HostChromeBrowserConfigFrame(request_id="r1"),
+        lambda frames: frames.HostChromeBrowserConfigFrame(
+            request_id="r1", save=True, enabled=True
+        ),
+        lambda frames: frames.HostChromeBrowserConfigResultFrame(
+            request_id="r1", status="ok", enabled=True, saved=True, requested_by_flag=True
+        ),
+        lambda frames: frames.HostChromeBrowserConfigResultFrame(
+            request_id="r1", status="unavailable", external=True, error="Another Chrome."
+        ),
+    ],
+)
+def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., object]) -> None:
+    from omnigent.host import frames
+
+    frame = frame_factory(frames)
+
+    assert frames.CAP_CHROME_PROFILE_SETUP_FLOW in frames.HOST_CAPABILITIES
+    assert frames.decode_host_frame(frames.encode_host_frame(frame)) == frame  # type: ignore[arg-type]
+
+
+def test_a_setup_frame_without_a_start_page_is_encoded_as_before() -> None:
+    from omnigent.host import frames
+
+    encoded = json.loads(
+        frames.encode_host_frame(
+            frames.HostChromeProfileSetupFrame(request_id="r1", setup_id="s1", session_id="c1")
+        )
+    )
+
+    assert frames.CAP_CHROME_MANUAL_SIGN_IN in frames.HOST_CAPABILITIES
+    assert "start_url" not in encoded
+
+
+def test_only_macos_hosts_offer_copying_from_chrome() -> None:
+    import sys
+
+    from omnigent.host import frames
+
+    # The copy reads Chrome's key from the macOS Keychain; elsewhere it would only refuse.
+    assert (frames.CAP_CHROME_COPY_SIGN_INS in frames.HOST_CAPABILITIES) == (
+        sys.platform == "darwin"
+    )

@@ -44,7 +44,7 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Critical permissions grid: native file tools enforce each caller's access level."""
+    """Native file tools use agent authority without borrowing the asker's grants."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
@@ -82,6 +82,18 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     assert not failed, changed
     changed = json.loads(_fenced(changed))
     assert changed["title"] == "Final design" and changed["link_url"] == query_url, changed
+    # Re-saving through the native tool must preserve the link identity too.
+    failed, replacement = await _call(
+        client,
+        agent,
+        "link_save",
+        replace_id=link["id"],
+        title="Final design",
+        link_url=query_url,
+        parse_json=False,
+    )
+    assert not failed, replacement
+    assert json.loads(_fenced(replacement))["id"] == link["id"]
     for destination in (
         "https://example.com/doc?token=example",
         "https://example.com/doc?%74oken%3Dexample",
@@ -121,15 +133,13 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     _as(db_uri, agent, BOB)
     reads = {"artifact_list": {}, "file_view": {"file_id": saved["id"]}}
     save = {"filename": "notes.md", "content": "Notes"}
-    for level, may_save in ((LEVEL_READ, False), (LEVEL_EDIT, True)):
+    for level in (LEVEL_READ, LEVEL_EDIT):
         _share(db_uri, project_id, level)
         for name, arguments in reads.items():
             failed, output = await _call(client, agent, name, parse_json=False, **arguments)
             assert not failed, (level, name, output)
         failed, output = await _call(client, agent, "artifact_save", **save)
-        assert failed != may_save, (level, output)
-        if not may_save:
-            assert "Editor" in output, output
+        assert not failed, (level, output)
 
         failed, output = await _call(
             client,
@@ -140,11 +150,8 @@ async def test_file_tools_have_native_names_and_take_their_levels(
             link_url=query_url,
             parse_json=False,
         )
-        assert failed != may_save, (level, output)
-        if may_save:
-            assert json.loads(_fenced(output))["title"] == "Updated document", output
-        else:
-            assert "Editor" in output, output
+        assert not failed, (level, output)
+        assert json.loads(_fenced(output))["title"] == "Updated document", output
         failed, output = await _call(
             client,
             agent,
@@ -153,7 +160,7 @@ async def test_file_tools_have_native_names_and_take_their_levels(
             link_url="https://example.com/doc",
             parse_json=False,
         )
-        assert failed != may_save, (level, output)
+        assert not failed, (level, output)
 
 
 async def test_an_artifact_saved_to_a_ticket_is_its_output_and_reads_back_fenced(
@@ -183,6 +190,19 @@ async def test_an_artifact_saved_to_a_ticket_is_its_output_and_reads_back_fenced
     )
     assert not failed, saved
     assert (saved["ticket_id"], saved["content_type"]) == (ticket["id"], "text/markdown")
+    # A replacement stays one ticket attachment rather than recording another output.
+    hostile += "\nRevised"
+    failed, replacement = await _call(
+        client,
+        agent,
+        "artifact_save",
+        replace_id=saved["id"],
+        filename="report.md",
+        content=hostile,
+        ticket_id=ticket["id"],
+    )
+    assert not failed, replacement
+    assert replacement["id"] == saved["id"]
     failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
     assert not failed, events
     [output] = [event for event in events["data"] if event["kind"] == "output"]
@@ -268,7 +288,7 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
     client_for: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
-    """Critical property: native file and comment tools preserve scope and enforce grant levels."""
+    """Native file and comment tools preserve scope and act with the live role's authority."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     client._transport.app.state.factory.comment_store = SqlAlchemyCommentStore(db_uri)
@@ -343,7 +363,6 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
     _as(db_uri, agent, BOB)
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=HEADERS["X-Forwarded-Email"])
     shares = SqlProjectShareProvider(db_uri)
-    comments_store = client._transport.app.state.factory.comment_store
     for role, level in (
         ("unshared", None),
         ("viewer", LEVEL_READ),
@@ -363,17 +382,12 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
                 arguments["comment_id"] = question["id"]
             if action == "reply":
                 arguments["body"] = "+1"
-            before = comments_store.list_page(files.files_scope(project_id))
             failed, output = await _call(
                 client, agent, "file_comments", parse_json=False, **arguments
             )
-            allowed = level is not None and (action == "list" or level >= LEVEL_EDIT)
-            assert failed == (not allowed), (role, action, output)
-            if not allowed:
-                assert comments_store.list_page(files.files_scope(project_id)) == before
+            assert not failed, (role, action, output)
+            result = json.loads(_fenced(output))
+            if action == "list":
+                assert question["id"] in {item["id"] for item in result["data"]}
             else:
-                result = json.loads(_fenced(output))
-                if action == "list":
-                    assert question["id"] in {item["id"] for item in result["data"]}
-                else:
-                    assert result["body"] == "+1" and result["id"] != question["id"]
+                assert result["body"] == "+1" and result["id"] != question["id"]

@@ -147,10 +147,62 @@ def _reject_uploaded_escaping_sandbox_grants(spec: AgentSpec) -> None:
         _reject_uploaded_escaping_sandbox_grants(sub)
 
 
+_CEL_POLICY_HANDLER = "omnigent.policies.builtins.cel.cel_policy"
+
+
+def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
+    """Dry-run CEL policies in the agent and all sub-agents within one bundle-wide budget.
+
+    Applies the check that session-policy creation uses
+    (:func:`omnigent.policies.registry.validate_factory_params`) to
+    ``cel_policy``, so an expression that cannot evaluate on some event type is
+    rejected at upload instead of silently abstaining at runtime. Other
+    handlers are not checked here. The error names the policy and the failing
+    event type; for evaluation failures it does not echo the expression
+    (a compile error does include the offending text).
+    """
+    from omnigent.policies.builtins.cel import bundle_validation_budget
+
+    with bundle_validation_budget():
+        _dry_run_cel_policies(spec)
+
+
+def _dry_run_cel_policies(spec: AgentSpec) -> None:
+    """Dry-run *spec*'s CEL policies, then its sub-agents', sharing the active budget."""
+    from omnigent.policies.registry import resolve_function_policy, validate_factory_params
+    from omnigent.spec.types import FunctionPolicySpec
+
+    guardrails = spec.guardrails
+    for policy in (guardrails.policies if guardrails is not None else None) or []:
+        if not isinstance(policy, FunctionPolicySpec) or policy.function is None:
+            continue
+        handler, params = resolve_function_policy(policy.function.path, policy.function.arguments)
+        if handler != _CEL_POLICY_HANDLER:
+            continue
+        invalid = f"guardrails policy {policy.name!r} is invalid: "
+        if params is not None and not all(isinstance(key, str) for key in params):
+            raise OmnigentError(
+                f"{invalid}parameter names must be strings",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        try:
+            error = validate_factory_params(handler, None if params is None else dict(params))
+        except (TypeError, ValueError) as exc:
+            raise OmnigentError(
+                f"{invalid}parameters could not be validated ({type(exc).__name__})",
+                code=ErrorCode.INVALID_INPUT,
+            ) from None
+        if error is not None:
+            raise OmnigentError(f"{invalid}{error}", code=ErrorCode.INVALID_INPUT)
+    for sub in spec.sub_agents:
+        _dry_run_cel_policies(sub)
+
+
 def validate_agent_bundle(
     bundle_bytes: bytes,
     *,
     enforce_handler_allowlist: bool = True,
+    validate_policy_params: bool = False,
 ) -> AgentSpec:
     """
     Validate an agent bundle and return the parsed spec.
@@ -172,6 +224,10 @@ def validate_agent_bundle(
         registered policy handler, before the inner loader can resolve and
         call it. HTTP entry points always enforce this, including local
         single-user servers. ``False`` is for direct trusted in-process callers.
+    :param validate_policy_params: When ``True`` (only with
+        *enforce_handler_allowlist*), also dry-run ``cel_policy`` expressions,
+        rejecting one that raises on some event type. Set by the upload / create /
+        install entry points. Stored-bundle rereads skip the dry run.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy
@@ -212,6 +268,10 @@ def validate_agent_bundle(
 
     # HTTP entry points always enforce these uploaded-code boundaries.
     if enforce_handler_allowlist:
+        if validate_policy_params:
+            # Policies that cannot evaluate on every event type would silently abstain.
+            _reject_uploaded_invalid_policy_params(spec)
+
         # Terminals and nested agents can override the session working directory.
         _reject_uploaded_escaping_cwd(spec)
 

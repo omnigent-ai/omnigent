@@ -1,18 +1,29 @@
+import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
 import { useCallback, useEffect, type KeyboardEvent, type ReactNode } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
-import { useParams, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import {
+  useLocation,
+  useNavigate,
+  useParams,
+  useReplaceSearchParams,
+  useSearchParams,
+} from "@/lib/routing";
 import {
   useProjectBoardSearchStore,
   useProjectComposerStore,
+  useProjectHomeConfig,
 } from "@/projectHome/ProjectHomeHeader";
 import {
   PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_ID_PARAM,
   projectSessionPanelSearch,
+  projectHomePath,
 } from "@/projectHome/projectHomeNavigation";
 import { FactoryProjectGate } from "@/projectHome/FactoryTicketBoard";
+import { FACTORY_BOARD_EXTRA_TOP } from "@/projectHome/FactoryProjectToolsRail";
 import { useFactoryProject } from "@/projectHome/useFactoryProject";
 import { ProjectKanbanBoard } from "@/projectHome/ProjectKanbanBoard";
 import { ProjectSessionPanel } from "@/projectHome/ProjectSessionPanel";
@@ -29,15 +40,32 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const { projectId, canCreateSession } = useFactoryProject(projectName);
+  const { projectId, canCreateSession, permissionLevel } = useFactoryProject(projectName);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const requestedId = searchParams.get(PROJECT_ID_PARAM);
+  const owned = useProjectHomeConfig(projectName, requestedId !== null && canCreateSession);
+  const staleOwnedName =
+    requestedId !== null && owned.projectId === requestedId && owned.projectName !== projectName;
+  useEffect(() => {
+    if (staleOwnedName) {
+      void navigate(`${projectHomePath(owned.projectName)}${location.search}${location.hash}`, {
+        replace: true,
+      });
+    }
+  }, [staleOwnedName, owned.projectName, location.search, location.hash, navigate]);
   const composerOpen =
-    useProjectComposerStore((state) => state.open) && !isMobile && canCreateSession;
+    useProjectComposerStore((state) => state.open) &&
+    !isMobile &&
+    canCreateSession &&
+    !staleOwnedName;
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
   useEffect(() => () => setComposerOpen(false), [setComposerOpen]);
   const searchQuery = useProjectBoardSearchStore((state) => state.query);
   const setSearchQuery = useProjectBoardSearchStore((state) => state.setQuery);
   // Each project starts unfiltered.
-  useEffect(() => () => setSearchQuery(""), [projectName, setSearchQuery]);
+  useEffect(() => () => setSearchQuery(""), [projectName, requestedId, setSearchQuery]);
 
   function closeComposerOnEscape(event: KeyboardEvent<HTMLDivElement>) {
     // Portaled menus bubble through React too; they handle their own Escape.
@@ -81,6 +109,7 @@ export function ProjectHomePage() {
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      <ProjectFileViewerHost projectId={projectId} level={permissionLevel} />
       {/* Only the lanes and the panel scroll; the page stays put. */}
       <PageScroll
         className="overflow-hidden"
@@ -91,7 +120,7 @@ export function ProjectHomePage() {
           isMobile
             ? "0.75rem"
             : projectId !== null
-              ? "0.5rem"
+              ? FACTORY_BOARD_EXTRA_TOP
               : "calc(3rem - var(--project-board-header-offset, 0px))"
         }
         extraBottom="0px"

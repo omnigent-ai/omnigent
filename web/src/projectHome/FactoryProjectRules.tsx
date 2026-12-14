@@ -1,0 +1,192 @@
+import { FactoryRulesOverview, type RulesSectionKey } from "./FactoryRulesOverview";
+import { LEAD_IDENTITY_ID, type FactorySettings } from "@/lib/factoryApi";
+import { useEffect, useRef, useState } from "react";
+import { skipToken, useQuery } from "@tanstack/react-query";
+import {
+  BadgeCheckIcon,
+  BotIcon,
+  FileTextIcon,
+  ListOrderedIcon,
+  Settings2Icon,
+  UsersIcon,
+} from "lucide-react";
+import { Link, useNavigate, useSearchParams } from "@/lib/routing";
+import { useScrollRestore } from "@/shell/useScrollRestore";
+import { FactoryTeamEditor, TEAM_ROUTING, teamAccess } from "./FactoryTeamDialog";
+
+const sections = [
+  { key: "mandate", label: "Mandate", icon: FileTextIcon },
+  { key: "stages", label: "Stages", icon: ListOrderedIcon },
+  { key: "approvals", label: "Who approves what", icon: BadgeCheckIcon },
+  { key: "team", label: "Agent teams", icon: BotIcon },
+  { key: "people", label: "Ownership & access", icon: UsersIcon },
+  { key: "advanced", label: "Advanced", icon: Settings2Icon },
+] as const;
+
+/** Preserve project and panel state while selecting a member in Rules → Agent teams. */
+export function agentTeamsSearch(
+  search: URLSearchParams,
+  selection = LEAD_IDENTITY_ID,
+): URLSearchParams {
+  const next = new URLSearchParams(search);
+  next.set("tab", "rules");
+  next.set("rules_section", "team");
+  if (selection === LEAD_IDENTITY_ID) next.delete("team_member");
+  else next.set("team_member", selection);
+  return next;
+}
+
+/** Navigation shell only; policy contents and edits remain in their existing owners. */
+export function FactoryProjectRules({
+  projectId,
+  projectName,
+  active,
+  viewActive,
+  reviewWorkflow,
+  onStages,
+  onSettings,
+  settings,
+  owner,
+  onMandate,
+  onShare,
+}: {
+  settings: FactorySettings;
+  owner: boolean;
+  onMandate: () => void;
+  onShare: () => void;
+  projectId: string;
+  projectName: string;
+  /** Rules is the selected view, even while a phone panel temporarily covers it. */
+  viewActive: boolean;
+  active: boolean;
+  reviewWorkflow: boolean;
+  onStages?: () => void;
+  onSettings?: () => void;
+}) {
+  const [search] = useSearchParams();
+  const navigate = useNavigate();
+  const latestSearch = useRef(search);
+  const visible = useRef(viewActive);
+  latestSearch.current = search;
+  visible.current = viewActive;
+  const [opened, setOpened] = useState(active);
+  if (active && !opened) setOpened(true);
+  const requested = search.get("rules_section");
+  const selected: RulesSectionKey =
+    sections.find(({ key }) => key === requested)?.key ??
+    (requested === "tools" ? "advanced" : "mandate");
+  const scroll = useRef<HTMLDivElement>(null);
+  const onScroll = useScrollRestore(
+    scroll,
+    active ? JSON.stringify(["factory-rules", projectId, selected]) : null,
+    true,
+  );
+  const teamSelection = search.get("team_member") ?? LEAD_IDENTITY_ID;
+  const rulesRefused = useQuery({
+    queryKey: ["factory", projectId, "rules-refused"],
+    queryFn: skipToken,
+    initialData: false,
+    gcTime: Infinity,
+  });
+  const teamHeading = useRef<HTMLHeadingElement>(null);
+  const teamWasActive = useRef(viewActive && selected === "team");
+  const teamActive = viewActive && selected === "team";
+  const focusTeamEntry = teamActive && !teamWasActive.current;
+  useEffect(() => {
+    if (focusTeamEntry && teamSelection !== TEAM_ROUTING) teamHeading.current?.focus();
+    teamWasActive.current = teamActive;
+  }, [focusTeamEntry, teamActive, teamSelection]);
+  const openTeam = (selection = LEAD_IDENTITY_ID, replace = false) => {
+    const current = latestSearch.current;
+    if (
+      replace &&
+      (!visible.current ||
+        current.get("tab") !== "rules" ||
+        current.get("rules_section") !== "team")
+    )
+      return;
+    const next = agentTeamsSearch(current, selection);
+    void navigate({ search: `?${next}` }, { replace });
+  };
+  return (
+    <div className="@container/rules mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-4 pt-6">
+      <div className="flex min-h-0 flex-1 flex-col @min-[48rem]/rules:grid @min-[48rem]/rules:grid-cols-[12rem_minmax(0,1fr)] @min-[48rem]/rules:gap-10">
+        <h2 className="sr-only">Rules</h2>
+        <nav
+          aria-label="Rules sections"
+          className="flex shrink-0 gap-1 overflow-x-auto pb-3 @min-[48rem]/rules:flex-col @min-[48rem]/rules:self-start @min-[48rem]/rules:overflow-visible"
+        >
+          {sections.map(({ key, label, icon: Icon }) => {
+            const next = new URLSearchParams(search);
+            if (key === "mandate") next.delete("rules_section");
+            else next.set("rules_section", key);
+            return (
+              <Link
+                key={key}
+                to={`?${next}`}
+                aria-current={selected === key ? "page" : undefined}
+                className={`flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:mt-2 @min-[48rem]/rules:border-t @min-[48rem]/rules:border-border/60 @min-[48rem]/rules:pt-4" : ""}`}
+              >
+                <Icon aria-hidden className="size-4 shrink-0" />
+                {label}
+              </Link>
+            );
+          })}
+        </nav>
+        <div
+          ref={scroll}
+          onScroll={onScroll}
+          data-testid="factory-rules-content"
+          className="min-h-0 min-w-0 flex-1 overflow-y-auto pb-4 [scrollbar-gutter:stable]"
+        >
+          <section aria-label="Rules content">
+            {opened && selected === "team" && (
+              <div className="space-y-4 text-sm">
+                <div className="space-y-1">
+                  <h3 ref={teamHeading} tabIndex={-1} className="text-lg font-medium outline-none">
+                    Agent teams
+                  </h3>
+                  <p className="text-muted-foreground">
+                    Add specialists to <span className="font-medium">{projectName}</span> and assign
+                    them tickets from a ticket’s Assignee picker.
+                  </p>
+                </div>
+                {rulesRefused.data ? (
+                  <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+                ) : (
+                  <FactoryTeamEditor
+                    projectId={projectId}
+                    access={teamAccess(owner, settings.permission_level)}
+                    active={viewActive}
+                    betaAvailable={settings.beta_available === true}
+                    focusOnEntry={focusTeamEntry}
+                    initialSelection={teamSelection}
+                    reviewWorkflow={reviewWorkflow}
+                    rulesRefusal
+                    onSelectionChange={openTeam}
+                  />
+                )}
+              </div>
+            )}
+            {opened && (
+              <div hidden={selected === "team"}>
+                <FactoryRulesOverview
+                  projectId={projectId}
+                  settings={settings}
+                  owner={owner}
+                  active={active && selected !== "team"}
+                  onMandate={onMandate}
+                  onTeam={() => openTeam(TEAM_ROUTING)}
+                  onStages={onStages}
+                  onShare={onShare}
+                  onSettings={onSettings}
+                  selected={selected}
+                />
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

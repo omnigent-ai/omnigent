@@ -66,6 +66,45 @@ class _HostOwnershipError(IntegrityError):
     """An ownership refusal, not a retryable insert conflict."""
 
 
+class HostNameConflictError(ValueError):
+    """A host name is held by another row of the same user.
+
+    Not an ``IntegrityError``: the clash persists across retries, so the
+    connect path must fail once and tell the host to stop reconnecting.
+    """
+
+
+def _raise_if_name_held(session: Session, *, host_id: str, user_id: str, name: str) -> None:
+    """Refuse a write that would violate ``uq_hosts_workspace_user_id_name``.
+
+    The unique key covers tombstoned rows too, so a deleted managed host can
+    block a name until its provider cleanup finishes.
+    """
+    holder = session.execute(
+        select(SqlHost)
+        .prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
+        .with_hint(SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", dialect_name="mysql")
+        .where(
+            SqlHost.workspace_id == current_workspace_id(),
+            SqlHost.user_id == user_id,
+            SqlHost.name == name,
+            SqlHost.host_id != host_id,
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    if holder is None:
+        return
+    if holder.deleted_at is not None:
+        raise HostNameConflictError(
+            f"host name {name!r} is still held by a host being deleted; "
+            "retry once its cleanup completes, or rename this host"
+        )
+    raise HostNameConflictError(
+        f"host name {name!r} is already used by another host of this user "
+        f"(host_id {holder.host_id!r}); rename one of the two hosts in its config.yaml"
+    )
+
+
 @dataclass
 class Host:
     """
@@ -435,6 +474,8 @@ class HostStore:
                     )
                 # Known host_id (same user_id, or reown opted in): update
                 # user_id/name in case they changed, then refresh status and timestamp.
+                if row.user_id != user_id or row.name != name:
+                    _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
                 row.user_id = user_id
                 row.account_generation = generation
                 row.name = name
@@ -482,6 +523,9 @@ class HostStore:
                     harnesses_json,
                 )
                 return _row_to_host(row)
+
+            # No live holder remains, so only a tombstone can hold the name.
+            _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
 
             # Genuinely new host: plain INSERT.
             row = SqlHost(
@@ -840,6 +884,26 @@ class HostStore:
         """
         row = self.get_host(host_id)
         return row is not None and host_is_live(row)
+
+    def owner_may_have_online_host(self, owner_id: str) -> bool:
+        """Refuse only when a bounded owner scan proves no host is live.
+
+        More than twenty rows leaves liveness unknown, preserving ordinary creation.
+        """
+        with self._session("owner_may_have_online_host") as session:
+            rows = session.scalars(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.user_id == owner_id,
+                )
+                .order_by(SqlHost.name)
+                .limit(21)
+            ).all()
+            now = now_epoch()
+            return len(rows) > 20 or any(
+                row.deleted_at is None and host_is_live(_row_to_host(row), now) for row in rows
+            )
 
     def online_host_ids(self, host_ids: list[str]) -> set[str]:
         """

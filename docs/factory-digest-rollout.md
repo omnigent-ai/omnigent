@@ -88,6 +88,10 @@ process the new reservation states. Drain with a writer-capable build while its
 write gate is off before downgrading the worker, or retain the reservations for
 recovery when a writer-capable build returns.
 
+Before downgrading to an older worker, also drain `ROUTER_PENDING` claims with a
+worker that understands them; the write gate stops new router claims while
+existing ones drain.
+
 A rollback below the reader floor requires all of the following, under the
 normal deployment-owner approval:
 

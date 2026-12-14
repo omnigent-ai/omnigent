@@ -152,6 +152,9 @@ def _select_view(page: Page, view: str) -> None:
     expect(segment).to_be_enabled(timeout=60_000)
     segment.click()
     expect(segment).to_have_attribute("aria-pressed", "true")
+    # Move the pointer off the header so a header shift cannot hover-open AgentInfo over the panes.
+    page.mouse.move(0, 0)
+    expect(page.get_by_test_id("agent-info-panel")).to_have_count(0)
 
 
 def _connected(terminal: Locator) -> Locator:

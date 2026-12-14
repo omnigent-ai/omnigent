@@ -6,6 +6,20 @@ import { TicketPullRequestPills } from "./TicketPullRequestPills";
 
 const PULL_REQUEST_PATH = /^\/(.+?)(?:\/-)?\/(?:pull|pull-requests|merge_requests)\/(\d+)(?:\/|$)/;
 
+const AZURE_PULL_REQUEST_PATH = /^\/(.+)\/_git\/([^/]+)\/pullrequest\/(\d+)(?:\/|$)/i;
+
+/** The PR number and its owner/repo path, when the URL has one. */
+export function ticketPullRequestParts(
+  parsed: URL,
+): { repository: string | null; number: string } | null {
+  const known = parseCodeHostPullRequestUrl(parsed.href);
+  if (known) return { repository: known.repository, number: String(known.number) };
+  const azure = AZURE_PULL_REQUEST_PATH.exec(parsed.pathname);
+  if (azure) return { repository: null, number: azure[3] };
+  const path = PULL_REQUEST_PATH.exec(parsed.pathname);
+  return path ? { repository: path[1], number: path[2] } : null;
+}
+
 export function TicketPullRequestLink({
   url,
   parsed,
@@ -17,13 +31,10 @@ export function TicketPullRequestLink({
   status?: TicketPullRequestRead;
   compact?: boolean;
 }) {
-  const known = parseCodeHostPullRequestUrl(url);
-  const path = PULL_REQUEST_PATH.exec(parsed.pathname);
-  const label = known
-    ? `${known.repository} #${known.number}`
-    : path
-      ? `${path[1]} #${path[2]}`
-      : `${parsed.host}${parsed.pathname}`;
+  const parts = ticketPullRequestParts(parsed);
+  const label = parts?.repository
+    ? `${parts.repository} #${parts.number}`
+    : `${parsed.host}${parsed.pathname}`;
   return (
     <a
       href={url}
@@ -46,7 +57,11 @@ export function TicketPullRequestLink({
               ? "Unavailable: unsupported host"
               : status.reason === "inaccessible"
                 ? "Unavailable: private or no access"
-                : "Status unavailable. Try again."}
+                : status.reason === "timeout"
+                  ? "Status unavailable: timed out."
+                  : status.reason === "provider_error"
+                    ? "Status unavailable: provider error."
+                    : "Status unavailable. Try again."}
           </span>
         ) : status ? (
           <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">

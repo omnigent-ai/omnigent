@@ -4,7 +4,7 @@
 
 import { useId, useState, type FormEvent } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
-import { HandIcon, PencilIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
+import { CircleCheckIcon, HandIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,11 +28,13 @@ import {
 } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience } from "./factoryTicketDecision";
+import { askAudience, askNeedsViewer } from "./factoryTicketDecision";
 import {
+  APPROVED_LABEL,
   ASSIGNEE_LABEL,
   NEEDS_HUMAN_LABEL,
   apiRoleId,
+  approvedText,
   assigneeEdit,
   assigneeIsRole,
   defaultAssigneeRoleId,
@@ -52,7 +54,10 @@ const UNASSIGNED = "__unassigned__";
 const LABEL_ICONS = new Map<string, typeof TagIcon>([
   [NEEDS_HUMAN_LABEL, HandIcon],
   [ASSIGNEE_LABEL, UserRoundIcon],
+  [APPROVED_LABEL, CircleCheckIcon],
 ]);
+/** The approved sign-off's green tint, on cards and in the panel. */
+const APPROVED_TINT = "bg-success/15 text-success";
 
 /** A ticket edit the panel runs, which refreshes the ticket and the board when it lands. */
 export type TicketEditWrite = UseMutationResult<unknown, Error, TicketEdit>;
@@ -63,9 +68,9 @@ function needsChip(
   viewerId: string | null,
 ): { text: string; mine: boolean } {
   if (!ask) return { text: "Needs a person", mine: false };
+  if (askNeedsViewer(ask, viewerId)) return { text: "Needs you", mine: true };
   const audience = askAudience(ask, viewerId);
-  if (audience.kind === "you") return { text: "Needs you", mine: true };
-  if (audience.kind === "none") return { text: "Needs a person", mine: false };
+  if (audience.kind !== "others") return { text: "Needs a person", mine: false };
   const [first, ...rest] = audience.names;
   return { text: rest.length ? `Needs ${first} +${rest.length}` : `Needs ${first}`, mine: false };
 }
@@ -113,6 +118,19 @@ function LabelChip({
       </Badge>
     );
   }
+  if (label.key === APPROVED_LABEL) {
+    return (
+      <Badge
+        variant="secondary"
+        data-testid="factory-label-approved"
+        title={isCommitSha(label.value) ? `Approved at ${label.value}` : undefined}
+        className={cn("max-w-full", APPROVED_TINT)}
+      >
+        <CircleCheckIcon aria-hidden />
+        <span className="truncate">{approvedText(label)}</span>
+      </Badge>
+    );
+  }
   // Sign-offs that carry a commit show its short form; the full SHA is on hover.
   return (
     <Badge
@@ -150,6 +168,19 @@ export function TicketLabelChips({
   );
 }
 
+const stopAtTooltip = (event: { stopPropagation: () => void }) => event.stopPropagation();
+
+/**
+ * A card tooltip's content is portaled, but its React events still bubble to the card: these
+ * keep a click from opening the ticket and a press from starting a drag.
+ */
+export const CARD_TOOLTIP_GUARDS = {
+  onPointerDown: stopAtTooltip,
+  onMouseDown: stopAtTooltip,
+  onTouchStart: stopAtTooltip,
+  onClick: stopAtTooltip,
+};
+
 /** Each provider keeps an open tooltip from blocking a neighboring label's hover. */
 function CompactLabel({
   label,
@@ -160,10 +191,10 @@ function CompactLabel({
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
 }) {
-  const text =
-    label.key === NEEDS_HUMAN_LABEL
-      ? `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`
-      : `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
+  let text = `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
+  if (label.key === NEEDS_HUMAN_LABEL)
+    text = `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`;
+  else if (label.key === APPROVED_LABEL) text = approvedText(label);
   const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
   return (
     <TooltipProvider delayDuration={0}>
@@ -172,7 +203,10 @@ function CompactLabel({
           <span
             role="img"
             aria-label={text}
-            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
+            className={cn(
+              "inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1",
+              label.key === APPROVED_LABEL ? APPROVED_TINT : "bg-muted/60 text-muted-foreground",
+            )}
           >
             <Icon aria-hidden className="size-3.5 shrink-0" />
             <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
@@ -182,10 +216,7 @@ function CompactLabel({
         </TooltipTrigger>
         <TooltipContent
           className="max-w-72 whitespace-pre-wrap wrap-anywhere"
-          onPointerDown={(event) => event.stopPropagation()}
-          onMouseDown={(event) => event.stopPropagation()}
-          onTouchStart={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
+          {...CARD_TOOLTIP_GUARDS}
         >
           {text}
         </TooltipContent>
@@ -238,9 +269,10 @@ export function TicketLabelEditor({
           size="icon-xs"
           aria-label="Edit labels"
           title="Edit labels"
-          className="text-muted-foreground"
+          // Overhangs the 20px chip line by 2px each way, so it centers on the chips.
+          className="-my-0.5 text-muted-foreground"
         >
-          <PencilIcon />
+          <TagIcon />
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="flex w-80 flex-col gap-3">
@@ -366,7 +398,7 @@ export function TicketAssigneePicker({
           <SelectValue placeholder={placeholder}>
             {shown && (
               <span className="flex min-w-0 items-center gap-1.5">
-                <FactoryAvatar name={shown.name} colorKey={shown.id} className="size-4" />
+                <FactoryAvatar name={shown.name} colorKey={shown.id} />
                 <span className="truncate">
                   {value === UNASSIGNED ? `${shown.name} (default)` : shown.name}
                 </span>
@@ -378,11 +410,7 @@ export function TicketAssigneePicker({
           {defaultRole && (
             <SelectItem value={UNASSIGNED}>
               <span className="flex items-center gap-1.5">
-                <FactoryAvatar
-                  name={defaultRole.name}
-                  colorKey={defaultRole.id}
-                  className="size-4"
-                />
+                <FactoryAvatar name={defaultRole.name} colorKey={defaultRole.id} />
                 {defaultRole.name} (default)
               </span>
             </SelectItem>
@@ -390,7 +418,7 @@ export function TicketAssigneePicker({
           {roles.map((role) => (
             <SelectItem key={role.id} value={role.id}>
               <span className="flex items-center gap-1.5">
-                <FactoryAvatar name={role.name} colorKey={role.id} className="size-4" />
+                <FactoryAvatar name={role.name} colorKey={role.id} />
                 {role.name}
               </span>
             </SelectItem>

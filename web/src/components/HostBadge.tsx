@@ -1,3 +1,5 @@
+import { useHostDiskStatus } from "@/hooks/useHostDiskStatus";
+import { hostDiskWarning } from "@/lib/hostDiskStatus";
 import { useEffect, useRef, useState } from "react";
 
 import { useHosts } from "@/hooks/useHosts";
@@ -160,6 +162,8 @@ export function HostBadge({
         : undefined
       : liveOnline;
 
+  const { data: diskStatus } = useHostDiskStatus(hostId, host);
+  const diskWarning = hostDiskWarning(host ? { ...host, disk_status: diskStatus } : undefined);
   const badge = resolveHostBadge({ hostId, host, online });
   const { switchHostDisabledReason } = useSessionActionRestrictions(sessionId);
   const canSwitch =
@@ -197,6 +201,7 @@ export function HostBadge({
           // which the provider label hides. Other providers' managed-<hex> names don't help.
           ...(host?.sandbox_provider === "arclet" ? [{ label: "Name", value: host.name }] : []),
           { label: "Status", value: connectionWord },
+          ...(diskWarning ? [{ label: "Disk", value: diskWarning }] : []),
         ]
       : [{ label: "Host", value: "None" }];
     const launchHost = launch?.provider ? sandboxOptionLabel(launch.provider) : "Sandbox";
@@ -244,6 +249,11 @@ export function HostBadge({
             )}
             <span>{launchStatus ? launchHost : (badge?.label ?? "No host bound")}</span>
           </DropdownMenuItem>
+          {diskWarning && (
+            <p role="status" className="px-2 py-1 text-xs text-amber-600 dark:text-amber-500">
+              {diskWarning}
+            </p>
+          )}
           {reconnectable && (
             <DropdownMenuItem disabled={readOnly} onSelect={onReconnect}>
               Reconnect host
@@ -328,6 +338,7 @@ export function HostBadge({
         className={cn("size-2 shrink-0 rounded-full", STATUS_DOT_CLASS[badge.status])}
       />
       <span className="truncate">{badge.label}</span>
+      {diskWarning && <span className="text-amber-600 dark:text-amber-500"> · {diskWarning}</span>}
       <span className="sr-only">, {statusWord}</span>
     </>
   );

@@ -1,3 +1,4 @@
+// Project headers preserve permission, navigation and search behavior across Factory states.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -55,6 +56,7 @@ vi.mock("./useFactoryProject", async (importOriginal) => {
             owner: mocks.owner,
             projectId: null,
             canEdit: false,
+            permissionLevel: null,
             canCreateSession: mocks.canCreateSession,
             pending: mocks.pending,
             error: mocks.error,
@@ -136,6 +138,7 @@ describe("ProjectHomeTitle", () => {
       client.setQueryData(["factory-shared-project", "Payments"], "shared-project");
       client.setQueryData(factoryKeys.settings("shared-project"), {
         permission_level: sharedLevel,
+        stages: { stages: [] },
       });
     }
     render(
@@ -182,9 +185,12 @@ describe("ProjectHomeTitle", () => {
   });
 
   it.each([
-    { name: "Viewer", level: 1, menu: [] },
-    // A shared Editor still edits the stages, from a menu without the owner's actions.
-    { name: "Editor", level: 2, menu: ["Edit stages"] },
+    // A shared member still reads the mandate, from a menu without the owner's actions.
+    { name: "Viewer", level: 1, menu: ["View mandate"] },
+    // A shared Editor also edits the stages.
+    { name: "Editor", level: 2, menu: ["Edit stages", "View mandate"] },
+    // A shared Manager changes the mandate too, and shares the project.
+    { name: "Manager", level: 3, menu: ["Edit stages", "Edit mandate", "Share"] },
   ])("keeps a shared $name's header from creating a personal project", async ({ level, menu }) => {
     mocks.factoryFeature = true;
     mocks.realFactoryProject = true;
@@ -207,10 +213,10 @@ describe("ProjectHomeTitle", () => {
     expect(
       Object.values(usePaletteCommandsStore.getState().groups).flatMap((group) => group.commands),
     ).toEqual([]);
-    const actions = screen.queryAllByRole("button", { name: "Project actions for Payments" });
-    expect(actions).toHaveLength(menu.length > 0 ? 1 : 0);
-    for (const button of actions) fireEvent.pointerDown(button, { button: 0 });
-    expect(screen.queryAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+    });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
   });
 
   it.each(["pending", "error"])("keeps owner actions hidden while membership is %s", (state) => {
@@ -435,7 +441,10 @@ describe("the project's ⌘K commands", () => {
       mocks.factoryFeature = true;
       mocks.projects = [];
       client.setQueryData(["factory-shared-project", "Payments"], "shared-project");
-      client.setQueryData(factoryKeys.settings("shared-project"), { permission_level: 1 });
+      client.setQueryData(factoryKeys.settings("shared-project"), {
+        permission_level: 1,
+        stages: { stages: [] },
+      });
     }
     const info = {
       ...FALLBACK_SERVER_INFO,

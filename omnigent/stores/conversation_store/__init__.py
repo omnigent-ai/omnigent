@@ -26,6 +26,43 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True)
+class DailyCostDelta:
+    """One cost increment for a user's daily rollup (see :meth:`ConversationStore.add_daily_cost`).
+
+    :param user_id: The user the cost is attributed to, e.g. ``"alice@example.com"``.
+    :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g. ``"2026-06-05"``.
+    :param delta_usd: USD amount to add; must be positive.
+    """
+
+    user_id: str
+    day_utc: str
+    delta_usd: float
+
+
+class ConcurrentLabelInsert(Exception):
+    """A concurrent writer created the label after the input transaction read its absence."""
+
+
+@dataclass(frozen=True)
+class LabelChange:
+    """Transform a label in the same transaction as an input save or claim."""
+
+    key: str
+    apply: Callable[[str | None], str | None]
+
+
+@dataclass(frozen=True)
+class DeliveryClaim:
+    """Complete a pinned receipt atomically with its destination input."""
+
+    conversation_id: str
+    label_key: str
+    expected: str
+    completed: str
+
+
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
@@ -245,6 +282,23 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
+# Server-owned: epoch seconds when a host or runner disconnect interrupted this
+# session's turn, ``""`` once the run continues. It survives the runner's passive
+# reconnect so the Inbox can ask the user to resume a turn that never did.
+RUN_INTERRUPTED_AT_LABEL_KEY = "omnigent.run_interrupted_at"
+
+# Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
+# labels describe a stuck call only while the stored session is running.
+STUCK_LABEL_KEY = "omnigent.stuck"
+# A receipt or pending destination for one item, never for a later call.
+STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
+
+
+def stuck_tool_call_labels_are_valid(conversation: Conversation) -> bool:
+    """Only a stored running, unarchived session can have an active stuck-call label."""
+    return conversation.live_status == "running" and not conversation.archived
+
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
@@ -254,6 +308,8 @@ CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
 PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 # Server-owned: creation has reserved the role but can still roll back.
 PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
+FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
+FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
@@ -316,6 +372,10 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    # Pending inputs do not move to forks, so their outstanding caps cannot move either,
+    # and neither does the closure of the source's queue during a continuation.
+    "omnigent.factory_forwarded_caps",
+    "omnigent.factory_inputs_closed",
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -328,6 +388,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
+    STUCK_LABEL_KEY,
+    STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
@@ -335,6 +397,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # A truncated fork's newest item differs; its next append recomputes it.
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
+    # The fork's run was never interrupted.
+    RUN_INTERRUPTED_AT_LABEL_KEY,
 }
 
 
@@ -594,6 +658,20 @@ class ProfileHostBinding:
     profile_host_id: str | None
 
 
+@dataclass(frozen=True)
+class ProjectTextRefreshPage:
+    """One bounded page of a project's text-refresh candidates.
+
+    :param candidates: Matching session ids in id order, from the examined rows.
+    :param examined: Project metadata rows read to produce the page, at most its budget.
+    :param next_after: Cursor for the next page, or ``None`` when the project is exhausted.
+    """
+
+    candidates: list[str]
+    examined: int
+    next_after: str | None
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -602,6 +680,11 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
+
+    def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        """Find saved inputs among at most 200 sessions in the current workspace."""
+        del session_ids
+        return []
 
     def list_pending_inputs_page(
         self,
@@ -636,9 +719,34 @@ class ConversationStore(ABC):
         *,
         expected: str,
         status: str | None,
+        expired_since: int | None = None,
+        created_at: int | None = None,
+        label_change: LabelChange | None = None,
     ) -> bool:
-        """Compare-and-set delivery state; None discards a canceled, unsent input."""
+        """
+        Compare-and-set delivery state; None discards a canceled, unsent input.
+
+        A winning transition applies ``label_change`` under the conversation lock; an
+        exception from the transform rolls back the transition.
+
+        With ``expired_since``, a discard also counts the input in the automatic
+        expiry ledger in the same write, so a failed count leaves the input in place.
+        Pass the input's ``created_at`` when the caller already loaded it, so the
+        write can address the row by its full primary key; omitting it gives the
+        same result.
+        """
         raise NotImplementedError
+
+    def replace_automatic_expiry(
+        self, conversation_id: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        """Compare and replace the private catch-up ledger without exposing it to clients."""
+        raise NotImplementedError
+
+    def get_automatic_expiry(self, conversation_id: str) -> str | None:
+        """Read the private catch-up ledger, or nothing for an unsupported store."""
+        del conversation_id
+        return None
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Atomically settle the startup label against current pending rows.
@@ -650,6 +758,9 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     supports_session_recovery = False
+    #: Whether :meth:`replace_label_if` is atomic across concurrent writers. The default
+    #: reads then writes, so only stores that override it atomically set this.
+    atomic_label_cas = False
 
     def admit_session_recovery(self, conversation_id: str, expected: SessionRecovery) -> bool:
         """Order turn admission against new input and the current host/runner binding."""
@@ -688,6 +799,36 @@ class ConversationStore(ABC):
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
 
+    def list_host_startup_work_page(
+        self,
+        host_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 500,  # noqa: ARG002
+    ) -> tuple[list[str], str | None]:
+        """
+        Page a host's sessions, keeping those whose startup may still need its replica.
+
+        A page examines up to *limit* of the sessions assigned to the host, in id order
+        after *after*, and returns those among them, in the same order, that may have
+        startup work: a saved input waiting to be delivered or for its receipt, a startup
+        label other than ``failed``, a move's claim as the runner, or dropped automatic
+        updates not yet reported. Startup recovery leaves every other session as it is.
+
+        This default can't tell those sessions apart, so it returns every session, one
+        :meth:`list_host_conversation_ids` page at a time, and ignores *limit*.
+
+        :param host_id: The host whose sessions to page.
+        :param after: The cursor a previous page returned, or ``None`` to start.
+        :param limit: Most sessions one page examines.
+        :returns: The page's sessions with possible startup work, and the cursor for the
+            next page: the last session this page examined, or ``None`` after the host's
+            last session. A page can return no sessions and still a cursor.
+        """
+        ids = self.list_host_conversation_ids(host_id, after=after)
+        # 32 is that listing's default page size.
+        return ids, ids[-1] if len(ids) == 32 else None
+
     def __init__(
         self, storage_location: str, conversation_storage_location: str | None = None
     ) -> None:
@@ -702,6 +843,8 @@ class ConversationStore(ABC):
         """
         self.storage_location = storage_location
         self.conversation_storage_location = conversation_storage_location
+        # The app supplies a query-free opt-in while the stuck-call checker is installed.
+        self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -994,6 +1137,22 @@ class ConversationStore(ABC):
         """
         ...
 
+    def project_text_refresh_page(
+        self,
+        project_id: str,
+        *,
+        identity_id: str | None,
+        after: str | None,
+        examined_budget: int,
+    ) -> ProjectTextRefreshPage:
+        """Examine up to *examined_budget* of a project's rows, in id order, after *after*.
+
+        Runner, agent, archive and persona checks apply to those rows only, so the rows read
+        are bounded by the budget whatever the matches. Each read runs on the database that
+        holds its table.
+        """
+        raise NotImplementedError
+
     def list_project_conversation_ids_page(
         self,
         project_id: str,
@@ -1124,6 +1283,9 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         items: list[NewConversationItem],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+        label_change: LabelChange | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1135,6 +1297,9 @@ class ConversationStore(ABC):
         of inserting a duplicate. The existence check rides the append's
         own transaction, so idempotency costs no extra query.
 
+        For a single stable pending input, ``label_change`` is applied in the same
+        transaction as the initial insert. A duplicate leaves the label untouched.
+
         Implementations should fold the inserted items into the
         ``LATEST_ACTIVITY_ERROR_LABEL_KEY`` label with
         :func:`~omnigent.stores.conversation_store.activity_error.fold_activity_error`
@@ -1144,6 +1309,9 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
+        :param delivery_claim: When provided, conditionally complete this receipt in
+            the same transaction as the input save. A lost claim raises CONFLICT
+            without saving anything. None preserves the ordinary append behavior.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
@@ -1411,6 +1579,24 @@ class ConversationStore(ABC):
             if the conversation does not exist.
         """
         ...
+
+    def archive_conversation_if_runner(
+        self,
+        conversation_id: str,
+        *,
+        expected_runner: Conversation,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> Conversation | None:
+        """Archive only while the observed runner/host binding still matches.
+
+        The comparison and archive commit share the runner-binding lock. Return
+        None on a changed or missing session; callers must not schedule teardown
+        then. A matching already archived session is an idempotent success.
+        Stores supporting conditional role Stop must implement this operation,
+        including the ordinary archive labels.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def update_conversation_with_changes(
@@ -1747,6 +1933,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         usage: dict[str, Any],
+        *,
+        daily_cost: DailyCostDelta | None = None,
     ) -> None:
         """
         Persist the cumulative LLM token usage for a conversation.
@@ -1762,6 +1950,9 @@ class ConversationStore(ABC):
             ``{"input_tokens": 1500, "output_tokens": 350,
             "total_tokens": 1850}``. May carry a nested ``"by_model"``
             sub-dict (per-model token/cost buckets), hence ``Any``.
+        :param daily_cost: When set, also adds this increment to the
+            user's daily rollup, as :meth:`add_daily_cost` would, in the
+            same transaction: both land or neither does, with one commit.
         """
         ...
 
@@ -1776,8 +1967,17 @@ class ConversationStore(ABC):
     def add_new_sibling(
         self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
     ) -> None:
-        """Assign a freshly created session to its source's family before launch."""
+        """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
+
+    def check_sibling_room(self, source_id: str) -> None:
+        """Refuse a new sibling early when the source's family has no room for one.
+
+        A fast path for creates: :meth:`add_new_sibling` decides admission under the
+        family lock, so a store may leave this a no-op. It raises only the error that
+        call would raise for a family that stays as it is now.
+        """
+        del source_id
 
     def set_session_nest(
         self, session_id: str, source_id: str | None, *, user_id: str | None
@@ -2436,6 +2636,71 @@ class ConversationStore(ABC):
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    def list_spawn_tree_for_policy_page(
+        self,
+        root_conversation_id: str,  # noqa: ARG002 — default hook; backends override it
+        *,
+        full_row_ids: frozenset[str],  # noqa: ARG002
+        limit: int,  # noqa: ARG002
+        after: str | None = None,  # noqa: ARG002
+    ) -> PagedList[Conversation | SpawnTreeUsage] | None:
+        """
+        Read one page of a spawn tree for building a policy engine.
+
+        The engine takes labels, session state and the model override from the
+        evaluated conversation and its tree root, and only each other member's
+        place in the tree and usage. So members whose id is in *full_row_ids*
+        come back as full :class:`Conversation` rows, and every other member as a
+        :class:`SpawnTreeUsage`. Pages must hold exactly the members
+        :meth:`list_conversations` returns for ``root_conversation_id`` with
+        ``kind=None`` and ``include_archived=True``, as the same caller sees them:
+        the engine reads in the caller's request context, so a store whose reads
+        depend on the caller applies that caller here too.
+
+        :param root_conversation_id: Root of the spawn tree.
+        :param full_row_ids: Members to return as full rows, e.g. the evaluated
+            conversation and the tree root.
+        :param limit: Maximum members to return.
+        :param after: Id of the previous page's last member, or ``None``.
+        :returns: A page of members in a stable order, its ``last_id`` the cursor
+            for the next page; or ``None`` when the store has no such read, and the
+            engine lists full rows with :meth:`list_conversations`. The default
+            returns ``None``.
+        :raises StaleCursorError: If the store's cursor can go stale and *after* is
+            no longer in the tree; the engine then restarts the walk.
+        """
+        return None
+
+    def list_spawn_tree_usage_page(
+        self,
+        root_conversation_id: str,  # noqa: ARG002 — default hook; backends override it
+        *,
+        limit: int,  # noqa: ARG002
+        after: str | None = None,  # noqa: ARG002
+    ) -> PagedList[SpawnTreeUsage] | None:
+        """
+        Read one page of a spawn tree's hierarchy and usage for the usage roll-up.
+
+        The roll-up sums the whole tree, so unlike :meth:`list_spawn_tree_usage`
+        this pages rather than capping. It serves callers that have already
+        authorized the session whose subtree they sum, so members are returned
+        without per-member access checks, though still only from the current
+        workspace, like every other read. Pages must cover every member the
+        full-row listing returns, archived sessions and every kind included, or
+        the roll-up undercounts. A store whose listing does per-member work the
+        sums don't need (hydrating payloads, checking access) overrides this to
+        read ids, parents and usage alone.
+
+        :param root_conversation_id: Root of the spawn tree.
+        :param limit: Maximum members to return.
+        :param after: Id of the previous page's last member, or ``None``.
+        :returns: A page of members in a stable order, or ``None`` when the
+            store has no such read for this tree; the roll-up then lists full
+            rows with :meth:`list_conversations`. The default returns ``None``.
+        :raises StaleCursorError: If *after* is no longer in the tree.
+        """
+        return None
 
     @abstractmethod
     def list_conversations_by_runner_id(

@@ -94,6 +94,21 @@ def parse_data_uri(uri: str) -> DataUri:
     return DataUri(mime_type=mime_part, base64_payload=payload)
 
 
+def decode_data_uri(uri: str) -> tuple[bytes, str] | None:
+    """
+    Decode a ``data:`` URI's payload, as materializing an attachment does.
+
+    :param uri: Data URI string, e.g. ``"data:image/png;base64,iVBOR..."``.
+    :returns: ``(raw_bytes, mime_type)``, or ``None`` when the URI has no
+        payload or the payload is not valid base64.
+    """
+    try:
+        parsed = parse_data_uri(uri)
+        return base64.b64decode(parsed.base64_payload), parsed.mime_type
+    except (ValueError, binascii.Error):
+        return None
+
+
 # Upload limits for files that the harness opens with filesystem tools.
 # The server enforces these per session, including copies between sessions.
 MAX_FILESYSTEM_ATTACHMENT_UPLOAD_BYTES: int = 50 * 1024 * 1024
@@ -367,14 +382,13 @@ def _decode_attachment_block(block: Mapping[str, object]) -> tuple[bytes, str] |
             )
         return None
 
-    try:
-        parsed = parse_data_uri(data_uri)
-        raw_bytes = base64.b64decode(parsed.base64_payload)
-    except (ValueError, binascii.Error):
-        _logger.warning("Failed to decode data URI for attachment", exc_info=True)
+    decoded = decode_data_uri(data_uri)
+    if decoded is None:
+        _logger.warning("Failed to decode data URI for attachment")
         return None
+    raw_bytes, mime_type = decoded
 
-    ext = MIME_TO_EXT.get(parsed.mime_type, "")
+    ext = MIME_TO_EXT.get(mime_type, "")
     filename = block.get("filename")
     if not isinstance(filename, str) or not filename:
         filename = f"attachment_{uuid.uuid4().hex[:8]}{ext}"
@@ -602,13 +616,28 @@ def framework_notice_block(source_metadata: Mapping[str, object]) -> dict[str, o
     return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "source_metadata": dict(source_metadata)}
 
 
-def framework_notices(content: object) -> list[str]:
-    """Extract transient framework notices from structured content."""
+def framework_text_notice_block(text: str) -> dict[str, object]:
+    """Carry server-written context beside a message, never inside its text."""
+    # Not ``text``: content flattening, here and on older hosts, must skip it.
+    return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "context": text}
+
+
+def framework_notices(content: object, *, written: bool = True) -> list[str]:
+    """Extract transient framework notices from structured content.
+
+    :param written: Include server-written notices, such as the sender; ``False``
+        keeps only attachment notices.
+    """
     if not isinstance(content, list):
         return []
     notices: list[str] = []
     for block in content:
         if not isinstance(block, dict) or block.get("type") != FRAMEWORK_NOTICE_BLOCK_TYPE:
+            continue
+        server_text = block.get("context")
+        if isinstance(server_text, str):
+            if written:
+                notices.append(server_text)
             continue
         text = resize_notice(block.get("source_metadata"))
         if text:

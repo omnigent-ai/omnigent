@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.compiler import DDLCompiler
     from sqlalchemy.sql.ddl import BaseDDLElement
     from sqlalchemy.sql.schema import SchemaItem
+    from sqlalchemy.sql.type_api import _ResultProcessorType
 
 # 32-byte sha256 digest column. LargeBinary → BYTEA (Postgres) / BLOB (SQLite),
 # but MySQL cannot index a BLOB without a key-prefix length, so use fixed-length
@@ -54,6 +55,15 @@ _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
 # MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
 # compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
 _MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
+
+
+def _id_bytes_to_hex(value: bytes | memoryview | str | None) -> str | None:
+    """Convert a stored 16-byte id to bare hex; see :class:`Uuid16`."""
+    if type(value) is bytes:  # what drivers normally return, so no copy is needed
+        return value.hex()
+    if value is None or isinstance(value, str):
+        return value
+    return bytes(value).hex()
 
 
 class Uuid16(TypeDecorator[str]):
@@ -91,11 +101,13 @@ class Uuid16(TypeDecorator[str]):
         self, value: bytes | memoryview | str | None, dialect: object
     ) -> str | None:
         del dialect
-        if value is None:
-            return None
-        if isinstance(value, str):
-            return value
-        return bytes(value).hex()
+        return _id_bytes_to_hex(value)
+
+    def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
+        # Runs once per row for every id column, so hand SQLAlchemy the converter
+        # itself instead of its per-value wrapper around process_result_value.
+        del dialect, coltype
+        return _id_bytes_to_hex
 
 
 class OmnigentBase(DeclarativeBase):
@@ -925,6 +937,13 @@ class SqlConversationMetadata(OmnigentBase):
             "id",
         ),
         Index("ix_conversation_metadata_family_id", "workspace_id", "family_id", "id"),
+        # Session import dedupes against a prior import or native run of one session.
+        Index(
+            "ix_conversation_metadata_external_session_id",
+            "workspace_id",
+            "external_session_id",
+            "id",
+        ),
     )
 
 
@@ -1092,6 +1111,9 @@ class SqlProjectTicket(OmnigentBase):
     kind: Mapped[str | None] = mapped_column(
         String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
+    number: Mapped[int | None] = mapped_column(
+        BigInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         *sqlite_value_checks(
@@ -1151,7 +1173,26 @@ class SqlProjectTicket(OmnigentBase):
             "created_at",
             "id",
         ),
+        Index(
+            "uq_project_tickets_number",
+            "workspace_id",
+            "project_id",
+            "number",
+            unique=True,
+        ),
     )
+
+
+class SqlProjectTicketCounter(OmnigentBase):
+    """The last committed ticket number allocated within one project."""
+
+    __tablename__ = "project_ticket_counters"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    last_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
 class SqlProjectTicketEvent(OmnigentBase):
@@ -1639,11 +1680,10 @@ class SqlConversationLabel(ConversationBase):
         regardless of what the YAML author wrote — the parser
         coerces scalar / list values during spec load
         (POLICIES.md §14).
-    :param updated_at: Unix epoch seconds of the last write.
-        Single timestamp for each row; on UPSERT the row's
-        timestamp is refreshed even when the value is
-        unchanged (matches omnigent parity and keeps
-        debugging timelines accurate).
+    :param updated_at: Unix epoch seconds of the last value change.
+        A label set to its current value is not rewritten, except keys
+        whose timestamp readers treat as an event time (see
+        ``_label_stamp_is_read`` in the conversation store).
     """
 
     __tablename__ = "conversation_labels"

@@ -1,8 +1,9 @@
-// The review toolbar's file count, first in the toolbar. A review whose files can be marked
+// The review toolbar's file count, after its filters. A review whose files can be marked
 // shows a ring that fills as files are viewed and "3 / 6 viewed" over all its markable files,
 // with "4 shown" while filters or a search list fewer; any other review shows "6 files".
 
 import { ProgressRing } from "@/components/ui/progress-ring";
+import { cn } from "@/lib/utils";
 
 import type { ViewedProgress } from "./viewedFiles";
 
@@ -20,6 +21,7 @@ export function DiffReviewFileCount({
   fileCount,
   allFileCount = fileCount,
   viewed,
+  leadsToolbar = true,
 }: {
   /** The files the list shows. */
   fileCount: number;
@@ -27,11 +29,14 @@ export function DiffReviewFileCount({
   allFileCount?: number;
   /** Absent, or with no file to mark, shows the plain count. */
   viewed?: ViewedProgress;
+  /** First in the toolbar, it's inset to line up with the buttons' glyphs; after them, it isn't. */
+  leadsToolbar?: boolean;
 }) {
+  const inset = leadsToolbar && "pl-1";
   if (!viewed || viewed.total === 0) {
     return (
       <span
-        className="pl-1 whitespace-nowrap text-muted-foreground"
+        className={cn("whitespace-nowrap text-muted-foreground", inset)}
         data-testid="diff-review-file-count"
       >
         {filesLabel(fileCount)}
@@ -41,7 +46,10 @@ export function DiffReviewFileCount({
   const filtered = fileCount < allFileCount;
   return (
     <span
-      className="flex items-center gap-1.5 pl-1 whitespace-nowrap tabular-nums text-muted-foreground"
+      className={cn(
+        "flex items-center gap-1.5 whitespace-nowrap tabular-nums text-muted-foreground",
+        inset,
+      )}
       data-testid="diff-review-file-count"
     >
       <ProgressRing

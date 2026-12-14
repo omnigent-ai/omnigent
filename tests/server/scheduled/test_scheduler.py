@@ -1,4 +1,4 @@
-"""Tests for :class:`ScheduledTaskScheduler`.
+"""Scheduled tasks preserve timing/history while live gates bound reconnect waiting.
 
 Exercises boot-load from ``list_active_all_workspaces()``, per-task arming, the
 injected ``on_fire`` seam, SKIP overlap policy, the misfire grace window, and the
@@ -37,6 +37,7 @@ class _FakeTask:
     session_mode: str = "new"
     execution_target: str = "connected_host"
     kind: str = "automation"
+    trigger_config: dict[str, object] | None = None
 
 
 # ── Fakes ────────────────────────────────────────────────────────────────────
@@ -479,3 +480,499 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
         assert seam.live()[-1].delay == 600
     finally:
         scheduler.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "reconnect",
+        "gate_off",
+        "refused_then_reconnect",
+        "offline",
+        "missed",
+        "reporter_failure",
+        "reporter_delay",
+        "accounting_during_wait",
+        "host_reads",
+        "host_reads_reconnect",
+        "run_now",
+        "run_now_claimed",
+        "gone",
+        "paused",
+        "changed_prompt",
+        "changed_schedule",
+        "changed_host",
+    ],
+)
+async def test_host_reconnect_and_missed_run_history(
+    db_uri, tmp_path, monkeypatch, runtime_init, caplog, scenario
+):
+    # This lifecycle grid catches timing and duplicate-history bugs that isolated checks miss.
+    import contextlib
+    import json
+    import uuid
+    from types import SimpleNamespace
+
+    from omnigent.db.utils import builtin_agent_id
+    from omnigent.native.native_coding_agents import CODEX_NATIVE_AGENT_NAME
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import _ensure_default_native_agents
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.scheduled import fire as fire_module
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+    from omnigent.server.scheduled.schedule import manual_trigger_key
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests._helpers.polling import poll_until_async
+    from tests.server.test_host_registry import FakeWebSocket, _make_hello
+
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    hosts = HostStore(db_uri)
+    registry = HostRegistry()
+    agents = SqlAlchemyAgentStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
+    _ensure_default_native_agents(agents, artifacts, cache)
+    host_id = uuid.uuid4().hex
+    hosts.upsert_on_connect(host_id, "scheduled-host", "local")
+    conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
+    registry.deregister(host_id, conn=conn)
+    hosts.set_offline(host_id)
+    task = store.create(
+        uuid.uuid4().hex,
+        "hourly check",
+        "Check the queue",
+        "FREQ=HOURLY",
+        None,
+        builtin_agent_id(CODEX_NATIVE_AGENT_NAME),
+        "UTC",
+        host_id=host_id,
+        workspace="/repo",
+    )
+    clock = FakeClock(task.created_at)
+    monkeypatch.setattr(
+        "omnigent.stores.scheduled_task_store.sqlalchemy_store.now_epoch",
+        lambda: task.created_at,
+    )
+    task = store.update(task.id, name="hourly queue check")
+    checked_clock = asyncio.Event()
+
+    def monotonic():
+        checked_clock.set()
+        return clock.now()
+
+    monkeypatch.setattr(fire_module, "time", SimpleNamespace(time=clock.now, monotonic=monotonic))
+    deps = fire_module.FireDeps(
+        scheduled_task_store=store,
+        agent_store=agents,
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        permission_store=None,
+        host_store=hosts,
+        host_registry=registry,
+        artifact_store=artifacts,
+        agent_cache=cache,
+        app_state=SimpleNamespace(
+            feature_flags=resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "" if scenario == "gate_off" else "serving_capacity"}
+            )
+        ),
+    )
+    deps.host_reconnect_grace_s = 180
+    timers = FakeScheduleSeam()
+    missed_callback = fire_module.build_on_missed(deps) if scenario == "missed" else None
+    if scenario in {"reporter_failure", "reporter_delay"}:
+        neighbor = store.create(
+            uuid.uuid4().hex,
+            "another hourly check",
+            "Check another queue",
+            "FREQ=HOURLY",
+            None,
+            task.agent_id,
+            "UTC",
+            host_id=host_id,
+            workspace="/repo",
+        )
+        report_missed = fire_module.build_on_missed(deps)
+
+        async def missed_callback(snapshot, observed_at):
+            if snapshot.id == task.id:
+                raise RuntimeError("history storage unavailable")
+            await report_missed(snapshot, observed_at)
+
+    if scenario == "reporter_delay":
+        from datetime import UTC, datetime
+        from zoneinfo import ZoneInfo
+
+        from omnigent.server.scheduled.rrule import get_next_fire_time
+
+        clock.advance(7200)
+        occurrence = get_next_fire_time(
+            task.rrule, datetime.fromtimestamp(clock.now(), UTC), ZoneInfo("UTC")
+        )
+        due = occurrence.timestamp()
+        clock.advance(due - clock.now() - 0.1)
+        observed_at = int(clock.now())
+        observations = []
+
+        report_missed = fire_module.build_on_missed(deps)
+        monkeypatch.setattr(
+            "omnigent.stores.scheduled_task_store.sqlalchemy_store.now_epoch",
+            lambda: int(clock.now()),
+        )
+
+        async def missed_callback(*observation):
+            observations.append(observation[-1])
+            if len(observations) == 1:
+                jobs = list(engine._jobs.values())
+                assert len(jobs) == 2 and all(job.next_run_epoch == due for job in jobs)
+                clock.advance(0.2)
+                for job in jobs:
+                    await _fire_timer(job.timer)
+                await asyncio.gather(*list(fire_module._PENDING_FIRES))
+                assert all(len(store.list_runs(row.id)[0]) == 1 for row in (task, neighbor))
+            await report_missed(*observation)
+
+    scheduler_options = {"on_missed": missed_callback} if missed_callback else {}
+
+    def scheduler():
+        return ScheduledTaskScheduler(
+            store,
+            fire_module.build_on_fire(deps),
+            now=clock.now,
+            schedule_call=timers,
+            cancel_call=timers.cancel,
+            **scheduler_options,
+        )
+
+    if scenario in {"host_reads", "host_reads_reconnect"}:
+        # Offline registrations must not make an online fire read more host rows.
+        for index in range(64):
+            hosts.upsert_on_connect(uuid.uuid4().hex, f"offline-host-{index}", "local")
+        task = store.update(task.id, host_id=None)
+        if scenario == "host_reads":
+            hosts.upsert_on_connect(host_id, "scheduled-host", "local")
+            conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
+    refused_host_id = None
+    if scenario == "refused_then_reconnect":
+        # A live connection is not ready until its durable host record is eligible.
+        task = store.update(task.id, host_id=None)
+        refused_host_id = uuid.uuid4().hex
+        hosts.reserve_sandbox_host(
+            host_id=refused_host_id,
+            name="ordinary-sign-in-sandbox",
+            user_id="local",
+            provider="modal",
+        )
+        hosts.upsert_on_connect(refused_host_id, "ordinary-sign-in-sandbox", "local")
+        registry.register(refused_host_id, FakeWebSocket(), _make_hello(), owner="local")
+        assert not registry.get(refused_host_id).registered_with_managed_token
+    engine = scheduler()
+    if scenario == "reporter_delay":
+        # A newer run must not erase the outage while another task's report is delayed.
+        deps.host_reconnect_grace_s = 0
+        try:
+            await engine.start()
+            assert observations == [observed_at, observed_at]
+            for row in (task, neighbor):
+                runs = store.list_runs(row.id)[0]
+                missed = [run for run in runs if run.error_code == "schedule_missed"]
+                fired = [run for run in runs if run.error_code == "host_offline"]
+                assert len(missed) == 1, "A newer occurrence hid the preceding outage"
+                assert len(fired) == 1 and fired[0].scheduled_at == due
+                assert missed[0].scheduled_at < observed_at < fired[0].scheduled_at
+            engine.stop()
+            engine = scheduler()
+            await engine.start()
+            assert all(len(store.list_runs(row.id)[0]) == 2 for row in (task, neighbor))
+        finally:
+            engine.stop()
+        return
+    if scenario == "reporter_failure":
+        # Reporting faults must not disable this task or its neighbors at startup or misfire.
+        clock.advance(7200)
+        try:
+            await engine.start()
+            assert engine.is_started and engine.job_count == 2
+            assert len(timers.live()) == 2
+            job = engine._jobs[(task.workspace_id, task.id)]
+            clock.advance(job.next_run_epoch - clock.now() + MISFIRE_GRACE_TIME_S + 1)
+            await job.timer.callback()
+            assert engine.job_count == 2 and job.timer is not None
+            assert job.next_run_epoch > clock.now()
+            assert task.id in caplog.text and "history storage unavailable" in caplog.text
+        finally:
+            engine.stop()
+        return
+    if scenario == "missed":
+        clock.advance(7200)
+        # Repeat startup, including a fresh scheduler, against the same durable history.
+        await engine.start()
+        await engine.start()
+        engine.stop()
+        engine = scheduler()
+        await engine.start()
+        rows, _ = store.list_runs(task.id)
+        assert len(rows) == 1
+        assert rows[0].error_code == "schedule_missed"
+        assert rows[0].conversation_id is None and rows[0].fired_at is None
+        assert "No catch-up run was launched" in rows[0].error
+        assert not fire_module._PENDING_FIRES
+        engine.stop()
+        return
+
+    await engine.start()
+    due = engine._jobs[(task.workspace_id, task.id)].next_run_epoch
+    clock.advance(due - clock.now())
+    launch_frames = []
+
+    async def host_peer():
+        while True:
+            outbound = await conn.outbound_queue.get()
+            if outbound is None:
+                return
+            frame = json.loads(outbound.data)
+            if frame["kind"] == "host.stat":
+                conn.pending_stats[frame["request_id"]].set_result(
+                    {
+                        "status": "ok",
+                        "exists": True,
+                        "type": "directory",
+                        "canonical_path": "/repo",
+                    }
+                )
+            elif frame["kind"] == "host.launch_runner":
+                launch_frames.append(frame)
+                return
+
+    peer = None
+    manual_fire = None
+    scheduled_fire = None
+    capture = contextlib.ExitStack()
+    try:
+        if scenario == "gate_off":
+            # The real run must fail offline without reconnect reads or a grace timer.
+            from tests._helpers.statements import recorded_statements
+            from tests.server.scheduled.test_fire import _drain
+
+            with recorded_statements(db_uri) as reconnect_statements:
+                assert (
+                    await asyncio.wait_for(
+                        fire_module._await_host_reconnect(deps, task), timeout=0.25
+                    )
+                    is None
+                )
+            assert reconnect_statements == []
+            with recorded_statements(db_uri) as statements:
+                await fire_module.build_on_fire(deps)(task.workspace_id, task.id)
+                await asyncio.wait_for(_drain(), timeout=1)
+            assert not checked_clock.is_set()
+            # Pinned-host authorization requires one read.
+            assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 1
+            rows, _ = store.list_runs(task.id)
+            assert len(rows) == 1 and rows[0].error_code == "host_offline"
+            assert rows[0].status == "failed" and rows[0].conversation_id is None
+            return
+        if scenario in {"run_now", "run_now_claimed"}:
+            # Manual runs must fail promptly while scheduled runs retain their grace.
+            if scenario == "run_now":
+                await fire_module.build_run_now(deps)(task.workspace_id, task.id)
+            else:
+                store.configure_dispatch(True)
+                run = store.request_manual_run(
+                    task,
+                    now=int(clock.now()),
+                    trigger_key=manual_trigger_key(),
+                    host_id=host_id,
+                )
+                claimed_task, run = store.claim_pending_run(
+                    run,
+                    now=int(clock.now()),
+                    lease_seconds=120,
+                )
+                lease = StartupLease(store, run, now=clock.now, lease_seconds=120)
+                manual_fire = asyncio.create_task(
+                    fire_module.ClaimedRunExecutor(deps).fire(
+                        claimed_task,
+                        lease,
+                    )
+                )
+            await poll_until_async(
+                lambda: (
+                    checked_clock.is_set()
+                    or any(row.status == "failed" for row in store.list_runs(task.id)[0])
+                ),
+                timeout_s=5,
+                interval_s=0.01,
+            )
+            assert not checked_clock.is_set(), "Manual Run now entered the reconnect grace"
+            rows, _ = store.list_runs(task.id)
+            assert len(rows) == 1 and rows[0].error_code == "host_offline"
+            assert rows[0].status == "failed" and rows[0].conversation_id is None
+            return
+        if scenario in {"host_reads", "host_reads_reconnect"}:
+            from tests._helpers.statements import recorded_statements
+
+            statements = capture.enter_context(recorded_statements(db_uri))
+        if scenario == "host_reads":
+            resolved = await fire_module._resolve_effective_task(deps, task)
+            assert resolved.host_id == host_id
+            host_reads = [query for query in statements if "from hosts" in query.lower()]
+            assert len(host_reads) == 1, "Availability must reuse selection's keyed read"
+            assert "hosts.host_id =" in host_reads[0]
+            statements.clear()
+            peer = asyncio.create_task(host_peer())
+            await timers.fire_latest()
+            await poll_until_async(lambda: bool(launch_frames), timeout_s=10, interval_s=0.01)
+            host_reads = [query for query in statements if "from hosts" in query.lower()]
+            assert host_reads and len(host_reads) <= 6, host_reads
+            assert all("hosts.host_id =" in query for query in host_reads), host_reads
+            assert not checked_clock.is_set(), "An online host entered the reconnect grace"
+            return
+        if scenario == "accounting_during_wait":
+            store.configure_dispatch(True)
+            assert store.initialize_next_run_at(task, int(due))
+            task = store.get(task.id)
+            run = store.claim_scheduled_run(
+                task,
+                now=int(clock.now()),
+                next_run_at=int(due) + 3600,
+                host_id=host_id,
+                lease_seconds=300,
+            )
+            lease = StartupLease(store, run, now=clock.now, lease_seconds=300)
+            scheduled_fire = asyncio.create_task(
+                fire_module.ClaimedRunExecutor(deps, now=clock.now).fire(task, lease)
+            )
+        else:
+            await timers.fire_latest()
+        await poll_until_async(
+            lambda: (
+                checked_clock.is_set()
+                or any(row.status != "starting" for row in store.list_runs(task.id)[0])
+            ),
+            timeout_s=5,
+            interval_s=0.01,
+        )
+        assert checked_clock.is_set(), "The fire failed before its reconnect grace"
+        expected_statuses = ["starting"] if scenario == "accounting_during_wait" else []
+        assert [row.status for row in store.list_runs(task.id)[0]] == expected_statuses
+        clock.advance(1 if scenario == "accounting_during_wait" else 179)
+        assert [row.status for row in store.list_runs(task.id)[0]] == expected_statuses
+        if scenario == "accounting_during_wait":
+            # A separate manual run's accounting must not invalidate a waiting occurrence.
+            monkeypatch.setattr(
+                "omnigent.stores.scheduled_task_store.sqlalchemy_store.now_epoch",
+                lambda: int(clock.now()),
+            )
+            manual = store.request_manual_run(
+                store.get(task.id),
+                now=int(clock.now()),
+                trigger_key=manual_trigger_key(),
+                host_id=host_id,
+            )
+            manual_task, manual = store.claim_pending_run(
+                manual,
+                now=int(clock.now()),
+                lease_seconds=120,
+            )
+            await fire_module.ClaimedRunExecutor(deps, now=clock.now).fire(
+                manual_task, StartupLease(store, manual, now=clock.now, lease_seconds=120)
+            )
+            assert store.get_run(manual.id).error_code == "host_offline"
+            assert store.get(task.id).updated_at > task.updated_at
+        changed_during_wait = scenario in {
+            "gone",
+            "paused",
+            "changed_prompt",
+            "changed_schedule",
+            "changed_host",
+        }
+        if changed_during_wait:
+            # Same-second edits must invalidate the saved launch snapshot too.
+            if scenario == "gone":
+                store.delete(task.id)
+            else:
+                changes = {
+                    "paused": {"state": "paused"},
+                    "changed_prompt": {"prompt": "Use the new instructions"},
+                    "changed_schedule": {"rrule": "FREQ=DAILY"},
+                    "changed_host": {"host_id": uuid.uuid4().hex},
+                }[scenario]
+                updated = store.update(task.id, **changes)
+                assert updated.updated_at == task.updated_at
+        if (
+            scenario
+            in {
+                "reconnect",
+                "host_reads_reconnect",
+                "accounting_during_wait",
+                "refused_then_reconnect",
+            }
+            or changed_during_wait
+        ):
+            hosts.upsert_on_connect(host_id, "scheduled-host", "local")
+            conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
+            peer = asyncio.create_task(host_peer())
+            if changed_during_wait:
+                await poll_until_async(
+                    lambda: bool(launch_frames) or bool(store.list_runs(task.id)[0]),
+                    timeout_s=10,
+                    interval_s=0.01,
+                )
+                assert not launch_frames, "A task edited during reconnect still launched"
+                rows, _ = store.list_runs(task.id)
+                assert len(rows) == 1 and rows[0].status == "skipped"
+                assert rows[0].error_code in {"task_unavailable", "task_changed"}
+                return
+            await poll_until_async(
+                lambda: (
+                    bool(launch_frames) or (scheduled_fire is not None and scheduled_fire.done())
+                ),
+                timeout_s=10,
+                interval_s=0.01,
+            )
+            assert launch_frames, store.list_runs(task.id)[0]
+            session = deps.conversation_store.get_conversation(launch_frames[0]["session_id"])
+            assert session is not None and session.host_id == host_id
+            assert session.workspace == "/repo"
+            if scenario == "host_reads_reconnect":
+                host_reads = [query for query in statements if "from hosts" in query.lower()]
+                assert host_reads and len(host_reads) <= 6, host_reads
+                assert all("hosts.host_id =" in query for query in host_reads), host_reads
+        else:
+            clock.advance(1)
+            await poll_until_async(
+                lambda: bool(store.list_runs(task.id)[0]), timeout_s=5, interval_s=0.01
+            )
+            rows, _ = store.list_runs(task.id)
+            assert len(rows) == 1
+            assert rows[0].status == "failed" and rows[0].error_code == "host_offline"
+            assert rows[0].scheduled_at == due and rows[0].fired_at >= due + 180
+            assert not launch_frames
+    finally:
+        capture.close()
+        engine.stop()
+        registry.deregister(host_id)
+        if refused_host_id is not None:
+            registry.deregister(refused_host_id)
+        if scheduled_fire is not None:
+            scheduled_fire.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await scheduled_fire
+        if manual_fire is not None:
+            manual_fire.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await manual_fire
+        for pending in list(fire_module._PENDING_FIRES):
+            pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pending
+        if peer is not None:
+            peer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await peer

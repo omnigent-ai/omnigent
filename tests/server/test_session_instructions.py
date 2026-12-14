@@ -96,8 +96,13 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
     envelope = payload[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict)
-    # The envelope has every field except session_instructions.
-    assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {"session_instructions"}
+    # The envelope has every field except the ones server-side helpers add later
+    # and the revision this caller did not pass.
+    assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {
+        "session_instructions",
+        "execution_source",
+        "agent_revision",
+    }
     original = json.dumps(payload)
 
     # A semaphore with no free slot would make the call wait if it tried to take one.
@@ -375,3 +380,121 @@ async def test_a_failed_read_by_a_provider_that_applies_still_keeps_the_runner_s
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
 
     assert await with_session_instructions(payload, _conversation()) is payload
+
+
+@pytest.mark.parametrize(
+    ("persistent", "cancel"),
+    [(False, False), (True, False), (True, True)],
+    ids=["recovers", "keeps-cached-text", "cancellation-stops-queries"],
+)
+async def test_transient_store_read_grid(register, monkeypatch, tmp_path, persistent, cancel):
+    # Real SQLite lock failures must retry without replacing a complete cached mandate.
+    import sqlite3
+
+    from sqlalchemy import create_engine, event
+
+    from omnigent.runner import session_instructions as runner_instructions
+
+    path = tmp_path / "instructions.db"
+    engine = create_engine(f"sqlite:///{path}", connect_args={"timeout": 0})
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE instructions (text TEXT)")
+        connection.exec_driver_sql("INSERT INTO instructions VALUES ('Fresh instructions.')")
+    locker = sqlite3.connect(path, check_same_thread=False)
+    locker.execute("BEGIN EXCLUSIVE")
+    state = SimpleNamespace(now=0.0, pauses=[])
+    paused, cancelled = threading.Event(), threading.Event()
+    query_after_cancel = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def query_budget(*_args):
+        if cancelled.is_set():
+            loop.call_soon_threadsafe(query_after_cancel.set)
+
+    def pause(seconds, stop):
+        state.pauses.append(seconds)
+        state.now += seconds
+        if cancel:
+            paused.set()
+            assert stop.wait(10), "The init must signal cancellation to its worker"
+            cancelled.set()
+        elif not persistent:
+            locker.rollback()
+
+    def read():
+        with engine.connect() as connection:
+            return connection.exec_driver_sql("SELECT text FROM instructions").scalar_one()
+
+    monkeypatch.setattr(session_instructions, "_clock", lambda: state.now, raising=False)
+    monkeypatch.setattr(session_instructions, "_pause", pause, raising=False)
+    monkeypatch.setattr(runner_instructions, "_latest", {"conv_instr": "Cached instructions."})
+    register(read)
+    try:
+        payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+        slots = asyncio.Semaphore(1)
+        if cancel:
+            task = asyncio.create_task(
+                with_session_instructions(payload, _conversation(), store_slots=slots)
+            )
+            assert await asyncio.to_thread(paused.wait, 5)
+            assert slots.locked()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await asyncio.to_thread(cancelled.wait, 5)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(query_after_cancel.wait(), timeout=0.1)
+            assert not slots.locked()
+            assert (
+                runner_instructions.latest_session_instructions("conv_instr")
+                == "Cached instructions."
+            )
+            return
+        result = await with_session_instructions(payload, _conversation(), store_slots=slots)
+        envelope = parse_runner_session_init_envelope(result)
+        assert envelope is not None
+        runner_instructions.remember_session_instructions(
+            "conv_instr", envelope.session_instructions
+        )
+        assert runner_instructions.latest_session_instructions("conv_instr") == (
+            "Cached instructions." if persistent else "Fresh instructions."
+        )
+        assert state.pauses and state.now < 5
+    finally:
+        locker.rollback()
+        locker.close()
+        engine.dispose()
+
+
+async def test_slow_uncached_read_keeps_its_slot_until_complete(register, monkeypatch):
+    # A slow uncached launch must keep its mandate and store slot throughout the read.
+    from omnigent.runner import session_instructions as runner_instructions
+
+    entered, release = threading.Event(), threading.Event()
+
+    def read():
+        entered.set()
+        assert release.wait(15), "The test must release the provider thread"
+        return "Slow instructions."
+
+    monkeypatch.setattr(runner_instructions, "_latest", {})
+    register(read)
+    slots = asyncio.Semaphore(1)
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+    task = asyncio.create_task(
+        with_session_instructions(payload, _conversation(), store_slots=slots)
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=5.1)
+        assert slots.locked()
+    finally:
+        release.set()
+    result = await task
+    envelope = parse_runner_session_init_envelope(result)
+    assert envelope is not None
+    runner_instructions.remember_session_instructions("conv_instr", envelope.session_instructions)
+    assert runner_instructions.latest_session_instructions("conv_instr") == "Slow instructions."
+    assert not slots.locked()
