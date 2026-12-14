@@ -3625,7 +3625,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return []
             rows = (
                 session.execute(
-                    select(SqlConversationItem).where(
+                    select(SqlConversationItem)
+                    .options(
+                        load_only(
+                            SqlConversationItem.conversation_id,
+                            SqlConversationItem.id,
+                            SqlConversationItem.response_id,
+                            SqlConversationItem.created_at,
+                            SqlConversationItem.status,
+                            SqlConversationItem.type,
+                            SqlConversationItem.data,
+                            SqlConversationItem.created_by,
+                        )
+                    )
+                    .where(
                         SqlConversationItem.workspace_id == workspace_id,
                         tuple_(
                             SqlConversationItem.conversation_id,

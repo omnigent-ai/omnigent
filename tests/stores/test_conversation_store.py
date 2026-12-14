@@ -2446,10 +2446,23 @@ def test_list_items_small_page_stays_single_statement(
 # ── Conversation ID / response ID lookups ────────────
 
 
-def test_search(conversation_store: SqlAlchemyConversationStore, db_uri: str) -> None:
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("force_fallback", [False, True], ids=["default", "fallback"])
+def test_search(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    force_fallback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conversation_store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    if force_fallback:
+        monkeypatch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store._supports_fts5",
+            lambda _dialect: False,
+        )
     conv = conversation_store.create_conversation()
-    _grant_search_access(db_uri, conv.id)
-    conversation_store.append(
+    _grant_search_access(conversation_store.storage_location, conv.id)
+    persisted = conversation_store.append(
         conv.id,
         [
             NewConversationItem(
@@ -2459,6 +2472,7 @@ def test_search(conversation_store: SqlAlchemyConversationStore, db_uri: str) ->
                     role="user",
                     content=[{"type": "input_text", "text": "weather in Paris"}],
                 ),
+                created_by=_SEARCHER,
             ),
             NewConversationItem(
                 type="message",
@@ -2471,12 +2485,27 @@ def test_search(conversation_store: SqlAlchemyConversationStore, db_uri: str) ->
             ),
         ],
     )
-    results = conversation_store.search("Paris", accessible_by=_SEARCHER)
-    assert len(results) == 1
-    assert results[0].type == "message"
+    with recorded_statements(
+        engines=[conversation_store._engine, conversation_store._conv_engine]
+    ) as statements:
+        results = conversation_store.search("Paris", accessible_by=_SEARCHER)
+    assert results == persisted[:1]
+    reads = [
+        statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(reads) == 4, reads
+    payload_reads = [
+        statement
+        for statement in reads
+        if "conversation_items.data" in statement.partition("FROM")[0]
+    ]
+    assert len(payload_reads) == 1, reads
+    projection = payload_reads[0].partition("FROM")[0]
+    assert "search_text" not in projection
+    assert "position" not in projection
 
     results = conversation_store.search("sunny", accessible_by=_SEARCHER)
-    assert len(results) == 1
+    assert results == persisted[1:]
 
     assert conversation_store.search("nonexistent", accessible_by=_SEARCHER) == []
 
