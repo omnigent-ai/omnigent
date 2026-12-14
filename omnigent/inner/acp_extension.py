@@ -40,7 +40,7 @@ and vendor-specific tool-gating hooks.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -48,6 +48,7 @@ from omnigent.inner.acp_subagents import AcpSubAgentSource
 
 if TYPE_CHECKING:
     from omnigent.inner.acp_executor import AcpAgentConfig
+    from omnigent.inner.executor import Message
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,11 @@ class AcpExtension:
     :param permission_stance: Which permission modes the vendor serves and what the
         client answers without asking. ``None`` (the default) keeps the protocol-only
         behavior: approval cards unless ``bypassPermissions``.
+    :param history_handoff: Given a fresh session's earlier messages (tool calls and
+        results included) and the Omnigent tool names the turn exposes, returns them as
+        one Markdown document. It is sent as an embedded resource when the agent accepts
+        ``embeddedContext``, else as prompt text. ``None`` (the default) replays a plain
+        transcript without tool history.
     """
 
     name: str
@@ -109,6 +115,7 @@ class AcpExtension:
     strict_model_selection: bool = False
     steers_with_prompt: Callable[[Mapping[str, object]], bool] | None = None
     permission_stance: AcpPermissionStance | None = None
+    history_handoff: Callable[[Sequence[Message], frozenset[str]], str] | None = None
 
     @property
     def surfaces_subagents(self) -> bool:

@@ -1,0 +1,278 @@
+"""Earlier Omnigent turns as one budgeted Markdown handoff for a fresh ACP session.
+
+An agent started fresh, after a runner restart or in a session forked from another
+harness, holds none of the conversation. The handoff carries it within a fixed budget:
+the first request verbatim, the latest turns in full with capped tool outputs, older
+turns condensed to their key tool outcomes, and a one-line index of the turns left out.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from itertools import accumulate
+
+from omnigent.inner.acp_executor import AcpExecutor
+from omnigent.inner.executor import Message
+from omnigent.runtime.tool_output import cap_tool_output
+
+# The whole handoff, estimated at about 4 bytes per token. Only a first request near the
+# budget can push it over, since that request is always kept verbatim.
+HANDOFF_BUDGET_TOKENS = 16_000
+BYTES_PER_TOKEN = 4
+HANDOFF_BUDGET_BYTES = HANDOFF_BUDGET_TOKENS * BYTES_PER_TOKEN
+# Held for the index of left-out turns while turns are placed, plus section headings.
+_INDEX_RESERVE_BYTES = HANDOFF_BUDGET_BYTES // 8
+_SECTION_OVERHEAD_BYTES = 256
+_FULL_TOOL_OUTPUT_BYTES = 1536
+_FULL_ARGS_BYTES = 600
+_CONDENSED_TEXT_BYTES = 300
+_CONDENSED_ARGS_BYTES = 160
+_CONDENSED_OUTPUT_BYTES = 200
+_CONDENSED_TOOL_LINES = 6
+_INDEX_TEXT_BYTES = 100
+
+HISTORY_TOOL = "sys_session_get_history"
+HANDOFF_BANNER = (
+    "Historical context from earlier turns of this Omnigent session (possibly from other "
+    "agents). Do not re-run past commands or redo past work unless the new message asks."
+)
+_CLOSING = "Respond to the new message that follows, using this history as context."
+_FIRST_REQUEST_ABOVE = "(the first request, above)"
+_BACKTICK_RUN = re.compile(r"`+")
+
+
+@dataclass
+class _ToolUse:
+    name: str
+    args: object
+    output: str | None = None
+
+
+@dataclass
+class _Turn:
+    """One user request and what followed it; ``request`` is ``None`` before the first."""
+
+    number: int
+    request: str | None
+    steps: list[_ToolUse | tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def tool_uses(self) -> list[_ToolUse]:
+        return [step for step in self.steps if isinstance(step, _ToolUse)]
+
+
+def render_handoff(prior: Sequence[Message], tool_names: frozenset[str] = frozenset()) -> str:
+    """Render *prior* messages as a handoff document within :data:`HANDOFF_BUDGET_BYTES`.
+
+    :param prior: The messages before the new user message, tool calls and results included.
+    :param tool_names: Omnigent tools the agent can call; the full transcript is offered
+        when :data:`HISTORY_TOOL` is among them.
+    :returns: The Markdown handoff.
+    """
+    turns = _split_turns(prior)
+    first = next((turn for turn in turns if turn.request is not None), None)
+    head = ["# Earlier in this Omnigent session", "", HANDOFF_BANNER]
+    if HISTORY_TOOL in tool_names:
+        head += [
+            "",
+            f"Older turns and long outputs may be shortened here; Omnigent's `{HISTORY_TOOL}` "
+            "tool returns the full transcript.",
+        ]
+    if first is not None and first.request is not None:
+        head += ["", "## First request", "", first.request]
+    sections = ["\n".join(head)]
+    room = HANDOFF_BUDGET_BYTES - _size(sections[0]) - _size(_CLOSING) - _SECTION_OVERHEAD_BYTES
+
+    full = [_render_full(turn, first) for turn in turns]
+    if sum(_size(text) + 2 for text in full) <= room:
+        placed_full, placed_condensed, left_out = full, [], []
+    else:
+        placed_full, placed_condensed, left_out, room = _place(turns, full, first, room)
+    if left_out:
+        index = _index_lines(left_out, first, _INDEX_RESERVE_BYTES + max(room, 0))
+        sections.append("## Turns not shown\n\n" + "\n".join(index))
+    if placed_condensed:
+        sections.append("## Earlier turns, condensed\n\n" + "\n\n".join(placed_condensed))
+    if placed_full:
+        sections.append("## Recent turns\n\n" + "\n\n".join(placed_full))
+    sections.append(_CLOSING)
+    return "\n\n".join(sections)
+
+
+def _place(
+    turns: list[_Turn], full: list[str], first: _Turn | None, room: int
+) -> tuple[list[str], list[str], list[_Turn], int]:
+    """Fit turns newest first: in full, then condensed, the oldest left out.
+
+    Full turns leave older turns up to a quarter of the room to be condensed into. The
+    latest turn is always kept, condensed if it cannot fit in full.
+    """
+    room -= _INDEX_RESERVE_BYTES
+    condensed = [_render_condensed(turn, first) for turn in turns]
+    # older_condensed[position]: bytes to condense every turn before *position*.
+    older_condensed = list(accumulate((_size(text) + 2 for text in condensed), initial=0))
+    condensed_share = room // 4
+    split = len(turns)
+    for position in range(len(turns) - 1, -1, -1):
+        cost = _size(full[position]) + 2
+        if cost + min(older_condensed[position], condensed_share) > room:
+            break
+        room -= cost
+        split = position
+    cut = split
+    for position in range(split - 1, -1, -1):
+        cost = _size(condensed[position]) + 2
+        if cost > room and position != len(turns) - 1:
+            break
+        room -= cost
+        cut = position
+    return full[split:], condensed[cut:split], turns[:cut], room
+
+
+def _split_turns(prior: Sequence[Message]) -> list[_Turn]:
+    """Group messages into turns, each starting at a user message, pairing tool results."""
+    turns: list[_Turn] = []
+    calls: dict[str, _ToolUse] = {}
+    for message in prior:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role == "user":
+            turns.append(_Turn(len(turns) + 1, _message_text(content)))
+            continue
+        if not turns:
+            turns.append(_Turn(1, None))
+        turn = turns[-1]
+        metadata = message.get("metadata")
+        call_id = metadata.get("call_id") if isinstance(metadata, dict) else None
+        if role == "tool_call" and isinstance(content, dict):
+            use = _ToolUse(str(content.get("tool") or "tool"), content.get("args") or {})
+            turn.steps.append(use)
+            if isinstance(call_id, str):
+                calls[call_id] = use
+        elif role == "tool_result":
+            output = content if isinstance(content, str) else json.dumps(content)
+            matched = calls.get(call_id) if isinstance(call_id, str) else None
+            if matched is not None and matched.output is None:
+                matched.output = output
+            else:
+                turn.steps.append(_ToolUse("(unmatched tool result)", {}, output))
+        else:
+            text = _message_text(content)
+            if text:
+                turn.steps.append((str(role or "assistant"), text))
+    return turns
+
+
+def _render_full(turn: _Turn, first: _Turn | None) -> str:
+    """The turn with its texts verbatim and each tool output capped."""
+    lines = [f"### Turn {turn.number}"]
+    if turn.request is not None:
+        request = _FIRST_REQUEST_ABOVE if turn is first else turn.request
+        lines.append(f"**User:**\n{request}")
+    for step in turn.steps:
+        if isinstance(step, _ToolUse):
+            lines.append(_tool_line(step, _FULL_ARGS_BYTES))
+            if step.output:
+                output = cap_tool_output(step.output, max_bytes=_FULL_TOOL_OUTPUT_BYTES)
+                lines.append(_fenced(output))
+        else:
+            role, text = step
+            lines.append(f"**{role.capitalize()}:**\n{text}")
+    return "\n\n".join(lines)
+
+
+def _render_condensed(turn: _Turn, first: _Turn | None) -> str:
+    """The request, the last few tool outcomes and the final reply, each clipped to a line."""
+    lines = [f"### Turn {turn.number}"]
+    if turn.request is not None:
+        request = _FIRST_REQUEST_ABOVE if turn is first else turn.request
+        lines.append(f"- User: {_clip(request, _CONDENSED_TEXT_BYTES)}")
+    uses = turn.tool_uses
+    if len(uses) > _CONDENSED_TOOL_LINES:
+        lines.append(f"- ({len(uses) - _CONDENSED_TOOL_LINES} earlier tool calls not shown)")
+    for use in uses[-_CONDENSED_TOOL_LINES:]:
+        line = f"- {_tool_line(use, _CONDENSED_ARGS_BYTES)}"
+        if use.output:
+            line += f": {_clip(use.output, _CONDENSED_OUTPUT_BYTES)}"
+        lines.append(line)
+    replies = [step for step in turn.steps if isinstance(step, tuple)]
+    if replies:
+        role, text = replies[-1]
+        lines.append(f"- {role.capitalize()}: {_clip(text, _CONDENSED_TEXT_BYTES)}")
+    return "\n".join(lines)
+
+
+def _index_lines(turns: list[_Turn], first: _Turn | None, budget: int) -> list[str]:
+    """One line per left-out turn, newest kept when the lines outgrow *budget*."""
+    lines: list[str] = []
+    used = 0
+    for position in range(len(turns) - 1, -1, -1):
+        turn = turns[position]
+        if turn is first:
+            request = _FIRST_REQUEST_ABOVE
+        elif turn.request is None:
+            request = "(before the first request)"
+        else:
+            request = _clip(turn.request, _INDEX_TEXT_BYTES)
+        calls = len(turn.tool_uses)
+        line = f"- Turn {turn.number}: {request}" + (
+            f" ({calls} tool call{'s' if calls != 1 else ''})" if calls else ""
+        )
+        # Keep room for the line that counts what does not fit.
+        if lines and used + _size(line) + 1 > budget - 64:
+            lines.insert(
+                0, f"- Turns {turns[0].number} to {turn.number}: {position + 1} more not listed"
+            )
+            break
+        lines.insert(0, line)
+        used += _size(line) + 1
+    return lines
+
+
+def _tool_line(use: _ToolUse, args_bytes: int) -> str:
+    status = "completed" if use.output is not None else "no result recorded"
+    args = _args_text(use.args, args_bytes)
+    return f"Tool `{use.name}`" + (f" {args}" if args else "") + f" → {status}"
+
+
+def _args_text(args: object, max_bytes: int) -> str:
+    if isinstance(args, dict):
+        text = ", ".join(
+            f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in args.items()
+        )
+    else:
+        text = json.dumps(args, ensure_ascii=False)
+    return _clip(text, max_bytes)
+
+
+def _message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return AcpExecutor._text_from_blocks(content, emit_image_marker=True)
+    return "" if content is None else json.dumps(content, ensure_ascii=False)
+
+
+def _clip(text: str, max_bytes: int) -> str:
+    """*text* on one line, cut to *max_bytes* UTF-8 with an ellipsis when cut."""
+    flat = " ".join(text.split())
+    encoded = flat.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return flat
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip() + "…"
+
+
+def _fenced(text: str) -> str:
+    """*text* in a code fence longer than any backtick run inside it."""
+    longest = max((len(run) for run in _BACKTICK_RUN.findall(text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _size(text: str) -> int:
+    return len(text.encode("utf-8"))

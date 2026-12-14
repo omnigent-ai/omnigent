@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import shlex
 import subprocess
@@ -17,6 +18,8 @@ import yaml
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_handoff import HANDOFF_BANNER, HANDOFF_BUDGET_BYTES
 from omnigent.inner.antigravity_acp import (
     ANTIGRAVITY_ACP_EXTENSION,
     antigravity_steers_with_prompt,
@@ -34,6 +37,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.onboarding import secrets
 from omnigent.onboarding.configure_models import build_gateway_provider_entry
+from omnigent.runtime.telemetry import session_scope
 
 # Replays the frames `agy acp` 1.5.27 sends: auth-required session/new until
 # `authenticate`, the machine tool name in `name` beside display text in `title`,
@@ -43,6 +47,7 @@ import json, sys, time
 
 record = open(sys.argv[1], "a")
 agy_version = sys.argv[2] if len(sys.argv) > 2 else "1.5.30"
+embedded_context = len(sys.argv) <= 3 or sys.argv[3] == "embedded"
 authenticated = False
 pending = None
 held = None
@@ -54,6 +59,10 @@ def send(obj):
 def update(sid, upd):
     send({"jsonrpc": "2.0", "method": "session/update",
           "params": {"sessionId": sid, "update": upd}})
+
+def prompt_text(params):
+    # The user's message is the last text block; a handoff resource may precede it.
+    return [block["text"] for block in params["prompt"] if block["type"] == "text"][-1]
 
 tool = {"toolCallId": "tc-1", "name": "run_command", "title": "echo hi", "kind": "execute",
         "rawInput": {"CommandLine": "echo hi"}}
@@ -71,7 +80,8 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": 1,
             "agentInfo": {"name": "Antigravity ACP Server", "version": agy_version},
-            "agentCapabilities": {"promptCapabilities": {"image": True},
+            "agentCapabilities": {"promptCapabilities": {"image": True,
+                                                         "embeddedContext": embedded_context},
                                   "_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
             "authMethods": [{"id": "oauth-personal"}, {"id": "gemini-api-key"}],
         }})
@@ -101,7 +111,7 @@ for line in sys.stdin:
     elif method == "session/prompt" and held is not None:
         # A prompt sent mid-turn steers the held turn. agy answers the held prompt first, then
         # streams the steered reply, so updates arrive after the first prompt's response.
-        text = params["prompt"][0]["text"]
+        text = prompt_text(params)
         if "refuse" in text:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32600, "message": "No active turn to steer"}})
@@ -112,12 +122,12 @@ for line in sys.stdin:
                              "content": {"type": "text", "text": "steered reply"}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         held = None
-    elif method == "session/prompt" and "hold" in params["prompt"][0]["text"]:
+    elif method == "session/prompt" and "hold" in prompt_text(params):
         update("agy-1", {"sessionUpdate": "agent_message_chunk",
                          "content": {"type": "text", "text": "working"}})
         held = mid
     elif method == "session/prompt":
-        text = params["prompt"][0]["text"]
+        text = prompt_text(params)
         if "fail" in text or "missing" in text:
             reply = ("\n⚠ agent executor error: Error 404, Message: no model" if "fail" in text
                      else "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n")
@@ -186,13 +196,19 @@ async def _run(
 
 
 def _wire_executor(
-    tmp_path: Path, *, agy_version: str = "1.5.30", permission_mode: str = "auto"
+    tmp_path: Path,
+    *,
+    agy_version: str = "1.5.30",
+    permission_mode: str = "auto",
+    embedded_context: bool = True,
+    extension: AcpExtension = ANTIGRAVITY_ACP_EXTENSION,
 ) -> tuple[AcpExecutor, Path]:
     """An executor driving the fake agy, and the file its received frames are recorded in."""
     agent = tmp_path / "fake_agy.py"
     agent.write_text(_FAKE_AGY)
     record = tmp_path / "requests.jsonl"
-    command = shlex.join([sys.executable, str(agent), str(record), agy_version])
+    context = "embedded" if embedded_context else "text-only"
+    command = shlex.join([sys.executable, str(agent), str(record), agy_version, context])
     executor = AcpExecutor(
         AcpAgentConfig(
             command=command,
@@ -202,7 +218,7 @@ def _wire_executor(
         ),
         cwd=str(tmp_path),
         os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
-        extension=ANTIGRAVITY_ACP_EXTENSION,
+        extension=extension,
     )
     return executor, record
 
@@ -601,19 +617,9 @@ def test_an_unusable_gemini_provider_points_at_setup(isolated_setup: Path) -> No
     assert "omni setup" in caught.value.message
 
 
-@pytest.mark.asyncio
-async def test_a_fork_from_another_harness_replays_its_conversation_into_agy(
-    tmp_path: Path,
-) -> None:
-    """A session forked from another harness starts agy with that transcript as text.
-
-    The system prompt rides in ``session/new``, not the replayed transcript.
-    """
-    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
-
-    executor, record = _wire_executor(tmp_path)
-    # The Responses-shaped transcript a claude-native session hands to its fork.
-    transcript = [
+def _claude_fork_transcript(new_message: str) -> list[dict[str, object]]:
+    """The Responses-shaped transcript a claude-native session hands to its fork."""
+    return [
         {
             "type": "message",
             "role": "user",
@@ -636,9 +642,17 @@ async def test_a_fork_from_another_harness_replays_its_conversation_into_agy(
             "type": "message",
             "role": "user",
             "id": "msg_2",
-            "content": [{"type": "input_text", "text": "plain: summarize it"}],
+            "content": [{"type": "input_text", "text": new_message}],
         },
     ]
+
+
+async def _run_fork(
+    executor: AcpExecutor, record: Path, transcript: list[dict[str, object]]
+) -> list[dict]:
+    """Run *transcript*'s last message on a fresh session; return the prompt agy received."""
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+
     messages = _translate_input_to_messages(
         transcript,
         include_tool_history=executor.replays_tool_history(),
@@ -646,27 +660,122 @@ async def test_a_fork_from_another_harness_replays_its_conversation_into_agy(
         preserve_empty_initiating_message=executor.preserves_empty_initiating_message(),
     )
     try:
-        events = [
-            event async for event in executor.run_turn(messages, [], "OMNIGENT_SYSTEM_PROMPT")
-        ]
+        with session_scope("sess_fork"):
+            events = [
+                event async for event in executor.run_turn(messages, [], "OMNIGENT_SYSTEM_PROMPT")
+            ]
     finally:
         await executor.close()
-
     assert isinstance(events[-1], TurnComplete) and events[-1].response == "plain reply"
-    frames = _frames(record)
-    # The first session/new is refused until authenticate; the retry carries the prompt.
-    session_new = [f for f in frames if f.get("method") == "session/new"][-1]
-    assert session_new["params"]["_meta"] == {
-        "antigravity": {"systemPrompt": {"append": "OMNIGENT_SYSTEM_PROMPT"}}
-    }
-    (prompt_frame,) = [f for f in frames if f.get("method") == "session/prompt"]
-    prompt_text = prompt_frame["params"]["prompt"][0]["text"]
-    assert prompt_text.startswith("Conversation so far:")
-    assert "user: Name the repo." in prompt_text
-    assert "assistant: The repo is omnigent." in prompt_text
-    assert prompt_text.endswith("user: plain: summarize it")
-    assert "OMNIGENT_SYSTEM_PROMPT" not in prompt_text
+    (prompt_frame,) = [f for f in _frames(record) if f.get("method") == "session/prompt"]
     assert prompt_frame["params"]["_meta"] == {"ai.omnigent/inputItemId": "msg_2"}
+    return prompt_frame["params"]["prompt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("embedded_context", "prompt_in_session", "block_types"),
+    [
+        (True, True, ["resource", "text"]),
+        (False, True, ["text"]),
+        (True, False, ["text", "resource", "text"]),
+    ],
+    ids=["embedded-resource", "prompt-text", "instructions-lead-the-resource"],
+)
+async def test_a_fork_from_another_harness_hands_its_conversation_to_agy(
+    tmp_path: Path, embedded_context: bool, prompt_in_session: bool, block_types: list[str]
+) -> None:
+    """A fork from Claude starts agy with a handoff that includes the tool calls.
+
+    It is an embedded resource beside the new message when agy accepts one, else prompt text.
+    """
+    extension = ANTIGRAVITY_ACP_EXTENSION
+    if not prompt_in_session:
+        extension = dataclasses.replace(extension, system_prompt_meta=None)
+    executor, record = _wire_executor(
+        tmp_path, embedded_context=embedded_context, extension=extension
+    )
+    assert executor.replays_tool_history()
+    prompt = await _run_fork(executor, record, _claude_fork_transcript("plain: summarize it"))
+
+    assert [block["type"] for block in prompt] == block_types
+    if embedded_context:
+        resource = prompt[-2]["resource"]
+        # Without telemetry no Omnigent session id is bound, so agy's own names the handoff.
+        assert resource["uri"] == "omnigent://session/agy-1/handoff.md"
+        assert resource["mimeType"] == "text/markdown"
+        handoff = resource["text"]
+        assert prompt[-1] == {"type": "text", "text": "plain: summarize it"}
+    else:
+        handoff = prompt[0]["text"]
+        assert handoff.endswith("\n\nuser: plain: summarize it")
+    assert handoff.startswith("# Earlier in this Omnigent session\n\n" + HANDOFF_BANNER)
+    assert "## First request\n\nName the repo." in handoff
+    assert 'Tool `Bash` command="ls" → completed\n\n```\nREADME.md\n```' in handoff
+    assert "**Assistant:**\nThe repo is omnigent." in handoff
+    # The system prompt rides in session/new when agy accepts it there, else it leads.
+    in_prompt = [block.get("text") for block in prompt].count("OMNIGENT_SYSTEM_PROMPT")
+    assert in_prompt == (0 if prompt_in_session else 1)
+    assert "OMNIGENT_SYSTEM_PROMPT" not in handoff
+
+
+@pytest.mark.asyncio
+async def test_a_long_fork_fits_its_handoff_to_the_budget_and_keeps_the_new_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the budget, the handoff keeps the first request, recent turns and an index."""
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
+    transcript = _claude_fork_transcript("plain: " + "n" * (3 * HANDOFF_BUDGET_BYTES))
+    first_request = "Name the repo.\n" + "detail " * 500
+    transcript[0]["content"] = [{"type": "input_text", "text": first_request}]
+    older_turns: list[dict[str, object]] = []
+    for turn in range(2, 62):
+        older_turns += [
+            {"type": "message", "role": "user", "content": f"request {turn}"},
+            {
+                "type": "function_call",
+                "call_id": f"call_{turn}",
+                "name": "Bash",
+                "arguments": json.dumps({"command": f"step {turn}"}),
+            },
+            {"type": "function_call_output", "call_id": f"call_{turn}", "output": "o" * 5000},
+            {"type": "message", "role": "assistant", "content": f"reply {turn} " + "y" * 800},
+        ]
+    transcript[4:4] = older_turns
+    executor, record = _wire_executor(tmp_path)
+    resource, message = await _run_fork(executor, record, transcript)
+
+    assert resource["resource"]["uri"] == "omnigent://session/sess_fork/handoff.md"
+    handoff = resource["resource"]["text"]
+    assert len(handoff.encode()) <= HANDOFF_BUDGET_BYTES
+    assert f"## First request\n\n{first_request}\n" in handoff
+    index, rest = handoff.split("## Turns not shown\n\n")[1].split("## Earlier turns, condensed")
+    assert index.startswith("- Turn 1: (the first request, above) (1 tool call)\n- Turn 2: ")
+    condensed, recent = rest.split("## Recent turns")
+    assert '### Turn 30\n- User: request 30\n- Tool `Bash` command="step 30" → completed: ooo' in (
+        condensed
+    )
+    # The latest turns are whole, each tool output capped at the recent-turn limit.
+    assert "### Turn 60" in recent and f"**Assistant:**\nreply 61 {'y' * 800}" in recent
+    assert "[output truncated by omnigent: 3464 of 5000 bytes omitted]" in recent
+    assert message == {"type": "text", "text": transcript[-1]["content"][0]["text"]}
+
+
+@pytest.mark.asyncio
+async def test_other_acp_agents_keep_the_plain_transcript_without_tool_history(
+    tmp_path: Path,
+) -> None:
+    """Without a vendor handoff, a fresh session replays role lines as prompt text."""
+    executor, record = _wire_executor(tmp_path, extension=NO_ACP_EXTENSION)
+    assert not executor.replays_tool_history()
+    (block,) = await _run_fork(executor, record, _claude_fork_transcript("plain: summarize it"))
+
+    assert block["text"] == (
+        "OMNIGENT_SYSTEM_PROMPT\n\nConversation so far:\nuser: Name the repo.\n"
+        "assistant: The repo is omnigent.\n\n"
+        "Respond to the latest user message, using the conversation above as context.\n\n"
+        "user: plain: summarize it"
+    )
 
 
 @pytest.mark.asyncio
