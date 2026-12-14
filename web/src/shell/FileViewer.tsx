@@ -1840,11 +1840,17 @@ function FileViewerBody({
         setDeepLinkBiasPath(null);
         dismissFilePosition(position);
         setDismissedPosition(position);
-        setMarkdownMode({
-          conversationId,
-          path,
-          mode: largeMarkdown && mode !== "preview" ? "source" : mode,
-        });
+        // Only Markdown takes its mode per visit; other project files (CSV, TSV, ...)
+        // still resolve theirs from the shared preference.
+        if (lang === "markdown") {
+          setMarkdownMode({
+            conversationId,
+            path,
+            mode: largeMarkdown && mode !== "preview" ? "source" : mode,
+          });
+        } else {
+          setPreviewableViewMode(mode);
+        }
       };
       if (viewMode === editableMode) {
         guardDirty(apply);
