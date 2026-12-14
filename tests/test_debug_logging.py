@@ -1445,14 +1445,14 @@ def test_close_waits_for_emit_before_stopping_worker(monkeypatch: pytest.MonkeyP
         "runner", lambda batch: delivered.extend(str(r["message"]) for r in batch)
     )
     entered, release = threading.Event(), threading.Event()
-    original = dl.record_to_row
+    original = dl._capture_row
 
-    def paused_record_to_row(record: logging.LogRecord, source: str) -> dl.DebugLogRow:
+    def paused_capture_row(record: logging.LogRecord, source: str) -> dl.DebugLogRow:
         entered.set()
         assert release.wait(timeout=2)
         return original(record, source)
 
-    monkeypatch.setattr(dl, "record_to_row", paused_record_to_row)
+    monkeypatch.setattr(dl, "_capture_row", paused_capture_row)
     record = logging.LogRecord("test.close", logging.INFO, __file__, 1, "row", (), None)
     emit = threading.Thread(target=lambda: sink.emit(record))
     close = threading.Thread(target=lambda: sink.close(timeout=1))
@@ -1966,6 +1966,63 @@ def test_close_drains_backlog_beyond_one_batch() -> None:
 
     assert len(delivered) == dl._BATCH_MAX_RECORDS + 52
     assert delivered[-1] == "runner exiting: uncaught RuntimeError: boom"
+
+
+def test_a_row_is_redacted_on_the_sender_thread_before_it_is_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redaction is most of a row's cost, so the thread that logs must not pay it."""
+    secret = "aB3" + "xY7" * 12
+    redacting_threads: set[str] = set()
+    redact = dl.redact_log_text
+
+    def recording_redact(text: str) -> str:
+        redacting_threads.add(threading.current_thread().name)
+        return redact(text)
+
+    monkeypatch.setattr(dl, "redact_log_text", recording_redact)
+    delivered: list[dl.DebugLogRow] = []
+    sink = dl.DebugLogHandler("runner", delivered.extend)
+    logger = _sink_logger("test.debug_logging.redaction_thread", sink)
+    try:
+        logger.error(
+            "request failed: %s", secret, extra={"attributes": {"upstream_response": secret}}
+        )
+        sink.close(timeout=5.0)
+    finally:
+        logger.removeHandler(sink)
+
+    assert redacting_threads == {"omnigent-debug-log"}
+    [row] = delivered
+    assert secret not in json.dumps(row)
+    assert row["message"] != "request failed: " + secret
+    assert dl._UNREDACTED_ATTRIBUTES not in row
+
+
+def test_a_row_that_cannot_be_redacted_is_dropped_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redact = dl.redact_log_text
+
+    def failing_redact(text: str) -> str:
+        if "unredactable" in text:
+            raise RuntimeError("redaction failed")
+        return redact(text)
+
+    monkeypatch.setattr(dl, "redact_log_text", failing_redact)
+    delivered: list[str] = []
+    sink = dl.DebugLogHandler(
+        "runner", lambda batch: delivered.extend(str(row["message"]) for row in batch)
+    )
+    logger = _sink_logger("test.debug_logging.redaction_failure", sink)
+    try:
+        logger.info("unredactable row")
+        logger.info("next row")
+        sink.close(timeout=5.0)
+    finally:
+        logger.removeHandler(sink)
+
+    assert delivered == ["next row"]
 
 
 def test_close_wakes_idle_worker_promptly() -> None:
