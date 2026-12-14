@@ -34,11 +34,18 @@ export function readProjectFileDraft(
   projectId: string,
   fileId: string,
   owner = draftOwner(),
+  onReadError?: () => void,
 ): ProjectFileDraft | null {
   if (owner === SIGNED_OUT_DRAFT_OWNER) return null;
   const id = key(projectId, fileId, owner);
   if (memoryDrafts.has(id)) return memoryDrafts.get(id) ?? null;
-  return drafts.loadAll().find((draft) => draft.key === id)?.value ?? null;
+  return (
+    drafts
+      .loadAll((failed) => {
+        if (failed === undefined || failed === id) onReadError?.();
+      })
+      .find((draft) => draft.key === id)?.value ?? null
+  );
 }
 
 export function saveProjectFileDraft(
@@ -62,12 +69,17 @@ export function updateProjectFileDraft(
   owner = draftOwner(),
   fallback?: ProjectFileDraft | null,
 ) {
+  let readFailed = false;
+  const stored = readProjectFileDraft(projectId, fileId, owner, () => {
+    readFailed = true;
+  });
   const current: ProjectFileDraft = {
     body: "",
     selection: null,
     edits: {},
-    ...(readProjectFileDraft(projectId, fileId, owner) ?? fallback),
+    ...(stored ?? fallback),
   };
+  if (readFailed) return current;
   const next = { ...current, ...(typeof value === "function" ? value(current) : value) };
   if (
     next.body !== current.body ||

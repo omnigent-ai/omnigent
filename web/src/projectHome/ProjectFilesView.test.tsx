@@ -1459,7 +1459,8 @@ describe("Factory files", () => {
           anchor_content: "External",
         }),
       );
-      const editable = comments().getByText("Review this").closest(".rounded-lg")!;
+      fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
+      const editable = comments().getByText("Target review").closest(".rounded-lg")!;
       fireEvent.click(
         within(editable as HTMLElement).getByRole("button", { name: "Edit comment" }),
       );
@@ -1469,15 +1470,12 @@ describe("Factory files", () => {
       // A restored edit draft still keeps a different-file link from replacing it.
       cleanup();
       mount(viewerTree, client, [`${prefix}/?artifact=file`]);
-      await waitFor(() =>
-        expect(comments().getByLabelText("Edit file comment")).toHaveValue(
-          "Keep this unsaved review edit",
-        ),
-      );
+      await waitFor(() => comments().getByLabelText("File comment"));
       fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
       await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("other")));
       opened.pop();
       expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
+      fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
       expect(comments().getByLabelText("Edit file comment")).toHaveValue(
         "Keep this unsaved review edit",
       );
@@ -1686,17 +1684,25 @@ describe("project document anchors", () => {
 
 // Reopen/refresh and delayed completion must never erase a different local revision.
 describe("project comment draft lifetimes", () => {
-  it.each([500, 401, 403, 404])(
-    "retains new and edit drafts across metadata refusal and Retry: %s",
-    async (status) => {
+  it.each([500, 401, 403, 404, "comments-401", "comments-403"] as const)(
+    "retains new and edit drafts across read refusal and Retry: %s",
+    async (refusal) => {
       const state = await serve();
+      const commentsRefusal = typeof refusal === "string";
+      const status = commentsRefusal ? Number(refusal.slice(-3)) : refusal;
+      const viewer = commentsRefusal ? (
+        <ProjectFileViewerHost projectId="project" level={2} />
+      ) : undefined;
+      const opened = vi.spyOn(window, "open").mockReturnValue(null);
+      state.content += "\n\n[Related notes](/v1/projects/project/files/other/content)";
       state.comments = [{ ...comment }];
-      const client = mount();
+      const client = mount(viewer, undefined, ["/?artifact=file"]);
+      await select(0, 7);
       fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
       fill("Edit file comment", "Keep edit");
       fill("File comment", "Keep new comment");
       cleanup();
-      mount(undefined, client);
+      mount(viewer, client, ["/?artifact=file"]);
       expect(await screen.findByLabelText("Edit file comment")).toHaveValue("Keep edit");
       expect(screen.getByLabelText("File comment")).toHaveValue("Keep new comment");
       if (status === 500) {
@@ -1709,16 +1715,42 @@ describe("project comment draft lifetimes", () => {
         await emptyScope("other-project", "file");
         await emptyScope("project", "other");
         cleanup();
-        mount(undefined, client);
+        mount(viewer, client, ["/?artifact=file"]);
       }
-      state.metadataStatus = status;
-      await client.invalidateQueries({ queryKey: key, exact: true });
+      if (commentsRefusal) state.commentStatus = status;
+      else state.metadataStatus = status;
+      await client.invalidateQueries({
+        queryKey: commentsRefusal ? [...key, "comments"] : key,
+        exact: true,
+      });
       await screen.findByRole("alert");
       if (status !== 500) expect(screen.queryByLabelText("File comment")).toBeNull();
       state.metadataStatus = 200;
+      state.commentStatus = 200;
       click("Retry file");
       expect(await screen.findByLabelText("Edit file comment")).toHaveValue("Keep edit");
       expect(screen.getByLabelText("File comment")).toHaveValue("Keep new comment");
+      if (commentsRefusal) {
+        click("Cancel");
+        await mode("Preview");
+        fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+        await waitFor(() =>
+          expect(opened).toHaveBeenCalledWith(
+            `${window.location.origin}/projects/project?projectId=project&artifact=other`,
+            "_blank",
+            expect.any(String),
+          ),
+        );
+        fireEvent.click(screen.getByText("Review this"));
+        click("Post comment");
+        await waitFor(() =>
+          expect(state.posted[0]).toMatchObject({
+            start_index: 0,
+            end_index: 7,
+            anchor_content: "Release",
+          }),
+        );
+      }
       const finish = status === 500 ? holdRequest(state, "DELETE") : null;
       await manage();
       click("Delete file…");
@@ -1735,16 +1767,16 @@ describe("project comment draft lifetimes", () => {
       await waitFor(() => expect(readProjectFileDraft("project", "file", OWNER)).toBeNull());
     },
   );
-  it.each(["panel", "closed", "reopened", "new-body", "new-range", "refused"])(
+  it.each(["panel", "closed", "reopened", "new-body", "new-range", "refused", "unreadable"])(
     "acknowledges only its submitted POST revision: %s",
     async (lifetime) => {
       const draftBody = lifetime === "new-body" ? "Newer" : "First";
       const state = await serve();
-      if (lifetime === "panel") state.comments = [{ ...comment }];
+      if (lifetime === "panel" || lifetime === "unreadable") state.comments = [{ ...comment }];
       state.writeStatus = lifetime === "refused" ? 403 : 200;
       const finish = holdRequest(state, "POST", "/comments");
       const client = mount();
-      if (lifetime === "panel") {
+      if (lifetime === "panel" || lifetime === "unreadable") {
         fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
         fill("Edit file comment", "Keep edit after posting");
       }
@@ -1763,12 +1795,34 @@ describe("project comment draft lifetimes", () => {
           expect(await screen.findByLabelText("File comment")).toHaveValue(draftBody);
         }
       }
+      const submitted = readProjectFileDraft("project", "file", OWNER);
+      const readFailure =
+        lifetime === "unreadable"
+          ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+              throw new Error("Storage read refused");
+            })
+          : null;
+      const storedWrite = vi.spyOn(Storage.prototype, "setItem");
+      const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
       await act(async () => finish());
       await waitFor(() => expect(client.isMutating()).toBe(0));
+      readFailure?.mockRestore();
+      if (lifetime === "unreadable") {
+        expect
+          .soft(
+            [...storedWrite.mock.calls, ...storedRemoval.mock.calls].filter(([storageKey]) =>
+              storageKey.includes(":project-file-comments:"),
+            ),
+          )
+          .toEqual([]);
+        expect.soft(readProjectFileDraft("project", "file", OWNER)).toEqual(submitted);
+      }
       if (lifetime === "closed") mount(undefined, client);
       if (lifetime === "panel") click("Show comments");
       expect(await screen.findByLabelText("File comment")).toHaveValue(
-        lifetime.startsWith("new") || lifetime === "refused" ? draftBody : "",
+        lifetime.startsWith("new") || lifetime === "refused" || lifetime === "unreadable"
+          ? draftBody
+          : "",
       );
       if (lifetime === "panel") {
         // A retained edit keeps the draft record alive after the new comment is posted.

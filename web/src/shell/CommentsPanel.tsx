@@ -176,10 +176,12 @@ export function CommentsPanel({
     () => () => {
       selectionGeneration.current += 1;
       bodyRevision.current += 1;
-      if (projectComment && pendingBodyRef) pendingBodyRef.current = "";
     },
     [projectComment, pendingBodyRef],
   );
+  useLayoutEffect(() => {
+    if (projectComment && pendingBodyRef) pendingBodyRef.current = body;
+  }, [projectComment, pendingBodyRef, body]);
   // While a save is in flight the draft is read-only, so its completion can't erase newer text.
   const [saving, setSaving] = useState(false);
 

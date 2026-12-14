@@ -40,6 +40,20 @@ describe("review drafts kept for this window", () => {
     expect(drafts().loadAll()).toEqual([{ key: "pr", value: { body: "Readable" } }]);
   });
 
+  it("reports only a refused entry or lost storage, not a corrupt entry", () => {
+    const onReadError = vi.fn();
+    window.sessionStorage.setItem("omnigent:review-drafts:v1:test:broken", "{not json");
+    createWindowDrafts({ namespace: "test", schema, storage: () => null }).loadAll(onReadError);
+    drafts().loadAll(onReadError);
+    expect(onReadError).not.toHaveBeenCalled();
+    drafts().save("pr/1", { body: "One" });
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("refused");
+    });
+    drafts().loadAll(onReadError);
+    expect(onReadError).toHaveBeenCalledWith("pr/1");
+  });
+
   it("never reads drafts other windows share in localStorage", () => {
     window.localStorage.setItem(
       "omnigent:review-drafts:v1:test:pr",

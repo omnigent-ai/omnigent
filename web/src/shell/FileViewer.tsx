@@ -801,6 +801,7 @@ function FileViewerBody({
     reader.current = (targetFileId) =>
       Boolean(
         pendingCommentEdits.current.size ||
+        Object.values(savedDraftRef.current?.edits ?? {}).some((body) => body.trim()) ||
         (targetFileId !== fileId && pendingBodyRef.current.trim()),
       );
     return () => {

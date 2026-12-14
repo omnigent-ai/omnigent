@@ -12,8 +12,8 @@ import type { z } from "zod";
 export type DraftWriteOutcome = "saved" | "failed" | "unavailable";
 
 export interface WindowDrafts<T> {
-  /** Every draft kept for this window. */
-  loadAll: () => { key: string; value: T }[];
+  /** Every draft kept for this window; `onReadError` names an entry storage refused to read. */
+  loadAll: (onReadError?: (key?: string) => void) => { key: string; value: T }[];
   /** Keeps `value` under `key`, or removes the draft for null. */
   save: (key: string, value: T | null) => DraftWriteOutcome;
   /** Removes every draft this store kept, for tests starting afresh. */
@@ -54,20 +54,32 @@ export function createWindowDrafts<T>({
       (storageKey): storageKey is string => !!storageKey?.startsWith(prefix),
     );
   return {
-    loadAll() {
+    loadAll(onReadError) {
       const area = storage();
-      if (!area) return [];
+      if (!area) {
+        // Like save, losing storage only matters once this window kept a draft there.
+        if (keptAny) onReadError?.();
+        return [];
+      }
       const found: { key: string; value: T }[] = [];
       let keys: string[];
       try {
         keys = storageKeys(area);
       } catch {
+        onReadError?.();
         return [];
       }
       // An entry it can't read is skipped; the others still come back.
       for (const storageKey of keys) {
+        let raw: string | null;
         try {
-          const stored = JSON.parse(area.getItem(storageKey) ?? "null") as Stored | null;
+          raw = area.getItem(storageKey);
+        } catch {
+          onReadError?.(decodeURIComponent(storageKey.slice(prefix.length)));
+          continue;
+        }
+        try {
+          const stored = JSON.parse(raw ?? "null") as Stored | null;
           const value = stored?.v === 1 ? schema.safeParse(stored.value) : null;
           if (stored && value?.success) {
             found.push({ key: stored.key, value: value.data });
