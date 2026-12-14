@@ -5,103 +5,42 @@ Lakebase and a UC volume and has no shared file system for the local store.
 A database-backed store may replace it; until then this one serves Spaces
 there with no schema change. Its responsibility is correct storage and
 bounded per-request work; read speed comes from the owner-side cache that
-sits above it.
-
-## Deletion: hide, then clean up
-
-The Files API has no rename, so a deletion cannot move a tree out of sight.
-Instead every deletable directory has a *generation pointer*: a small
-``@ptr`` file in the scope's ``.p/`` mirror tree, at the directory's logical
-path, whose content names the live generation. The mirror tree sits beside
-the scope's content — ``spaces/<id>/.p`` for a space, ``users/.p/<key>`` for
-a user — so a pointer never collides with a child directory's slot and the
-tree survives the deletions it describes. A directory lives at its logical
-path until it is deleted; ``delete_tree`` uploads the next generation's
-pointer, and after that the directory's live content is
-``<name>.g<generation>`` — materialized lazily by the next ``mkdirs``.
-
-The pointer upload is the atomic commit. Every operation resolves the
-pointers covering its path before it touches the volume, so from that moment
-the deleted tree answers ``NotFound`` for everyone, and the old directory —
-still physically there — drains later in bounded, resumable steps recorded in
-``.trash/`` notes. Each note is validated before it drains: the drain takes
-that deletion's own lock in a short separate session and checks the commit
-record — the pointer moved past the doomed generation, or a space's metadata
-went — so a failed deletion's note is dropped with its files untouched and an
-in-flight deletion's note is left pending, never mistaken for either. Because
-a re-created directory goes to a fresh generation, the drain can never
-address a new file: no timestamps, no watermarks, and no race between cleanup
-and replacement.
-
-Reads take no advisory locks at all — the pointer consult *is* the atomicity
-— so a reader never blocks a deletion and vice versa; a read that resolves a
-directory, then meets a committed deletion before its download, reads
-pre-deletion content from the old generation, exactly the local store's
-rename semantics. A *single-file* read is linearizable without a post-read
-pointer check: its answer equals the state at some instant between the
-read's start and end. Reusing the wave's optimistic download adds one
-liveness fence, because a whole-scope delete commits by removing the
-metadata without advancing a pointer, and the wave's concurrent answers
-can straddle that: the fence keeps a drained scope's old plain bytes
-from standing in for the current generation. A *multi-entry* read — a listing, or a batch
-window — observes several entries at once, so it re-probes the covering
-pointers after the read and reads the tree once more (or answers
-``NotFound``) when a deletion committed underneath it; otherwise the
-deferred drain could empty the old generation mid-observation and show a
-partly removed tree.
-
-## Coordination
-
-Postgres transaction-scoped advisory locks, one lazy small-pool engine.
-Writers take a shared lock on their scope root and each ancestor directory,
-excluding a deletion of any of them; a directory deletion takes the exclusive
-lock on that directory alone — an upgrade of a shared hold the same thread
-still has live is refused as busy (readers hold nothing, so they are not
-excluded — the pointer consult keeps them correct); a space or user-scope
-deletion takes the exclusive lock on the scope root. ``exclusive(name)``
-locks in its own namespace, so a held record or queue lock never blocks
-unrelated file reads. Nested holds run in the thread's one open session, so
-a record lock with a write inside it takes a single connection; each nested
-block's own locks end with that block (a savepoint rollback), so a directory
-or order-slot lock lasts only as long as the operation that took it, and a
-key a live outer block holds is covered without asking again. A wait past
-five seconds answers
-``Busy``, which the routes map to a retryable 503; a
-zero-timeout acquisition tries without waiting — Postgres's
-``lock_timeout=0`` means no timeout, so that case uses the ``pg_try_``
-variants — and is what the drain uses to skip a note another instance holds.
-
-Every app instance serving one volume root must coordinate through the same
-database: advisory locks are per-database. The lock-key derivation is a
-cross-version protocol and must not change while older and newer servers
-share a deployment.
+sits above it. The deployment README describes its coordination and costs.
 
 ## Layout
 
     spaces/<id>/space.json        # metadata; deleting it deletes the space
     spaces/<id>/files/...         # the space's SpaceFiles scope
-    spaces/<id>/.p/<path>/@ptr    # generation pointers for that scope
+    spaces/<id>/.p/<path>/.ptr    # generation pointers for that scope
     owners/<owner key>/head.json   # the owner's first and newest marker segments
     owners/<owner key>/sNNNNNNNN/<id>  # empty marker: which spaces a user owns
     users/<user key>/...          # one user's SpaceFiles scope
-    users/.p/<key>/@ptr           # that scope root's generation pointer
-    users/.p/<key>/<path>/@ptr    # generation pointers inside the scope
-    .trash/<note id>               # JSON note of a doomed physical directory
+    users/.p/<key>/.ptr           # that scope root's generation pointer
+    users/.p/<key>/<path>/.ptr    # generation pointers inside the scope
+    .trash/<note id>               # cleanup note of a doomed physical directory
+    .trash-kept/<note id>          # a rejected note, moved aside, bytes intact
 
-Pointer files and generation directories are store-internal: a logical
-segment named ``.p`` or ending ``.g<digits>`` is refused, listings present a
-live generation under its plain name, and doomed trees never appear.
+## Invariants
 
-A user-scope deletion is the same mechanism at the scope root: the pointer in
-``users/.p/`` names the next generation, and a ``mkdirs`` resurrects the
-scope by materializing it. A space deletion removes its metadata under the
-exclusive scope lock — the whole scope refuses at once — after recording the
-cleanup note, so a failed deletion leaves the space standing and the drain
-drops notes whose deletion never committed.
+The Files API has no rename, so a deletion hides a tree instead of moving
+it: ``delete_tree`` uploads the directory's next generation pointer, and
+the live directory is then ``<name>.g<generation>``. That upload is the
+atomic commit; every operation resolves the covering pointers first, so the
+old tree answers ``NotFound`` at once and drains later in bounded steps
+recorded in ``.trash/``. A re-created path goes to a fresh generation, so
+cleanup never addresses a live file, and a note is validated against the
+deletion's own commit record and scope before anything it names is removed.
 
-Known limitations: uncached deep reads pay one probe wave before their call,
-and a listing one more concurrent probe of its children's pointers; the
-deployment README carries the measured per-operation costs.
+Reads take no advisory locks; the pointer consult is their atomicity.
+Writers hold their path's locks shared and deletions exclusive, in
+Postgres transaction-scoped advisory locks. Pointer files and generation
+directories are store-internal: a logical segment named ``.p`` or ``.ptr``,
+or ending ``.g<digits>``, is refused.
+
+The layout, the pointer and note formats, and the lock-key derivation are a
+cross-version protocol: they must not change while older and newer servers
+share a deployment, and every instance serving one volume root must use the
+same database, because advisory locks are per database.
 """
 
 from __future__ import annotations
@@ -129,6 +68,7 @@ from omnigent.stores.artifact_store.databricks_volumes import (
     _parse_volume_root,
 )
 from omnigent.stores.space_store import (
+    MAX_FILE_BYTES,
     MAX_OWNED_PAGE_SIZE,
     SPACE_ID_PATTERN,
     BatchResult,
@@ -180,6 +120,27 @@ def _canonical_path(path: str) -> bool:
     return all(part not in ("", ".", "..") for part in body.split("/"))
 
 
+def _with_ancestors(stack: Sequence[str], root: str) -> list[str]:
+    """*stack* with every entry's ancestors from *root* placed before it.
+
+    A full saved frontier already holds them; a frontier cut to its deepest
+    entry gets its chain back, so the walk revisits each ancestor.
+    """
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for entry in stack:
+        chain = []
+        path = entry
+        while path.startswith(f"{root}/"):
+            chain.append(path)
+            path = path.rsplit("/", 1)[0]
+        for step in (root, *reversed(chain)):
+            if step not in seen:
+                seen.add(step)
+                ordered.append(step)
+    return ordered
+
+
 def _assert_canonical(path: str) -> None:
     """Refuse a listing or delete path a component can lead out of its tree."""
     if not _canonical_path(path):
@@ -219,16 +180,17 @@ _DRAIN_REMOVALS_PER_STEP = 64
 _DRAIN_NOTES_PER_STEP = 8
 # Notes one step may consider, past the busy ones other instances hold.
 _DRAIN_NOTE_CANDIDATES = 32
-# How many retained notes one instance remembers scanning past: the listing
-# window widens by that count, so a retained prefix cannot occupy it. Beyond
-# the cap the scanned prefix is kept as a count and the names are dropped.
-_DRAIN_CURSOR_MAX = 1024
+# The largest note the drain writes back: what the reader accepts.
+_NOTE_MAX_BYTES = MAX_FILE_BYTES
+# Files API calls that settle one rejected note: its download, two validation
+# probes and its move aside. The candidate listing always leaves this many.
+_NOTE_SETTLE_CALLS = 5
 # Drains one instance may hold a note's session at once: each also opens a
 # second short session to validate the note, so this many keep at most
 # 2 x this many pool connections tied up in cleanup, never the whole pool.
 _DRAIN_CONCURRENCY = 4
 # Limit each cleanup step to its Files API call budget, reserving one call
-# to persist progress. The piggyback variant halves it below.
+# to persist progress. Piggyback cleanup uses the smaller budget below.
 _DRAIN_READS_PER_STEP = 160
 # One listing may materialize at most this many entries however large the
 # directory: generic paging costs the directory's size up to this bound and
@@ -250,6 +212,8 @@ _WAVE_CONCURRENCY = 8
 _LOCK_NS = "lock"
 _PATH_NS = "path"
 _TRASH_DIR = ".trash"
+# Rejected cleanup notes, moved out of the queue so they never fill it.
+_KEPT_DIR = ".trash-kept"
 _SPACES_DIR = "spaces"
 _USERS_DIR = "users"
 _OWNERS_DIR = "owners"
@@ -510,8 +474,6 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         self._drain_admission = threading.Semaphore(_DRAIN_CONCURRENCY)
         # Notes this instance scanned and retained without progress: the next
         # step's candidate window starts past them instead of re-reading them.
-        self._drain_examined: set[str] = set()
-        self._drain_skip = 0
         # This thread's open lease and the lock keys it holds, with how deeply.
         self._held = threading.local()
         # This thread's nesting of record-lock scopes: the piggybacked
@@ -653,8 +615,12 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             return
         state["lease"] = None
         if lease is not None:
-            with contextlib.suppress(Exception):
+            try:
                 lease.close()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - the work already ran; report it
+                # A session lost mid-operation released its locks early, which
+                # advisory locks cannot fence, so the store says so.
+                _LOG.warning("A space lock session failed to close cleanly", exc_info=True)
 
     @contextlib.contextmanager
     def _name_lock(
@@ -1446,30 +1412,14 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         self._drain_budget.state = _CallBudget(limit)
         removed = drained = 0
         try:
-            examined = self._drain_examined
-            if len(examined) >= _DRAIN_CURSOR_MAX:
-                # A long retained prefix: keep scanning forward past it by count.
-                self._drain_skip += len(examined)
-                examined.clear()
-            skip = self._drain_skip
-            bound = skip + _DRAIN_NOTE_CANDIDATES + len(examined)
+            pages = max(1, int(min(self._budget_left(), 1 << 20)) - _NOTE_SETTLE_CALLS)
+            bound = min(_DRAIN_NOTE_CANDIDATES, pages * _LISTING_PAGE_MAX)
             try:
                 candidates = self._list_directory(self._join(_TRASH_DIR), bound=bound)
             except (_BudgetSpent, NotFound):
                 return 0
-            if skip and len(candidates) <= skip:
-                self._drain_skip = skip = 0  # The listing ends inside the prefix: wrap.
-            candidates = candidates[skip:]
-            # A retained note occupies its listing slot forever, so the window
-            # widens past the ones this instance already scanned and kept, and
-            # a retained note spends no part of the step's note allowance.
-            pending = sum(
-                1 for name, is_dir, _ in candidates if not is_dir and name not in examined
-            )
-            progressed = False
+            pending = sum(1 for _, is_dir, _ in candidates if not is_dir)
             for note, is_dir, _ in candidates:
-                if note in examined:
-                    continue  # Retained earlier: skipped without a call.
                 if remaining <= 0 or self._budget_left() <= 0 or drained >= note_cap:
                     break
                 if is_dir:
@@ -1487,22 +1437,16 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                             continue  # Another instance is draining this note.
                         share = max(1, remaining // max(1, pending - drained))
                         try:
-                            step, complete, rejected = self._drain_note(note, share)
+                            step, _, rejected = self._drain_note(note, share)
                         except _BudgetSpent:
                             break  # The note keeps whatever progress it saved.
                         if rejected:
-                            examined.add(note)
-                            continue  # No note slot spent on a retained note.
+                            continue  # Moved aside: no note slot spent on it.
                         drained += 1
                         removed += step
                         remaining -= step
-                        if step > 0 or complete:
-                            progressed = True
                 finally:
                     self._drain_admission.release()
-            if progressed:
-                examined.clear()  # The trash changed: rescan from the top.
-                self._drain_skip = 0
             return removed
         finally:
             self._drain_budget.state = None
@@ -1511,8 +1455,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """Drain one note's doomed directory within *budget*.
 
         Returns how many entries it removed, whether the note is finished,
-        and whether it was rejected — kept untouched because its plan names
-        content its own scope cannot prove, which no later step can change.
+        and whether it was rejected — unreadable, or naming content its own
+        scope cannot prove, which no later step can change. A rejected note
+        moves, bytes intact, out of the queue into the kept folder.
 
         The plan is validated before anything is removed: the drain takes the
         deletion's own lock — in a short session of its own, without waiting —
@@ -1529,21 +1474,24 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """
         note_path = self._join(_TRASH_DIR, note)
         try:
-            plan = _decode_stored_json(self._download(note_path))
+            raw = self._download(note_path)
         except NotFound:
             return 0, True, False
+        try:
+            plan = _decode_stored_json(raw)
         except CorruptData:
-            self._delete_file(note_path)
-            return 0, True, False
+            _LOG.warning("A cleanup note cannot be read; it is kept aside", extra={"note": note})
+            self._retain_note(note, raw)
+            return 0, False, True
         try:
             committed = self._note_committed(plan)
         except _BudgetSpent:
             return 0, False, False  # Unvalidated: the note stays for the next step.
         except CorruptData:
             # A commit record that names no positive generation is
-            # corruption, not a busy deletion: the note is rejected — kept,
-            # spending no allowance, skipped by the candidate cursor.
-            _LOG.warning("A cleanup note's commit record is corrupt; it stays")
+            # corruption, not a busy deletion: the note is kept aside.
+            _LOG.warning("A cleanup note's commit record is corrupt; it is kept aside")
+            self._retain_note(note, raw)
             return 0, False, True
         if committed is None:
             return 0, False, False  # The deletion is in flight; the note stays.
@@ -1552,17 +1500,22 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             return 0, True, False
         if not self._note_paths_bound(plan):
             _LOG.warning(
-                "A cleanup note names content outside its own scope; it stays",
+                "A cleanup note names content outside its own scope; it is kept aside",
                 extra={"note": note},
             )
-            return 0, False, True  # Unproven content: the note stays, untouched.
+            self._retain_note(note, raw)
+            return 0, False, True  # Unproven content: nothing under it is touched.
         doomed = plan.get("doomed")
         frontier = plan.get("frontier")
         stack: list[str] = (
             [str(part) for part in frontier] if isinstance(frontier, list) and frontier else []
         )
-        if not stack:
-            stack = [doomed] if isinstance(doomed, str) else []
+        if not isinstance(doomed, str):
+            stack = []
+        elif not stack:
+            stack = [doomed]
+        else:
+            stack = _with_ancestors(stack, doomed)
         started = list(stack)
         # One call of the budget is reserved for the step's last write: the
         # frontier's or the completed note's deletion, so the traversal
@@ -1578,11 +1531,24 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if complete:
             self._delete_file(note_path)
         elif remaining != started:
-            # The returned frontier is what the next step resumes from.
+            # The returned frontier is what the next step resumes from. One too
+            # long to read back keeps only its deepest entry: the ancestors are
+            # rebuilt on load, and re-listing them finds the dropped siblings.
             plan["frontier"] = remaining
-            with contextlib.suppress(Exception):  # the next step retries
-                self._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
+            encoded = json.dumps(plan).encode("utf-8")
+            if len(encoded) > _NOTE_MAX_BYTES:
+                plan["frontier"] = remaining[-1:]
+                encoded = json.dumps(plan).encode("utf-8")
+            if len(encoded) <= _NOTE_MAX_BYTES:
+                with contextlib.suppress(Exception):  # the next step retries
+                    self._upload(note_path, encoded, overwrite=True)
         return removed, complete, False
+
+    def _retain_note(self, note: str, raw: bytes) -> None:
+        """Move a rejected note out of the queue into the kept folder, bytes intact."""
+        with contextlib.suppress(_BudgetSpent):  # A later step moves it instead.
+            self._upload(self._join(_KEPT_DIR, note), raw, overwrite=True)
+            self._delete_file(self._join(_TRASH_DIR, note))
 
     def _note_scope_root(self, plan: dict) -> tuple[str | None, list[str] | None]:
         """The plan's own validated scope root and its logical parts.

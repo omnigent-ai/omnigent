@@ -62,13 +62,15 @@ def _holder(
 
 
 def make_volume_space_store_with_flag(maintain):  # type: ignore[no-untyped-def]
-    """A volume store whose maintenance reads a live flag."""
+    """A volume store whose maintenance reads a live flag, passed to its constructor."""
     files = FakeDatabricksFiles()
     locks = InProcessLocks()
     store = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
+        VOLUME_URI,
+        lock_coordinator=locks,
+        workspace_client=FakeWorkspaceClient(files),
+        maintain=maintain,
     )
-    store._maintain_flag = maintain  # type: ignore[method-assign]
     return store, files, locks
 
 
@@ -475,11 +477,10 @@ def test_incomplete_notes_do_not_starve_a_later_small_one(
         assert steps < 100
     assert not [path for path in files.tree() if "/.trash/" in path]
 
-    # A retained prefix longer than the cursor remembers still cannot fence a
-    # later note out: past the cap the scanned prefix is kept as a count, so
-    # the scan keeps moving forward instead of starting over.
+    # A retained prefix longer than the candidate window cannot fence a later
+    # note out: each rejected note moves aside, out of the queue, so the
+    # window reaches the notes behind it.
     monkeypatch.setattr(volume_module, "_DRAIN_NOTE_CANDIDATES", 2)
-    monkeypatch.setattr(volume_module, "_DRAIN_CURSOR_MAX", 4)
 
     def notes() -> set[str]:
         return {
@@ -509,7 +510,8 @@ def test_incomplete_notes_do_not_starve_a_later_small_one(
             break
         store._drain_step()
     assert not [path for path in files.tree() if f"/spaces/{late.id}/files/cards" in path]
-    assert len(notes()) == 10, "the retained notes stay"
+    assert not notes(), "the queue holds nothing"
+    assert len(_kept_notes(files)) == 10, "the retained notes are kept aside"
 
 
 def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> None:
@@ -689,6 +691,15 @@ def test_delete_tree_holds_its_lock_session_for_its_commit_only(db_uri: str) -> 
         ]
     finally:
         engine.dispose()
+
+
+def _kept_notes(files: FakeDatabricksFiles) -> set[str]:
+    """The rejected cleanup notes moved out of the queue, by note name."""
+    return {
+        path.rsplit("/", 1)[-1]
+        for path, entry in files.tree().items()
+        if "/.trash-kept/" in path and not entry.is_directory
+    }
 
 
 @pytest.fixture(params=["in_process", "postgres"])
@@ -1602,28 +1613,34 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
     with pytest.raises(CorruptData):
         handle.list_paths("docs")
     # The drain neither crashes nor finishes the note: the malformed
-    # pointer proves nothing, so the doomed tree stays.
+    # pointer proves nothing, so the doomed tree stays and the note is kept
+    # aside, bytes intact.
+    queued = {p.rsplit("/", 1)[-1] for p, e in files.tree().items() if "/.trash/" in p}
     removed = store._drain_step()
     assert removed == 0
-    notes = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
-    assert notes, "the note stays pending"
+    assert _kept_notes(files) == queued, "the note is kept aside"
     assert [p for p in files.tree() if "docs/a.json" in p and "/.p/" not in p]
 
     # Zero and negative generations are the same corruption: the store
     # writes pointers at one and above, so no valid tree sits under them.
-    for value in (b"0", b"-1"):
-        files.write_raw(pointer, value)
+    # Each rides a fresh deletion's own note, so each is validated anew.
+    for number, value in enumerate((b"0", b"-1")):
+        handle.mkdirs(f"more{number}")
+        handle.create_json(f"more{number}/a.json", {"n": number})
+        handle.delete_tree(f"more{number}")
+        more_pointer = f"{VOLUME_ROOT}/spaces/{space.id}/.p/more{number}/.ptr"
+        files.write_raw(more_pointer, value)
         with pytest.raises(CorruptData, match="not a positive number"):
-            handle.read_json("docs/a.json")
-        assert store._drain_step() == 0, "the note stays for an invalid generation"
-    assert [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
-    assert [p for p in files.tree() if "docs/a.json" in p and "/.p/" not in p]
+            handle.read_json(f"more{number}/a.json")
+        kept_before = _kept_notes(files)
+        assert store._drain_step() == 0, "nothing is removed under an invalid generation"
+        assert len(_kept_notes(files) - kept_before) == 1, value
+        assert [p for p in files.tree() if f"more{number}/a.json" in p and "/.p/" not in p]
 
     # A corrupt commit record cannot starve the cleanup either: two of
     # them ahead of a healthy note would spend every piggyback step's note
-    # allowance. The corrupt ones are rejected — retained, spending no
-    # allowance, skipped by the candidate cursor — so the healthy note
-    # drains through piggyback-sized steps while they stay.
+    # allowance. The corrupt ones are rejected — kept aside, spending no
+    # allowance — so the healthy note drains through piggyback-sized steps.
     twin = store.create("harald@example.com", "Twin")
     twin_files = store.space_files(twin.id)
     twin_files.mkdirs("data/notes")
@@ -1647,8 +1664,8 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
     assert not [p for p in files.tree() if f"/spaces/{healthy.id}/files/data/notes" in p], (
         "the healthy note drained past the corrupt one"
     )
-    # The corrupt note and its retired tree are both still there.
-    assert [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+    # The corrupt notes are kept, and their retired trees stand.
+    assert len(_kept_notes(files)) == 4
     assert [p for p in files.tree() if "docs/a.json" in p and "/.p/" not in p]
 
 
@@ -1761,6 +1778,35 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
     # across the loop show.
     assert len(set(note_deletes)) == len(note_deletes), note_deletes
 
+    # Deep and wide together: a frontier too long for the reader keeps only
+    # its deepest entry, so every note written back stays readable, and the
+    # rebuilt ancestors' re-listing finds the dropped siblings.
+    monkeypatch.setattr(volume_module, "_NOTE_MAX_BYTES", 1500)
+    deep = store.create(ALICE, "Deep")
+    deep_files = store.space_files(deep.id)
+    branch = "data"
+    for level in range(8):
+        branch = f"{branch}/l{level}"
+        for sibling in range(12):
+            deep_files.mkdirs(f"{branch}/s{sibling:02d}")
+    deep_files.create_json(f"{branch}/leaf.json", {"n": 1})
+    assert store.delete(deep.id) is True
+    compacted = False
+    for _ in range(400):
+        if not [path for path in files.tree() if f"/spaces/{deep.id}/" in path]:
+            break
+        store._drain_step(reads=12)
+        for path, entry in files.tree().items():
+            if "/.trash/" in path and not entry.is_directory:
+                assert len(entry.content) <= 1500, "a written note stays readable"
+                frontier = json.loads(entry.content).get("frontier") or []
+                compacted = compacted or (len(frontier) == 1 and "/l3/" in frontier[0])
+    assert compacted, "a frontier too long to read back was cut to its deepest entry"
+    assert not [path for path in files.tree() if f"/spaces/{deep.id}/" in path]
+    assert not [
+        path for path in files.tree() if "/.trash/" in path and "/.trash-kept/" not in path
+    ]
+
 
 def test_a_file_over_a_retired_directory_too_big_for_one_step_is_busy() -> None:
     # A retired tree bigger than the request's own cleanup allowance still
@@ -1821,11 +1867,14 @@ def test_a_directory_larger_than_the_listing_maximum_answers_capacity(
         monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", monkeypatched)
 
 
-def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
+def test_a_note_naming_another_scopes_content_is_kept_and_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A note whose doomed root or saved frontier points outside the scope
     # its validated fields name is corruption, not a work order: the drain
-    # keeps it, logs it, and never touches the content it named. A shared
-    # volume prefix is not enough — another space's files must stand.
+    # moves it aside, bytes intact, logs it, and never touches the content
+    # it named. A shared volume prefix is not enough — another space's
+    # files must stand.
 
     store, files, _ = make_volume_space_store(maintain=False)
     victim = store.create(ALICE, "Victim")
@@ -1849,20 +1898,14 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     store._upload(note, json.dumps(plan).encode("utf-8"), overwrite=True)
 
     assert store._drain_step() == 0
-    assert [
-        path
-        for path, entry in files.tree().items()
-        if "/.trash/" in path and not entry.is_directory
-    ]
+    assert _kept_notes(files) == {note.rsplit("/", 1)[-1]}, "the note is kept aside"
     assert victim_files.read_json("cards/x.json") == {"n": 1}, "the named content stands"
     # The doomed tree itself stands too: nothing was removed.
     assert [p for p in files.tree() if f"/spaces/{doomed.id}/files/docs" in p]
 
-    # Retained notes cannot starve the cleanup: a second rejected note ahead
-    # of real work would spend every piggyback step's note allowance, and the
-    # listing window would re-read the same rejected prefix forever. The
-    # cursor remembers the rejected notes, so piggyback-sized steps still
-    # reach unrelated valid deletions behind them.
+    # Retained notes cannot starve the cleanup: a rejected note ahead of real
+    # work spends no piggyback note allowance and leaves the queue, so
+    # piggyback-sized steps reach unrelated valid deletions behind it.
     handle.mkdirs("docs/second")
     handle.create_json("docs/second/b.json", {"n": 2})
     handle.delete_tree("docs/second")
@@ -1894,20 +1937,11 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     assert not [path for path in files.tree() if f"/spaces/{unrelated.id}/files/notes" in path]
     # Both rejected notes stay, and the protected content is untouched.
     assert victim_files.read_json("cards/x.json") == {"n": 1}
-    assert (
-        len(
-            [
-                path
-                for path, entry in files.tree().items()
-                if "/.trash/" in path and not entry.is_directory
-            ]
-        )
-        == 2
-    )
+    assert len(_kept_notes(files)) == 2, "both rejected notes are kept aside"
 
     # A rejected prefix larger than the candidate window cannot fence a
-    # valid note out of the listing either: the window widens past the
-    # remembered prefix, one scan at a time, under explicit maintenance.
+    # valid note out of the listing either: each scan moves the rejected
+    # notes it reaches aside, so a later scan reaches the valid one.
     def trash_notes() -> set[str]:
         return {
             path
@@ -1964,7 +1998,7 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     # widens by what the cursor remembers — so the forged note is truly
     # reached and rejected, not merely fenced out of a listing.
     def rejected(note_path: str) -> bool:
-        return note_path.rsplit("/", 1)[-1] in store._drain_examined
+        return note_path.rsplit("/", 1)[-1] in _kept_notes(files)
 
     for _ in range(4):
         store._drain_step(reads=4000)
@@ -2009,9 +2043,47 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
         for _ in range(4):
             store._drain_step(reads=4000)
         assert rejected(escape_note), escaping
-        assert escape_note in files.tree(), "the corrupt-frontier note is kept"
+        assert escape_note not in files.tree(), "the corrupt-frontier note left the queue"
         assert escape_files.read_json("data/keep/live.json") == {"n": 2}, escaping
         assert escape_files.list_paths("data") == ["keep"], escaping
+
+    # A note the reader cannot decode is kept aside with its bytes intact,
+    # never deleted: it is the only record of the work it describes.
+    garbage = f"{VOLUME_ROOT}/.trash/unreadable"
+    files.write_raw(garbage, b"{not json")
+    store._drain_step()
+    assert garbage not in files.tree()
+    assert files.tree()[f"{VOLUME_ROOT}/.trash-kept/unreadable"].content == b"{not json"
+
+    # A rejected prefix spanning many listing pages, under a small call
+    # budget: each step moves aside what it reaches, so the queue shrinks
+    # and a valid deletion behind the prefix still drains.
+    monkeypatch.setattr(volume_module, "_LISTING_PAGE_MAX", 4)
+    kept_before = len(_kept_notes(files))
+    for number in range(24):
+        filler = store.create(f"ivan{number}@example.com", "Filler")
+        filler_files = store.space_files(filler.id)
+        filler_files.mkdirs("cards")
+        filler_files.create_json("cards/x.json", {"n": number})
+        before = trash_notes()
+        filler_files.delete_tree("cards")
+        (note_path,) = trash_notes() - before
+        plan = json.loads(store._download(note_path))
+        plan["doomed"] = other_root
+        store._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
+    behind = store.create("judy@example.com", "Behind")
+    behind_files = store.space_files(behind.id)
+    behind_files.mkdirs("cards")
+    behind_files.create_json("cards/x.json", {"n": 1})
+    behind_files.delete_tree("cards")
+    for _ in range(80):
+        if not trash_notes():
+            break
+        store._drain_step(reads=6)
+    assert not trash_notes(), "the queue emptied under the small budget"
+    assert not [path for path in files.tree() if f"/spaces/{behind.id}/files/cards" in path]
+    assert len(_kept_notes(files)) - kept_before == 24
+    assert victim_files.read_json("cards/x.json") == {"n": 1}
 
 
 def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:

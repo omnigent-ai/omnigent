@@ -260,7 +260,9 @@ with `canvas` above.
 
 Known limitations of the interim store: cleanup of a deleted tree runs in
 bounded steps piggybacked on committed writes, so a large tree takes a while
-to disappear physically after it is already gone logically; each uncached
+to disappear physically after it is already gone logically (a cleanup note
+the store cannot validate moves to `.trash-kept/` in the volume, bytes intact,
+for an operator to inspect); each uncached
 store operation costs a Files API round trip (roughly 200 ms); and a writer
 can wait up to 5 s for a deletion's lock. A rule-index rebuild retires a
 fixed window of four older generations by number, so its work never grows
@@ -282,6 +284,17 @@ in a savepoint and releases them when it ends) and keeps one connection for
 its whole write, about 320 Files API calls. Concurrent writes, not request
 rate, set that occupancy: an instance serves up to 16 writes at once, and a
 further one waits up to 15 s for a connection, then answers busy.
+
+Writers hold their path's locks shared and deletions hold them exclusive;
+each file or directory operation releases its locks when it ends, and a
+record write keeps only its record lock throughout. A wait past 5 s answers
+a retryable 503 with `Retry-After: 1`. Reads take no locks: a deletion
+commits by uploading a generation pointer, which every read consults first.
+Advisory locks are not a fence: if a lock session drops mid-operation (a
+database failover, say), its locks release while that operation's Files API
+calls continue, so another writer or a deletion can briefly overlap it and
+that operation's outcome is not guaranteed. A session that fails to close
+is logged.
 
 ## Configuration reference
 

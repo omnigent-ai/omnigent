@@ -3191,20 +3191,6 @@ def test_a_late_index_retirement_keeps_the_generation_a_later_rebuild_wrote(
             operation_id="d-target",
         )
 
-    # The retirement window itself: the committed generation survives, exactly
-    # the four before it go by number, and older leftovers stay unread.
-    root = guard._index_root()
-    for number in range(100, 107):
-        guard.files.mkdirs(f"{root}/g{number}")
-        guard.files.create_json(f"{root}/g{number}/entry.json", {"n": number})
-    retire(guard, 106)
-    assert guard.files.read_json(f"{root}/g106/entry.json") == {"n": 106}
-    for number in range(102, 106):
-        with pytest.raises(NotFound):
-            guard.files.read_json(f"{root}/g{number}/entry.json")
-    for number in (100, 101):
-        assert guard.files.read_json(f"{root}/g{number}/entry.json") == {"n": number}
-
 
 def test_a_lookup_over_too_many_left_behind_entries_rebuilds_the_index(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch

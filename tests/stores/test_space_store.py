@@ -558,6 +558,10 @@ def test_delete_tree_removes_a_file_or_a_directory_at_once(
     files.delete_tree("data/cards/c1")
     assert files.list_paths("data/cards") == []
     files.delete_tree("data/cards/missing")  # nothing to delete is not an error
+    # Deleting an already-deleted directory again, before any cleanup ran,
+    # is a no-op too: the retired tree is not a file, nor live.
+    files.delete_tree("data/cards/c1")
+    assert files.list_paths("data/cards") == []
     # The emptied path can be used again, even while the trash still holds the old tree.
     files.mkdirs("data/cards/c1")
     files.create_json("data/cards/c1/00000001.json", {"n": 2})

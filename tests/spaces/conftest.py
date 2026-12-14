@@ -403,10 +403,12 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
 _VOLUME_STORE_TEST_FILES = frozenset({"test_space_changes.py", "test_space_user_folders.py"})
 
 # Inside those files, cases whose logic the backend cannot change — cursor
-# arithmetic, sequence rules and the shared change decoder — stay local.
+# arithmetic, sequence rules, the shared change decoder and the service's own
+# commit-then-note order — stay on the local store alone.
 _LOCAL_ONLY_CASES = frozenset(
     {
         "test_a_damaged_change_entry_does_not_fail_a_committed_write",
+        "test_a_change_is_noted_only_after_its_revision_commits",
         "test_without_a_cursor_the_answer_is_a_resync_with_a_cursor",
         "test_reads_leave_nothing_to_read",
         "test_a_refused_write_is_not_a_change_but_the_sequence_still_answers",
@@ -438,23 +440,15 @@ def _selected_volume_store(item: pytest.Item) -> bool:
     return callspec is not None and callspec.params.get("spaces") == "volume"
 
 
-# Cases whose local run another file's scenario already covers.
-_VOLUME_ONLY_CASES = frozenset({"test_an_index_retirement_deletes_a_fixed_window_by_number"})
-
-
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep the volume store's parametrization to the files that exercise it."""
     kept: list[pytest.Item] = []
     deselected: list[pytest.Item] = []
     for item in items:
-        name = getattr(item, "originalname", item.name)
-        if _selected_volume_store(item):
-            keep = (
-                Path(item.fspath).name in _VOLUME_STORE_TEST_FILES
-                and name not in _LOCAL_ONLY_CASES
-            )
-        else:
-            keep = name not in _VOLUME_ONLY_CASES
+        keep = not _selected_volume_store(item) or (
+            Path(item.fspath).name in _VOLUME_STORE_TEST_FILES
+            and getattr(item, "originalname", item.name) not in _LOCAL_ONLY_CASES
+        )
         (kept if keep else deselected).append(item)
     if deselected:
         config.hook.pytest_deselected(items=deselected)
