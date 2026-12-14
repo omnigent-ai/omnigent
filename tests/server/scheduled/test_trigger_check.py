@@ -13,6 +13,7 @@ from json import dumps as _json_dumps
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from omnigent.db.account_authority import current_account_user
@@ -185,6 +186,51 @@ def _seed_accepted_poll(store, task_id: str, at: int) -> None:
 def _occurrence_runs(store, task_id: str, *, limit: int = 10):
     runs, _ = store.list_runs(scheduled_task_id=task_id, limit=limit)
     return [run for run in runs if run.id not in _SEEDED_POLL_RUN_IDS]
+
+
+async def _fire_delivered(monkeypatch, deps, store, task_id: str, *, enabled: bool = True):
+    """Claim the task's next occurrence and fire it through the real prompt path.
+
+    The prompt reaches a runner transport that accepts it, so the real dispatch
+    decides acceptance; only the agent revision lookup (the fake agent store
+    has no bundle) is stubbed. Returns the claimed run and the runner's requests.
+    """
+    from omnigent.server.routes import sessions as route_sessions
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    # The real dispatch decides acceptance, even after a scenario stubbed it.
+    monkeypatch.setattr(
+        route_sessions,
+        "_dispatch_session_event_to_runner",
+        orchestration._dispatch_session_event_to_runner_impl,
+    )
+    requests: list[httpx.Request] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={"queued": True})
+
+    async def dispatch(conv, task):
+        async with httpx.AsyncClient(
+            base_url="http://runner", transport=httpx.MockTransport(accept)
+        ) as runner:
+            await fire_mod._send_prompt(deps, conv, runner, task)
+
+    task = store.get(task_id)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    deps.trigger_poll_resolver = _resolver(enabled=enabled)
+    await fire_mod.ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(task, lease)
+    return run, requests
 
 
 _build_trigger_check_real = build_trigger_check
@@ -3580,8 +3626,6 @@ async def test_an_accepted_prompt_marks_the_run_and_validates_seen_keys(
     # The affirmative counterpart: a real fire whose runner accepts the prompt
     # records the accepted mark on its run, and that run validates the keys the
     # check before it stored.
-    from omnigent.server.routes import sessions as route_sessions
-
     conversation_store, conversation_id = _real_conversation(db_uri)
     runner = _github_runner(_search(ITEM_A), conversation_id)
     _connect(monkeypatch, runner)
@@ -3590,35 +3634,12 @@ async def test_an_accepted_prompt_marks_the_run_and_validates_seen_keys(
 
     assert await check(store.get(task_id), NOW) is False
 
-    accepted = route_sessions._SessionEventDispatchResult(
-        item_id="item-1", pending_id=None, accepted=True
+    _run, requests = await _fire_delivered(
+        monkeypatch, _deps(conversation_store, task_store=store), store, task_id
     )
-    monkeypatch.setattr(
-        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
+    assert f"/v1/sessions/{conversation_id}/events" in [r.url.path for r in requests], (
+        "the prompt reached the runner"
     )
-    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
-    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
-    monkeypatch.setattr(
-        route_sessions,
-        "ensure_runner_connected",
-        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
-    )
-    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
-
-    task = store.get(task_id)
-    run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert run is not None
-    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
-    fire_deps = _deps(conversation_store, task_store=store)
-    fire_deps.trigger_poll_resolver = _resolver(enabled=True)
-    await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
 
     runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
     accepted_label = conversation_store.get_conversation(
@@ -3649,8 +3670,6 @@ async def test_an_accepted_poll_with_checks_off_touches_no_coverage_state(
     import sqlalchemy as sa
 
     from omnigent.db.utils import get_or_create_engine
-    from omnigent.server.routes import sessions as route_sessions
-    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 
     conversation_store, conversation_id = _real_conversation(db_uri)
     _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
@@ -3661,20 +3680,6 @@ async def test_an_accepted_poll_with_checks_off_touches_no_coverage_state(
             conversation_id,
             {seen_key: format_seen(NOW - 60, (item_key_hash(ITEM_A),), GITHUB_FP)},
         )
-    dispatch = AsyncMock(
-        return_value=route_sessions._SessionEventDispatchResult(
-            item_id="item-1", pending_id=None, accepted=True
-        )
-    )
-    monkeypatch.setattr(route_sessions, "_dispatch_session_event_to_runner", dispatch)
-    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
-    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
-    monkeypatch.setattr(
-        route_sessions,
-        "ensure_runner_connected",
-        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
-    )
     run_reads: list[str] = []
     real_get_run = store.get_run
 
@@ -3683,18 +3688,7 @@ async def test_an_accepted_poll_with_checks_off_touches_no_coverage_state(
         return real_get_run(run_id, *args, **kwargs)
 
     monkeypatch.setattr(store, "get_run", counting_get_run)
-    task = store.get(task_id)
-    run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert run is not None
-    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
     fire_deps = _deps(conversation_store, task_store=store)
-    fire_deps.trigger_poll_resolver = _resolver(enabled=False)
     statements: list[tuple[str, object]] = []
 
     def record(_conn, _cursor, statement, parameters, *_context):
@@ -3703,11 +3697,13 @@ async def test_an_accepted_poll_with_checks_off_touches_no_coverage_state(
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
-        await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+        _run, requests = await _fire_delivered(
+            monkeypatch, fire_deps, store, task_id, enabled=False
+        )
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
 
-    dispatch.assert_awaited_once()
+    assert f"/v1/sessions/{conversation_id}/events" in [r.url.path for r in requests]
     [delivered] = _occurrence_runs(store, task_id)
     assert delivered.status == "succeeded"
     assert run_reads == [], "no run read for coverage bookkeeping"
@@ -3729,42 +3725,13 @@ async def test_an_accepted_poll_after_enabling_establishes_the_first_anchor(
     # accepted label, so the first check after enabling does not fall back to
     # run-time stamps a refusal also advances. A later accepted poll with an
     # anchor already standing and no debt writes nothing.
-    from omnigent.server.routes import sessions as route_sessions
-
     conversation_store, conversation_id = _real_conversation(db_uri)
     _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     # No check runs and no labels exist: no anchor stands yet.
 
-    accepted = route_sessions._SessionEventDispatchResult(
-        item_id="item-1", pending_id=None, accepted=True
-    )
-    monkeypatch.setattr(
-        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
-    )
-    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
-    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
-    monkeypatch.setattr(
-        route_sessions,
-        "ensure_runner_connected",
-        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
-    )
-    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
-
-    task = store.get(task_id)
-    run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert run is not None
-    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
     fire_deps = _deps(conversation_store, task_store=store)
-    fire_deps.trigger_poll_resolver = _resolver(enabled=True)
-    await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+    run, _requests = await _fire_delivered(monkeypatch, fire_deps, store, task_id)
 
     # The first accepted poll with no anchor standing wrote one: the run it
     # named, with a count of one.
@@ -3776,17 +3743,7 @@ async def test_an_accepted_poll_after_enabling_establishes_the_first_anchor(
 
     # A second accepted poll changes nothing: the anchor stands and no debt
     # is outstanding.
-    task = store.get(task_id)
-    second = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert second is not None
-    lease = StartupLease(store, second, now=lambda: task.next_run_at, lease_seconds=600)
-    await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+    await _fire_delivered(monkeypatch, fire_deps, store, task_id)
     after = conversation_store.get_conversation(
         conversation_id, label_keys=(ACCEPTED_LABEL,)
     ).labels
@@ -3799,41 +3756,14 @@ async def test_a_non_trigger_automation_records_no_acceptance(
     # A continued automation without a trigger header never runs a check, so
     # an accepted prompt records no coverage even with the flag on: the run
     # succeeds as before, and no accepted label is written.
-    from omnigent.server.routes import sessions as route_sessions
-
     conversation_store, conversation_id = _real_conversation(db_uri)
     _connect(monkeypatch, _Runner(session_id=conversation_id))
     task_id = _task(store, prompt="Send the weekly status digest.", session_id=conversation_id).id
 
-    delivered = route_sessions._SessionEventDispatchResult(
-        item_id="item-1", pending_id=None, accepted=True
+    _run, requests = await _fire_delivered(
+        monkeypatch, _deps(conversation_store, task_store=store), store, task_id
     )
-    monkeypatch.setattr(
-        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=delivered)
-    )
-    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
-    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
-    monkeypatch.setattr(
-        route_sessions,
-        "ensure_runner_connected",
-        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
-    )
-    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
-
-    task = store.get(task_id)
-    run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert run is not None
-    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
-    fire_deps = _deps(conversation_store, task_store=store)
-    fire_deps.trigger_poll_resolver = _resolver(enabled=True)
-    await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+    assert f"/v1/sessions/{conversation_id}/events" in [r.url.path for r in requests]
 
     [fire_run] = _occurrence_runs(store, task_id)
     assert fire_run.status == "succeeded"
@@ -4263,25 +4193,10 @@ async def test_enabling_after_a_refused_poll_polls_until_an_accepted_one(
     assert saved == {}
 
     # An accepted poll with checks on writes the accepted label.
-    accepted = route_sessions._SessionEventDispatchResult(
-        item_id="item-1", pending_id=None, accepted=True
+    run, _requests = await _fire_delivered(
+        monkeypatch, _deps(conversation_store, task_store=store), store, task_id
     )
-    monkeypatch.setattr(
-        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
-    )
-    task = store.get(task_id)
-    run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert run is not None
-    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
-    flag_on = _deps(conversation_store, task_store=store)
-    flag_on.trigger_poll_resolver = _resolver(enabled=True)
-    await fire_mod.ClaimedRunExecutor(flag_on).fire(task, lease)
+    run = store.get_run(run.id)
     named = parse_accepted(
         conversation_store.get_conversation(
             conversation_id, label_keys=(ACCEPTED_LABEL,)
@@ -4392,8 +4307,6 @@ async def test_an_edited_trigger_anchors_only_on_its_own_acceptance(
     # trustworthy window and polls (no skip). After an accepted poll under B
     # the accepted label carries B's fingerprint, and the next check anchors on
     # B's own acceptance.
-    from omnigent.server.routes import sessions as route_sessions
-    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 
     other_config = {**GITHUB_CONFIG, "scope": "owner/other"}
     other_prompt = _generated_prompt(other_config)
@@ -4408,33 +4321,8 @@ async def test_an_edited_trigger_anchors_only_on_its_own_acceptance(
 
     # An accepted poll under A while checks are on: the accepted label carries
     # A's fingerprint, anchored ten minutes ago.
-    accepted = route_sessions._SessionEventDispatchResult(
-        item_id="item-1", pending_id=None, accepted=True
-    )
-    monkeypatch.setattr(
-        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
-    )
-    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
-    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
-    monkeypatch.setattr(
-        route_sessions,
-        "ensure_runner_connected",
-        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
-    )
-    task = store.get(task_id)
-    a_run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert a_run is not None
-    a_lease = StartupLease(store, a_run, now=lambda: task.next_run_at, lease_seconds=600)
     flag_on = _deps(conversation_store, task_store=store)
-    flag_on.trigger_poll_resolver = _resolver(enabled=True)
-    await fire_mod.ClaimedRunExecutor(flag_on).fire(task, a_lease)
+    await _fire_delivered(monkeypatch, flag_on, store, task_id)
     seeded = parse_accepted(
         conversation_store.get_conversation(
             conversation_id, label_keys=(accepted_key,)
@@ -4457,17 +4345,8 @@ async def test_an_edited_trigger_anchors_only_on_its_own_acceptance(
     assert runner.calls == [], "no window, no source search to trust"
 
     # An accepted poll under B replaces the accepted label with B's own.
-    task = store.get(task_id)
-    b_run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert b_run is not None
-    b_lease = StartupLease(store, b_run, now=lambda: task.next_run_at, lease_seconds=600)
-    await fire_mod.ClaimedRunExecutor(flag_on).fire(task, b_lease)
+    b_run, _requests = await _fire_delivered(monkeypatch, flag_on, store, task_id)
+    b_run = store.get_run(b_run.id)
     rebased = parse_accepted(
         conversation_store.get_conversation(
             conversation_id, label_keys=(accepted_key,)
@@ -4775,13 +4654,8 @@ async def test_acceptance_bookkeeping_failure_never_fails_the_delivered_prompt(
     # Evidence only: an error while recording an accepted poll — at the store
     # boundary the recording writes through — is logged and swallowed, so the
     # delivered prompt's run is never marked failed by its own bookkeeping.
-    from omnigent.server.routes import sessions as route_sessions
-    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
-
     conversation_store, conversation_id = _real_conversation(db_uri)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
-    task = store.get(task_id)
-
     accepted_key = trigger_check_accepted_key(task_id)
     real_write = conversation_store.set_labels
     attempted: list[str] = []
@@ -4794,32 +4668,8 @@ async def test_acceptance_bookkeeping_failure_never_fails_the_delivered_prompt(
         return real_write(conversation_id_, labels, *args, **kwargs)
 
     monkeypatch.setattr(conversation_store, "set_labels", exploding_write)
-    accepted = route_sessions._SessionEventDispatchResult(
-        item_id="item-1", pending_id=None, accepted=True
-    )
-    monkeypatch.setattr(
-        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
-    )
-    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
-    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
-    monkeypatch.setattr(
-        route_sessions,
-        "ensure_runner_connected",
-        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
-    )
     deps = _deps(conversation_store, task_store=store)
-    deps.trigger_poll_resolver = _resolver(True)
-    run = store.claim_scheduled_run(
-        task,
-        now=task.next_run_at,
-        next_run_at=task.next_run_at + 600,
-        host_id=uuid.uuid4().hex,
-        lease_seconds=600,
-    )
-    assert run is not None
-    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
-    await fire_mod.ClaimedRunExecutor(deps).fire(task, lease)
+    await _fire_delivered(monkeypatch, deps, store, task_id)
     assert attempted == [accepted_key], "the acceptance write was reached and failed"
     [delivered] = _occurrence_runs(store, task_id)
     assert delivered.status == "succeeded", "the delivered prompt's run stands"
