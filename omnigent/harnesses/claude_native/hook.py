@@ -20,8 +20,6 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 from omnigent.harnesses.claude_native.bridge import (
     _CLAUDE_POLICY_HOOK_TIMEOUT_S,
     BRIDGE_ID_LABEL_KEY,
-    CLAUDE_FRAMEWORK_CONTEXT_FILE,
-    CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     CLAUDE_INSTRUCTIONS_UPDATE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
     CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
@@ -35,6 +33,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_permission_hook_config,
     read_seen_claude_session_ids,
     record_hook_event,
+    take_pending_framework_context,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -1434,41 +1433,33 @@ def _main_framework_context(
     """Return persistent startup context or consume one pending prompt notice."""
     args = _parse_evaluate_policy_args(argv)
     payload = sys.stdin.read()
-    filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
-    if instructions_update:
-        filename = CLAUDE_INSTRUCTIONS_UPDATE_FILE
-    path = Path(args.bridge_dir) / filename
-    prompt_path = Path(args.bridge_dir) / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
-    claimed_path = None
-    try:
-        if instructions_update:
-            claimed = path.with_name(f"{path.name}.{secrets.token_hex(16)}.claimed")
-            os.rename(path, claimed)
-            claimed_path = path = claimed
-        if startup:
+    bridge_dir = Path(args.bridge_dir)
+    if startup:
+        try:
             text = ""
             with contextlib.suppress(FileNotFoundError):
-                text = path.read_text(encoding="utf-8")
+                text = (bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE).read_text(encoding="utf-8")
             with contextlib.suppress(FileNotFoundError):
-                current = (path.parent / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text(
+                current = (bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text(
                     encoding="utf-8"
                 )
                 text = "\n\n".join(part for part in (current, text) if part)
-        else:
-            text = path.read_text(encoding="utf-8")
-        if not startup:
-            if not instructions_update and not _context_matches_prompt(prompt_path, payload):
-                # Another prompt's context, e.g. one written after Claude queued this prompt.
-                return 0
-            if not instructions_update:
-                path.unlink(missing_ok=True)
-                prompt_path.unlink(missing_ok=True)
-    except OSError:
-        return 0
-    finally:
-        if claimed_path is not None:
-            with contextlib.suppress(OSError):
-                claimed_path.unlink(missing_ok=True)
+        except OSError:
+            return 0
+    elif instructions_update:
+        try:
+            path = bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE
+            claimed = path.with_name(f"{path.name}.{secrets.token_hex(16)}.claimed")
+            os.rename(path, claimed)
+            try:
+                text = claimed.read_text(encoding="utf-8")
+            finally:
+                with contextlib.suppress(OSError):
+                    claimed.unlink(missing_ok=True)
+        except OSError:
+            return 0
+    else:
+        text = take_pending_framework_context(bridge_dir, _submitted_prompt(payload))
     if text:
         sys.stdout.write(
             json.dumps(
@@ -1483,20 +1474,13 @@ def _main_framework_context(
     return 0
 
 
-def _context_matches_prompt(prompt_path: Path, payload: str) -> bool:
-    """Whether pending context belongs to the prompt this hook is submitting.
-
-    Context written without its prompt applies to whichever prompt comes next.
-    """
-    try:
-        expected = prompt_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return True
+def _submitted_prompt(payload: str) -> str | None:
+    """The prompt text in a UserPromptSubmit payload, or ``None`` when it has none."""
     try:
         prompt = json.loads(payload).get("prompt")
     except (ValueError, AttributeError):
-        return False
-    return isinstance(prompt, str) and " ".join(prompt.split()) == " ".join(expected.split())
+        return None
+    return prompt if isinstance(prompt, str) else None
 
 
 def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:

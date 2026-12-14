@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -236,6 +237,55 @@ async def test_bound_claude_launch_never_falls_back_to_cli_login() -> None:
                 resolve_launch_config=resolver,
             )
     resources.launch_required_terminal.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delayed_step", ["augment_claude_args", "record_model_vocabulary"])
+async def test_cancelled_claude_launch_prep_finishes_before_its_lock_releases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delayed_step: str
+) -> None:
+    """A cancelled launch waits for its prep worker, so a replacement never shares its writes."""
+    import threading
+
+    import omnigent.harnesses.claude_native.bridge as bridge_module
+    from omnigent.runner.native.orchestration import _auto_create_claude_terminal
+
+    monkeypatch.setenv("UNITY_TEST_KEY", "k")
+    monkeypatch.setenv("OMNIGENT_UNITY_TEST_KEY", "k")
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def delayed_prep(*args: object, **_kwargs: object) -> object:
+        started.set()
+        release.wait(5)
+        finished.set()
+        return args[0] if delayed_step == "augment_claude_args" else None
+
+    monkeypatch.setattr(bridge_module, delayed_step, delayed_prep)
+    resources = Mock(terminal_registry=None)
+    resources.launch_required_terminal = AsyncMock()
+    async with httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"labels": {}})),
+    ) as client:
+        with inference_config_scope(_profile()):
+            launch = asyncio.create_task(
+                _auto_create_claude_terminal(
+                    "cancelled-prep",
+                    resources,
+                    lambda _session, _event: None,
+                    server_client=client,
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 5)
+            launch.cancel()
+            done, _ = await asyncio.wait({launch}, timeout=0.2)
+            assert not done, "The cancelled launch returned while its prep worker still ran."
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await launch
+    assert finished.is_set()
 
 
 def test_codex_binding_routes_without_spec_auth_or_family_default() -> None:

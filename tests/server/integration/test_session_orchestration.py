@@ -1024,6 +1024,9 @@ async def test_private_sender_can_message_shared_receiver(
     source, target, captured = peers
     # The server snapshot is already built; leave the runner at its default.
     monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    SqlAlchemyConversationStore(db_uri).set_labels(source["id"], {_TURN_ACTOR_LABEL: "alice"})
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
     permissions.grant("bob", target["id"], LEVEL_READ)
@@ -1045,6 +1048,10 @@ async def test_private_sender_can_message_shared_receiver(
         return
     assert result.get("queued") is True, result
     assert "Please inspect the PR" in json.dumps(captured)
+    # The note names the verified source session. It does not name the person behind it.
+    forwarded = json.dumps(captured)
+    assert f"session {source['id']}; role none; acts for alice" in forwarded
+    assert 'Message sender: \\"alice\\"' not in forwarded
     items = await auth_client.get(f"/v1/sessions/{target['id']}/items")
     assert f"[Message from session {source['id']}]" in items.text
     assert '"created_by":"alice"' in items.text
@@ -3940,11 +3947,13 @@ async def test_orchestrated_endpoint_requires_source(auth_client, peers, monkeyp
 async def test_startup_queue_admission_and_replay(
     auth_client, auth_app, peers, db_uri, monkeypatch, before_admission
 ):
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.server.startup_inputs import STARTUP_LABEL
 
     source, target, captured = peers
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
+    store.set_labels(source["id"], {_TURN_ACTOR_LABEL: "alice"})
     startup = auth_app.state.startup_inputs
     accepts = startup.accepts
     refusal = "Messaging other sessions is disabled"
@@ -3975,6 +3984,12 @@ async def test_startup_queue_admission_and_replay(
         delivered = [body for path, body in captured.get("posts", []) if path.endswith("/events")]
         assert len(delivered) == 1
         assert f"[Message from session {source['id']}]" in json.dumps(delivered)
+        # Factory is off here. The delivered note names the verified source session, not
+        # the person whose turn sent it.
+        assert getattr(auth_app.state, "factory", None) is None
+        forwarded = json.dumps(delivered)
+        assert f"session {source['id']}; role none; acts for alice" in forwarded
+        assert 'Message sender: \\"alice\\"' not in forwarded
         assert store.list_pending_inputs(target["id"]) == []
         assert refusal in (await _send(auth_client, source, target))["detail"]
 

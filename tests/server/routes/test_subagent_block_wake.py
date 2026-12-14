@@ -68,6 +68,7 @@ class _DispatchCall:
     session_id: str
     text: str
     agent_revision: str | None = None
+    notice_sender: str | None = None
 
 
 @pytest_asyncio.fixture
@@ -163,12 +164,16 @@ async def test_record_publish_delivers_wake_message_to_parent(
         # TypeErrors inside the notifier task and no wake lands.
         runner_router: Any | None = None,
         agent_revision: str | None = None,
+        sender_context: bool = False,
+        notice_sender: str | None = None,
+        notice_harness: str | None = None,
     ) -> str:
         delivered.append(
             _DispatchCall(
                 session_id=session_id,
                 text=body.data["content"][0]["text"],
                 agent_revision=agent_revision,
+                notice_sender=notice_sender,
             )
         )
         fired.set()
@@ -203,6 +208,8 @@ async def test_record_publish_delivers_wake_message_to_parent(
         # The wake names the parent's current bundle, so its runner drops a
         # spec cached before the reinstall.
         assert call.agent_revision == f"{parent_agent_id}/v2"
+        # The server's own sub-agent notice is named as the system, not a person.
+        assert call.notice_sender == "system"
 
         # Resolving the block sends the woken parent a follow-up through
         # the same wiring, so it stops acting on the stale block notice.
