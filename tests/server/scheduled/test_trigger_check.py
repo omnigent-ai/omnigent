@@ -4059,12 +4059,10 @@ async def test_an_unrecordable_result_keeps_its_search_window(
     await _deliver_accepted_prompt(
         store, conversation_store, conversation_id, task_id, refused=True
     )
-    # The marker stands, so no later check retries the window: the window from
-    # its bound cannot become complete, and retrying would pay for discovery
-    # and a search on every interval and then poll anyway. Accepted polls do
-    # not resolve it either — no guessed poll count covers an incomplete page —
-    # so each later poll is sent with no source call at all, and the marker
-    # keeps its bound until the trigger's configuration changes.
+    # The marker stands: inside the safety window no check retries it, and
+    # accepted polls do not resolve it either (no poll count covers an
+    # incomplete page), so each poll is sent with no source call and the
+    # marker keeps its bound until the once-per-window retry.
     for _ in range(3):
         await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
     runner.now = NOW + 120
@@ -4958,3 +4956,24 @@ async def test_the_cadence_lookup_never_certifies_on_the_loop(store, monkeypatch
     edited = store.update(task.id, prompt=GITHUB_PROMPT + "\nAlso label it.")
     assert await scheduler._check_seconds(edited, clock["now"]) == 0
     assert len(cert_threads) == 1 and cert_threads[0] != loop_thread
+
+    # The prompt's identity hash runs off the loop too, and a prompt longer than
+    # any certifiable one is ruled out by its length with no hashing at all.
+    hash_threads: list[int] = []
+
+    class _Recording(str):
+        def __hash__(self) -> int:
+            hash_threads.append(threading.get_ident())
+            return str.__hash__(self)
+
+    observed = replace(store.get(task.id), prompt=_Recording(GITHUB_PROMPT))
+    cert_threads.clear()
+    assert await scheduler._check_seconds(observed, clock["now"]) == 30
+    assert hash_threads and all(t != loop_thread for t in hash_threads), (
+        "the identity hash ran off the loop"
+    )
+    hash_threads.clear()
+    cert_threads.clear()
+    oversized = replace(observed, prompt=_Recording(GITHUB_PROMPT + "x" * (200 * 1024)))
+    assert await scheduler._check_seconds(oversized, clock["now"]) == 0
+    assert hash_threads == [] and cert_threads == [], "an oversized prompt is never hashed"

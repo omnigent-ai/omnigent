@@ -719,7 +719,7 @@ async def test_each_check_opens_and_closes_its_own_connection(home, tmp_path, st
 
 async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs) -> None:
     # One HTTP stub serves the entry; switching the same URL to the legacy SSE
-    # transport must reconnect, not reuse the streamable connection.
+    # transport selects that transport for the next request.
     github = stubs.make("github")
     with reserve_port() as held:
         stub_port = held.getsockname()[1]

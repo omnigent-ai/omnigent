@@ -40,9 +40,11 @@ from omnigent.server.scheduled.telemetry import (
     startup_failure_stage,
 )
 from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CERTIFIABLE_BODY_MAX_BYTES,
     TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS,
     TRIGGER_CHECK_MAX_IN_FLIGHT,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
+    TRIGGER_HEADER_MAX_BYTES,
     TriggerPollHook,
     TriggerPollResolver,
     parse_trigger_config,
@@ -771,7 +773,7 @@ class PersistentTaskScheduler:
             await asyncio.gather(loop, return_exceptions=True)
         startups: list[asyncio.Task[Any]] = list(self._startups.values())
         startups.extend(run.check for run in self._trigger_checks.values())
-        # Looked up on the type, so a test double's auto-created attributes are not called.
+        # Only a check runner that tracks abandoned checks has this method.
         cancel_abandoned = getattr(type(self._trigger_check), "cancel_abandoned", None)
         if cancel_abandoned is not None:
             cancel_abandoned(self._trigger_check)
@@ -1107,22 +1109,29 @@ class PersistentTaskScheduler:
     async def _check_seconds(self, task: ScheduledTask, now: int) -> int:
         """The check cadence in force for ``task``, or 0 when none applies.
 
-        A cadence applies only to a prompt the check would certify. The
-        certification hashes the prompt body, so it runs off the loop and is
-        cached per trigger until its prompt changes.
+        A cadence applies only to a prompt the check would certify. A prompt
+        longer than any certifiable one is ruled out by its length alone; any
+        other is hashed and certified off the loop, cached per trigger until
+        its prompt changes.
         """
         resolved = self._trigger_poll.resolve(task, now)
         if not resolved.check_enabled or not resolved.check_seconds:
             return 0
+        prompt = task.prompt
+        # Characters never outnumber UTF-8 bytes, so this bound is exact enough.
+        if len(prompt) > TRIGGER_HEADER_MAX_BYTES + 1 + TRIGGER_CERTIFIABLE_BODY_MAX_BYTES:
+            return 0
         key = (task.workspace_id, task.id)
-        identity = (len(task.prompt), hash(task.prompt))
-        entry = self._certifiable_cache.get(key)
-        if entry is not None and entry[:2] == identity:
-            certifiable = entry[2]
-        else:
-            certifiable = await asyncio.to_thread(trigger_prompt_certifiable, task.prompt) is None
-            self._certifiable_cache[key] = (*identity, certifiable)
-        return resolved.check_seconds if certifiable else 0
+
+        def certify(entry: tuple[int, int, bool] | None) -> tuple[int, int, bool]:
+            identity = (len(prompt), hash(prompt))
+            if entry is not None and entry[:2] == identity:
+                return entry
+            return (*identity, trigger_prompt_certifiable(prompt) is None)
+
+        entry = await asyncio.to_thread(certify, self._certifiable_cache.get(key))
+        self._certifiable_cache[key] = entry
+        return resolved.check_seconds if entry[2] else 0
 
     def _sweep_trigger_checks(self, now: int) -> None:
         """Cancel and forget every pending check whose trigger no longer has checks enabled."""
