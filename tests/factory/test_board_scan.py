@@ -672,13 +672,17 @@ async def test_prose_wait_without_an_earlier_label_snapshot_reminds_once(scan_bo
     ticket = _ticket(board, project, role)
     for _ in range(20):
         board.comment(project, ticket["id"], "Investigating the import", by=lead)
+    clock.now += 1801
     tickets.update_ticket(
         board.factory,
         board.agent(project, lead),
         ticket["id"],
         add_labels=[{"key": "waiting", "value": "queued: Engineer after the current repair"}],
     )
-    clock.now += 1799
+    clock.now += 61
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert _reminders(board, project, ticket) == []
+    clock.now += 1738
     await board.worker._board_scan.maybe_scan(leased=False)
     assert _reminders(board, project, ticket) == []
     clock.now += 61

@@ -88,6 +88,17 @@ def parse_wait(ticket: Ticket) -> tuple[str, float, str] | None:
     return None
 
 
+def _label_snapshot(event: ScanEvent) -> list[Any] | None:
+    payload = event.payload or {}
+    changes = payload.get("changes", {})
+    labels = (
+        payload.get("labels")
+        if event.kind == "created"
+        else (changes.get("labels") if isinstance(changes, dict) else None)
+    )
+    return labels if isinstance(labels, list) else None
+
+
 def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     """Identify a proven transition into this wait within the bounded activity window."""
     if any(event.payload_unreadable for event in events):
@@ -97,13 +108,7 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     previous = None
     origin = None
     for event in reversed(events):
-        payload = event.payload or {}
-        changes = payload.get("changes", {})
-        labels = (
-            payload.get("labels")
-            if event.kind == "created"
-            else (changes.get("labels") if isinstance(changes, dict) else None)
-        )
+        labels = _label_snapshot(event)
         if not isinstance(labels, list):
             continue
         current = next(
@@ -411,8 +416,20 @@ class BoardScan:
                             and events
                             and not any(event.payload_unreadable for event in events)
                         ):
-                            # Bound missing history by this window and dedupe by the label value.
-                            genuine = events[-1]
+                            # A visible wait snapshot bounds its age even without a proven origin.
+                            genuine = next(
+                                (
+                                    event
+                                    for event in reversed(events)
+                                    if any(
+                                        isinstance(label, dict)
+                                        and label.get("key") == "waiting"
+                                        and label.get("value", "") == prose_wait
+                                        for label in (_label_snapshot(event) or [])
+                                    )
+                                ),
+                                events[-1],
+                            )
                             generation = f"prose-wait:{prose_wait}"
                     if genuine is None:
                         if (
