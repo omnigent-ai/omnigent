@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "./sessionsApi";
 import { APP_QUERY_DEFAULTS, isRetryableRequestError, queryRetryDelay } from "./queryRetry";
+import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -59,6 +60,24 @@ describe("queryRetryDelay", () => {
     expect(queryRetryDelay(0, new ApiError("now", 503, null, 0))).toBe(0);
     random.mockReturnValue(0);
     expect(queryRetryDelay(0, new ApiError("plain", 503, null))).toBe(500);
+  });
+});
+
+describe("queryRetryDelay under a rate limit", () => {
+  afterEach(() => {
+    resetRateLimitWindowForTests();
+    vi.useRealTimers();
+  });
+
+  it("never retries before the page's rate-limit window passes, whatever the error", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    noteRateLimited(20_000);
+    // A fetcher that throws a plain Error loses the response's Retry-After.
+    expect(queryRetryDelay(0, new Error("429 Too Many Requests"))).toBe(20_000);
+    expect(queryRetryDelay(0, new ApiError("slow down", 429, null, 12_000))).toBe(20_000);
+    vi.advanceTimersByTime(20_000);
+    expect(queryRetryDelay(0, new Error("429 Too Many Requests"))).toBe(500);
   });
 });
 

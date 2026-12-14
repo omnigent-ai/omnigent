@@ -56,6 +56,7 @@ from omnigent.host.workspace_pull_request_input import (
     PullRequestRefused,
     refuse_unserved_request,
 )
+from omnigent.server.feature_flags import github_read_budget_stamp
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.pull_request_viewers import (
     PullRequestViewer,
@@ -382,6 +383,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                 session_id=session_id,
                 vouch=vouch,
                 account_rights=account_rights,
+                github_read_budget=github_read_budget_stamp() if session_id else None,
             )
             frame = encode_host_frame(call)
             # A message over the tunnel's cap would close the host's whole connection. The

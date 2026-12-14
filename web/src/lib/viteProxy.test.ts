@@ -1,4 +1,6 @@
 import { EventEmitter } from "node:events";
+import { Agent as HttpAgent } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -54,6 +56,36 @@ it.each([
     vi.unstubAllEnvs();
   }
 });
+
+it.each([
+  { name: "http", url: origin, kind: HttpAgent, notKind: HttpsAgent },
+  { name: "https", url: "https://omnigent.example.com", kind: HttpsAgent, notKind: null },
+])(
+  "keeps its connections to a $name server open, as a browser does, rather than one per request",
+  async ({ url, kind, notKind }) => {
+    try {
+      vi.stubEnv("OMNIGENT_URL", url);
+      vi.stubEnv("OMNIGENT_AUTH_TOKEN", "");
+      vi.stubEnv("OMNIGENT_PROXY_HEADERS", undefined);
+      const loaded = await loadConfigFromFile(
+        { command: "serve", mode: "development" },
+        configPath,
+      );
+      const proxies = Object.values(loaded?.config.server?.proxy ?? {}) as ProxyOptions[];
+      expect(proxies).toHaveLength(5);
+      // Without an agent the proxy closes each upstream connection after one request.
+      const agents = new Set(proxies.map((proxy) => proxy.agent));
+      expect(agents.size).toBe(1);
+      const [agent] = agents;
+      expect(agent).toBeInstanceOf(kind);
+      if (notKind) expect(agent).not.toBeInstanceOf(notKind);
+      // Node sets it on the agent but leaves it out of its types.
+      expect((agent as HttpAgent & { keepAlive?: boolean }).keepAlive).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 const loadServeConfig = async () => {
   const loaded = await loadConfigFromFile({ command: "serve", mode: "development" }, configPath);

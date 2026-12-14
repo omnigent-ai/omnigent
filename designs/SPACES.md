@@ -53,6 +53,11 @@ comments.
   Its own script keeps running, under the same sandbox and CSP as on screen. A frame is not kept
   after its page stopped or never connected, in a template preview, or in a browser without
   `Element.moveBefore`, where moving a frame would reload it.
+- **A space's link** (`/space/:id`) opens the space beside the viewer's space session, which
+  it looks up and links first. Once this tab has opened the space there, the next open goes to
+  that session at once, when the sidebar still lists the session and its side panel still
+  shows the space, and asks the server afterwards (`openSpaceAtKnownSession`). A session that
+  is no longer the space's is forgotten, so the open after that looks it up again.
 
 ## Extension points
 
@@ -85,7 +90,10 @@ action ledger, rule state, and each viewer's shelf) is a revisioned JSON documen
   digest-chained revisions that fail closed on damage need no transactions or locks, and the
   interface a deployment implements is four calls (`read_json`, `create_json`, `list_paths`,
   `mkdirs`, plus an optional `delete_tree`; a store that deletes must also supply
-  `exclusive`, a lock shared by every process using the storage). A store that can't delete
+  `exclusive`, a lock shared by every process using the storage). Two more optional
+  reads, `read_json_batch` and `list_paths_batch`, default to the one-at-a-time calls;
+  a store whose reads are remote calls declares `batches_reads` and answers them
+  together, and only then does the records list read its page ahead through them. A store that can't delete
   never gives capacity back: a deleted record's slot stays used, and the rules' bookkeeping
   starts a new record only when the current one nears its revision limit, so a space with
   rules can take about 10,000 × 5 million guarded writes there.

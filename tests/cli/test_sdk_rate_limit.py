@@ -1,0 +1,281 @@
+"""The CLI's SDK client waits out a server rate limit, then re-sends the request."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from omnigent_client import OmnigentError, RateLimitedError
+
+from omnigent import sdk_rate_limit
+from omnigent.cli_auth import open_sdk_client
+from omnigent.sdk_rate_limit import RATE_LIMIT_RETRY_BUDGET_S, quiet_context
+from omnigent.util import http_retry
+
+_SESSION = "11111111111111111111111111111111"
+_BAN_DETAIL = "Execution is temporarily disabled by an administrator."
+
+
+def _rate_limited(retry_after_s: int | None = None) -> httpx.Response:
+    headers = {} if retry_after_s is None else {"retry-after": str(retry_after_s)}
+    body = {"error": {"code": "rate_limited", "message": "Too many requests."}}
+    return httpx.Response(429, headers=headers, json=body)
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the transport's waits instead of sleeping, on a clock they advance."""
+    now = [1000.0]
+    recorded: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        recorded.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(sdk_rate_limit, "_sleep", sleep)
+    monkeypatch.setattr(sdk_rate_limit, "_clock", lambda: now[0])
+    return recorded
+
+
+async def _send_message(handler) -> None:  # type: ignore[no-untyped-def]
+    async with open_sdk_client(
+        "http://127.0.0.1:9", transport=httpx.MockTransport(handler)
+    ) as client:
+        message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        await client.sessions.post_event(_SESSION, {"type": "message", "data": message})
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_send_is_waited_out_then_sent(
+    waits: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content.decode())
+        if len(sent) <= 2:
+            return _rate_limited(retry_after_s=3)
+        return httpx.Response(202, json={"item_id": "item_1"})
+
+    await _send_message(handler)
+
+    # The same message, three times; each wait at least the server's hint.
+    assert len(sent) == 3 and len(set(sent)) == 1
+    assert len(waits) == 2 and all(3 <= wait <= 3.6 for wait in waits)
+    assert capsys.readouterr().err.count("Rate limited by the server; retrying in 4 s.") == 2
+
+
+@pytest.mark.asyncio
+async def test_a_limit_past_the_budget_raises_with_the_servers_wait(
+    waits: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        return _rate_limited(retry_after_s=int(RATE_LIMIT_RETRY_BUDGET_S) * 2)
+
+    with pytest.raises(RateLimitedError) as raised:
+        await _send_message(handler)
+
+    assert (len(sent), waits) == (1, [])
+    assert raised.value.retry_after_s == RATE_LIMIT_RETRY_BUDGET_S * 2
+    assert str(raised.value) == "Rate limited by the server; retry in 120 s."
+    assert "retrying" not in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_waits_stop_at_the_budget(waits: list[float]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _rate_limited()
+
+    with pytest.raises(RateLimitedError):
+        await _send_message(handler)
+
+    assert waits and sum(waits) <= RATE_LIMIT_RETRY_BUDGET_S
+
+
+@pytest.mark.asyncio
+async def test_a_ban_is_not_retried(waits: list[float]) -> None:
+    sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(403, json={"detail": _BAN_DETAIL})
+
+    with pytest.raises(OmnigentError) as raised:
+        await _send_message(handler)
+
+    assert raised.value.status_code == 403
+    assert (len(sent), waits) == (1, [])
+
+
+@pytest.mark.asyncio
+async def test_the_backoff_doubles_across_requests_until_a_success(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # At the top of its jitter, each wait is its full backoff step.
+    monkeypatch.setattr(http_retry, "random", SimpleNamespace(random=lambda: 1.0))
+    answers = iter([_rate_limited(), _rate_limited(), None, _rate_limited(), None])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return next(answers) or httpx.Response(202, json={"item_id": "item_1"})
+
+    message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    async with open_sdk_client(
+        "http://127.0.0.1:9", transport=httpx.MockTransport(handler)
+    ) as client:
+        await client.sessions.post_event(_SESSION, {"type": "message", "data": message})
+        await client.sessions.post_event(_SESSION, {"type": "message", "data": message})
+
+    # The first send's success resets the backoff the second send starts from.
+    assert waits == [1.0, 2.0, 1.0]
+
+
+@pytest.mark.asyncio
+async def test_background_work_is_retried_without_telling_the_user(
+    waits: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    answers = iter([_rate_limited(retry_after_s=1), None])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return next(answers) or httpx.Response(202, json={"item_id": "item_1"})
+
+    await asyncio.create_task(_send_message(handler), context=quiet_context())
+
+    assert len(waits) == 1
+    assert capsys.readouterr().err == ""
+
+
+class _StreamingTransport(httpx.AsyncBaseTransport):
+    """Streams each request body out without keeping it, as a network transport does."""
+
+    def __init__(self) -> None:
+        self.sent = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.sent += 1
+        async for _chunk in request.stream:  # type: ignore[union-attr]
+            pass
+        return _rate_limited(retry_after_s=1)
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_body_that_cant_be_reread_gets_its_429(waits: list[float]) -> None:
+    async def chunks():  # type: ignore[no-untyped-def]
+        yield b"part"
+
+    inner = _StreamingTransport()
+    async with httpx.AsyncClient(
+        transport=sdk_rate_limit.RateLimitRetryTransport(inner)
+    ) as client:
+        response = await client.post("http://127.0.0.1:9/upload", content=chunks())
+
+    assert response.status_code == 429
+    assert (inner.sent, waits) == (1, [])
+
+
+_ROW = {"id": "5f0f4a3f7b0c4c05a6c81e2b6d5c0a11", "agent_id": "ag_1", "status": "idle"}
+_NATIVE_HARNESSES = [
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "devin",
+    "goose",
+    "hermes",
+    "kimi",
+    "kiro",
+    "opencode",
+    "pi",
+    "qwen",
+]
+
+
+@pytest.fixture
+def list_server() -> Iterator[SimpleNamespace]:
+    """A stand-in server whose first session list is rate limited."""
+    state = SimpleNamespace(lists=0, url="")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/v1/sessions":
+                state.lists += 1
+                if state.lists == 1:
+                    self._reply(429, {"error": {"code": "rate_limited", "message": "slow down"}})
+                else:
+                    row = {**_ROW, "created_at": 1, "updated_at": 1}
+                    self._reply(200, {"data": [row], "has_more": False})
+            elif path == "/v1/me":
+                self._reply(200, {"id": "user_1"})
+            else:
+                self._reply(404, {"error": {"code": "not_found", "message": path}})
+
+        def _reply(self, status: int, body: dict[str, object]) -> None:
+            payload = json.dumps(body).encode()
+            self.send_response(status)
+            if status == 429:
+                self.send_header("retry-after", "1")
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    state.url = f"http://127.0.0.1:{server.server_address[1]}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def _list_first(client, **_: object) -> str:  # type: ignore[no-untyped-def]
+    """Stands in for the interactive picker: list once and take the first session."""
+    return (await client.sessions.list(limit=10, visibility="mine"))[0].id
+
+
+@pytest.mark.parametrize("harness", _NATIVE_HARNESSES)
+def test_a_native_resume_picker_waits_out_a_rate_limited_list(
+    harness: str, list_server: SimpleNamespace, waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host import identity
+    from omnigent.repl import _resume_picker
+
+    monkeypatch.setattr(_resume_picker, "pick_conversation_by_wrapper_label_from_sdk", _list_first)
+    monkeypatch.setattr(identity, "load_host_identity_if_present", lambda *a, **k: None)
+    module = importlib.import_module(f"omnigent.harnesses.{harness}_native.main")
+
+    chosen = module._resolve_session_id_for_resume(
+        base_url=list_server.url, headers={}, session_id=None, resume_picker=True
+    )
+
+    assert chosen == _ROW["id"]
+    assert (list_server.lists, len(waits)) == (2, 1)
+
+
+def test_the_cross_agent_resume_picker_waits_out_a_rate_limited_list(
+    list_server: SimpleNamespace, waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import chat, resume_dispatch
+    from omnigent.repl import _resume_picker
+
+    monkeypatch.setattr(_resume_picker, "pick_conversation_cross_agent_from_sdk", _list_first)
+    monkeypatch.setattr(chat, "_remote_headers", lambda **_: {})
+
+    chosen = resume_dispatch._pick_conversation_for_resume(server=list_server.url)
+
+    assert chosen == _ROW["id"]
+    assert (list_server.lists, len(waits)) == (2, 1)

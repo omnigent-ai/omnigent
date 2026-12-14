@@ -3,20 +3,20 @@ import type { ReactNode } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 
-import { spaceOpenKeepsSidebar, useSpaceNavigate } from "./spaceNavigation";
+import { spaceOpenIsInApp, useSpaceNavigate } from "./spaceNavigation";
 
-describe("whether opening a space full screen leaves the sidebar as it is", () => {
-  it("keeps it for an open from inside Omnigent", () => {
-    expect(spaceOpenKeepsSidebar({ key: "k1", state: null })).toBe(true);
+describe("whether a space page was opened from inside Omnigent", () => {
+  it("is true for an open from inside Omnigent", () => {
+    expect(spaceOpenIsInApp({ key: "k1", state: null })).toBe(true);
   });
 
-  it("closes it for the page the browser loaded from a link", () => {
-    expect(spaceOpenKeepsSidebar({ key: "default", state: null })).toBe(false);
+  it("is false for the page the browser loaded from a link", () => {
+    expect(spaceOpenIsInApp({ key: "default", state: null })).toBe(false);
   });
 
   it("follows link state that says so", () => {
-    expect(spaceOpenKeepsSidebar({ key: "k1", state: { keepSidebar: false } })).toBe(false);
-    expect(spaceOpenKeepsSidebar({ key: "default", state: { keepSidebar: true } })).toBe(true);
+    expect(spaceOpenIsInApp({ key: "k1", state: { inApp: false } })).toBe(false);
+    expect(spaceOpenIsInApp({ key: "default", state: { inApp: true } })).toBe(true);
   });
 });
 
@@ -34,8 +34,8 @@ describe("opening pages from space code", () => {
     const { result } = setup();
     act(() => result.current.navigate("/space/board?x=1"));
     expect(result.current.location.pathname).toBe("/space/board");
-    expect(spaceOpenKeepsSidebar(result.current.location)).toBe(true);
-    expect(result.current.location.state).toEqual({ keepSidebar: true });
+    expect(spaceOpenIsInApp(result.current.location)).toBe(true);
+    expect(result.current.location.state).toEqual({ inApp: true });
   });
 
   it("leaves other pages' state alone", () => {

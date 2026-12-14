@@ -6,7 +6,8 @@ Only the owner changes the overrides that choose what runs with their credential
 Only the owner, and agents on the owner's account, see those overrides and an
 identity's agent; everyone else sees only which of them are set.
 A Manager in person edits protected identities (the Lead, and the chosen router
-and reviewers), deletes, retires and restores identities, and chooses the router.
+and reviewers), deletes, retires and restores identities, and chooses the router
+and reviewers.
 An agent acts at its user's level, may edit only unprotected identities an agent
 created, and never sets owner-only overrides.
 
@@ -18,6 +19,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+from sqlalchemy.orm import Session
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Project
@@ -59,6 +62,7 @@ def _require_level(
 
     if human_only and (
         caller.source_session_id is not None
+        or caller.level_cap is not None
         or (caller.user_id is None and caller.project.user_id is not None)
     ):
         raise OmnigentError(f"{action} needs a Manager acting in person", code=ErrorCode.FORBIDDEN)
@@ -227,7 +231,7 @@ def create_identity(
         require_identity_agent(factory, caller.project, agent_id, name)
     identity = factory.identities.create_identity(
         caller.project.id,
-        actor_user_id=caller.user_id,
+        actor_user_id=caller.principal_id,
         name=name,
         instructions=instructions,
         session_overrides=session_overrides,
@@ -280,7 +284,7 @@ def update_identity(
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
-        actor_user_id=caller.user_id,
+        actor_user_id=caller.principal_id,
         by_agent=caller.source_session_id is not None,
         agent_id=agent_id,
         name=name,
@@ -385,14 +389,19 @@ def set_router(
 def set_reviewer(
     factory: FactoryRuntime, caller: FactoryCaller, identity_ids: str | Sequence[str] | None
 ) -> dict[str, Any]:
-    """Choose the identities whose sessions may approve changes for the owner: one id,
-    or a list of them. ``None`` or an empty list leaves approving to the owner in
-    person. The owner only, in person.
+    """Choose the identities whose sessions may approve changes: one id, or a list of
+    them. ``None`` or an empty list leaves approving to the owner in person. A Manager
+    or the owner may choose them, in person.
 
     Work that goes to one reviewer, such as a ticket that moves into review, goes to
     the first one listed.
     """
-    _require_owner_in_person(caller, "choose who reviews the project's changes")
+    _require_level(
+        caller,
+        LEVEL_MANAGE,
+        "Choosing who reviews the project's changes",
+        human_only=True,
+    )
     chosen = [identity_ids] if isinstance(identity_ids, str) else list(identity_ids or ())
     keys: list[str] = []
     for identity_id in chosen:
@@ -400,10 +409,25 @@ def set_reviewer(
         if key is None:
             raise _identity_not_found()
         keys.append(key)
+
+    def authorize(project: Project, session: Session) -> None:
+        if project.user_id == caller.user_id:
+            return
+        level = factory.project_level(project, caller.user_id, session=session)
+        if level is None:
+            raise not_found()
+        if level < LEVEL_MANAGE:
+            raise OmnigentError(
+                "Choosing who reviews the project's changes needs Manager access to the project",
+                code=ErrorCode.FORBIDDEN,
+            )
+
     project = factory.settings.update(
         caller.project.id,
         actor_user_id=caller.user_id,
         changes=reviewer_settings(validate_reviewers(keys)),
+        actor_level=caller.level,
+        authorize=authorize,
     )
     if project is None:
         raise not_found()

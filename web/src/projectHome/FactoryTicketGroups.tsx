@@ -47,7 +47,12 @@ import { finishedSummary } from "@/lib/factoryStages";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
-import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
+import {
+  BOARD_MENU_TRIGGER_CLASS,
+  BOARD_MENU_TRIGGER_OFF_CLASS,
+  BOARD_MENU_TRIGGER_ON_CLASS,
+  LANE_DIVIDER_CLASS,
+} from "./factoryBoardStyles";
 import { StageBadge } from "./FactoryStageAppearance";
 
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
@@ -152,10 +157,8 @@ export function TicketGroupMenu({
       <DropdownMenuTrigger
         aria-label={group ? `Group: ${GROUP_LABELS[group]}` : "Group tickets into lanes"}
         className={cn(
-          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium whitespace-nowrap ring-1 transition-colors ring-inset focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-          group
-            ? "bg-accent text-foreground ring-foreground/30"
-            : "text-muted-foreground ring-border hover:bg-accent hover:text-foreground",
+          BOARD_MENU_TRIGGER_CLASS,
+          group ? BOARD_MENU_TRIGGER_ON_CLASS : BOARD_MENU_TRIGGER_OFF_CLASS,
         )}
       >
         <Rows3Icon className="size-3.5" aria-hidden />
