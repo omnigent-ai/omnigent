@@ -288,7 +288,7 @@ async def test_request_phase_policies_check_a_timers_wake(
     monkeypatch.setattr(sessions, "ensure_runner_connected", connect)
     monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", AsyncMock())
     monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", send)
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_kickoff_agent", AsyncMock(return_value=None))
     if action == "error":
         evaluation_error = AsyncMock(side_effect=RuntimeError("evaluator unavailable"))
         monkeypatch.setattr(sessions, "_evaluate_input_policy", evaluation_error)
