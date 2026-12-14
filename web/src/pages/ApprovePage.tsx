@@ -61,10 +61,15 @@ export function ApprovePage() {
     elicitationId: string;
   }>();
   const [state, setState] = useState<PageState>({ kind: "loading" });
-  const [structurallyReadOnly, setStructurallyReadOnly] = useState(true);
+  // Whether the session takes a verdict; no verdict is offered until the read says so.
+  const [sessionCheck, setSessionCheck] = useState<
+    "checking" | "answerable" | "read-only" | "unavailable"
+  >("checking");
+  const [sessionCheckAttempt, setSessionCheckAttempt] = useState(0);
+  const verdictBlocked = sessionCheck !== "answerable";
 
   useEffect(() => {
-    setStructurallyReadOnly(true);
+    setSessionCheck("checking");
     if (!sessionId) return;
     let cancelled = false;
     let stopRecovery: (() => void) | null = null;
@@ -74,15 +79,18 @@ export function ApprovePage() {
         stopRecovery?.();
         stopRecovery = null;
         if (!cancelled) {
-          setStructurallyReadOnly(readOnlyReasonForSessionLabels(session, null) !== null);
+          setSessionCheck(
+            readOnlyReasonForSessionLabels(session, null) !== null ? "read-only" : "answerable",
+          );
         }
       } catch (err) {
-        // Unknown target state stays fail-closed. A rate-limited read is read again
-        // through the page's recovery, as the request's own load is.
+        // A rate-limited read is read again through the page's recovery, as the
+        // request's own load is; any other failure offers a Retry.
         const rateLimited = err instanceof ApiError && err.status === 429;
         if (!rateLimited) {
           stopRecovery?.();
           stopRecovery = null;
+          if (!cancelled) setSessionCheck("unavailable");
         }
         if (cancelled || !rateLimited) return;
         stopRecovery ??= registerRateLimitRecovery(async () => {
@@ -97,7 +105,7 @@ export function ApprovePage() {
       cancelled = true;
       stopRecovery?.();
     };
-  }, [sessionId]);
+  }, [sessionId, sessionCheckAttempt]);
   const submission = useRef<{ revision: number; pending: boolean; attempt?: string }>({
     revision: 0,
     pending: false,
@@ -187,7 +195,7 @@ export function ApprovePage() {
       content?: Record<string, unknown>,
       meta?: Record<string, unknown>,
     ) => {
-      if (!sessionId || !elicitationId || structurallyReadOnly || submission.current.pending) {
+      if (!sessionId || !elicitationId || verdictBlocked || submission.current.pending) {
         return;
       }
       const submitted = {
@@ -239,10 +247,23 @@ export function ApprovePage() {
         submitted.pending = false;
       }
     },
-    [sessionId, elicitationId, state, structurallyReadOnly],
+    [sessionId, elicitationId, state, verdictBlocked],
   );
 
   const fileEdit = state.kind === "pending" ? fileEditRequestFromWire(state.data.file_edit) : null;
+  const sessionCheckRetry = (
+    <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+      <span>Couldn't check whether this session can take an answer.</span>
+      <Button
+        size="sm"
+        variant="outline"
+        onClick={() => setSessionCheckAttempt((attempt) => attempt + 1)}
+        componentId="approve.retry_session_check"
+      >
+        Retry
+      </Button>
+    </div>
+  );
   const usesApprovalCard =
     state.kind === "pending" &&
     (Boolean(state.data.native_delivery) ||
@@ -251,7 +272,7 @@ export function ApprovePage() {
 
   return (
     <div className="mx-auto flex min-h-screen max-w-xl items-center justify-center p-6">
-      {state.kind === "loading" && (
+      {(state.kind === "loading" || (state.kind === "pending" && sessionCheck === "checking")) && (
         <Alert className="flex flex-col gap-2 py-4 px-5">
           <AlertTitle className="text-ui">Loading elicitation…</AlertTitle>
         </Alert>
@@ -306,24 +327,29 @@ export function ApprovePage() {
         </Alert>
       )}
 
-      {state.kind === "pending" && usesApprovalCard && (
-        <ApprovalCard
-          elicitationId={elicitationId!}
-          message={state.data.message ?? ""}
-          phase={state.data.phase ?? ""}
-          policyName={state.data.policy_name ?? ""}
-          contentPreview={state.data.content_preview ?? ""}
-          requestedSchema={{}}
-          status="pending"
-          response={null}
-          nativeDelivery={state.data.native_delivery}
-          permissionDirectories={state.data.permission_directories}
-          fileEdit={fileEdit}
-          readOnly={structurallyReadOnly}
-          onSubmit={(_id, action, content, meta) => void submit(action, content, meta)}
-        />
+      {state.kind === "pending" && usesApprovalCard && sessionCheck === "unavailable" && (
+        <Alert className="flex flex-col gap-2 py-4 px-5">{sessionCheckRetry}</Alert>
       )}
-      {state.kind === "pending" && !usesApprovalCard && (
+      {state.kind === "pending" &&
+        usesApprovalCard &&
+        (sessionCheck === "answerable" || sessionCheck === "read-only") && (
+          <ApprovalCard
+            elicitationId={elicitationId!}
+            message={state.data.message ?? ""}
+            phase={state.data.phase ?? ""}
+            policyName={state.data.policy_name ?? ""}
+            contentPreview={state.data.content_preview ?? ""}
+            requestedSchema={{}}
+            status="pending"
+            response={null}
+            nativeDelivery={state.data.native_delivery}
+            permissionDirectories={state.data.permission_directories}
+            fileEdit={fileEdit}
+            readOnly={sessionCheck === "read-only"}
+            onSubmit={(_id, action, content, meta) => void submit(action, content, meta)}
+          />
+        )}
+      {state.kind === "pending" && !usesApprovalCard && sessionCheck !== "checking" && (
         <Alert className="flex flex-col gap-3 py-4 px-5">
           <AlertTitle className="flex items-center gap-2 text-ui">
             <MessageCircleQuestionMark className="size-4 text-yellow-600 dark:text-yellow-400" />
@@ -342,7 +368,9 @@ export function ApprovePage() {
                 {formatPreview(state.data.content_preview)}
               </pre>
             )}
-            {structurallyReadOnly ? (
+            {sessionCheck === "unavailable" ? (
+              sessionCheckRetry
+            ) : sessionCheck === "read-only" ? (
               <span className="text-sm text-muted-foreground">This session is read-only.</span>
             ) : (
               <div className="flex flex-wrap gap-2 pt-1">

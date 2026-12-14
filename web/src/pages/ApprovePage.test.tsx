@@ -122,7 +122,7 @@ describe("ApprovePage states", () => {
   });
 
   it("reads the session again once a rate limit lets it", async () => {
-    // WHY: a rate-limited session read isn't its answer, so the page mustn't stay read-only.
+    // WHY: a rate-limited session read isn't its answer, so the page keeps checking.
     vi.mocked(identity.authenticatedFetch).mockResolvedValue(
       jsonResponse({ status: "pending", message: "Run the migration?" }),
     );
@@ -132,11 +132,36 @@ describe("ApprovePage states", () => {
         labels: {},
       } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage();
-    expect(await screen.findByText("This session is read-only.")).toBeInTheDocument();
+    await waitFor(() => expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Loading elicitation…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
 
     await act(async () => {
       await runRateLimitRecoveries();
     });
+    expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers a Retry, not read-only, when the session read fails", async () => {
+    // WHY: a failed read says nothing about the session, so it mustn't read as read-only
+    // or leave the request unanswerable until a reload.
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({ status: "pending", message: "Run the migration?" }),
+    );
+    vi.mocked(sessionsApi.getSessionSlim)
+      .mockRejectedValueOnce(new ApiError("Service unavailable", 503, null))
+      .mockResolvedValueOnce({
+        labels: {},
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage();
+    expect(
+      await screen.findByText("Couldn't check whether this session can take an answer."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("This session is read-only.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
     expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2);
   });
