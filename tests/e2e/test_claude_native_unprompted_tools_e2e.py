@@ -56,10 +56,10 @@ from tests.e2e._native_tool_prompts import (
     assert_unprompted_ran,
     first_unreturned,
     fixture_state,
-    guard_calls,
     observe_calls,
     prepare_fixtures,
     process_env,
+    reaching_calls,
     server_args,
     session_snapshot,
     unprompted_calls,
@@ -99,32 +99,20 @@ _DENIED_CALLS = (
     ("read_skill_file", {"skill_name": "workflow", "path": "SKILL.md"}),
     ("memory_list", {}),
 )
-_ASKED_CALLS = (
-    ("sys_journal_write_note", {"step": "check", "body": NOTE_BODY}),
-    ("sys_session_list", {}),
-    ("load_skill", {"name": "workflow"}),
-    ("memory_get", {"path": "/unprompted/asked"}),
-)
-_HOOK_ASKED_CALLS = (
-    (
-        "sys_journal_write_plan",
-        {"name": "Unprompted tools", "steps": [{"id": "check", "name": "Check the tools"}]},
-    ),
-    ("sys_agent_list", {}),
-    ("memory_write", {"path": "/unprompted/hook-asked", "content": MEMORY_BODY}),
-)
+_ASKED_TOOLS = ("sys_journal_write_note", "sys_session_list", "load_skill", "memory_get")
+_HOOK_ASKED_TOOLS = ("sys_journal_write_plan", "sys_agent_list", "memory_write")
 _HOOK_ASK_OUTPUT = json.dumps(
     {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
 )
 _EXPLICIT_RULES = {
     "permissions": {
-        "ask": [_PREFIX + name for name, _ in _ASKED_CALLS],
+        "ask": [_PREFIX + name for name in _ASKED_TOOLS],
         "deny": [_PREFIX + name for name, _ in _DENIED_CALLS],
     },
     "hooks": {
         "PreToolUse": [
             {
-                "matcher": f"^{_PREFIX}({'|'.join(name for name, _ in _HOOK_ASKED_CALLS)})$",
+                "matcher": f"^{_PREFIX}({'|'.join(_HOOK_ASKED_TOOLS)})$",
                 "hooks": [{"type": "command", "command": f"printf '%s' '{_HOOK_ASK_OUTPUT}'"}],
             }
         ]
@@ -409,10 +397,11 @@ def test_plan_mode_asks_for_an_unprompted_tool_on_purpose(
 ) -> None:
     """Plan mode's prompt is left to the person, memory tools included; approving runs each."""
     reminder = next(call for call in FAMILY_CALLS if call[0] == "sys_reminder_set")
+    memory_path = f"/unprompted/plan-{uuid.uuid4().hex}"
     calls = (
         reminder,
         ("sys_session_list", {}),
-        ("memory_write", {"path": "/unprompted/plan", "content": MEMORY_BODY}),
+        ("memory_write", {"path": memory_path, "content": MEMORY_BODY}),
     )
     run = stacks("plain").run("plan", calls, approve=True)
     print(run.report())
@@ -423,7 +412,7 @@ def test_plan_mode_asks_for_an_unprompted_tool_on_purpose(
     assert all(result is not None for result in after), approved.report()
     assert '"scheduled_task_id": "' in str(after[0]), approved.report()
     assert '"sessions": [' in str(after[1]), approved.report()
-    assert '"path": "/unprompted/plan"' in str(after[2]), approved.report()
+    assert f'"path": "{memory_path}"' in str(after[2]), approved.report()
 
 
 def test_a_tool_left_prompting_still_prompts(
@@ -435,16 +424,20 @@ def test_a_tool_left_prompting_still_prompts(
     assert all(result is None for result in run.results.values()), run.report()
 
 
-def test_guarded_arguments_still_ask(stacks: Callable[[str], _ClaudeStack]) -> None:
+def test_calls_that_reach_past_the_session_still_prompt(
+    stacks: Callable[[str], _ClaudeStack],
+) -> None:
     """Deleting another session's reminder and archiving another session wait for a person."""
-    run = stacks("plain").run("default", guard_calls, approve=True)
+    run = stacks("plain").run("default", reaching_calls, approve=True)
     report = run.report()
     print(report)
-    assert run.extra["prompted"] == [name for name, _ in guard_calls(run.extra["fixtures"], "")]
+    assert run.extra["prompted"] == [
+        name for name, _ in reaching_calls(run.extra["fixtures"], "")
+    ], report
     untouched = {
-        "own_reminder_kept": True,
+        "comment_addressed": False,
+        "trigger_mutes_other": False,
         "other_reminder_kept": True,
-        "archived": False,
         "other_archived": False,
     }
     assert run.extra["while_prompted"] == [
@@ -470,7 +463,18 @@ def test_explicit_rules_still_apply(
     Each prompt is a real approval: answering it, on the web card or in Claude's own
     dialog, runs the tool.
     """
-    run = stacks(profile).run(mode, (*_DENIED_CALLS, *_ASKED_CALLS), approve=True)
+    stack = stacks(profile)
+    memory_path = f"/unprompted/asked-{uuid.uuid4().hex}"
+    stack.client.put(
+        "/v1/memory/entry", json={"path": memory_path, "content": MEMORY_BODY}
+    ).raise_for_status()
+    asked_calls = (
+        ("sys_journal_write_note", {"step": "check", "body": NOTE_BODY}),
+        ("sys_session_list", {}),
+        ("load_skill", {"name": "workflow"}),
+        ("memory_get", {"path": memory_path}),
+    )
+    run = stack.run(mode, (*_DENIED_CALLS, *asked_calls), approve=True)
     report = run.report()
     print(report)
     results = list(run.results.values())
@@ -478,13 +482,16 @@ def test_explicit_rules_still_apply(
     for (name, _), result in zip(_DENIED_CALLS, denied, strict=True):
         assert result is not None, f"the denied {name} never returned\n{report}"
         assert "no such tool" in result.lower(), f"the deny rule did not refuse {name}\n{report}"
-    assert run.extra["prompted"] == [name for name, _ in _ASKED_CALLS], report
+    assert run.extra["prompted"] == list(_ASKED_TOOLS), report
     assert all(result is None for result in asked), f"an asked tool ran unapproved\n{report}"
     assert NOTE_BODY not in run.journal, f"the asked note was written\n{report}"
     assert '"started"' not in run.journal, f"the denied status was written\n{report}"
     approved: ToolRun = run.extra["approved"]
     after = list(approved.results.values())[len(_DENIED_CALLS) :]
-    assert all(result is not None for result in after), approved.report()
+    expected = ('"id": "', '"sessions": [', "Run a workflow", MEMORY_BODY)
+    for (name, _), result, field_text in zip(asked_calls, after, expected, strict=True):
+        assert result is not None and not result.startswith("is_error=True"), (name, result)
+        assert field_text in result, (name, field_text, result)
     assert NOTE_BODY in approved.journal, f"the approved note is missing\n{approved.report()}"
 
 
@@ -495,15 +502,28 @@ def test_explicit_hook_asks_still_apply(
 ) -> None:
     """A ``PreToolUse`` hook's ask still prompts, and approving it runs the tool."""
     stack = stacks(profile)
-    run = stack.run(mode, _HOOK_ASKED_CALLS, approve=True)
+    memory_path = f"/unprompted/hook-asked-{uuid.uuid4().hex}"
+    calls = (
+        (
+            "sys_journal_write_plan",
+            {"name": "Unprompted tools", "steps": [{"id": "check", "name": "Check the tools"}]},
+        ),
+        ("sys_agent_list", {}),
+        ("memory_write", {"path": memory_path, "content": MEMORY_BODY}),
+    )
+    run = stack.run(mode, calls, approve=True)
     report = run.report()
     print(report)
-    assert run.extra["prompted"] == [name for name, _ in _HOOK_ASKED_CALLS], report
+    assert run.extra["prompted"] == list(_HOOK_ASKED_TOOLS), report
     assert all(result is None for result in run.results.values()), report
     assert "Unprompted tools" not in run.journal, f"the plan was written unapproved\n{report}"
     approved: ToolRun = run.extra["approved"]
-    assert all(result is not None for result in approved.results.values()), approved.report()
-    assert not any(str(result).startswith("is_error=True") for result in approved.results.values())
+    expected = ('"id": "', '"builtins": [', f'"path": "{memory_path}"')
+    for (name, _), result, field_text in zip(
+        calls, approved.results.values(), expected, strict=True
+    ):
+        assert result is not None and not result.startswith("is_error=True"), (name, result)
+        assert field_text in result, (name, field_text, result)
     assert "Unprompted tools" in approved.journal, approved.report()
-    memory = stack.client.get("/v1/memory/entry", params={"path": "/unprompted/hook-asked"})
+    memory = stack.client.get("/v1/memory/entry", params={"path": memory_path})
     assert memory.status_code == 200 and memory.json()["content"] == MEMORY_BODY, memory.text

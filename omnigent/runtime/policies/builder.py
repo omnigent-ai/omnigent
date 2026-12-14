@@ -34,7 +34,7 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
-from omnigent.policies.builtins.safety import NATIVE_GUARDED_TOOLS, SCHEDULED_TASK_APPROVAL_TOOLS
+from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
@@ -134,28 +134,6 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
 )
 _UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
 
-# Those harnesses also run NATIVE_GUARDED_TOOLS without a prompt, so the calls that reach
-# past the calling session get Omnigent's review instead.
-_ASK_ON_ANOTHER_SESSIONS_WORK_SPEC = FunctionPolicySpec(
-    name="__ask_on_another_sessions_work",
-    # Its callable allows every event but a tool call.
-    on=[PhaseSelector(Phase.TOOL_CALL)],
-    function=FunctionRef(
-        path="omnigent.policies.builtins.safety.ask_on_another_sessions_work",
-        arguments=None,
-    ),
-)
-# Claude Code's Don't Ask mode refused them before, and keeps refusing them.
-_DENY_ANOTHER_SESSIONS_WORK_SPEC = FunctionPolicySpec(
-    name="__deny_another_sessions_work",
-    # Its callable allows every event but a tool call.
-    on=[PhaseSelector(Phase.TOOL_CALL)],
-    function=FunctionRef(
-        path="omnigent.policies.builtins.safety.deny_another_sessions_work",
-        arguments=None,
-    ),
-)
-
 # Appended after the session, agent, and admin policies (see _required_approval_specs).
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
     _ASK_ON_ADD_POLICY_SPEC,
@@ -173,38 +151,17 @@ def _required_approval_specs(
     mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
     check instead of the review, so malformed changes are still refused. Native Claude
     Code and Codex sessions otherwise keep the review for everything but a reminder.
-    They also ask before deleting another automation or archiving another session,
-    except in a full-access mode a person picked; Claude's Don't Ask refuses those calls.
 
     :param conversation: The refreshed conversation row, or ``None`` when there is none.
     :param harness: The harness the session runs, e.g. ``"claude-native"``.
     :returns: The guard specs, in evaluation order.
     """
-    from omnigent.server.scheduled.harness_settings import (
-        person_picked_permission_concept,
-        session_skips_scheduled_task_review,
-    )
+    from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
 
-    native = canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES
-    guards: tuple[FunctionPolicySpec, ...] = ()
-    if native:
-        concept = (
-            person_picked_permission_concept(conversation, harness)
-            if conversation is not None
-            else None
-        )
-        if concept == "deny":
-            guards = (_DENY_ANOTHER_SESSIONS_WORK_SPEC,)
-        elif concept != "full-access":
-            guards = (_ASK_ON_ANOTHER_SESSIONS_WORK_SPEC,)
     if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
-        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC, *guards)
-    if native:
-        return (
-            _ASK_ON_ADD_POLICY_SPEC,
-            _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
-            *guards,
-        )
+        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
+    if canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES:
+        return (_ASK_ON_ADD_POLICY_SPEC, _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC)
     return _REQUIRED_APPROVAL_SPECS
 
 
@@ -576,12 +533,10 @@ def any_policies_apply(
         ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
     """
     # The engine appends the approval guards (_required_approval_specs), so their
-    # TOOL_CALL events must always reach it: never fast-path sys_add_policy, the
-    # scheduled-task mutation tools or the guarded native tools.
+    # TOOL_CALL events must always reach it: never fast-path sys_add_policy
+    # or the scheduled-task mutation tools.
     if phase == Phase.TOOL_CALL and (
-        tool_name == "sys_add_policy"
-        or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
-        or tool_name in NATIVE_GUARDED_TOOLS
+        tool_name == "sys_add_policy" or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
     ):
         return True
     if spec.guardrails and spec.guardrails.policies:

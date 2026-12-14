@@ -57,10 +57,10 @@ from tests.e2e._native_tool_prompts import (
     assert_unprompted_ran,
     first_unreturned,
     fixture_state,
-    guard_calls,
     observe_calls,
     prepare_fixtures,
     process_env,
+    reaching_calls,
     server_args,
     unprompted_calls,
     wait_for_tools,
@@ -377,16 +377,20 @@ def test_a_tool_left_prompting_still_raises_a_card(
     assert all(result is None for result in run.results.values()), run.report()
 
 
-def test_guarded_arguments_still_ask(stacks: Callable[[str], _CodexStack]) -> None:
+def test_calls_that_reach_past_the_session_still_prompt(
+    stacks: Callable[[str], _CodexStack],
+) -> None:
     """Deleting another session's reminder and archiving another session wait for a person."""
-    run = stacks("plain").run("ask-for-approval", guard_calls, approve=True)
+    run = stacks("plain").run("ask-for-approval", reaching_calls, approve=True)
     report = run.report()
     print(report)
-    assert run.extra["prompted"] == [name for name, _ in guard_calls(run.extra["fixtures"], "")]
+    assert run.extra["prompted"] == [
+        name for name, _ in reaching_calls(run.extra["fixtures"], "")
+    ], report
     untouched = {
-        "own_reminder_kept": True,
+        "comment_addressed": False,
+        "trigger_mutes_other": False,
         "other_reminder_kept": True,
-        "archived": False,
         "other_archived": False,
     }
     assert run.extra["while_prompted"] == [
@@ -418,5 +422,11 @@ def test_an_explicit_prompt_still_raises_a_card(
     assert all(result is None for result in run.results.values()), report
     assert NOTE_BODY not in run.journal, f"the asked note was written\n{report}"
     approved: ToolRun = run.extra["approved"]
-    assert all(result is not None for result in approved.results.values()), approved.report()
+    expected = ('"id": "', '"sessions": [', "Run a workflow")
+    for (name, _), result, field_text in zip(
+        _ASKED_CALLS, approved.results.values(), expected, strict=True
+    ):
+        assert result is not None, (name, approved.report())
+        # Codex nests the tool's JSON in its own, so compare with the quotes unescaped.
+        assert field_text in result.replace('\\"', '"'), (name, field_text, result)
     assert NOTE_BODY in approved.journal, approved.report()

@@ -58,7 +58,6 @@ from omnigent.stores.conversation_store import (
 )
 
 if TYPE_CHECKING:
-    from omnigent.entities.scheduled_task import ScheduledTask
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.stores import ConversationStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -135,17 +134,6 @@ def configure(
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_child_counts.clear()
-
-
-def scheduled_task(scheduled_task_id: str) -> ScheduledTask | None:
-    """
-    Read one task from the configured scheduled-task store, for checks outside its routes.
-
-    :param scheduled_task_id: The task's ID, e.g. ``"0123456789abcdef0123456789abcdef"``.
-    :returns: The task, or ``None`` when there is none or no store is configured.
-    """
-    store = _scheduled_task_store
-    return store.get(scheduled_task_id) if store is not None else None
 
 
 def records_recovery_turns(store: ConversationStore) -> bool:

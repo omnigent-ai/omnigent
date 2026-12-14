@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
-from omnigent.policies.builtins.safety import NATIVE_GUARDED_TOOLS, SCHEDULED_TASK_APPROVAL_TOOLS
+from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 from omnigent.tools.builtins.advise_models import SysAdviseModelsTool
 from omnigent.tools.builtins.journal import JOURNAL_TOOLS
@@ -30,11 +30,12 @@ def test_each_unprompted_tool_is_a_registered_omnigent_tool_named_once() -> None
     assert len(UNPROMPTED_OMNIGENT_TOOLS) == len(set(UNPROMPTED_OMNIGENT_TOOLS))
 
 
-def test_reviewed_and_guarded_tools_keep_their_omnigent_policies() -> None:
-    """Guarded tools are listed behind their policy; reviewed changes stay off the list."""
+def test_reviewed_and_memory_tools_stay_off_the_exact_name_list() -> None:
+    """Reviewed changes keep Omnigent's review; memory tools go through Claude's hook."""
     unprompted = set(UNPROMPTED_OMNIGENT_TOOLS)
-    assert unprompted >= NATIVE_GUARDED_TOOLS
     # A reminder only continues its own session; creates and updates keep the review.
     assert not (SCHEDULED_TASK_APPROVAL_TOOLS - {"sys_reminder_set"}) & unprompted
-    # Memory tools go through Claude's memory hook, which checks they are the session's own.
+    # Deleting an automation or archiving a session can reach past the calling session.
+    assert not {"sys_scheduled_task_delete", "sys_session_update"} & unprompted
+    # The memory hook checks the name is the session's own memory tool.
     assert not UNPROMPTED_MEMORY_TOOLS & unprompted

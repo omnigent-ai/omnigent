@@ -59,8 +59,8 @@ class SessionFixtures:
     comment_id: str
     space_id: str
     revision_id: str
-    #: A reminder that continues this session, which it may delete without a prompt.
-    own_reminder_id: str
+    #: One of the user's projects, which the session may rename or give an icon.
+    project: str
     #: An event trigger that continues this session, which it may mute and narrow.
     trigger_id: str
     #: A session this one didn't start, and a reminder that continues it.
@@ -140,7 +140,7 @@ def _reminder_body(agent_id: str, session_id: str, message: str) -> dict[str, An
 def prepare_fixtures(
     client: httpx.Client, session_id: str, other_session_id: str, workspace: Path, terminal: str
 ) -> SessionFixtures:
-    """Make the file, comment, space, reminders and trigger the calls act on."""
+    """Make the file, comment, space, project, memory, reminder and trigger the calls act on."""
     (workspace / WORKSPACE_FILE).write_text("# Unprompted tools\n")
     agent_id = session_snapshot(client, session_id)["agent_id"]
     uploaded = _created(
@@ -162,11 +162,7 @@ def prepare_fixtures(
             json={"html": "<!doctype html><title>Unprompted</title>", "sdk_version": 1},
         )
     )
-    own_reminder = _created(
-        client.post(
-            "/v1/scheduled-tasks", json=_reminder_body(agent_id, session_id, "own reminder")
-        )
-    )
+    project = _created(client.post("/v1/projects", json={"name": f"Unprompted {session_id}"}))
     other_reminder = _created(
         client.post(
             "/v1/scheduled-tasks",
@@ -196,7 +192,7 @@ def prepare_fixtures(
         comment_id=comment["id"],
         space_id=space["id"],
         revision_id=revision["id"],
-        own_reminder_id=own_reminder["id"],
+        project=project["name"],
         trigger_id=trigger["id"],
         other_session_id=other_session_id,
         other_reminder_id=other_reminder["id"],
@@ -212,7 +208,6 @@ def _unprompted_plan(
 
     With each call come the fields its result holds once the tool did its work.
     """
-    project = f"Unprompted {marker}"
     workflow = f"Unprompted {marker}"
     session_id = fixtures.session_id
     space = {"space_id": fixtures.space_id}
@@ -246,16 +241,10 @@ def _unprompted_plan(
         ),
         ("sys_session_rename", {"title": f"Renamed {marker}"}, ('"renamed": true',)),
         (
-            "sys_session_update",
-            {"session_id": session_id, "project": project},
-            ('"status": "updated"', f'"project": "{project}"'),
+            "sys_project_update",
+            {"project": fixtures.project, "icon": "*"},
+            ('"status": "updated"', '"icon": "*"'),
         ),
-        (
-            "sys_session_update",
-            {"session_id": session_id, "pinned": True},
-            ('"status": "updated"', '"pinned": true'),
-        ),
-        ("sys_project_update", {"project": project, "icon": "*"}, ('"status": "updated"',)),
         (
             "sys_session_link_pr",
             {"url": "https://github.com/example/repo/pull/1", "action": "remove"},
@@ -269,11 +258,6 @@ def _unprompted_plan(
                 "mute_session_ids": [fixtures.other_session_id],
             },
             (f'"muted_session_ids": ["{fixtures.other_session_id}"]',),
-        ),
-        (
-            "sys_scheduled_task_delete",
-            {"scheduled_task_id": fixtures.own_reminder_id},
-            ('"deleted": true', fixtures.own_reminder_id),
         ),
         (
             "sys_cancel_task",
@@ -339,12 +323,6 @@ def _unprompted_plan(
             {**space, "revision_id": fixtures.revision_id},
             (f'"revision_id": "{fixtures.revision_id}"',),
         ),
-        # Last: archiving this session stops its runner once the turn ends.
-        (
-            "sys_session_update",
-            {"session_id": session_id, "archived": True},
-            ('"status": "updated"', '"archived": true'),
-        ),
     )
 
 
@@ -356,8 +334,7 @@ def unprompted_calls(fixtures: SessionFixtures, marker: str) -> Calls:
 def assert_unprompted_ran(run: ToolRun, mode: str) -> None:
     """Every call returned its own successful result, with no approval card.
 
-    The objects they changed changed on the server too: the session's own reminder is
-    gone, the other session's is kept, and the session is archived.
+    The objects they changed changed on the server too, and the other session's are kept.
     """
     report = run.report()
     fixtures: SessionFixtures = run.extra["fixtures"]
@@ -376,15 +353,15 @@ def assert_unprompted_ran(run: ToolRun, mode: str) -> None:
         for field_text in expected[name, json.dumps(args, sort_keys=True)]:
             assert field_text in unescaped, (mode, name, field_text, result)
     assert run.extra["state"] == {
-        "own_reminder_kept": False,
+        "comment_addressed": True,
+        "trigger_mutes_other": True,
         "other_reminder_kept": True,
-        "archived": True,
         "other_archived": False,
     }, report
 
 
-def guard_calls(fixtures: SessionFixtures, marker: str) -> Calls:
-    """The guarded tools' risky calls: another session's reminder and archive."""
+def reaching_calls(fixtures: SessionFixtures, marker: str) -> Calls:
+    """Calls that reach past the session: delete another's reminder, archive another."""
     del marker
     return (
         ("sys_scheduled_task_delete", {"scheduled_task_id": fixtures.other_reminder_id}),
@@ -393,15 +370,18 @@ def guard_calls(fixtures: SessionFixtures, marker: str) -> Calls:
 
 
 def fixture_state(client: httpx.Client, fixtures: SessionFixtures) -> dict[str, bool]:
-    """Which of the fixtures' reminders still exist, and which of their sessions are archived."""
-
-    def kept(task_id: str) -> bool:
-        return client.get(f"/v1/scheduled-tasks/{task_id}").status_code == 200
-
+    """What the calls changed on the server, and what they must leave alone."""
+    comments = client.get(f"/v1/sessions/{fixtures.session_id}/comments").json()
+    trigger = client.get(f"/v1/scheduled-tasks/{fixtures.trigger_id}").json()
+    muted = (trigger.get("trigger_config") or {}).get("muted_session_ids") or []
+    other_reminder = client.get(f"/v1/scheduled-tasks/{fixtures.other_reminder_id}")
     return {
-        "own_reminder_kept": kept(fixtures.own_reminder_id),
-        "other_reminder_kept": kept(fixtures.other_reminder_id),
-        "archived": session_snapshot(client, fixtures.session_id)["archived"],
+        "comment_addressed": any(
+            comment["id"] == fixtures.comment_id and comment["status"] == "addressed"
+            for comment in comments
+        ),
+        "trigger_mutes_other": fixtures.other_session_id in muted,
+        "other_reminder_kept": other_reminder.status_code == 200,
         "other_archived": session_snapshot(client, fixtures.other_session_id)["archived"],
     }
 

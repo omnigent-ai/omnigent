@@ -3,8 +3,7 @@
 Unattended wakes and routine self-management call these with nobody watching, so a
 default approval prompt would stall them. Each one reads, or changes only the session's
 own work, the user's own listings or the user's own Inbox. Explicit ask and deny rules
-for them still apply, and Omnigent policies still review the risky calls: see
-:data:`omnigent.policies.builtins.safety.NATIVE_GUARDED_TOOLS`.
+for them still apply, and so do Omnigent's policies.
 """
 
 #: Names as the Omnigent MCP relay serves them; Claude Code prefixes ``mcp__omnigent__``.
@@ -49,10 +48,8 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     "sys_space_revision_get",
     # Changes to the session's own work and the user's own listings and Inbox.
     "sys_session_rename",
-    "sys_session_update",
     "sys_session_link_pr",
     "sys_project_update",
-    "sys_scheduled_task_delete",
     "sys_trigger_subscription_update",
     "sys_cancel_task",
     "sys_cancel_async",
@@ -62,6 +59,7 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
 )
 """The Omnigent tools native sessions run without a default prompt."""
 
-#: Run without a default prompt in Claude Code only through its memory hook, which checks
-#: that the name is the session's own memory tool rather than another tool's.
+#: Claude Code runs these without a default prompt only through its memory hook, which
+#: checks the name is the session's own memory tool. Codex already reads them unprompted,
+#: as the relay marks the session's own reads read-only, and asks before a write.
 UNPROMPTED_MEMORY_TOOLS: frozenset[str] = frozenset({"memory_get", "memory_list", "memory_write"})
