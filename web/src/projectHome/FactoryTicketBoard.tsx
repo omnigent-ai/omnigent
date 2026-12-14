@@ -20,6 +20,7 @@ import {
 } from "@tanstack/react-query";
 import {
   AlignLeftIcon,
+  BrainIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
@@ -76,6 +77,7 @@ import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
+import { FactoryProjectMemory } from "./FactoryProjectMemory";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
@@ -348,7 +350,20 @@ function FactoryProjectHome({
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "rules" &&
     !composerOpen;
-  const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
+  const memoryOpen =
+    sessionPanelId === null &&
+    settings.data?.beta_available === true &&
+    searchParams.get("tab") === "memory" &&
+    !composerOpen;
+  const selectedView = homeOpen
+    ? "home"
+    : summaryOpen
+      ? "summary"
+      : rulesOpen
+        ? "rules"
+        : memoryOpen
+          ? "memory"
+          : "board";
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
@@ -402,7 +417,7 @@ function FactoryProjectHome({
   const mainAreaVisible =
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
-  const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
+  const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen || memoryOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -476,7 +491,7 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
-  function viewHref(view: "home" | "board" | "summary" | "rules") {
+  function viewHref(view: "home" | "board" | "summary" | "rules" | "memory") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else {
@@ -784,6 +799,7 @@ function FactoryProjectHome({
                         ["board", "Board", PanelsTopLeftIcon],
                         ["summary", "Summary", AlignLeftIcon],
                         ["rules", "Rules", ScrollTextIcon],
+                        ["memory", "Memory", BrainIcon],
                       ] as const
                     ).map(([view, label, Icon]) => (
                       <Link
@@ -817,6 +833,16 @@ function FactoryProjectHome({
                 ) : null
               }
               summaryOpen={summaryOpen}
+              memoryOpen={memoryOpen}
+              memoryView={
+                settings.data.beta_available === true ? (
+                  <FactoryProjectMemory
+                    key={projectId}
+                    projectId={projectId}
+                    active={memoryOpen && mainAreaVisible}
+                  />
+                ) : null
+              }
               rulesOpen={rulesOpen}
               rulesView={
                 settings.data.beta_available === true ? (
@@ -1031,6 +1057,8 @@ export function FactoryTicketBoard({
   summaryView,
   rulesOpen,
   rulesView,
+  memoryOpen = false,
+  memoryView = null,
   projectId,
   projectName,
   stages,
@@ -1067,6 +1095,8 @@ export function FactoryTicketBoard({
   summaryView: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
+  memoryOpen?: boolean;
+  memoryView?: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   scrollPaused: boolean;
@@ -1155,7 +1185,7 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
-  const tabOpen = homeOpen || summaryOpen || rulesOpen;
+  const tabOpen = homeOpen || summaryOpen || rulesOpen || memoryOpen;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
   const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
@@ -1289,6 +1319,9 @@ export function FactoryTicketBoard({
       </div>
       <div hidden={!rulesOpen} className={rulesOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {rulesView}
+      </div>
+      <div hidden={!memoryOpen} className={memoryOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        {memoryView}
       </div>
     </div>
   );

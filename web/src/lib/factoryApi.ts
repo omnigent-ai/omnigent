@@ -608,6 +608,9 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  memoryEntries: (projectId: string) => ["factory", projectId, "memory-entries"] as const,
+  memoryEntry: (projectId: string, path: string | null) =>
+    ["factory", projectId, "memory-entry", path] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
@@ -837,6 +840,38 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
+}
+
+export interface FactoryMemoryPage {
+  entries: { path: string; snippet: string }[];
+  next_page_token: string | null;
+}
+
+export interface FactoryMemoryEntry {
+  path: string;
+  text: string;
+}
+
+export function listFactoryMemoryEntries(
+  projectId: string,
+  pageToken: string | null,
+  signal?: AbortSignal,
+): Promise<FactoryMemoryPage> {
+  return request(
+    projectPath(
+      projectId,
+      `/memory/entries${query({ path_prefix: "/", page_size: 50, page_token: pageToken })}`,
+    ),
+    { signal },
+  );
+}
+
+export function getFactoryMemoryEntry(
+  projectId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FactoryMemoryEntry> {
+  return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
 }
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {

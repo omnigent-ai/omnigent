@@ -351,6 +351,9 @@ function LocationProbe({ sideChat = false }: { sideChat?: boolean }) {
         <button type="button" onClick={() => navigate(-1)}>
           Back once
         </button>
+        <button type="button" onClick={() => navigate(1)}>
+          Forward once
+        </button>
       </span>
     </>
   );
@@ -3045,6 +3048,75 @@ describe("Factory Summary navigation", () => {
     ).toHaveTextContent("Last 30 days");
     expect(summaryContent().getByText("Daily values").closest("details")).toHaveAttribute("open");
     expect(reads()).toHaveLength(5);
+  });
+
+  // Guards read-only memory browsing and paging; missed because Rules journeys never read memory.
+  it("opens Memory for a reader, restores it through history, and pages its safe entry tree", async () => {
+    const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
+    const literalText = "Remember <b>literal markup</b>.";
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path, _body, url) => {
+        if (path === `${memoryBase}/entry`)
+          return [200, { path: url.searchParams.get("path"), text: literalText }];
+        if (path !== `${memoryBase}/entries`) return undefined;
+        return [
+          200,
+          {
+            entries: (url.searchParams.has("page_token")
+              ? ["/project/later"]
+              : ["/project/notes", "/identities/reviewer/checkpoint"]
+            ).map((entryPath) => ({ path: entryPath, snippet: "Saved note" })),
+            next_page_token: url.searchParams.has("page_token") ? null : "next-page",
+          },
+        ];
+      },
+    });
+    renderHome(true);
+    const views = within(await screen.findByRole("navigation", { name: "Project views" }));
+    const memory = views.getByRole("link", { name: "Memory" });
+    expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Board",
+      "Summary",
+      "Rules",
+      "Memory",
+    ]);
+    expect(recorded.some(({ path }) => path.startsWith(memoryBase))).toBe(false);
+    fireEvent.click(memory);
+    expect(screen.getByTestId("location")).toHaveTextContent("tab=memory");
+    expect(memory).toHaveAttribute("aria-current", "page");
+    const tree = within(await screen.findByRole("tree", { name: "Memory entries" }));
+    fireEvent.click(tree.getByRole("treeitem", { name: "project" }));
+    fireEvent.click(tree.getByRole("treeitem", { name: "identities" }));
+    fireEvent.click(tree.getByRole("treeitem", { name: "reviewer" }));
+    expect(tree.getByRole("treeitem", { name: "checkpoint" })).toHaveAttribute("aria-level", "3");
+    fireEvent.click(tree.getByRole("treeitem", { name: "notes" }));
+    const text = await screen.findByText(literalText);
+    expect(text.tagName).toBe("PRE");
+    expect(text.querySelector("b")).toBeNull();
+    expect(recorded.find(({ path }) => path.startsWith(`${memoryBase}/entry?`))?.path).toBe(
+      `${memoryBase}/entry?path=%2Fproject%2Fnotes`,
+    );
+    const listReads = () =>
+      recorded.filter(({ path }) => path.startsWith(`${memoryBase}/entries?`));
+    expect(listReads()).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await tree.findByRole("treeitem", { name: "later" })).toBeVisible();
+    expect(listReads().map(({ path }) => path)).toEqual([
+      `${memoryBase}/entries?path_prefix=%2F&page_size=50`,
+      `${memoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
+    ]);
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Back once" }));
+    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("button", { name: "Forward once" }));
+    expect(memory).toHaveAttribute("aria-current", "page");
+    expect(text).toBeVisible();
+    expect(
+      recorded.filter(({ method, path }) => path.startsWith(memoryBase) && method !== "GET"),
+    ).toEqual([]);
   });
 
   it("counts waiting mandate proposals on Rules' Edit mandate for a Manager", async () => {
