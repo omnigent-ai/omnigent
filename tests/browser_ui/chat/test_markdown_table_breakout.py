@@ -11,11 +11,17 @@ and the no-page-horizontal-overflow guarantee at both.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from playwright.sync_api import Page, expect
 
 from tests.browser_ui.chat._geometry_helpers import PHONE, WIDE, open_live
-from tests.browser_ui.chat.session_contract import ChatSessionContract, message_item
+from tests.browser_ui.chat.session_contract import (
+    ChatSessionContract,
+    message_item,
+    tool_call_items,
+)
 
 _WIDE_COLUMN_COUNT = 10
 _EXTRA_WIDE_COLUMN_COUNT = 18
@@ -150,3 +156,67 @@ def test_starved_viewport_keeps_the_column_bound_table(
     # The wide tables overflow their wrappers, which scroll them in place.
     assert geometry["innerOverflow"][_WIDE_TABLE_INDEX] > 1
     assert geometry["innerOverflow"][_EXTRA_WIDE_TABLE_INDEX] > 1
+
+
+def test_folded_tables_stay_reachable_inside_the_fold(
+    page: Page, chat_session_contract: ChatSessionContract
+) -> None:
+    """A wide table in folded narration scrolls inside the fold instead of clipping.
+
+    Expanded "Worked" folds clip their content, so a breakout wrapper inside one
+    would park its trailing columns and controls past the fold's clipping edge
+    with nothing left to scroll. Inside a fold the wrapper must stay fold-bound,
+    with the table overflowing its own inner scroller so every column stays
+    reachable.
+    """
+    chat = chat_session_contract
+    page.add_init_script("localStorage.setItem('omnigent:fold-assistant-narration', 'true')")
+    response_id = "table-fold-response"
+    chronological = [
+        message_item("table-fold-user", "user", "Summarize the run.", response_id=response_id),
+        message_item(
+            "table-fold-narration",
+            "assistant",
+            f"Progress so far:\n\n{_table_markdown(_WIDE_COLUMN_COUNT, 4)}",
+            response_id=response_id,
+        ),
+        *tool_call_items(
+            "call-table-fold",
+            "shell",
+            {"command": "ls"},
+            "README.md\n",
+            response_id=response_id,
+        ),
+        message_item(
+            "table-fold-answer", "assistant", "The run finished cleanly.", response_id=response_id
+        ),
+    ]
+    chat.set_items(list(reversed(chronological)))
+    open_live(page, chat, viewport=WIDE)
+
+    fold = page.get_by_test_id("turn-worked-fold")
+    expect(fold).to_be_visible()
+    fold.get_by_role("button", name=re.compile(r"^Worked")).click()
+    fold_content = fold.locator(".turn-fold-content")
+    expect(fold_content).to_be_visible()
+
+    geometry = fold_content.evaluate(
+        """(fold) => {
+            const wrapper = fold.querySelector('[data-streamdown="table-wrapper"]');
+            const inner = wrapper.querySelector('div:last-child');
+            const controls = wrapper.querySelector('.flex.items-center.justify-end');
+            const foldRect = fold.getBoundingClientRect();
+            const wrapperRect = wrapper.getBoundingClientRect();
+            return {
+                foldRight: foldRect.right,
+                wrapperRight: wrapperRect.right,
+                controlsRight: controls.getBoundingClientRect().right,
+                innerOverflow: inner.scrollWidth - inner.clientWidth,
+            };
+        }"""
+    )
+    # Nothing extends past the fold's clipping edge, and the table overflows
+    # its inner scroller, so the trailing columns stay reachable by scrolling.
+    assert geometry["wrapperRight"] <= geometry["foldRight"] + 1
+    assert geometry["controlsRight"] <= geometry["foldRight"] + 1
+    assert geometry["innerOverflow"] > 50

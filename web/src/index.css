@@ -2621,6 +2621,14 @@ body {
   }
 }
 
+/* Worked-for narration folds clip their content, so a breakout wrapper would
+ * push its trailing columns and controls past the fold's clipping edge where
+ * nothing can reach them. Inside a fold, tables stay fold-bound and scroll
+ * internally instead. */
+.turn-fold-content [data-streamdown="table-wrapper"] {
+  max-width: 100%;
+}
+
 /* Prose shares one limit in ordinary replies and replies with wide content. */
 .chat-markdown > :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6) {
   max-width: var(--chat-prose-width, 80ch);
