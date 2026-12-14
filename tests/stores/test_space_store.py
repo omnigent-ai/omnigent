@@ -20,6 +20,7 @@ import pytest
 import omnigent.stores.space_store.local as local_module
 from omnigent.stores.space_store import (
     MAX_FILE_BYTES,
+    Busy,
     CapacityExceeded,
     Conflict,
     CorruptData,
@@ -314,8 +315,10 @@ def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
                 scope.create_json(f"data/cards/c{number}/00000001.json", {"n": number})
             except NotFound:
                 pass  # Deleted first: refused, as it should be.
+            except Busy:
+                pass  # A racing deletion's lock on the volume store: retryable.
             except Conflict as exc:
-                if exc.reason != "busy":  # A racing deletion's lock: retryable.
+                if exc.reason != "busy":  # The same on the local store.
                     failures.append(exc)
             except BaseException as exc:
                 failures.append(exc)

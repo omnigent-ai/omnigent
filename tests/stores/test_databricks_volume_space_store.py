@@ -330,11 +330,11 @@ def test_a_page_racing_a_create_keeps_the_new_spaces_marker(
         engine.dispose()
 
 
-def test_an_empty_owner_listing_never_waits_behind_the_owner_index() -> None:
+def test_an_empty_owner_listing_never_waits_behind_the_owner_index(coordination: dict) -> None:
     # The newest segment is never retired — nothing can follow it — so an
     # empty owner page must not take the owner index at all: a GET answers
     # at once while a create holds the lock, not with a busy error.
-    store, _, _ = make_volume_space_store(maintain=False)
+    store, _ = _store_on(coordination, maintain=False)
     space = store.create(ALICE, "Board")
     assert store.delete(space.id) is True
     while store._drain_step():
@@ -392,54 +392,6 @@ def test_a_delete_that_fails_keeps_the_space_and_drops_its_intent() -> None:
     assert store.get(space.id) is not None
     assert not [path for path in files.tree() if "/.trash/" in path]
     assert any(path.endswith("space.json") for path in files.tree())
-
-
-def test_a_step_never_materializes_a_wide_directory(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A single directory with far more entries than the step's budgets:
-    # each step removes at most the removal budget, consumes at most the
-    # read budget, and the tree and its note still complete.
-    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 16)
-    store, files, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Wide")
-    handle = store.space_files(space.id)
-    handle.mkdirs("data/flat")
-    for number in range(300):
-        handle.create_json(f"data/flat/{number:03d}.json", {"n": number})
-    assert store.delete(space.id) is True
-
-    def held() -> list[str]:
-        content = [path for path, entry in files.tree().items() if f"/spaces/{space.id}/" in path]
-        notes = [
-            path
-            for path, entry in files.tree().items()
-            if "/.trash/" in path and not entry.is_directory
-        ]
-        return content + notes
-
-    removed: list[int] = []
-    steps = 0
-    files.reset_calls()
-    while True:
-        before = len(held())
-        store._drain_step()
-        removed.append(before - len(held()))
-        # The whole SDK trace stays within the step's total-call budget:
-        # the trash listing, a note's download and validation, the walk's
-        # listings, delete waves and directory removals, and the note's
-        # frontier write or deletion — every call the step makes.
-        assert len(files.calls) <= volume_module._DRAIN_READS_PER_STEP
-        files.reset_calls()
-        steps += 1
-        if not held():
-            break
-        assert steps < 200, "the drain made no progress"
-    # Every removed entry is budgeted — files and emptied directories
-    # alike — so a step never removes more than the budget, however many
-    # directories the tree holds.
-    assert 0 < max(removed) <= 16
-    assert not [path for path in files.tree() if f"/spaces/{space.id}/" in path]
 
 
 def test_drain_notes_are_held_one_instance_at_a_time(db_uri: str) -> None:
@@ -737,6 +689,31 @@ def test_delete_tree_holds_its_lock_session_for_its_commit_only(db_uri: str) -> 
         ]
     finally:
         engine.dispose()
+
+
+@pytest.fixture(params=["in_process", "postgres"])
+def coordination(request: pytest.FixtureRequest, db_uri: str):  # type: ignore[no-untyped-def]
+    """Store constructor arguments for a contention case: the in-process lock
+    double, or real advisory locks when the Postgres test database is set."""
+    if request.param == "in_process":
+        yield {"lock_coordinator": InProcessLocks()}
+        return
+    engine = _postgres_engine(db_uri)
+    try:
+        yield {"engine": engine}
+    finally:
+        engine.dispose()
+
+
+def _store_on(
+    coordination: dict, *, maintain: bool = True, files: FakeDatabricksFiles | None = None
+) -> tuple[volume_module.DatabricksVolumeSpaceStore, FakeDatabricksFiles]:
+    """A volume store over the fake Files API on *coordination*'s locks."""
+    files = files if files is not None else FakeDatabricksFiles()
+    store = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI, workspace_client=FakeWorkspaceClient(files), maintain=maintain, **coordination
+    )
+    return store, files
 
 
 def _postgres_engine(db_uri: str):  # type: ignore[no-untyped-def]
@@ -1133,13 +1110,12 @@ def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
 
 
 def test_independent_record_creates_in_one_collection_all_land(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, coordination: dict
 ) -> None:
     # A create's directory and order-slot locks end with their own operation,
     # so creates of different records in one collection never wait out each
     # other's whole record write.
     from omnigent.spaces.documents import ImmutableDocumentStore
-    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
 
     class SlowFiles(FakeDatabricksFiles):
         delay_s = 0.0
@@ -1150,14 +1126,10 @@ def test_independent_record_creates_in_one_collection_all_land(
 
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
     files_api = SlowFiles()
-    store = DatabricksVolumeSpaceStore(
-        VOLUME_URI,
-        lock_coordinator=InProcessLocks(),
-        workspace_client=FakeWorkspaceClient(files_api),
-    )
+    store, _ = _store_on(coordination, files=files_api)
     documents = ImmutableDocumentStore(store.space_files(store.create(ALICE, "Board").id), "data")
     documents.create("cards", "seed", {"title": "Seed"}, "o-seed", ALICE)
-    files_api.delay_s = 0.02  # Each call now takes a while, as it does remotely.
+    files_api.delay_s = 0.02  # From here each call takes a while, as it does remotely.
     start = threading.Barrier(3)
     failures: list[BaseException] = []
 
@@ -1521,14 +1493,14 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
 
 
 def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, coordination: dict
 ) -> None:
     # A delete resolves a directory, pauses before the
     # lock, and two other deletes meanwhile move the directory through two
     # generations. The slow delete resolves the CURRENT pointer under the lock,
     # so it cannot publish generation 1 over generation 2 — deleted data
     # would reappear and acknowledged writes vanish.
-    store, files, _ = make_volume_space_store(maintain=False)
+    store, files = _store_on(coordination, maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("docs")
     handle.create_json("docs/y.json", {"n": 1})
@@ -1740,13 +1712,17 @@ def test_a_directory_only_frontier_drains_one_entry_at_a_time() -> None:
 def test_a_wide_directory_frontier_drains_across_bounded_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # More child directories than one step's read budget: the traversal
-    # saves its frontier in the note, so every step resumes inside the tree
-    # and both the content and the note are eventually gone.
-    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 64)
+    # A flat directory and more child directories than one step's budgets:
+    # each step removes at most its allowance, files and emptied directories
+    # alike, the traversal saves its frontier in the note, and both the
+    # content and the note are eventually gone.
+    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 16)
     store, files, _ = make_volume_space_store(maintain=False)
     space = store.create(ALICE, "Frontier")
     handle = store.space_files(space.id)
+    handle.mkdirs("data/flat")
+    for number in range(300):
+        handle.create_json(f"data/flat/{number:03d}.json", {"n": number})
     handle.mkdirs("data/cards")
     for record in range(150):
         handle.mkdirs(f"data/cards/r{record:03d}")
@@ -1779,11 +1755,10 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
         if not held():
             break
         assert steps < 300, "the drain made no progress"
-    assert steps > 1  # the call budget really bounded each step
-    assert max(removed) <= 64  # the removal allowance bounded it too
-    # A completed note is deleted exactly once: the duplicate deletion the
-    # step once made beside the drain's own is gone. The traces collected
-    # across the loop carry the evidence.
+    assert steps > 1  # the budgets really bounded each step
+    assert 0 < max(removed) <= 16  # the removal allowance, directories included
+    # A completed note is deleted exactly once, as the traces collected
+    # across the loop show.
     assert len(set(note_deletes)) == len(note_deletes), note_deletes
 
 
@@ -2122,11 +2097,9 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
 def test_a_listing_charges_every_page_the_transport_makes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The real SDK's listing paginates on its own; the store now pages
-    # itself, one SDK request per page. Over the real WorkspaceClient with a
-    # faked transport, a directory served one entry per page costs as many
-    # transport requests as the budget charged — on the old auto-paginating
-    # call, three transport requests charged one unit.
+    # Each listing page consumes the step's call budget: over the real
+    # WorkspaceClient with a faked transport, a directory served one entry
+    # per page costs as many budget units as transport requests.
     import requests as requests_module
     from databricks.sdk import WorkspaceClient
 
@@ -2310,13 +2283,13 @@ def test_maintenance_follows_the_off_and_on_of_its_live_flag() -> None:
 
 
 def test_cleanup_runs_once_per_request_after_its_outermost_write(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, coordination: dict
 ) -> None:
     # The piggybacked cleanup is a per-request cost: the outermost
     # successful write runs exactly one bounded step — a nested lock's exit
     # and a failed acquisition run none. The outcomes are the pending
     # note, the retained content and the SDK trace.
-    store, files, _ = make_volume_space_store(maintain=True)
+    store, files = _store_on(coordination, maintain=True)
     space = store.create(ALICE, "Board")
     handle = store.space_files(space.id)
     handle.mkdirs("data/old")
@@ -2395,7 +2368,7 @@ def test_cleanup_runs_once_per_request_after_its_outermost_write(
         assert files.calls == [], "the request's later scopes added no calls"
     finally:
         request_cleanup_state.reset(token)
-    # Outside a request — no box — each scope keeps today's step.
+    # Outside a request — no box — each scope runs its own step.
     files.reset_calls()
     with handle.exclusive("records/r4") as scope:
         assert scope

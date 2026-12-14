@@ -1003,10 +1003,12 @@ async def test_one_request_runs_one_volume_cleanup_step(
         ], "the second pending tree drained within the second step"
 
 
+@pytest.mark.parametrize("locking", ["in_process", "postgres"])
 async def test_a_volume_store_lock_failure_answers_busy_through_the_route(
     stores: SimpleNamespace,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    locking: str,
 ) -> None:
     """A real volume-store coordination failure crosses the request boundary as
     the structured retryable busy answer, not an unhandled 500."""
@@ -1017,15 +1019,24 @@ async def test_a_volume_store_lock_failure_answers_busy_through_the_route(
         InProcessLocks,
     )
 
-    # In-process contention, so the route's Busy-to-503 translation runs in
-    # ordinary CI; the route boundary, not the lock dialect, is the claim.
+    # In-process contention runs in ordinary CI; real advisory locks run
+    # wherever the Postgres test database is configured.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
+    engine = None
+    if locking == "postgres":
+        import sqlalchemy
+
+        if sqlalchemy.engine.make_url(stores.db_uri).get_backend_name() != "postgresql":
+            pytest.skip("advisory locks need the Postgres test database")
+        engine = sqlalchemy.create_engine(stores.db_uri)
+        coordination: dict[str, object] = {"engine": engine}
+    else:
+        coordination = {"lock_coordinator": InProcessLocks()}
     files = FakeDatabricksFiles()
-    locks = InProcessLocks()
     store = volume_module.DatabricksVolumeSpaceStore(
         "dbfs:/Volumes/test/catalog/vol/spaces",
-        lock_coordinator=locks,
         workspace_client=FakeWorkspaceClient(files),
+        **coordination,  # type: ignore[arg-type]
     )
     volume_stores = SimpleNamespace(
         db_uri=stores.db_uri,
@@ -1033,22 +1044,26 @@ async def test_a_volume_store_lock_failure_answers_busy_through_the_route(
         permissions=stores.permissions,
         spaces=store,
     )
-    async for client in _client(_app(volume_stores, tmp_path)):
-        first = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
-        assert first.status_code == 201
-        # Hold Alice's owner index from this thread: the create's lock
-        # acquisition times out and the store answers Busy at the boundary.
-        owner_dir = store._owner_dir(ALICE, first.json().get("owner_registration"))
-        with store._name_lock(owner_dir, "index", query_name="hold_index", timeout_s=10):
-            busy = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
-        assert busy.status_code == 503
-        assert busy.headers["retry-after"] == "1"
-        error = busy.json()["error"]
-        assert error["code"] == "UNAVAILABLE"
-        assert error["details"] == {"reason": "busy", "retryable": True}
-        again = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
-        assert again.status_code == 201
-        return
+    try:
+        async for client in _client(_app(volume_stores, tmp_path)):
+            first = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+            assert first.status_code == 201
+            # Hold Alice's owner index from this thread: the create's lock
+            # acquisition times out and the store answers Busy at the boundary.
+            owner_dir = store._owner_dir(ALICE, first.json().get("owner_registration"))
+            with store._name_lock(owner_dir, "index", query_name="hold_index", timeout_s=10):
+                busy = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
+            assert busy.status_code == 503
+            assert busy.headers["retry-after"] == "1"
+            error = busy.json()["error"]
+            assert error["code"] == "UNAVAILABLE"
+            assert error["details"] == {"reason": "busy", "retryable": True}
+            again = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
+            assert again.status_code == 201
+            break
+    finally:
+        if engine is not None:
+            engine.dispose()
 
 
 async def test_store_conflicts_carry_their_reason_and_busy_ones_are_retryable() -> None:
