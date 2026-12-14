@@ -111,6 +111,13 @@ def test_comparable_model_id_folds_prefix_dots_and_case() -> None:
     assert comparable_model_id("gpt-5.6-luna") == "gpt-5-6-luna"
     assert comparable_model_id("system.ai.glm-5-2") == "glm-5-2"
     assert comparable_model_id("Databricks-GPT-5-6-Sol[1M]") == "gpt-5-6-sol"
+    # Either spelling of the same served model resolves onto the other.
+    for spellings in (
+        ("system.ai.glm-5-3", "my_catalog.default.glm-5-3", "glm-5-3"),
+        ("databricks-gpt-5-6-luna", "gpt-5.6-luna", "my_catalog.models.gpt-5-6-luna"),
+    ):
+        folded = {comparable_model_id(spelling) for spelling in spellings}
+        assert len(folded) == 1
 
 
 @pytest.mark.parametrize(
@@ -118,11 +125,9 @@ def test_comparable_model_id_folds_prefix_dots_and_case() -> None:
     [
         # A workspace whose model services live in a Unity Catalog schema
         # other than system.ai lists the model under its full three-part
-        # name, so the catalog and schema fold away like system.ai does.
-        ("my_catalog.default.glm-5-3", "glm-5-3"),
+        # name, so the catalog and schema fold away like system.ai does;
+        # the upper-case input carries the case fold in the same pass.
         ("MAIN.DEFAULT.GLM-5-3", "glm-5-3"),
-        # The system route is itself a three-part name.
-        ("system.ai.glm-5-2", "glm-5-2"),
         # Codex's own slugs keep their dotted version: the leading segments
         # carry a hyphen, so they are never catalog/schema identifiers.
         ("gpt-5.6-luna", "gpt-5.6-luna"),
@@ -132,16 +137,6 @@ def test_comparable_model_id_folds_prefix_dots_and_case() -> None:
 )
 def test_bare_model_id_folds_a_catalog_schema_prefix(model: str, expected: str) -> None:
     assert bare_model_id(model) == expected
-
-
-def test_a_three_part_name_and_its_route_spelling_compare_equal() -> None:
-    """Either spelling of the same served model must resolve onto the other."""
-    for spellings in (
-        ("system.ai.glm-5-3", "my_catalog.default.glm-5-3", "glm-5-3"),
-        ("databricks-gpt-5-6-luna", "gpt-5.6-luna", "my_catalog.models.gpt-5-6-luna"),
-    ):
-        folded = {comparable_model_id(spelling) for spelling in spellings}
-        assert len(folded) == 1
 
 
 def test_catalog_id_translates_to_the_codex_slug() -> None:
@@ -182,11 +177,6 @@ def test_a_three_part_row_matches_a_pick_in_route_spelling() -> None:
     )
 
 
-def test_a_three_part_row_does_not_match_a_differently_named_model() -> None:
-    """A bare id the list genuinely lacks stays a decline, not a loose match."""
-    assert codex_reachable_model_slug("system.ai.kimi-k3-1-pro", _UNITY_CATALOG) is None
-
-
 def test_an_exact_row_wins_over_an_earlier_folded_alias() -> None:
     """A pick spelled like a listed row selects that row, not a sibling alias.
 
@@ -220,6 +210,9 @@ def test_an_exact_row_wins_over_an_earlier_folded_alias() -> None:
 def test_an_id_no_row_names_is_not_reachable() -> None:
     """A pick outside the live catalog is a decline, not a switch to attempt."""
     assert codex_reachable_model_slug("databricks-claude-opus-5", _CATALOG) is None
+    # A custom catalog's near-family miss stays a decline, not a loose match
+    # onto the leaf it shares a family with.
+    assert codex_reachable_model_slug("system.ai.kimi-k3-1-pro", _UNITY_CATALOG) is None
     # An empty catalog names nothing, so nothing is reachable through it.
     assert codex_reachable_model_slug("databricks-gpt-5-6-luna", []) is None
     assert codex_reachable_model_slug("", _CATALOG) is None
