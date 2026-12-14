@@ -8,9 +8,13 @@ every unrelated request that needs a thread (such as the sidebar's
 ``GET /health?session_id=...`` online-dot check) queues behind them. With 1-2k
 sessions that is a 1-5 s wait.
 
-The server, runner and model client are real; the model endpoint is the e2e mock. A
-thin wrapper around ``asyncio.to_thread``, installed before the server starts, logs
-when each job was submitted and when a worker started it. The test binds 300
+The server and runner are real, and so are each session's bind, relay and runner
+stream. No session ever runs a turn, so the runner is started without spawning a
+harness process per session: its bootstrap returns an unused client from the
+process manager. A harness process per bound session would exhaust a CI machine
+long before 300 sessions, and the server-side path under test never reaches one.
+A thin wrapper around ``asyncio.to_thread``, installed before the server starts,
+logs when each job was submitted and when a worker started it. The test binds 300
 sessions to one runner and waits until all their relays are connected. Then it kills
 the runner, waits out the real disconnect grace and checks:
 
@@ -106,6 +110,31 @@ main()
 """
 
 
+# Starts the real runner after making HarnessProcessManager.get_client hand every session
+# one shared, never-used client instead of spawning that session's harness process.
+_NO_HARNESS_RUNNER_BOOTSTRAP = r"""
+import runpy, sys
+
+import httpx
+
+from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+_unused_client = None
+
+
+async def _no_harness(self, conversation_id, harness, env=None):
+    global _unused_client
+    if _unused_client is None:
+        _unused_client = httpx.AsyncClient(base_url="http://harness-not-started.invalid")
+    return _unused_client
+
+
+HarnessProcessManager.get_client = _no_harness
+sys.argv = ["omnigent.runner._entry"]
+runpy.run_module("omnigent.runner._entry", run_name="__main__", alter_sys=True)
+"""
+
+
 def _server_log(stack: ServerRunner) -> str:
     """The server's own rolling process logs, in name order."""
     logs = sorted((stack.server_home / ".omnigent" / "logs").rglob("*.log"))
@@ -172,7 +201,9 @@ def test_a_runner_outage_does_not_queue_the_thread_pool_behind_per_session_reads
             server_bootstrap=_EXECUTOR_PROBE_BOOTSTRAP,
             server_env={"EXECUTOR_PROBE_LOG": str(executor_log)},
         ) as stack:
-            stack.start_runner(cwd=_REPO, env={"TMPDIR": runner_tmp})
+            stack.start_runner(
+                cwd=_REPO, bootstrap=_NO_HARNESS_RUNNER_BOOTSTRAP, env={"TMPDIR": runner_tmp}
+            )
             spec = {
                 "name": f"outage-{uuid.uuid4().hex[:8]}",
                 "prompt": "Answer the user.",
