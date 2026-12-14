@@ -280,8 +280,9 @@ class _OwnerDecision:
     catch_up: Callable[[str], Awaitable[bool]] | None = None
     # With catch_up: the tracker a request uses if the catch-up finds ownership has moved.
     fallback_track: Callable[[str], Callable[[], Awaitable[None]]] | None = None
-    # With catch_up: the acquisition generation now held for the space, or None once it is lost.
-    fallback_generation: Callable[[str], int | None] | None = None
+    # With catch_up: re-admits a request under the acquisition now held, as (generation, stamp);
+    # the generation is None once the space is lost.
+    fallback_generation: Callable[[str], tuple[int | None, int]] | None = None
 
 
 # How long a socket waits after a change before it sends the frame, so a burst is one frame.
@@ -542,10 +543,11 @@ class _SpaceRoute(APIRoute):
                         # its writes are tracked and watched as an uncached request's are.
                         cache_for_request = None
                         # Admitted again under the acquisition now held, in this same step.
-                        fallback_generation = decision.fallback_generation
-                        request.state.admitted_generation = (
-                            fallback_generation(space_id) if fallback_generation else None
-                        )
+                        readmit = decision.fallback_generation
+                        (
+                            request.state.admitted_generation,
+                            request.state.admitted_stamp,
+                        ) = readmit(space_id) if readmit else (None, 0)
                         decision = replace(
                             decision,
                             watched=decision.cache,
@@ -905,6 +907,11 @@ def create_spaces_router(
     # The generation of each acquisition still held. Catch-up does not clear it, so a write is
     # refused only once the acquisition it was admitted under is lost.
     held_generation: dict[str, int] = {}
+    # The stamp of each space's last ownership notification, set on the notifying thread once the
+    # change is queued, so a write's fence sees a loss or acquisition the loop has not applied
+    # yet. Stamps come from one counter and never repeat; an applied loss removes its own.
+    ownership_stamps: dict[str, int] = {}
+    stamps = itertools.count(1)
     catching_up: dict[str, int] = {}
     generations = itertools.count(1)
     inbox = _OwnershipInbox()
@@ -1081,16 +1088,28 @@ def create_spaces_router(
             cache=owner_cache,
             catch_up=lambda sid, gen=generation: _start_catch_up(sid, gen),
             fallback_track=_track_uncached,
-            fallback_generation=lambda sid: held_generation.get(sid),
+            fallback_generation=_admit,
         )
+
+    def _admit(space_id: str) -> tuple[int | None, int]:
+        """Apply the space's queued ownership change and name what a write admitted now holds:
+        the acquisition's generation and the last notification's stamp. On the loop.
+
+        The stamp is read before the queue is taken, and notifiers stamp after they queue: a
+        change stamped before the read is already queued and applied here, and one stamped
+        after it changes the stamp, which the write's fence then refuses."""
+        stamp = ownership_stamps.get(space_id, 0)
+        change = inbox.take(space_id)
+        if change is not None:
+            _apply(change)
+        return held_generation.get(space_id), stamp
 
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
         _bind_loop()
+        admitted: tuple[int | None, int] = (None, 0)
         if space_id is not None:
             # This space's queued change is visible to the request; the rest drain in batches.
-            change = inbox.take(space_id)
-            if change is not None:
-                _apply(change)
+            admitted = _admit(space_id)
         enabled = space_owner_cache_enabled(request.app.state)
         decision = _decide(enabled, space_id)
         # Decided once here: a later flag change must not unfence an admitted write.
@@ -1098,7 +1117,7 @@ def create_spaces_router(
         if space_id is not None:
             # A write's deadline and ownership are those of its admission, not its worker's start.
             request.state.admitted_at = write_clock_now()
-            request.state.admitted_generation = held_generation.get(space_id)
+            request.state.admitted_generation, request.state.admitted_stamp = admitted
         # Counted even with the feature off: a write still running when the feature turns on must
         # bar cached serving until it ends. The count is an in-memory dictionary entry.
         if decision.cache is None and decision.routing_key is None and space_id:
@@ -1152,6 +1171,10 @@ def create_spaces_router(
         elif kind == "lost":
             acquired_at.pop(change[1], None)
             held_generation.pop(change[1], None)
+            if len(change) > 2 and ownership_stamps.get(change[1]) == change[2]:
+                # Nothing was notified since this loss: writes admitted before it hold another
+                # stamp or a generation now gone, so the entry is not needed to refuse them.
+                del ownership_stamps[change[1]]
         else:  # "caught_up": the reservation and the acquisition marker retire in one step
             _, space_id, generation, done, error = change
             if catching_up.get(space_id) == generation:
@@ -1190,9 +1213,12 @@ def create_spaces_router(
         # On the notifying thread: the cache forgets what it held before the change is applied.
         owner_cache.drop_space(space_id)
         _post(("acquired", space_id, clock()))
+        ownership_stamps[space_id] = next(stamps)  # after the change is queued (see _admit)
 
     def _on_lost(space_id: str) -> None:
-        _post(("lost", space_id))
+        stamp = next(stamps)
+        _post(("lost", space_id, stamp))
+        ownership_stamps[space_id] = stamp  # after the change is queued (see _admit)
 
     ownership.on_acquired(_on_acquired)
     ownership.on_lost(_on_lost)
@@ -1410,10 +1436,14 @@ def create_spaces_router(
             app_id = request.path_params.get("app_id")
             admitted_at = getattr(request.state, "admitted_at", None)
             admitted_generation = getattr(request.state, "admitted_generation", None)
+            admitted_stamp = getattr(request.state, "admitted_stamp", 0)
 
             def still_owned() -> bool | None:
-                # Confirmed current ownership, under the acquisition the write was admitted under.
+                # Confirmed current ownership, under the acquisition the write was admitted under,
+                # with no loss or acquisition notified since, applied or still queued.
                 if app_id is None or held_generation.get(app_id) != admitted_generation:
+                    return False
+                if ownership_stamps.get(app_id, 0) != admitted_stamp:
                     return False
                 return ownership.owns(app_id)
 
