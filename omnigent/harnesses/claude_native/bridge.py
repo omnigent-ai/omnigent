@@ -4161,6 +4161,55 @@ def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
     return os.fdopen(descriptor, "rb")
 
 
+def open_transcript_directory(directory: str | Path, root: Path) -> int:
+    """
+    Open a folder under the pinned *root* for writing transcripts, without following links.
+
+    Like :func:`open_transcript`, it anchors on the root's pinned identity and walks down
+    one folder at a time with ``O_NOFOLLOW``, creating missing folders as it goes.
+
+    :param directory: The folder to open, e.g. the launch's Claude project folder.
+    :param root: The session's pinned transcript root.
+    :returns: A directory descriptor the caller closes.
+    :raises PermissionError: When the folder is outside *root*, crosses a symlink, or the
+        root isn't the pinned directory.
+    """
+    pin = _pinned_root(root)
+    if pin is None:
+        raise PermissionError("transcript root is not pinned")
+    trusted, resolved, device, inode = pin
+    named = os.path.normpath(os.path.abspath(directory))
+    if named in (trusted, resolved):
+        parts: tuple[str, ...] = ()
+    elif _under(named, trusted) or _under(named, resolved):
+        base = trusted if _under(named, trusted) else resolved
+        parts = Path(named).relative_to(base).parts
+    else:
+        raise PermissionError("transcript folder is outside the session's transcript root")
+    if any(part in ("", ".", "..") or part.startswith(".") for part in parts):
+        raise PermissionError("transcript folder is outside the session's transcript root")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(resolved, flags)
+    try:
+        anchor = os.fstat(descriptor)
+        if (anchor.st_dev, anchor.st_ino) != (device, inode):
+            raise PermissionError("transcript root is not the pinned directory")
+        for part in parts:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=descriptor)
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except OSError as exc:
+        os.close(descriptor)
+        if isinstance(exc, PermissionError):
+            raise
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError("transcript folder crosses a symlink or non-directory") from exc
+        raise
+    return descriptor
+
+
 def record_hook_event(
     bridge_dir: Path, payload: _JsonObject, *, check_transcript_root: bool = True
 ) -> None:

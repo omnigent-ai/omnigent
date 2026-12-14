@@ -14849,6 +14849,82 @@ def test_unsandboxed_resume_check_decides_line_endings_and_bom_as_before(
     assert claude_native._is_resumable_claude_transcript(transcript) is resumable
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "plant", ["legacy-temp-link", "transcript-link", "marker-link", "swapped-folder"]
+)
+async def test_sandboxed_cold_resume_writes_only_inside_its_pinned_folder(
+    plant: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A sandboxed cold resume never writes through a link the session planted in its folder."""
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / ".claude" / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target_dir = workspace / "relcfg" / "projects" / "-launch"
+    target_dir.mkdir(parents=True)
+    source_uuid = "66666666-6666-6666-6666-666666666666"
+    bridge_dir = claude_native_bridge.bridge_dir_for_bridge_id("conv_confined_write")
+    claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, target_dir)
+    outside = tmp_path / "host"
+    outside.mkdir()
+    sentinel = outside / "keep.txt"
+    sentinel.write_bytes(b"host bytes")
+    name = f"{source_uuid}.jsonl"
+    if plant == "legacy-temp-link":
+        (target_dir / f"{name}.tmp").symlink_to(sentinel)
+    elif plant == "transcript-link":
+        (target_dir / name).symlink_to(sentinel)
+    elif plant == "marker-link":
+        (target_dir / f"{source_uuid}{claude_native_bridge.RESUME_COPY_MARKER_SUFFIX}").symlink_to(
+            sentinel
+        )
+    else:
+        target_dir.rename(tmp_path / "moved")
+        target_dir.symlink_to(outside, target_is_directory=True)
+
+    def history(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    }
+                ],
+                "has_more": False,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(history), base_url="https://example.com"
+    ) as client:
+        resume = claude_native._ensure_local_claude_resume_transcript(
+            client,
+            session_id="conv_confined_write",
+            external_session_id=source_uuid,
+            workspace=workspace,
+            bridge_dir=bridge_dir,
+            resume_copy=plant == "marker-link",
+            transcript_project_dir=target_dir,
+        )
+        if plant in ("marker-link", "swapped-folder"):
+            with pytest.raises(click.ClickException):
+                await resume
+        else:
+            written = await resume
+            assert written == target_dir / name
+            assert not written.is_symlink() and "hello" in written.read_text(encoding="utf-8")
+    assert sentinel.read_bytes() == b"host bytes"
+    assert sorted(path.name for path in outside.iterdir()) == ["keep.txt"]
+
+
 @pytest.mark.parametrize("shape", ["symlinked-out", "regular"])
 async def test_cold_resume_reads_a_sandboxed_local_transcript_only_under_its_root(
     shape: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
