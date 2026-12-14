@@ -3639,7 +3639,7 @@ async def test_a_second_group_waits_for_the_first_to_show_in_its_session(
         written.set()
         store.transition_starting_run = transition
     await _drain(scheduler)
-    assert scheduler._delivering[(task.workspace_id, task.id)] == (
+    assert scheduler._delivering[(task.workspace_id, task.id)].handoff_ends == (
         delivered_at + EVENT_HANDOFF_SECONDS
     )
 
@@ -3719,6 +3719,57 @@ async def test_no_second_prompt_while_a_group_is_starting(
     assert scheduler._delivering
     await scheduler.stop()
     assert scheduler._delivering == {}
+
+
+async def test_a_task_starts_one_group_at_a_time_whatever_its_events_age(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.dispatch_scheduler import (
+        EVENT_GROUP_LIMIT,
+        EVENT_HOLD_MAX_SECONDS,
+    )
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    busy = True
+    prepared = asyncio.Event()
+    sent: list[int] = []
+
+    async def deliver(_task, lease) -> None:
+        sent.append(len([lease.run, *lease.followers]))
+        if len(sent) == 1:
+            # The first group is still preparing; then it fails before dispatch.
+            await prepared.wait()
+            await lease.finish("failed", error="host offline", error_code="host_offline")
+            return
+        await lease.begin_dispatch()
+        await lease.finish("succeeded", conversation_id=task.session_id)
+
+    scheduler = _delivering_scheduler(store, clock, monkeypatch, lambda: busy, deliver)
+    # Events past the 5-minute limit, while the session is busy: they go anyway, but
+    # as one group, and the one left over waits for that group's startup.
+    _record_events(
+        store,
+        task,
+        [f"old{i}" for i in range(EVENT_GROUP_LIMIT + 1)],
+        int(clock.now()) - EVENT_HOLD_MAX_SECONDS - 1,
+    )
+    await scheduler.poll_once()
+    await poll_until_async(lambda: sent == [EVENT_GROUP_LIMIT])
+    assert len(store.list_pending_runs()) == 1
+    # The session is free and a fresh event arrives: it waits for that startup too.
+    busy = False
+    _record_events(store, task, ["fresh"], int(clock.now()))
+    await scheduler.poll_once()
+    await scheduler._claim_pending_once()
+    assert sent == [EVENT_GROUP_LIMIT]
+    assert len(store.list_pending_runs()) == 2
+    # The startup fails before its dispatch: the next group starts with both.
+    prepared.set()
+    await _drain(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT, 2]
 
 
 async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unread(

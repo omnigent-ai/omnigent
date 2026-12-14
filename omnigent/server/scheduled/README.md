@@ -685,8 +685,12 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   `build_session_busy` reads it), at most `EVENT_HOLD_MAX_SECONDS` (5 minutes)
   from when each was recorded. Typed into a busy native CLI, the prompt would
   queue ahead of what the user types next. The scheduler reads the session once
-  per task per poll. A group on its way into the session counts as busy too: from
-  its claim until the session shows the turn, or for at most
+  per task per poll. A task starts one group at a time: while one of its groups
+  prepares, from its claim until its prompt is reported delivered or its startup
+  ends, its other events wait whatever their age. A startup is bounded by its lease,
+  so that wait is short. The 5-minute limit lets events past a busy session and the
+  handoff, not past the task's own startup. A group on its way into the session
+  counts as busy too: from its claim until the session shows the turn, or for at most
   `EVENT_HANDOFF_SECONDS` (30 s) after the prompt reached it, the task's other
   events wait, under the same 5-minute limit. The 30 s run from when the executor
   reports the prompt delivered (`StartupLease.finish`, before the outcome is
@@ -697,7 +701,8 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   dispatch began ends the wait at once. The hold and this reservation apply to
   grouped claims only: an executor that sends one event per run gets each event run
   claimed alone, as before. The scheduler keeps this in memory
-  (`_delivering`): the replica that owns the session's host (`owned_hosts`) makes
+  (`_delivering`), one reservation per task owned by the run its group was claimed
+  through, so a group's startup only changes or ends its own: the replica that owns the session's host (`owned_hosts`) makes
   every claim of the task's events, so no other replica can start a second group,
   and stopping forgets it. When a session goes idle or fails, a replica whose cached
   task list has a task continuing it wakes its scheduler

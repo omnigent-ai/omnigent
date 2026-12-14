@@ -521,6 +521,20 @@ EVENT_GROUP_LIMIT = 50
 EVENT_HANDOFF_SECONDS = 30
 
 
+@dataclass
+class _Delivery:
+    """A group of a task's events on its way into the session the task continues.
+
+    :param leader: The id of the run the group was claimed through, which owns this
+        reservation: only its own startup changes or ends it.
+    :param handoff_ends: ``None`` while the group prepares, until its prompt is reported
+        delivered or its startup ends; then when the handoff ends.
+    """
+
+    leader: str
+    handoff_ends: float | None = None
+
+
 class FireIdentityRevoked(Exception):
     """Raised by a ``fire_identity`` when the owner can no longer be acted for.
 
@@ -628,11 +642,10 @@ class PersistentTaskScheduler:
         # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
         # otherwise each event run is claimed alone.
         self._groups_events = groups_events
-        # Tasks this replica is delivering a group of events into their continued session:
-        # ``None`` while the startup runs, then when its handoff ends. Their other events
-        # wait as if the session were busy. This replica owns the host, so it makes every
-        # claim of them.
-        self._delivering: dict[tuple[int, str], float | None] = {}
+        # Tasks this replica is delivering a group of events into their continued session,
+        # one group at a time; see _event_run_held. This replica owns the host, so it makes
+        # every claim of them.
+        self._delivering: dict[tuple[int, str], _Delivery] = {}
         self._now = now
         self._poll_seconds = config.poll_seconds
         self._renewal_seconds = config.renewal_seconds
@@ -907,28 +920,36 @@ class PersistentTaskScheduler:
         It waits while that session is busy, but at most :data:`EVENT_HOLD_MAX_SECONDS`
         from when it was recorded. Typed into a busy native session, the prompt would
         queue ahead of what its user types next.
+
+        A task starts one group at a time: while one of its groups prepares, until its
+        prompt is reported delivered or its startup ends, the rest wait whatever their
+        age. The startup is bounded by its lease. After that, the handoff counts as busy
+        until the session shows the turn or :data:`EVENT_HANDOFF_SECONDS` pass. The
+        5-minute limit lets events past a busy session and the handoff, not past the
+        task's own startup.
         """
+        key = (run.workspace_id, run.scheduled_task_id)
+        delivery = self._delivering.get(key)
+        if delivery is not None and delivery.handoff_ends is None:
+            return True
         if self._session_busy is None or run.scheduled_at <= self._now() - EVENT_HOLD_MAX_SECONDS:
             return False
-        key = (run.workspace_id, run.scheduled_task_id)
-        # A group of the task's events is on its way into the session, which may not show
-        # the turn yet: wait as if it did. See _start_events.
-        delivering = key in self._delivering
-        if delivering:
-            handoff_ends = self._delivering[key]
-            if handoff_ends is None:
-                return True
-            if self._now() >= handoff_ends:
-                self._delivering.pop(key, None)
-                delivering = False
+        if delivery is not None and self._now() >= (delivery.handoff_ends or 0):
+            self._end_handoff(key, delivery)
+            delivery = None
         if key not in busy:
             with workspace_scope(run.workspace_id):
                 task = await asyncio.to_thread(self._store.get_run_task, run)
                 busy[key] = task is not None and await self._session_busy(task)
-        if delivering and busy[key]:
+        if delivery is not None and busy[key]:
             # The session shows the turn: the hold goes on as an ordinary busy one.
-            self._delivering.pop(key, None)
-        return busy[key] or delivering
+            self._end_handoff(key, delivery)
+        return busy[key] or delivery is not None
+
+    def _end_handoff(self, key: tuple[int, str], delivery: _Delivery) -> None:
+        """Forget *delivery*, unless a newer group's reservation has taken its place."""
+        if self._delivering.get(key) is delivery:
+            del self._delivering[key]
 
     async def _start_events(self, run: ScheduledTaskRun) -> list[ScheduledTaskRun]:
         """Claim an event run with its task's other pending events, and start them as one.
@@ -951,7 +972,7 @@ class PersistentTaskScheduler:
         if task.session_mode == "continue" and task.session_id is not None:
             # Until the session shows this turn, the task's other events must not go in too.
             reservation = (run.workspace_id, run.scheduled_task_id)
-            self._delivering[reservation] = None
+            self._delivering[reservation] = _Delivery(leader=run.id)
         self._start(task, run, followers, reservation=reservation)
         _log_event(
             _logger.info,
@@ -1560,7 +1581,7 @@ class PersistentTaskScheduler:
         """
         if self._stopped:
             if reservation is not None:
-                self._delivering.pop(reservation, None)
+                self._release(reservation, run.id)
             return
         key = (run.workspace_id, run.id)
         startup = asyncio.create_task(self._execute(task, run, followers, reservation=reservation))
@@ -1595,13 +1616,20 @@ class PersistentTaskScheduler:
         reservation: tuple[int, str] | None = None,
     ) -> None:
         delivered = False
+        # The reservation this startup owns, claimed through its first leader.
+        leader = run.id
 
         def on_delivered(at: float) -> None:
             nonlocal delivered
             delivered = True
-            if reservation is not None and self._delivering.get(reservation, 0) is None:
+            delivery = self._delivering.get(reservation) if reservation is not None else None
+            if (
+                delivery is not None
+                and delivery.leader == leader
+                and delivery.handoff_ends is None
+            ):
                 # The handoff runs from when the prompt went in, not from the write.
-                self._delivering[reservation] = at + EVENT_HANDOFF_SECONDS
+                delivery.handoff_ends = at + EVENT_HANDOFF_SECONDS
 
         lease = StartupLease(
             self._store,
@@ -1652,7 +1680,7 @@ class PersistentTaskScheduler:
                 heartbeat.cancel()
                 await asyncio.gather(fire, heartbeat, return_exceptions=True)
                 if reservation is not None:
-                    self._end_delivery(reservation, lease.run, delivered=delivered)
+                    self._end_delivery(reservation, leader, lease.run, delivered=delivered)
 
                 def log_unfinished() -> None:
                     if lease.run.status == "starting":
@@ -1673,9 +1701,14 @@ class PersistentTaskScheduler:
                 lease._when_writes_settle(log_unfinished)
 
     def _end_delivery(
-        self, reservation: tuple[int, str], run: ScheduledTaskRun, *, delivered: bool
+        self,
+        reservation: tuple[int, str],
+        leader: str,
+        run: ScheduledTaskRun,
+        *,
+        delivered: bool,
     ) -> None:
-        """End a group's startup, whose prompt may have gone in.
+        """End a group's startup, whose prompt may have gone in, on its own reservation.
 
         A prompt the executor reported delivered started its handoff then, which this
         leaves as it is: running out at :data:`EVENT_HANDOFF_SECONDS` after delivery, or
@@ -1683,14 +1716,21 @@ class PersistentTaskScheduler:
         without that report may have delivered anyway: the session may have taken the
         prompt before the send timed out or the lease was lost. Its handoff starts now.
         Only a startup that never began dispatch is known to have sent nothing, and
-        releases at once.
+        releases at once. A reservation a newer group holds is left alone.
         """
-        if delivered:
+        delivery = self._delivering.get(reservation)
+        if delivered or delivery is None or delivery.leader != leader:
             return
         if run.status in ("succeeded", "running") or run.prompt_dispatch != "not_started":
-            self._delivering[reservation] = self._now() + EVENT_HANDOFF_SECONDS
+            delivery.handoff_ends = self._now() + EVENT_HANDOFF_SECONDS
         else:
-            self._delivering.pop(reservation, None)
+            del self._delivering[reservation]
+
+    def _release(self, reservation: tuple[int, str], leader: str) -> None:
+        """Drop the reservation *leader*'s group holds, if it still holds it."""
+        delivery = self._delivering.get(reservation)
+        if delivery is not None and delivery.leader == leader:
+            del self._delivering[reservation]
 
     async def _fire(self, task: ScheduledTask, lease: StartupLease) -> None:
         await lease.check()
