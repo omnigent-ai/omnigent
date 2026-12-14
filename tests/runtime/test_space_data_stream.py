@@ -32,8 +32,10 @@ async def test_a_change_from_another_thread_reaches_the_space_log_in_order(scope
     hub = SpaceUpdateHub()
     hub.subscribe(SPACE, "alice")
     hub.subscribe(SPACE, "bob")
+    hub.subscribe(OTHER_SPACE, "alice")
     cursor = hub.cursor(SPACE, "alice")
     bob = hub.cursor(SPACE, "bob")
+    other = hub.cursor(OTHER_SPACE, "alice")
 
     _from_thread(hub.publish, SPACE, scope, CHANGE, "alice")
     await _settle()
@@ -55,20 +57,11 @@ async def test_a_change_from_another_thread_reaches_the_space_log_in_order(scope
     # The space's head still advances, so every socket on it is woken to look.
     assert bob.space.head == 1
 
-
-async def test_sequences_are_per_space_and_increase_at_each_commit() -> None:
-    hub = SpaceUpdateHub()
-    hub.subscribe(SPACE, "alice")
-    hub.subscribe(OTHER_SPACE, "alice")
-    first = hub.cursor(SPACE, "alice")
-    other = hub.cursor(OTHER_SPACE, "alice")
-
-    hub.publish(SPACE, "shared", CHANGE, "alice")
-    hub.publish(SPACE, "shared", CHANGE, "alice")
+    # Sequences are per space and increase at each commit; another space's log is untouched.
+    _from_thread(hub.publish, SPACE, scope, CHANGE, "alice")
     await _settle()
-
-    assert [event["seq"] for event in first.space.entries] == [1, 2]
-    assert not other.space.entries
+    assert [event["seq"] for event in log.entries] == [1, 2]
+    assert not other.space.entries and not other.viewer.entries
     assert other.space.head == 0
 
 
@@ -241,6 +234,12 @@ async def test_a_user_past_the_cap_is_refused_until_a_socket_leaves_and_ends_the
     assert hub.unsubscribe(first) is False
     assert hub.unsubscribe(second) is True
 
+    # A space also refuses sockets past its own bound, whoever opens them; another space does not.
+    for index in range(hub_module.MAX_SUBSCRIBERS_PER_SPACE):
+        assert hub.subscribe(OTHER_SPACE, f"user-{index}") is not None
+    assert hub.subscribe(OTHER_SPACE, "one-more") is None
+    assert hub.subscribe(SPACE, "one-more") is not None
+
 
 def test_publishing_after_the_loop_closed_is_ignored() -> None:
     hub = SpaceUpdateHub()
@@ -304,12 +303,3 @@ async def test_closing_a_popular_space_closes_its_sockets_in_chunks() -> None:
 
     assert max(closed_per_turn) <= hub_module.WAKE_CHUNK
     assert sum(closed_per_turn) == 200
-
-
-async def test_a_space_refuses_subscribers_past_its_bound() -> None:
-    hub = SpaceUpdateHub(max_per_viewer=1000)
-    hub_module_cap = hub_module.MAX_SUBSCRIBERS_PER_SPACE
-    for index in range(hub_module_cap):
-        assert hub.subscribe(SPACE, f"user-{index}") is not None
-    assert hub.subscribe(SPACE, "one-more") is None
-    assert hub.subscribe(OTHER_SPACE, "one-more") is not None

@@ -315,9 +315,8 @@ def register_space_permissions_routes(
         add_audit_attrs(target_user_id=grantee)
 
         async def revoke_and_invalidate() -> None:
-            # One unit: once the revoke commits, its invalidation runs, even if the request
-            # is cancelled while the store works. The invalidation itself is idempotent and
-            # cheap (a capacity read on the hub).
+            # Once the revoke commits, schedule its socket re-check even if the request is
+            # cancelled.
             await asyncio.to_thread(store.revoke_for_space, grantee, space.id)
             if on_access_revoked is not None:
                 on_access_revoked(request, space.id)

@@ -2697,11 +2697,31 @@ def test_a_socket_disconnect_while_its_catch_up_is_queued_releases_the_reservati
             socket.send_json(_subscribe(space))
             # One executor thread: the catch-up the grace ends with can only queue behind it.
             pool = ThreadPoolExecutor(max_workers=1)
-            blocker = threading.Event()
+            blocker, blocker_running = threading.Event(), threading.Event()
+
+            def block() -> None:
+                blocker_running.set()
+                blocker.wait(30)
+
+            blocker_job = pool.submit(block)
+            assert blocker_running.wait(10)  # the one worker is busy; the queue is empty
+            submitted: list[str] = []
+            real_submit = pool.submit
+
+            def recording_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
+                # A to_thread job is a partial over the context's run: name the function it runs.
+                inner = fn.args[0] if not hasattr(fn, "__name__") and fn.args else fn
+                submitted.append(getattr(inner, "__name__", ""))
+                return real_submit(fn, *args, **keywords)
+
+            pool.submit = recording_submit  # type: ignore[method-assign]
             client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(pool))
-            blocker_job = pool.submit(blocker.wait, 30)
-            # Let the grace end: the queued catch-up is the socket's pending reservation.
-            time.sleep(3.0)
+            # The grace ends and the socket's catch-up queues behind the blocker: it is the
+            # socket's pending reservation when the socket disconnects.
+            deadline = time.monotonic() + 10
+            while "reset" not in submitted and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert "reset" in submitted, submitted
         # The disconnect cancels the queued job before it starts; freeing the executor runs
         # it to its end, as a joined catch-up must.
         fresh = ThreadPoolExecutor()
@@ -3339,11 +3359,26 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
                     _create(client, space, "Still shared", "c9")
                     assert owner.receive_json()["type"] == "changed"
 
-        # Storage recovered: BOB, whose grant never left, subscribes again.
+        # Storage recovered: BOB, whose grant never left, subscribes again. Removing his grant
+        # now revokes him through real permission resolution, with no injected failure, while
+        # the owner stays connected and still pushes.
         broken["user"] = None
         with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as bob:
             bob.send_json(_subscribe(space))
             assert bob.receive_json()["type"] == "snapshot"
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
+                owner.send_json(_subscribe(space))
+                assert owner.receive_json()["type"] == "snapshot"
+                removed = client.delete(
+                    f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+                )
+                assert removed.status_code == 204, removed.text
+                assert bob.receive_json()["type"] == "revoked"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    bob.receive_json()
+                assert closed.value.code == 4403
+                _create(client, space, "After the revoke", "c10")
+                assert owner.receive_json()["type"] == "changed"
 
 
 def test_a_revoke_with_the_feature_off_schedules_no_recheck(
@@ -3729,36 +3764,6 @@ def test_an_agent_socket_only_from_a_private_session(
                 shared_agent.send_json(_subscribe(space))
                 shared_agent.receive_json()
         assert refused.value.code == 4404
-
-
-def test_a_socket_survives_a_grant_and_is_refused_only_when_its_access_ends(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    # The no-fault journey: removing the member's direct grant revokes them through real
-    # permission resolution, no injected lookup failure, and the owner stays connected.
-    grants = SpaceGrantStore(stores.db_uri)
-    granted = SimpleNamespace(**{**vars(stores), "permissions": grants})
-    with _one_loop_client(granted, tmp_path, features="spaces,space_owner_cache") as client:
-        space = _published_sync(client)
-        _grant_read(client, space, BOB)
-
-        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
-            member.send_json(_subscribe(space))
-            assert member.receive_json()["type"] == "snapshot"
-            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
-                owner.send_json(_subscribe(space))
-                assert owner.receive_json()["type"] == "snapshot"
-
-                removed = client.delete(
-                    f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
-                )
-                assert removed.status_code == 204, removed.text
-                assert member.receive_json()["type"] == "revoked"
-                with pytest.raises(WebSocketDisconnect) as closed:
-                    member.receive_json()
-                assert closed.value.code == 4403
-                _create(client, space, "Still shared", "c9")
-                assert owner.receive_json()["type"] == "changed"
 
 
 def test_a_socket_admission_reads_the_viewers_registration_once(

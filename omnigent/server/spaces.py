@@ -1336,8 +1336,6 @@ def create_spaces_router(
             return
         if not hub.watching_users(space_id):
             return
-        # A revoke: the affected viewers are found off the loop, and the pass stops once
-        # the feature is off: its sockets are closing, and the rest is only database work.
         if space_id in access_passes:
             access_passes[space_id] = True  # the running pass runs once more for this revoke
             return
