@@ -731,6 +731,75 @@ async def test_acp_create_by_an_agent_or_as_a_child_refuses_a_mode_that_skips_ap
     assert "skips approval" in resp.text
 
 
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "agent-request",
+        "child-session",
+        "worker",
+        "automation",
+        "identity",
+        "continuation",
+        "role",
+        "approval-required",
+    ],
+)
+async def test_only_a_persons_own_top_level_create_may_skip_approval(
+    client: httpx.AsyncClient, condition: str
+) -> None:
+    """Each sign of an agent, automation or managed session makes the create not in person.
+
+    **What breaks if this fails**: a session an agent or automation starts takes
+    bypassPermissions, which a steered creator could pick to run unasked.
+    """
+    from starlette.requests import Request
+
+    from omnigent.native.permission_modes import created_session_launch_args
+    from omnigent.planes.api import RoleSessionRequest
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes._sessions.orchestration import _person_creates_top_level
+    from omnigent.server.schemas import SessionCreateRequest
+
+    agent = await create_test_agent(client)
+    source = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert source.status_code == 201, source.text
+    source_conv = get_conversation_store().get_conversation(source.json()["id"])
+    assert source_conv is not None
+    headers = [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), b"runner-token")]
+    request = Request({"type": "http", "headers": headers if condition == "agent-request" else []})
+    body = SessionCreateRequest(
+        agent_id=agent["id"],
+        parent_session_id=source_conv.id if condition == "child-session" else None,
+    )
+    role = RoleSessionRequest(
+        workspace_id=1,
+        project_id="a" * 32,
+        identity_id="b" * 32,
+        start_key="start",
+        user_id=None,
+        title="Role",
+    )
+    signs: dict[str, Any] = {
+        "created_by": source_conv if condition == "worker" else None,
+        "created_by_scheduled_task_id": "task-1" if condition == "automation" else None,
+        "identity_source_session_id": source_conv.id if condition == "identity" else None,
+        "continuation": source_conv if condition == "continuation" else None,
+        "role_session": role if condition == "role" else None,
+        "approval_required": condition == "approval-required",
+    }
+    in_person = Request({"type": "http", "headers": []})
+    plain = SessionCreateRequest(agent_id=agent["id"])
+    unset = {key: (False if key == "approval_required" else None) for key in signs}
+    assert _person_creates_top_level(in_person, plain, **unset)
+
+    person_top_level = _person_creates_top_level(request, body, **signs)
+    assert not person_top_level
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args(
+            "antigravity-acp", "bypassPermissions", person_top_level=person_top_level
+        )
+
+
 async def test_acp_create_without_a_mode_keeps_the_label_absent(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
