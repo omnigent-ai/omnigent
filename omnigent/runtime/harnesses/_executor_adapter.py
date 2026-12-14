@@ -308,6 +308,7 @@ class ExecutorAdapter(HarnessApp):
             model=request.model_override,
             extra=extra,
             factory_role_automation=ctx.factory_role_automation,
+            session_id=ctx.session_id,
         )
         tools = _normalize_tool_schemas(request.tools or [])
         system_prompt = request.instructions or ""

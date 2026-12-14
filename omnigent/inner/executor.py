@@ -114,6 +114,8 @@ class ExecutorConfig:
     :param factory_role_automation: Server-resolved active Factory role signal, or
         ``None`` to keep the executor's last value. Kept out of ``extra`` so it never
         reaches a provider request.
+    :param session_id: The Omnigent session (conversation) this turn belongs to, e.g.
+        ``"conv_abc123"``, whether or not telemetry is on; ``None`` when unknown.
     """
 
     model: str | None = None
@@ -121,6 +123,7 @@ class ExecutorConfig:
     max_tokens: int = 100000
     extra: ExecutorExtra = field(default_factory=dict)
     factory_role_automation: bool | None = None
+    session_id: str | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -37,7 +37,6 @@ from omnigent.inner.executor import (
 )
 from omnigent.onboarding import secrets
 from omnigent.onboarding.configure_models import build_gateway_provider_entry
-from omnigent.runtime.telemetry import session_scope
 
 # Replays the frames `agy acp` 1.5.27 sends: auth-required session/new until
 # `authenticate`, the machine tool name in `name` beside display text in `title`,
@@ -650,9 +649,15 @@ def _claude_fork_transcript(new_message: str) -> list[dict[str, object]]:
 
 
 async def _run_fork(
-    executor: AcpExecutor, record: Path, transcript: list[dict[str, object]]
+    executor: AcpExecutor,
+    record: Path,
+    transcript: list[dict[str, object]],
+    tools: list[dict[str, object]] | None = None,
 ) -> list[dict]:
-    """Run *transcript*'s last message on a fresh session; return the prompt agy received."""
+    """Run *transcript*'s last message on a fresh session; return the prompt agy received.
+
+    The turn belongs to Omnigent session ``conv_fork``; telemetry stays off.
+    """
     from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
 
     messages = _translate_input_to_messages(
@@ -661,11 +666,14 @@ async def _run_fork(
         preserve_content_blocks=executor.preserves_message_content_blocks(),
         preserve_empty_initiating_message=executor.preserves_empty_initiating_message(),
     )
+    config = ExecutorConfig(session_id="conv_fork")
     try:
-        with session_scope("sess_fork"):
-            events = [
-                event async for event in executor.run_turn(messages, [], "OMNIGENT_SYSTEM_PROMPT")
-            ]
+        events = [
+            event
+            async for event in executor.run_turn(
+                messages, tools or [], "OMNIGENT_SYSTEM_PROMPT", config
+            )
+        ]
     finally:
         await executor.close()
     assert isinstance(events[-1], TurnComplete) and events[-1].response == "plain reply"
@@ -698,13 +706,18 @@ async def test_a_fork_from_another_harness_hands_its_conversation_to_agy(
         tmp_path, embedded_context=embedded_context, extension=extension
     )
     assert executor.replays_tool_history()
-    prompt = await _run_fork(executor, record, _claude_fork_transcript("plain: summarize it"))
+    prompt = await _run_fork(
+        executor,
+        record,
+        _claude_fork_transcript("plain: summarize it"),
+        tools=[{"name": "sys_session_get_history"}],
+    )
 
     assert [block["type"] for block in prompt] == block_types
     if embedded_context:
         resource = prompt[-2]["resource"]
-        # Without telemetry no Omnigent session id is bound, so agy's own names the handoff.
-        assert resource["uri"] == "omnigent://session/agy-1/handoff.md"
+        # The Omnigent session names the handoff, not agy's session.
+        assert resource["uri"] == "omnigent://session/conv_fork/handoff.md"
         assert resource["mimeType"] == "text/markdown"
         handoff = resource["text"]
         assert prompt[-1] == {"type": "text", "text": "plain: summarize it"}
@@ -713,6 +726,7 @@ async def test_a_fork_from_another_harness_hands_its_conversation_to_agy(
         assert handoff.endswith("\n\nuser: plain: summarize it")
     assert handoff.startswith("# Earlier in this Omnigent session\n\n" + HANDOFF_BANNER)
     assert "## First request\n\nName the repo." in handoff
+    assert "call `sys_session_get_history` with conversation_id `conv_fork`" in handoff
     assert 'Tool `Bash` command="ls" → completed\n\n```\nREADME.md\n```' in handoff
     assert "**Assistant:**\nThe repo is omnigent." in handoff
     # The system prompt rides in session/new when agy accepts it there, else it leads.
@@ -723,10 +737,9 @@ async def test_a_fork_from_another_harness_hands_its_conversation_to_agy(
 
 @pytest.mark.asyncio
 async def test_a_long_fork_fits_its_handoff_to_the_budget_and_keeps_the_new_message(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """Past the budget, the handoff keeps the first request, recent turns and an index."""
-    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
     transcript = _claude_fork_transcript("plain: " + "n" * (3 * HANDOFF_BUDGET_BYTES))
     first_request = "Name the repo.\n" + "detail " * 500
     transcript[0]["content"] = [{"type": "input_text", "text": first_request}]
@@ -747,7 +760,7 @@ async def test_a_long_fork_fits_its_handoff_to_the_budget_and_keeps_the_new_mess
     executor, record = _wire_executor(tmp_path)
     resource, message = await _run_fork(executor, record, transcript)
 
-    assert resource["resource"]["uri"] == "omnigent://session/sess_fork/handoff.md"
+    assert resource["resource"]["uri"] == "omnigent://session/conv_fork/handoff.md"
     handoff = resource["resource"]["text"]
     assert len(handoff.encode()) <= HANDOFF_BUDGET_BYTES
     assert f"## First request\n\n{first_request}\n" in handoff
@@ -765,10 +778,9 @@ async def test_a_long_fork_fits_its_handoff_to_the_budget_and_keeps_the_new_mess
 
 @pytest.mark.asyncio
 async def test_an_oversized_first_request_is_cut_so_the_handoff_stays_in_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """A first request past its share of the budget is cut; its opening stays as written."""
-    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
     transcript = _claude_fork_transcript("plain: summarize it")
     first_request = "Name the repo.\n" + "x" * (2 * HANDOFF_BUDGET_BYTES)
     transcript[0]["content"] = [{"type": "input_text", "text": first_request}]
