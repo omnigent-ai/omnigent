@@ -287,7 +287,7 @@ def _transient_client(handler, monkeypatch: pytest.MonkeyPatch, *, on: bool) -> 
     else:
         monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
     transport = sdk_rate_limit.RateLimitRetryTransport(httpx.MockTransport(handler))
-    return httpx.AsyncClient(base_url="http://127.0.0.1:9", transport=transport)
+    return httpx.AsyncClient(base_url="http://omnigent.test", transport=transport)
 
 
 @pytest.mark.asyncio
@@ -401,3 +401,38 @@ async def test_without_the_feature_a_gateway_error_and_a_reset_fail_at_once(
             await client.get("/reset")
 
     assert (response.status_code, len(sent), waits) == (503, 2, [])
+
+
+@pytest.mark.asyncio
+async def test_with_the_feature_a_refused_local_server_fails_at_once(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No server listening on this machine isn't a rollout blip: fail fast as without it.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    transport = sdk_rate_limit.RateLimitRetryTransport(httpx.MockTransport(handler))
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:1", transport=transport) as client:
+        with pytest.raises(httpx.ConnectError):
+            await client.get(f"/v1/sessions/{_SESSION}")
+
+    assert waits == []
+
+
+@pytest.mark.asyncio
+async def test_the_feature_applies_to_a_client_built_before_it_was_turned_on(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers = iter([500, 403, 502, 200])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(answers), json={})
+
+    async with _transient_client(handler, monkeypatch, on=False) as client:
+        monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+        # A 500 and a ban still pass straight through; the 502 is ridden out.
+        statuses = [(await client.get("/v1/x")).status_code for _ in range(3)]
+
+    assert (statuses, len(waits)) == ([500, 403, 200], 1)

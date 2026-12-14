@@ -30,21 +30,28 @@ IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
 
 def transient_failure(
-    method: str, *, status: int | None = None, error: httpx.HTTPError | None = None
+    method: str,
+    *,
+    status: int | None = None,
+    error: httpx.HTTPError | None = None,
+    url: httpx.URL | str | None = None,
 ) -> bool:
     """Whether a request of *method* may be re-sent after this failure.
 
-    A connect failure sent nothing, so any request may go again. A 502, 503 or 504, a
-    reset or a read timeout leaves a write's outcome unknown, so only reads and
-    idempotent writes go again.
+    A connect failure sent nothing, so any request may go again, except to this machine:
+    a refused loopback connection means no local server is running, not a rollout blip.
+    A 502, 503 or 504, a reset or a read timeout leaves a write's outcome unknown, so
+    only reads and idempotent writes go again.
 
     :param method: The request's HTTP method, e.g. ``"GET"``.
     :param status: The response status, e.g. ``503``; ``None`` for a transport failure.
     :param error: The transport failure, e.g. an ``httpx.ReadTimeout``.
+    :param url: The request's URL, e.g. ``"http://127.0.0.1:28700/v1/sessions"``;
+        defaults to the one *error* carries.
     :returns: ``True`` when the policy re-sends it.
     """
     if error is not None and clearly_unaccepted(error):
-        return True
+        return not _is_loopback(url if url is not None else _failed_url(error))
     if method.upper() not in IDEMPOTENT_METHODS:
         return False
     if error is not None:
@@ -53,6 +60,21 @@ def transient_failure(
             (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.WriteError),
         )
     return status in TRANSIENT_STATUSES
+
+
+def _failed_url(error: httpx.HTTPError) -> httpx.URL | None:
+    """Return the URL of the request *error* failed, or ``None`` when it carries none."""
+    try:
+        return error.request.url
+    except RuntimeError:  # raised below the client, before httpx attaches the request
+        return None
+
+
+def _is_loopback(url: httpx.URL | str | None) -> bool:
+    """Whether *url* addresses this machine, e.g. ``http://127.0.0.1:28700``."""
+    from omnigent_client._http import is_loopback_url
+
+    return url is not None and is_loopback_url(str(url))
 
 
 def transient_retries_enabled() -> bool:

@@ -357,3 +357,25 @@ def test_with_the_feature_a_reset_lookup_is_sent_again(
     response = send_waiting_out_rate_limits(send, method="GET")
 
     assert (response.status_code, len(sent)) == (200, 2)
+
+
+def test_with_the_feature_a_redirected_write_is_not_resent_after_a_connect_failure(
+    virtual_time: _VirtualTime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The POST was taken before the redirect; a failed redirected GET says nothing else.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    posts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(1)
+            return httpx.Response(303, headers={"location": "/v1/read"})
+        raise httpx.ConnectError("refused", request=request)
+
+    client = RateLimitRetryingClient(
+        transport=httpx.MockTransport(handler), base_url="http://s", follow_redirects=True
+    )
+    with client, pytest.raises(httpx.ConnectError):
+        client.post("/v1/write", json={"text": "hi"})
+
+    assert (len(posts), virtual_time.sleeps) == (1, [])

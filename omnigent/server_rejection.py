@@ -177,21 +177,28 @@ def send_waiting_out_rate_limits(
     :returns: The first response that is not a re-sendable 429, else the last 429.
     :raises httpx.TransportError: The last transport failure, once the budget is spent.
     """
-    transient = method is not None and transient_retries_enabled()
+
+    def transient(**failure: Any) -> bool:
+        # Read at each failure, so the feature applies from the moment it is turned on.
+        return (
+            method is not None
+            and transient_failure(method, **failure)
+            and transient_retries_enabled()
+        )
+
     pacer: _RateLimitPacer | None = None
     while True:
         response: httpx.Response | None = None
         try:
             response = send()
         except httpx.TransportError as error:
-            if not (transient and transient_failure(method or "", error=error)):
+            if not transient(error=error):
                 raise
             failure: httpx.TransportError | None = error
         else:
             failure = None
             if (stop is not None and stop.is_set()) or not (
-                resendable(response)
-                or (transient and transient_failure(method or "", status=response.status_code))
+                resendable(response) or transient(status=response.status_code)
             ):
                 return response
         pacer = pacer or _RateLimitPacer()
@@ -244,8 +251,14 @@ class RateLimitRetryingClient(httpx.Client):
         :returns: The first response that is not a re-sendable 429, else the last 429.
         """
         send_once = super().send
+        follow = kwargs.get("follow_redirects")
+        if not isinstance(follow, bool):  # unset, or httpx.USE_CLIENT_DEFAULT
+            follow = self.follow_redirects
+        # A failure after a redirect doesn't say whether the original request was taken,
+        # so only an unredirected request rides out transient failures.
+        transient_method = None if follow or not _rereadable(request) else request.method
         return send_waiting_out_rate_limits(
             lambda: send_once(request, **kwargs),
             resendable=lambda response: _resendable_rate_limit(request, response),
-            method=request.method if _rereadable(request) else None,
+            method=transient_method,
         )

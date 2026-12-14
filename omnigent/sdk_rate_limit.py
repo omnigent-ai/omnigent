@@ -71,7 +71,6 @@ class RateLimitRetryTransport(httpx.AsyncBaseTransport):
     def __init__(self, transport: httpx.AsyncBaseTransport) -> None:
         self._transport = transport
         self._backoff_s = _INITIAL_BACKOFF_S
-        self._transient = transient_retries_enabled()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Send *request*, waiting out each 429 while the retry budget lasts.
@@ -90,9 +89,9 @@ class RateLimitRetryTransport(httpx.AsyncBaseTransport):
                 response = await self._transport.handle_async_request(request)
             except httpx.TransportError as error:
                 if not (
-                    self._transient
-                    and transient_failure(request.method, error=error)
+                    transient_failure(request.method, error=error, url=request.url)
                     and _resendable(request)
+                    and transient_retries_enabled()
                 ):
                     raise
                 failure: httpx.TransportError | None = error
@@ -100,7 +99,8 @@ class RateLimitRetryTransport(httpx.AsyncBaseTransport):
                 failure = None
                 status = response.status_code
                 retryable = status == 429 or (
-                    self._transient and transient_failure(request.method, status=status)
+                    transient_failure(request.method, status=status)
+                    and transient_retries_enabled()
                 )
                 if not retryable:
                     self._backoff_s = _INITIAL_BACKOFF_S
