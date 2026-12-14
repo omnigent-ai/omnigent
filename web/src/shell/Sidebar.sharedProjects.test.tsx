@@ -3,6 +3,7 @@
 import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -250,11 +251,17 @@ it.each(["project home", "Factory Lead session"])(
     const shared = await screen.findByTitle(`Shared project: ${other.name}`);
     expect(shared).toHaveTextContent(`${other.name}Casey Morgan`);
     const action = within(shared.parentElement!).getByRole("button", {
-      name: "Show projects shared with you",
+      name: "Show projects shared with me",
     });
-    expect(within(action).getByLabelText("Shared project")).toBeInTheDocument();
+    expect(action).toHaveTextContent(/^Show shared$/);
+    expect(action.closest("a")).toBeNull();
+    if (page === "Factory Lead session") fireEvent.focus(action);
+    else await userEvent.hover(action);
+    expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
+      /^Show projects shared with me$/,
+    );
     expect(shared).not.toContainElement(action);
-    expect(screen.getAllByRole("button", { name: "Show projects shared with you" })).toEqual([
+    expect(screen.getAllByRole("button", { name: "Show projects shared with me" })).toEqual([
       action,
     ]);
     expect(screen.getAllByTitle(/^Shared project:/)).toHaveLength(1);
@@ -289,13 +296,13 @@ it("remembers the open shared project's quick action after reloading", async () 
   fireEvent.click(screen.getByRole("link", { name: "Open shared project" }));
   await screen.findByTitle(`Shared project: ${other.name}`);
   expect(sharing.sharedListRequests).toBe(0);
-  const action = screen.getByRole("button", { name: "Show projects shared with you" });
+  const action = screen.getByRole("button", { name: "Show projects shared with me" });
   expect.soft(action.closest("a")).toBeNull();
-  expect.soft(action).toHaveTextContent(/^$/);
+  expect.soft(action).toHaveTextContent(/^Show shared$/);
   const propagatedClick = vi.fn();
   document.addEventListener("click", propagatedClick);
   const location = screen.getByTestId("opened-location").textContent;
-  fireEvent.click(action);
+  expect(fireEvent.click(action)).toBe(false);
   document.removeEventListener("click", propagatedClick);
   expect
     .soft({
@@ -306,6 +313,10 @@ it("remembers the open shared project's quick action after reloading", async () 
     .toEqual({ owner: "all", location, propagatedClicks: 0 });
   await waitFor(() => expect(sharing.sharedListRequests).toBeGreaterThan(0));
   expect.soft(screen.queryByRole("button", { name: own.name })).toBeVisible();
+  fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+  fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+  expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "true");
   remount();
   await screen.findByTitle(`Shared project: ${other.name}`);
   expect.soft(screen.queryByRole("button", { name: own.name })).toBeVisible();
