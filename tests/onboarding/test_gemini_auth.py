@@ -10,9 +10,10 @@ that covers agy 1.5.x, which can likewise keep OAuth in the Secret Service and
 write no token file. The Linux file shape was confirmed live against agy
 1.0.10 on k3s; the Linux keyring shape was confirmed live against agy 1.5.30.
 
-The Linux keyring fallback is presence-only: it never reads the token's
-value, so there is no whitespace/empty-string edge case to cover there (unlike
-the file check, which does read a value and is covered for that below).
+The Linux keyring fallback applies the same stripped-non-empty rule as the
+file check to the secret it reads, but only inside its own short-lived
+subprocess — the value itself never crosses back into this process, in tests
+or in production.
 """
 
 from __future__ import annotations
@@ -45,19 +46,53 @@ def _fake_secretstorage_module(items):
     """Build a stand-in for ``secretstorage`` whose ``search_items`` yields *items*.
 
     :mod:`omnigent.onboarding.gemini_auth` imports ``secretstorage`` lazily
-    inside :func:`~omnigent.onboarding.gemini_auth._agy_linux_keyring_present_sync`,
+    inside :func:`~omnigent.onboarding.gemini_auth._agy_linux_keyring_usable_sync`,
     so swapping ``sys.modules["secretstorage"]`` (rather than an attribute on
     ``ga``) is what that import actually resolves to.
 
     :param items: The sequence ``search_items`` should yield (empty for "no
-        matching entry"); any single truthy placeholder is enough since the
-        real code only checks for a first element, never reads it.
+        matching entry"); build each with :func:`_fake_secretstorage_item`.
     :returns: An object usable in place of the ``secretstorage`` module.
     """
     connection = SimpleNamespace(close=lambda: None)
     return SimpleNamespace(
         dbus_init=lambda: connection,
         search_items=lambda connection, attributes: iter(items),
+    )
+
+
+def _fake_secretstorage_item(*, locked: bool, secret: bytes | None = None):
+    """Build a stand-in for a ``secretstorage.Item``, tracking calls made on it.
+
+    ``locked`` and ``secret`` is the state a test wants to simulate;
+    ``.calls`` records whether ``get_secret``/``unlock`` were actually
+    invoked, so a test can assert "never called" directly rather than relying
+    on an exception — the code under test has a broad ``except Exception``
+    around this item, which would otherwise silently swallow a raised
+    AssertionError and turn a real bug into a passing test.
+
+    :param locked: What ``is_locked()`` returns.
+    :param secret: What ``get_secret()`` returns; omit for a locked item that
+        must never call it.
+    :returns: A fake item with ``is_locked``, ``get_secret``, ``unlock``, and
+        a ``calls`` dict of booleans keyed by those same three names.
+    """
+    calls = {"is_locked": False, "get_secret": False, "unlock": False}
+
+    def _is_locked() -> bool:
+        calls["is_locked"] = True
+        return locked
+
+    def _get_secret() -> bytes:
+        calls["get_secret"] = True
+        assert secret is not None, "get_secret() called on an item with no secret configured"
+        return secret
+
+    def _unlock() -> None:
+        calls["unlock"] = True
+
+    return SimpleNamespace(
+        is_locked=_is_locked, get_secret=_get_secret, unlock=_unlock, calls=calls
     )
 
 
@@ -330,7 +365,7 @@ def test_linux_explicit_creds_path_skips_keyring_fallback(
 
 
 # ---------------------------------------------------------------------------
-# _agy_linux_keyring_present_sync — the presence-only, prompt-free check.
+# _agy_linux_keyring_usable_sync — the prompt-free usability check.
 #
 # Has no process-specific behavior (it is only ever imported and called, by
 # this module's own subprocess command and by the tests below), so it is
@@ -338,30 +373,83 @@ def test_linux_explicit_creds_path_skips_keyring_fallback(
 # ---------------------------------------------------------------------------
 
 
-def test_agy_linux_keyring_present_sync_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A matching Secret Service item reads as present."""
+def test_agy_linux_keyring_usable_sync_unlocked_non_empty_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unlocked matching item with a non-empty secret reads as usable."""
 
     def _search_items(connection: object, attributes: dict[str, str]) -> object:
         assert attributes == {
             "service": ga._AGY_LINUX_KEYRING_SERVICE,
             "username": ga._AGY_LINUX_KEYRING_USERNAME,
         }
-        return iter([object()])
+        return iter([_fake_secretstorage_item(locked=False, secret=b"ya29.secret")])
 
     fake = SimpleNamespace(
         dbus_init=lambda: SimpleNamespace(close=lambda: None), search_items=_search_items
     )
     monkeypatch.setitem(sys.modules, "secretstorage", fake)
-    assert ga._agy_linux_keyring_present_sync() is True
+    assert ga._agy_linux_keyring_usable_sync() is True
 
 
-def test_agy_linux_keyring_present_sync_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("blank", [b"", b"   ", b"\t\n"])
+def test_agy_linux_keyring_usable_sync_unlocked_blank_not_usable(
+    monkeypatch: pytest.MonkeyPatch, blank: bytes
+) -> None:
+    """An unlocked item whose secret is empty or whitespace-only is not usable.
+
+    Mirrors ``_file_carries_token``'s stripped-non-empty rule: without it, a
+    blank stored value would read as a usable credential that isn't actually
+    usable (the pass-1 false positive the round-3 review flagged).
+    """
+    item = _fake_secretstorage_item(locked=False, secret=blank)
+    monkeypatch.setitem(sys.modules, "secretstorage", _fake_secretstorage_module([item]))
+    assert ga._agy_linux_keyring_usable_sync() is False
+
+
+def test_agy_linux_keyring_usable_sync_undecodable_secret_not_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A secret that fails to decode as UTF-8 is not usable, not an error."""
+    item = _fake_secretstorage_item(locked=False, secret=b"\xff\xfe")
+    monkeypatch.setitem(sys.modules, "secretstorage", _fake_secretstorage_module([item]))
+    assert ga._agy_linux_keyring_usable_sync() is False
+
+
+def test_agy_linux_keyring_usable_sync_locked_not_usable_skips_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A locked item is not usable, and its secret is never read nor unlocked
+    — ``get_secret()``/``unlock()`` would be the prompt-risking calls."""
+    item = _fake_secretstorage_item(locked=True)
+    monkeypatch.setitem(sys.modules, "secretstorage", _fake_secretstorage_module([item]))
+    assert ga._agy_linux_keyring_usable_sync() is False
+    assert item.calls["get_secret"] is False
+    assert item.calls["unlock"] is False
+
+
+def test_agy_linux_keyring_usable_sync_mixed_locked_and_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Several matching items, one locked and one usable: still usable
+    overall, and the locked item's secret is still never touched."""
+    locked_item = _fake_secretstorage_item(locked=True)
+    usable_item = _fake_secretstorage_item(locked=False, secret=b"ya29.secret")
+    monkeypatch.setitem(
+        sys.modules, "secretstorage", _fake_secretstorage_module([locked_item, usable_item])
+    )
+    assert ga._agy_linux_keyring_usable_sync() is True
+    assert locked_item.calls["get_secret"] is False
+    assert locked_item.calls["unlock"] is False
+
+
+def test_agy_linux_keyring_usable_sync_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     """No matching item (``search_items`` yields nothing) reads as absent."""
     monkeypatch.setitem(sys.modules, "secretstorage", _fake_secretstorage_module([]))
-    assert ga._agy_linux_keyring_present_sync() is False
+    assert ga._agy_linux_keyring_usable_sync() is False
 
 
-def test_agy_linux_keyring_present_sync_backend_unavailable(
+def test_agy_linux_keyring_usable_sync_backend_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A D-Bus/backend failure (no session, locked out entirely) reads as
@@ -372,33 +460,16 @@ def test_agy_linux_keyring_present_sync_backend_unavailable(
 
     fake = SimpleNamespace(dbus_init=_raise, search_items=lambda connection, attributes: iter([]))
     monkeypatch.setitem(sys.modules, "secretstorage", fake)
-    assert ga._agy_linux_keyring_present_sync() is False
+    assert ga._agy_linux_keyring_usable_sync() is False
 
 
-def test_agy_linux_keyring_present_sync_missing_dependency(
+def test_agy_linux_keyring_usable_sync_missing_dependency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A missing ``secretstorage`` package (optional dependency not
     installed, or a different backend such as kwallet) reads as absent."""
     monkeypatch.setitem(sys.modules, "secretstorage", None)
-    assert ga._agy_linux_keyring_present_sync() is False
-
-
-def test_agy_linux_keyring_present_sync_never_unlocks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The search path never touches a secret value or an unlock call.
-
-    ``search_items`` only yields opaque item handles; a stand-in whose items
-    raise if anything beyond "exists" is touched on them proves this function
-    reads no further than presence.
-    """
-
-    class _NoTouch:
-        def __getattr__(self, name: str) -> object:
-            raise AssertionError(f"must not access {name!r} on a found item")
-
-    fake = _fake_secretstorage_module([_NoTouch()])
-    monkeypatch.setitem(sys.modules, "secretstorage", fake)
-    assert ga._agy_linux_keyring_present_sync() is True
+    assert ga._agy_linux_keyring_usable_sync() is False
 
 
 # ---------------------------------------------------------------------------
@@ -483,8 +554,8 @@ def test_agy_linux_keyring_has_token_real_subprocess_exit_code(
     exit code to the right boolean. The probe command here is a stand-in for
     the production one — it exits deterministically instead of depending on
     this host's (or CI's) actual Secret Service state — so this test proves
-    the subprocess plumbing itself, complementing the in-process presence
-    tests above, which already cover ``_agy_linux_keyring_present_sync``'s
+    the subprocess plumbing itself, complementing the in-process usability
+    tests above, which already cover ``_agy_linux_keyring_usable_sync``'s
     own logic against a fake backend.
     """
     monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _REAL_AGY_LINUX_KEYRING_HAS_TOKEN)
@@ -511,22 +582,31 @@ def test_agy_linux_keyring_has_token_real_subprocess_times_out(
 
 
 # ---------------------------------------------------------------------------
-# Integrated: gemini_login_detected() through the real presence check, not a
+# Integrated: gemini_login_detected() through the real usability check, not a
 # stub, against a fake ``secretstorage`` module (in-process, per the round-2
 # non-blocking suggestion — the subprocess boundary itself is covered above).
 # ---------------------------------------------------------------------------
 
 
 def test_linux_keyring_login_detected_integrated(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``gemini_login_detected()`` drives the real presence check in-process,
-    rather than stubbing ``_agy_linux_keyring_has_token``/``run_isolated``
-    away as the wiring tests above do."""
+    """``gemini_login_detected()`` drives the real usability check in-process
+    against a fake ``secretstorage`` module, rather than stubbing
+    ``_agy_linux_keyring_has_token`` itself away as the wiring tests above
+    do. ``run_isolated`` is faked to call ``_agy_linux_keyring_usable_sync``
+    directly instead of actually spawning a subprocess — a real child process
+    could not see this test's faked ``secretstorage`` module anyway, so the
+    real-subprocess tests above cover that boundary for real instead.
+    """
     monkeypatch.setattr(ga.sys, "platform", "linux")
     monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _REAL_AGY_LINUX_KEYRING_HAS_TOKEN)
+    item = _fake_secretstorage_item(locked=False, secret=b"ya29.secret")
+    monkeypatch.setitem(sys.modules, "secretstorage", _fake_secretstorage_module([item]))
     monkeypatch.setattr(
         ga,
         "run_isolated",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, b"", b""),
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args, 0 if ga._agy_linux_keyring_usable_sync() else 1, b"", b""
+        ),
     )
     assert ga.gemini_login_detected() is True
 
