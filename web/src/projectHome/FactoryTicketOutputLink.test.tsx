@@ -18,8 +18,16 @@ it("renders an external link without pull-request labels", () => {
 
 // Non-image file and saved-link outputs both name a row, with its title or filename.
 it.each([
-  { row: "file", payload: { file_id: "3".repeat(32), filename: "notes.txt", title: "notes.txt" }, name: "notes.txt" },
-  { row: "link", payload: { file_id: "4".repeat(32), filename: "link", title: "Tracker doc" }, name: "Tracker doc" },
+  {
+    row: "file",
+    payload: { file_id: "3".repeat(32), filename: "notes.txt", title: "notes.txt" },
+    name: "notes.txt",
+  },
+  {
+    row: "link",
+    payload: { file_id: "4".repeat(32), filename: "link", title: "Tracker doc" },
+    name: "Tracker doc",
+  },
 ])("renders a $row output as a named file row", ({ payload, name }) => {
   render(
     <FactoryTicketOutputLink
