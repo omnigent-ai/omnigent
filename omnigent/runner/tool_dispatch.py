@@ -6061,6 +6061,10 @@ async def _execute_reminder_set(
     )
 
 
+# A listed prompt is cut to this; listing one task by id returns its whole prompt.
+_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS = 300
+
+
 async def _execute_scheduled_task_tool(
     tool_name: str,
     arguments: str,
@@ -6151,7 +6155,17 @@ async def _execute_scheduled_task_tool(
                         "projects; retry without project_name or project_id"
                     }
                 )
-        if tool_name == "sys_scheduled_task_list":
+        if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is not None:
+            task_url = _scheduled_task_url(args["scheduled_task_id"])
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: scheduled_task_id must be an id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.get(task_url, timeout=30.0)
+        elif tool_name == "sys_scheduled_task_list":
             # Includes reminders, which the list leaves out by default, so an agent
             # can find one to cancel.
             resp = await server_client.get(
@@ -6292,7 +6306,25 @@ async def _execute_scheduled_task_tool(
         return json.dumps(
             {"error": f"server returned {resp.status_code}", "details": resp.text[:1000]}
         )
+    if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is None:
+        return json.dumps(_with_prompt_previews(resp.json()))
     return json.dumps(resp.json())
+
+
+def _with_prompt_previews(listing: object) -> object:
+    """Replace each listed task's prompt with a bounded preview and whether it was cut."""
+    if not isinstance(listing, dict) or not isinstance(listing.get("scheduled_tasks"), list):
+        return listing
+    tasks: list[object] = []
+    for task in listing["scheduled_tasks"]:
+        if isinstance(task, dict) and isinstance(task.get("prompt"), str):
+            prompt = task["prompt"]
+            summary = {key: value for key, value in task.items() if key != "prompt"}
+            summary["prompt_preview"] = prompt[:_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS]
+            summary["prompt_truncated"] = len(prompt) > _SCHEDULED_TASK_PROMPT_PREVIEW_CHARS
+            task = summary
+        tasks.append(task)
+    return {**listing, "scheduled_tasks": tasks}
 
 
 # Item fields sys_user_inbox_list returns; the full body stays in the Inbox.

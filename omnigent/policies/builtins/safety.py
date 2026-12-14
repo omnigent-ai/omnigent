@@ -487,7 +487,10 @@ def scheduled_task_review_error(
     missing = sorted(required.difference(args))
     if require_complete and missing:
         if action == "update":
-            hint = "List the task and retry with its full prompt and permission_mode."
+            hint = (
+                "Get the task with sys_scheduled_task_list and its scheduled_task_id, then "
+                "retry with its full prompt and permission_mode."
+            )
         elif runs_workflow:
             hint = f"Retry with permission_mode: {_PERMISSION_MODE_VALUES}."
         else:
