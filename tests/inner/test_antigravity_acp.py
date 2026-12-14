@@ -114,6 +114,25 @@ for line in sys.stdin:
                 "type": "text", "text": reply}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
+        if "split error" in text:
+            # agy can send the ⚠ and the error code in separate chunks.
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": "\n⚠ "}})
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text",
+                                         "text": "NOT_FOUND (code 404): Requested entity "
+                                                 "was not found."}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if "late warning" in text:
+            # A reply whose ⚠ line comes well after its opening text is ordinary text.
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": "x" * 250}})
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text",
+                                         "text": "⚠ NOT_FOUND (code 404): quoted in a reply"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
         if "linger" in text:
             # The final answer comes after the last update, once the executor is waiting.
             update("agy-1", {"sessionUpdate": "agent_message_chunk",
@@ -244,6 +263,58 @@ async def test_a_turn_ends_as_soon_as_its_last_prompt_answers(tmp_path: Path) ->
     assert isinstance(events[-1], TurnComplete)
     assert events[-1].response == "lingering reply"
     assert elapsed < 1.0, f"turn took {elapsed:.2f}s after its answer"
+
+
+@pytest.mark.asyncio
+async def test_agy_error_line_split_across_chunks_fails_the_turn(tmp_path: Path) -> None:
+    executor, _record = _wire_executor(tmp_path)
+    try:
+        events = await _run(executor, "split error")
+    finally:
+        await executor.close()
+
+    assert not [e for e in events if isinstance(e, TurnComplete)]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert [e.message for e in errors] == [
+        "⚠ NOT_FOUND (code 404): Requested entity was not found."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_warning_line_late_in_a_reply_is_ordinary_text(tmp_path: Path) -> None:
+    executor, _record = _wire_executor(tmp_path)
+    try:
+        events = await _run(executor, "late warning")
+    finally:
+        await executor.close()
+
+    assert not [e for e in events if isinstance(e, ExecutorError)]
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response.endswith("⚠ NOT_FOUND (code 404): quoted in a reply")
+
+
+@pytest.mark.asyncio
+async def test_a_steer_sent_after_turn_complete_is_refused_without_closing_the_generator(
+    tmp_path: Path,
+) -> None:
+    """The adapter stops reading at TurnComplete and does not close the generator.
+
+    A message arriving in that gap must not be sent into the finished turn.
+    """
+    executor, record = _wire_executor(tmp_path)
+    turn = executor.run_turn([{"role": "user", "content": "plain done"}], [], "")
+    try:
+        events = []
+        async for event in turn:
+            events.append(event)
+            if isinstance(event, TurnComplete):
+                break
+        assert await executor.enqueue_session_message("session", "too late") is False
+    finally:
+        await turn.aclose()
+        await executor.close()
+
+    assert _prompt_texts(record) == ["plain done"]
 
 
 @pytest.mark.asyncio

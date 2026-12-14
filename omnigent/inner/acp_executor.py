@@ -187,6 +187,9 @@ except ValueError as exc:
 if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
     raise ValueError(_PROMPT_TIMEOUT_ERR)
 
+# How much of a reply's opening text is checked for an agent's error shape.
+_TURN_ERROR_PROBE_CHARS = 200
+
 # Idle timeout for the initial ACP handshake (initialize / session setup).
 _INIT_TIMEOUT_SECONDS = 30.0
 
@@ -2119,6 +2122,17 @@ class AcpExecutor(Executor):
         await self._send_prompt(session_id, first)
         # Steers are accepted only once the first prompt is on the wire, so they follow it.
         queue_get: asyncio.Task[_AcpJsonObject] | None = None
+        error_probe = ""
+
+        def close_turn() -> None:
+            """Refuse further steers and drop the queue wait, before the turn's last event."""
+            nonlocal queue_get
+            if queue_get is not None:
+                queue_get.cancel()
+                queue_get = None
+            if self._turn_prompts is turns:
+                self._turn_prompts = None
+
         self._turn_prompts = turns
         try:
             deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
@@ -2128,8 +2142,16 @@ class AcpExecutor(Executor):
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    close_turn()
                     yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
                     return
+
+                reader = self._reader_task
+                if reader is not None and reader.done():
+                    # The agent's stdout closed: nothing will answer what is still outstanding.
+                    for turn in turns.values():
+                        if not turn.future.done():
+                            turn.future.set_exception(EOFError("ACP subprocess closed stdout"))
 
                 # Complete only once every prompt of this turn has answered and the queue is
                 # drained, so trailing chunks aren't truncated. A steer may answer before the
@@ -2146,7 +2168,15 @@ class AcpExecutor(Executor):
                             del turns[turn.request_id]
                         for turn in refused:
                             resent = self._start_prompt(turns, turn.blocks, turn.input_item_id)
-                            await self._send_prompt(session_id, resent)
+                            try:
+                                await self._send_prompt(session_id, resent)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("acp[%s] resend failed: %s", self._config.name, exc)
+                                close_turn()
+                                yield ExecutorError(
+                                    message=f"ACP prompt could not be sent: {exc}", retryable=True
+                                )
+                                return
                         continue
                     responses: list[_AcpJsonObject] = []
                     for turn in turns.values():
@@ -2154,6 +2184,7 @@ class AcpExecutor(Executor):
                             responses.append(turn.future.result())
                         except Exception as exc:
                             logger.exception("ACP process response retrieval failed")
+                            close_turn()
                             self._reset_session_state()
                             yield ExecutorError(
                                 message=f"ACP process error: {exc}", retryable=True
@@ -2163,31 +2194,38 @@ class AcpExecutor(Executor):
                         (response for response in responses if "error" in response), None
                     )
                     if failed is not None:
+                        close_turn()
                         error_msg = failed["error"].get("message", "Unknown ACP error")
                         if "Session not found" in error_msg:
                             self._reset_session_state()
                         yield ExecutorError(message=error_msg, retryable=True)
                         return
                     if turn_error is not None:
+                        close_turn()
                         yield ExecutorError(message=turn_error, retryable=True)
                         return
                     result = responses[-1].get("result", {})
                     usage = (
                         self._usage_with_active_model(result) if isinstance(result, dict) else None
                     )
+                    close_turn()
                     # In-process every turn; the runner posts only a list the server lacks.
                     if self._advertised_models is not None:
                         yield ModelOptionsReported(models=self._model_options())
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)
                     return
 
-                # Wake on the next notification or on any outstanding answer, so the turn ends
-                # as soon as its last prompt answers. The get task is kept across wake-ups.
+                # Wake on the next notification, any outstanding answer, or the agent's exit,
+                # so the turn ends as soon as its last prompt answers. The get task is kept
+                # across wake-ups.
                 if queue_get is None:
                     queue_get = asyncio.ensure_future(self._queue.get())
-                answers = {turn.future for turn in turns.values() if not turn.future.done()}
+                waits: set[asyncio.Future[_AcpJsonObject] | asyncio.Future[None]] = {queue_get}
+                waits.update(turn.future for turn in turns.values() if not turn.future.done())
+                if reader is not None and not reader.done():
+                    waits.add(reader)
                 await asyncio.wait(
-                    {queue_get, *answers},
+                    waits,
                     timeout=min(remaining, 2.0),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
@@ -2203,10 +2241,13 @@ class AcpExecutor(Executor):
                     update = params.get("update", {})
                     for event in self._handle_session_update(update):
                         if isinstance(event, TextChunk):
-                            error_text = self._turn_error_text(event.text)
-                            if error_text is not None:
-                                turn_error = error_text
-                                continue
+                            # Classify the reply's opening text only: an error line can span
+                            # chunks, and a ⚠ line later in a reply is ordinary text.
+                            if turn_error is None and len(error_probe) < _TURN_ERROR_PROBE_CHARS:
+                                error_probe += event.text
+                                turn_error = self._turn_error_text(error_probe)
+                                if turn_error is not None:
+                                    continue
                             accumulated_text.append(event.text)
                         yield event
                 elif notification.get("id") is not None and notification.get("method"):
@@ -2217,9 +2258,7 @@ class AcpExecutor(Executor):
                 # Inbound message = progress; reset the idle deadline.
                 deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
         finally:
-            if queue_get is not None:
-                queue_get.cancel()
-            self._turn_prompts = None
+            close_turn()
 
     def _turn_error_text(self, text: str) -> str | None:
         """The error an extension reads from a message chunk, if the agent wrote one."""
@@ -2285,8 +2324,14 @@ class AcpExecutor(Executor):
         True only once an initialize result from an agent that steers (agy 1.5+) is in
         hand and its process is alive. Before that, a mid-turn message waits for the next turn.
         """
+        proc = self._proc
+        reader = self._reader_task
         return (
-            self._steering_supported and self._proc is not None and self._proc.returncode is None
+            self._steering_supported
+            and proc is not None
+            and proc.returncode is None
+            and reader is not None
+            and not reader.done()
         )
 
     async def enqueue_session_message(
@@ -2312,13 +2357,22 @@ class AcpExecutor(Executor):
         )
         try:
             await self._send_prompt(session_id, steer)
+        except asyncio.CancelledError:
+            # Withdraw the steer, then keep the cancellation: the write may have landed, and
+            # swallowing the cancel would leave the adapter's watcher waiting for work forever.
+            self._withdraw_steer(turns, steer)
+            raise
         except Exception as exc:  # noqa: BLE001
             # Treat a failed write as not sent, so the runtime keeps the message for its next turn.
-            turns.pop(steer.request_id, None)
-            self._pending.pop(steer.request_id, None)
+            self._withdraw_steer(turns, steer)
             logger.warning("acp[%s] steer not sent: %s", self._config.name, exc)
             return False
         return True
+
+    def _withdraw_steer(self, turns: dict[int, _PromptTurn], steer: _PromptTurn) -> None:
+        """Forget a steer the turn must not wait on."""
+        turns.pop(steer.request_id, None)
+        self._pending.pop(steer.request_id, None)
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
@@ -2355,19 +2409,23 @@ class AcpExecutor(Executor):
 
     async def close(self) -> None:
         """Allow a cancelled prompt to answer, then terminate the agent subprocess."""
-        if self._cancel_grace_deadline is not None and self._active_prompt_request_id is not None:
-            response = self._pending.get(self._active_prompt_request_id)
+        if self._cancel_grace_deadline is not None:
+            # Every prompt of the open turn, a steer included, must answer its cancel.
+            answers = [turn.future for turn in (self._turn_prompts or {}).values()]
+            if self._active_prompt_request_id is not None:
+                active = self._pending.get(self._active_prompt_request_id)
+                if active is not None:
+                    answers.append(active)
+            undone = [answer for answer in answers if not answer.done()]
             remaining = self._cancel_grace_deadline - asyncio.get_running_loop().time()
-            if response is not None and not response.done():
-                # Keep the reader and stdin alive while the cancelled prompt answers.
-                if remaining > 0:
-                    await asyncio.wait({response}, timeout=remaining)
-                if not response.done():
-                    logger.debug(
-                        "acp[%s] session/prompt %s cancel grace expired without a response",
-                        self._config.name,
-                        self._active_prompt_request_id,
-                    )
+            # Keep the reader and stdin alive while the cancelled prompts answer.
+            if undone and remaining > 0:
+                await asyncio.wait(undone, timeout=remaining)
+            if any(not answer.done() for answer in undone):
+                logger.debug(
+                    "acp[%s] cancelled session/prompt did not answer within the grace period",
+                    self._config.name,
+                )
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._reset_session_state()
