@@ -2133,6 +2133,17 @@ def register_resources_routes(
             and body.get("session_key") == "main"
             and await _caller_owns_session(session_id, request)
         )
+        if is_native_bootstrap:
+            from omnigent.server.server_config import (
+                require_harness_in_allowlist,
+                resolve_allowed_harnesses,
+            )
+
+            allowed = resolve_allowed_harnesses(request)
+            native_agent = native_coding_agent_for_terminal_name(body.get("terminal"))
+            if allowed is not None and native_agent is not None:
+                # The bootstrap launches the native harness this terminal name selects.
+                require_harness_in_allowlist(allowed, native_agent.harness)
         if not is_native_bootstrap:
             spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
             declared = list(spec.terminals or {}) if spec is not None else []

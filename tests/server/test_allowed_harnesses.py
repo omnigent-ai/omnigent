@@ -23,6 +23,7 @@ def _build_app(
     *,
     allowed_harnesses: Any = None,
     server_config: dict[str, Any] | None = None,
+    scheduled: bool = False,
 ) -> Any:
     tmp_path.mkdir(parents=True, exist_ok=True)
     db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
@@ -38,6 +39,16 @@ def _build_app(
         agent_cache=agent_cache,
         file_store=file_store,
     )
+    scheduled_options: dict[str, Any] = {}
+    if scheduled:
+        from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+            SqlAlchemyScheduledTaskStore,
+        )
+
+        scheduled_options = {
+            "scheduled_task_store": SqlAlchemyScheduledTaskStore(db_uri),
+            "automations": True,
+        }
     return create_app(
         agent_store=agent_store,
         conversation_store=conversation_store,
@@ -47,7 +58,21 @@ def _build_app(
         default_agents_seeded=True,
         allowed_harnesses=allowed_harnesses,
         server_config={} if server_config is None else server_config,
+        **scheduled_options,
     )
+
+
+def _count_agent_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every agent-row read made through the SQLAlchemy agent store, in order."""
+    reads: list[str] = []
+    real_get = SqlAlchemyAgentStore.get
+
+    def _counting_get(self: SqlAlchemyAgentStore, agent_id: str) -> Any:
+        reads.append(agent_id)
+        return real_get(self, agent_id)
+
+    monkeypatch.setattr(SqlAlchemyAgentStore, "get", _counting_get)
+    return reads
 
 
 @pytest.mark.parametrize(
@@ -2542,6 +2567,9 @@ async def test_allowed_codex_side_chat_reads_parent_once(
             },
         )
         store.set_runner_id(child.id, "runner_side")
+        # A child without a display name schedules its own background summary, which reads
+        # the parent on another task; name it so the count covers only this request.
+        store.set_task_summary(child.id, "Side chat")
         watched["parent_id"] = parent_id
         before = len(parent_reads)
         resp = await client.post(f"/v1/sessions/{child.id}/events", json=message)
@@ -2669,3 +2697,481 @@ async def test_oversized_replacement_tree_is_refused_under_allowlist(
         )
     assert put_resp.status_code == 400, put_resp.text
     assert "too many sub-agents" in put_resp.text
+
+
+async def test_named_head_replacement_searches_heads_off_the_loop_after_the_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A named-head replacement searches off the loop; an oversized one is refused before that."""
+    import asyncio
+    import uuid
+
+    from omnigent.runtime import workflow
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes.sessions import routes_agent
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+
+    app = _build_app(tmp_path, allowed_harnesses=["claude-native", "codex"])
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_id = uuid.uuid4().hex
+    bundle_key = f"{agent_id}/bundle.tar.gz"
+    artifact_store.put(bundle_key, _replacement_tree_bundle("claude-native"))
+    agent = app.state.agent_store.create_user_agent(
+        agent_id, "tree-swap-agent", bundle_key, RESERVED_USER_LOCAL
+    )
+    real_search = workflow._search_sub_agent_tree
+    search_on_loop: list[bool] = []
+
+    def _recording_search(spec: Any, name: str) -> Any:
+        try:
+            asyncio.get_running_loop()
+            search_on_loop.append(True)
+        except RuntimeError:
+            search_on_loop.append(False)
+        return real_search(spec, name)
+
+    monkeypatch.setattr(workflow, "_search_sub_agent_tree", _recording_search)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agent.id, "sub_agent_name": "worker0", "title": "named head"},
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        valid = await client.put(
+            f"/v1/sessions/{session_id}/agent",
+            files={
+                "bundle": ("agent.tar.gz", _replacement_tree_bundle("codex"), "application/gzip")
+            },
+        )
+        assert valid.status_code == 200, valid.text
+
+        # Later route code may search on the loop, so only the refusal path is pinned here.
+        search_on_loop.clear()
+        monkeypatch.setattr(routes_agent, "_MAX_ALLOWLIST_CHECK_SPEC_NODES", 2)
+        bundle_before = app.state.agent_store.get(agent.id).bundle_location
+        oversized = await client.put(
+            f"/v1/sessions/{session_id}/agent",
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    _replacement_tree_bundle("codex", "codex"),
+                    "application/gzip",
+                )
+            },
+        )
+    assert oversized.status_code == 400, oversized.text
+    assert "too many sub-agents" in oversized.text
+    assert not any(search_on_loop), search_on_loop
+    assert app.state.agent_store.get(agent.id).bundle_location == bundle_before
+
+
+async def test_create_with_initial_input_reads_agent_no_more_than_unrestricted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An allowed create with an initial message reads no more agent rows than unrestricted."""
+    from omnigent.server.routes._sessions import orchestration
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(202, json={})),
+        base_url="http://runner",
+    )
+
+    async def _fake_get_runner_client(*_a: Any, **_kw: Any) -> httpx.AsyncClient:
+        return runner_client
+
+    async def _relay_ready(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(orchestration, "_get_runner_client", _fake_get_runner_client)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay_ready", _relay_ready)
+    reads = _count_agent_reads(monkeypatch)
+    initial_input = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+
+            async def _reads_for_one_create(title: str) -> tuple[int, int]:
+                before = len(reads)
+                created = await client.post(
+                    "/v1/sessions",
+                    json={
+                        "agent_id": agents["polly"],
+                        "title": title,
+                        "initial_items": [initial_input],
+                    },
+                )
+                return len(reads) - before, created.status_code
+
+            unrestricted = await _reads_for_one_create("unrestricted")
+            state["allowed"] = ["claude-sdk"]
+            restricted = await _reads_for_one_create("restricted")
+    finally:
+        await runner_client.aclose()
+
+    assert unrestricted[1] == 201, unrestricted
+    assert restricted[1] == 201, restricted
+    assert restricted[0] <= unrestricted[0], (unrestricted, restricted)
+
+
+async def test_parent_wake_reads_agent_no_more_than_unrestricted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A parent wake under an active allowlist reads no more agent rows than unrestricted."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes._sessions import orchestration
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(202, json={})),
+        base_url="http://runner",
+    )
+
+    async def _fake_get_runner_client(*_a: Any, **_kw: Any) -> httpx.AsyncClient:
+        return runner_client
+
+    monkeypatch.setattr(orchestration, "_get_runner_client", _fake_get_runner_client)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_a, **_kw: None)
+    reads = _count_agent_reads(monkeypatch)
+    store = get_conversation_store()
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            parent = await client.post(
+                "/v1/sessions", json={"agent_id": agents["polly"], "title": "wake parent"}
+            )
+            assert parent.status_code == 201, parent.text
+            parent_id = parent.json()["id"]
+            child = store.create_conversation(
+                title="blocked child",
+                kind="sub_agent",
+                parent_conversation_id=parent_id,
+                agent_id=agents["polly"],
+            )
+
+            async def _reads_for_one_wake() -> tuple[int, bool]:
+                before = len(reads)
+                delivered = await orchestration._wake_parent_for_blocked_child(
+                    parent_id,
+                    child,
+                    "[System: blocked]",
+                    conversation_store=store,
+                    runner_router=None,
+                    agent_store=app.state.agent_store,
+                    app_state=app.state,
+                )
+                return len(reads) - before, delivered
+
+            unrestricted = await _reads_for_one_wake()
+            state["allowed"] = ["claude-sdk"]
+            restricted = await _reads_for_one_wake()
+    finally:
+        await runner_client.aclose()
+
+    assert unrestricted[1] is True, unrestricted
+    assert restricted[1] is True, restricted
+    assert restricted[0] <= unrestricted[0], (unrestricted, restricted)
+
+
+async def test_scheduled_fire_harness_check_reuses_loaded_agent_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A harness check given its loaded agent row reads no agent row, and still refuses."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.scheduled.fire import (
+        FireDeps,
+        _CannotLaunchScheduledFire,
+        _require_scheduled_harness_allowed,
+    )
+
+    state: dict[str, Any] = {"allowed": ["claude-sdk"]}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    store = get_conversation_store()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        created = await client.post(
+            "/v1/sessions", json={"agent_id": agents["polly"], "title": "fire check"}
+        )
+        assert created.status_code == 201, created.text
+    conv = store.get_conversation(created.json()["id"])
+    assert conv is not None and conv.agent_id is not None
+    agent = app.state.agent_store.get(conv.agent_id)
+    deps = FireDeps(
+        scheduled_task_store=None,
+        agent_store=app.state.agent_store,
+        conversation_store=store,
+        permission_store=None,
+        host_store=None,
+        host_registry=None,
+        agent_cache=None,
+        app_state=app.state,
+    )
+
+    reads = _count_agent_reads(monkeypatch)
+    await _require_scheduled_harness_allowed(deps, agent, conversation=conv)
+    assert reads == [], reads
+
+    state["allowed"] = ["codex"]
+    with pytest.raises(_CannotLaunchScheduledFire) as refused:
+        await _require_scheduled_harness_allowed(deps, agent, conversation=conv)
+    assert refused.value.error_code == "harness_not_allowed"
+
+
+async def test_scheduled_patch_moving_session_and_placement_reads_agent_no_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A PATCH that picks a session and changes placement reads no more agents under a policy."""
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"], scheduled=True)
+    reads = _count_agent_reads(monkeypatch)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+
+        async def _reads_for_one_patch(name: str) -> tuple[int, int]:
+            first = await client.post(
+                "/v1/sessions", json={"agent_id": agents["polly"], "title": f"{name}-1"}
+            )
+            second = await client.post(
+                "/v1/sessions", json={"agent_id": agents["polly"], "title": f"{name}-2"}
+            )
+            assert first.status_code == 201 and second.status_code == 201
+            created = await client.post(
+                "/v1/scheduled-tasks",
+                json={
+                    "name": f"patch-{name}",
+                    "prompt": "ping",
+                    "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+                    "agent_id": agents["polly"],
+                    "session_mode": "continue",
+                    "session_id": first.json()["id"],
+                },
+            )
+            assert created.status_code in (200, 201), created.text
+            before = len(reads)
+            patched = await client.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}",
+                json={"session_id": second.json()["id"], "execution_target": "connected_host"},
+            )
+            return len(reads) - before, patched.status_code
+
+        unrestricted = await _reads_for_one_patch("unrestricted")
+        state["allowed"] = ["claude-sdk"]
+        restricted = await _reads_for_one_patch("restricted")
+
+    assert unrestricted[1] == 200, unrestricted
+    assert restricted[1] == 200, restricted
+    assert restricted[0] <= unrestricted[0], (unrestricted, restricted)
+
+
+async def test_replacement_cannot_hide_a_disallowed_root_behind_a_same_named_child(
+    tmp_path: Path,
+) -> None:
+    """A replacement whose sub-agent shares the root's name still checks the root's harness."""
+    import uuid
+
+    import yaml
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from tests._helpers.session import bundle_files
+
+    def _bundle(root_harness: str, child_harness: str) -> bytes:
+        return bundle_files(
+            {
+                "config.yaml": yaml.safe_dump(
+                    {
+                        "spec_version": 1,
+                        "name": "shared",
+                        "executor": {"type": "omnigent", "config": {"harness": root_harness}},
+                        "sub_agents": [{"path": "agents/child"}],
+                    },
+                    sort_keys=False,
+                ).encode(),
+                "agents/child/config.yaml": yaml.safe_dump(
+                    {
+                        "spec_version": 1,
+                        "name": "shared",
+                        "executor": {"type": "omnigent", "config": {"harness": child_harness}},
+                    },
+                    sort_keys=False,
+                ).encode(),
+            }
+        )
+
+    app = _build_app(tmp_path, allowed_harnesses=["claude-sdk"])
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_id = uuid.uuid4().hex
+    bundle_key = f"{agent_id}/bundle.tar.gz"
+    artifact_store.put(bundle_key, _bundle("claude-sdk", "claude-sdk"))
+    agent = app.state.agent_store.create_user_agent(
+        agent_id, "shared", bundle_key, RESERVED_USER_LOCAL
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agent.id, "harness_override": "auto", "title": "collision"},
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        put = await client.put(
+            f"/v1/sessions/{session_id}/agent",
+            files={"bundle": ("agent.tar.gz", _bundle("codex", "claude-sdk"), "application/gzip")},
+        )
+    assert put.status_code == 400, put.text
+    assert app.state.agent_store.get(agent.id).bundle_location == bundle_key
+
+
+async def test_native_terminal_bootstrap_refused_under_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native-terminal bootstrap for a disallowed harness is refused before any runner work."""
+    from omnigent.server.routes.sessions import routes_resources
+
+    app = _build_app(tmp_path, allowed_harnesses=["claude-sdk"])
+    runner_work: list[str] = []
+
+    async def _record_runner_connect(*_a: Any, **_kw: Any) -> None:
+        runner_work.append("ensure_runner_connected")
+        return
+
+    monkeypatch.setattr(routes_resources, "ensure_runner_connected", _record_runner_connect)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        created = await client.post(
+            "/v1/sessions", json={"agent_id": agents["polly"], "title": "terminal"}
+        )
+        assert created.status_code == 201, created.text
+        resp = await client.post(
+            f"/v1/sessions/{created.json()['id']}/resources/terminals",
+            json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
+        )
+    assert resp.status_code == 400, resp.text
+    assert "not allowed on this server" in resp.text, resp.text
+    assert runner_work == [], runner_work
+
+
+async def test_scheduled_prompt_reads_the_kickoff_agent_once_under_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scheduled prompt loads its agent row once and reuses it for dispatch under a policy."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.entities import ScheduledTask
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.scheduled.fire import FireDeps, _send_prompt
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    store = get_conversation_store()
+    monkeypatch.setattr(sessions_module, "_ensure_runner_session_initialized", AsyncMock())
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(202, json={})),
+        base_url="http://runner",
+    )
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            session_ids = []
+            for title in ("unrestricted", "restricted"):
+                created = await client.post(
+                    "/v1/sessions", json={"agent_id": agents["polly"], "title": title}
+                )
+                assert created.status_code == 201, created.text
+                session_ids.append(created.json()["id"])
+        deps = FireDeps(
+            scheduled_task_store=None,
+            agent_store=app.state.agent_store,
+            conversation_store=store,
+            permission_store=None,
+            host_store=None,
+            host_registry=None,
+            app_state=app.state,
+        )
+        task = ScheduledTask(
+            id="task_fire_reads",
+            name="nightly",
+            prompt="do the thing",
+            rrule="FREQ=HOURLY",
+            user_id=None,
+            agent_id=agents["polly"],
+            timezone="UTC",
+            created_at=1_800_000_000,
+            workspace_id=0,
+            state="active",
+            execution_target="connected_host",
+            workspace="/repo",
+            host_id="host_1",
+        )
+        reads = _count_agent_reads(monkeypatch)
+
+        async def _reads_for_one_prompt(session_id: str) -> int:
+            conv = store.get_conversation(session_id)
+            assert conv is not None
+            before = len(reads)
+            await _send_prompt(deps, conv, runner_client, task)
+            return len(reads) - before
+
+        unrestricted = await _reads_for_one_prompt(session_ids[0])
+        state["allowed"] = ["claude-sdk"]
+        restricted = await _reads_for_one_prompt(session_ids[1])
+    finally:
+        await runner_client.aclose()
+
+    assert unrestricted >= 1, unrestricted
+    assert restricted <= unrestricted, (unrestricted, restricted)
+
+
+async def test_tightened_policy_refuses_clear_before_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clear under a tightened policy that excludes the session's harness is refused."""
+    from omnigent.server.routes.sessions import routes_events
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    forwarded: list[str] = []
+
+    def _record(req: httpx.Request) -> httpx.Response:
+        forwarded.append(req.url.path)
+        return httpx.Response(202, json={})
+
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_record), base_url="http://runner"
+    )
+
+    async def _fake_get_runner_client(*_a: Any, **_kw: Any) -> httpx.AsyncClient:
+        return runner_client
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", _fake_get_runner_client)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            created = await client.post(
+                "/v1/sessions", json={"agent_id": agents["polly"], "title": "clear"}
+            )
+            assert created.status_code == 201, created.text
+            state["allowed"] = ["codex"]
+            resp = await client.post(
+                f"/v1/sessions/{created.json()['id']}/events", json={"type": "clear"}
+            )
+    finally:
+        await runner_client.aclose()
+    assert resp.status_code == 400, resp.text
+    assert "not allowed on this server" in resp.text, resp.text
+    assert forwarded == [], forwarded

@@ -1126,7 +1126,7 @@ _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
 # Events that can launch, resume, initialize or drive a harness runtime, so a
 # deployment ``allowed_harnesses`` policy admits them before any of that work.
 # Stop, interrupt, approvals and runner status reports stay available.
-_ALLOWLIST_ADMISSION_EVENT_TYPES = _IN_FLIGHT_EVENT_TYPES | {_RETRY_SESSION_TYPE}
+_ALLOWLIST_ADMISSION_EVENT_TYPES = _IN_FLIGHT_EVENT_TYPES | {_RETRY_SESSION_TYPE, _CLEAR_TYPE}
 
 
 def _legacy_side_chat_attachment(

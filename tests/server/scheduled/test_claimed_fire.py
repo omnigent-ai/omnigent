@@ -281,7 +281,7 @@ async def test_a_failed_startup_is_retried_only_if_its_prompt_was_never_sent(
         "_dispatch_session_event_to_runner",
         AsyncMock(side_effect=failure if failed_stage == "prompt_send" else None),
     )
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_kickoff_agent", AsyncMock(return_value=None))
 
     async def dispatch(conv, task):
         await fire_mod._send_prompt(deps, conv, object(), task)
@@ -396,7 +396,7 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
         monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", send)
     monkeypatch.setattr(
         fire_mod,
-        "_agent_revision",
+        "_kickoff_agent",
         AsyncMock(
             return_value=None,
             side_effect=RuntimeError("agent read failed")
@@ -546,7 +546,7 @@ async def test_delivery_log_failure_does_not_fail_the_run(store, monkeypatch) ->
     )
     monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", AsyncMock())
     monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", send)
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_kickoff_agent", AsyncMock(return_value=None))
 
     def fail_log(*args, **kwargs):
         raise RuntimeError("log sink failed")
@@ -1269,7 +1269,7 @@ async def test_a_lease_lost_as_dispatch_begins_keeps_the_prompt_here(
     monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", AsyncMock())
     monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", send)
     monkeypatch.setattr(sessions, "_run_managed_launch", launch)
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_kickoff_agent", AsyncMock(return_value=None))
     renew = store.renew_starting_run
 
     def renew_as_the_lease_expires(*args: Any, **kwargs: Any) -> ScheduledTaskRun | None:
@@ -3452,7 +3452,7 @@ async def test_a_wake_that_reaches_no_runner_fails_only_that_tick(
         monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", AsyncMock())
         # The session's input policies allow the wake; the runner is what declines it.
         monkeypatch.setattr(sessions, "_evaluate_input_policy", AsyncMock(return_value=None))
-        monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+        monkeypatch.setattr(fire_mod, "_kickoff_agent", AsyncMock(return_value=None))
         declined = sessions._SessionEventDispatchResult(
             item_id=None, pending_id=None, accepted=False
         )

@@ -83,7 +83,7 @@ from starlette.datastructures import Headers
 from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
-from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
@@ -2498,12 +2498,9 @@ async def _own_task_agent(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
     )
 
 
-async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:
-    """The bundle the kickoff runs, so the runner can tell when it later changes."""
-    agent = await asyncio.to_thread(deps.agent_store.get, conv.agent_id) if conv.agent_id else None
-    return (
-        mcp_selection_revision(agent.bundle_location, conv.labels) if agent is not None else None
-    )
+async def _kickoff_agent(deps: FireDeps, conv: Conversation) -> Agent | None:
+    """The agent row the kickoff runs; its bundle tells the runner when it later changes."""
+    return await asyncio.to_thread(deps.agent_store.get, conv.agent_id) if conv.agent_id else None
 
 
 async def _fire_project_id(deps: FireDeps, task: ScheduledTask) -> str | None:
@@ -2675,6 +2672,7 @@ async def _require_scheduled_harness_allowed(
             dataclasses.replace(conversation, harness_override=None)
             if routes_auto
             else conversation,
+            agent=agent,
         )
     if resolved is None and effective_override:
         resolved = effective_override
@@ -3525,7 +3523,12 @@ async def _send_prompt(
             conv.id, conv, runner_client, deps.conversation_store
         )
     with fire_stage("prompt_prepare", session_id=conv.id):
-        agent_revision = await _agent_revision(deps, conv)
+        agent = await _kickoff_agent(deps, conv)
+        agent_revision = (
+            mcp_selection_revision(agent.bundle_location, conv.labels)
+            if agent is not None
+            else None
+        )
     with fire_stage("prompt_send", session_id=conv.id):
         progress = _PROMPT_SEND_PROGRESS.get()
         if progress is not None:
@@ -3553,6 +3556,7 @@ async def _send_prompt(
             created_by=task.user_id or RESERVED_USER_LOCAL,
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
+            agent=agent,
             **fire_policy_kwargs,
         )
         if result.accepted:

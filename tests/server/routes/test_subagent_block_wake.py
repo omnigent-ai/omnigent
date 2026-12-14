@@ -163,6 +163,7 @@ async def test_record_publish_delivers_wake_message_to_parent(
         # TypeErrors inside the notifier task and no wake lands.
         runner_router: Any | None = None,
         agent_revision: str | None = None,
+        agent: Any | None = None,
     ) -> str:
         delivered.append(
             _DispatchCall(

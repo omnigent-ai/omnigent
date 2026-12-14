@@ -10231,6 +10231,7 @@ async def _dispatch_session_event_to_runner_impl(
     allowed_harnesses: Any = _UNSET_ALLOWED_HARNESSES,
     app_state: Any | None = None,
     validated_declared_harness: str | None = None,
+    agent: Agent | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10309,6 +10310,8 @@ async def _dispatch_session_event_to_runner_impl(
     :param native_terminal: The caller's per-request native-terminal check, so
         a message whose session it already resolved is not resolved again.
         ``None`` resolves it here.
+    :param agent: The conversation's agent row when the caller already holds it, so an
+        active allowlist resolves the declared harness without reading the row again.
     :returns: A :class:`_SessionEventDispatchResult` carrying the
         persisted item id (non-native) or the pending-input id
         (claude-native message bypass).
@@ -10339,6 +10342,7 @@ async def _dispatch_session_event_to_runner_impl(
                 dataclasses.replace(conv, harness_override=None)
                 if conv.harness_override == "auto"
                 else conv,
+                agent=agent,
             )
         require_harness_in_allowlist(effective_allowed_harnesses, validated_declared_harness)
 
@@ -13191,6 +13195,7 @@ async def _wake_parent_for_blocked_child(
             agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
             if parent_agent is not None
             else None,
+            agent=parent_agent,
             **wake_policy_kwargs,
         )
     except (httpx.HTTPError, OmnigentError):
@@ -15779,6 +15784,7 @@ async def _create_session_from_existing_agent(
                             agent.bundle_location, target.labels
                         ),
                         factory=factory,
+                        agent=agent,
                         **kickoff_policy_kwargs,
                     )
                 )

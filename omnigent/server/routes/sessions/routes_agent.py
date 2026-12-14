@@ -118,18 +118,23 @@ from omnigent.stores.permission_store import PermissionStore
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
 _SELF_NAMED_CLIENTS = ("omnigent-cli/", "omnigent-runner/", "omnigent-harness/")
 
-# Most spec heads one replacement may declare when an allowlist is active. Larger trees fail closed.
+# Internal safety bound on the allowlist verification walk: spec heads in one replacement
+# bundle sent to PUT /v1/sessions/{id}/agent, checked only while an allowlist is active.
+# No realistic bundle approaches it; larger trees fail closed. It is not a customer quota.
 _MAX_ALLOWLIST_CHECK_SPEC_NODES = 512
 
 
-def _declared_harness_heads(root_spec: Any, *, max_nodes: int) -> dict[str, str | None]:
-    """Map each spec head name under *root_spec* to its normalized declared harness.
+def _declared_harness_heads(root_spec: Any, *, max_nodes: int) -> dict[str | None, str | None]:
+    """Map each spec head to its normalized declared harness.
+
+    Sub-agents are keyed by name; the root is keyed ``None`` so a sub-agent with the
+    root's name cannot overwrite it.
 
     :raises OmnigentError: If the tree has more than *max_nodes* heads.
     """
     from omnigent.server.server_config import _normalize_harness_id, effective_spec_harness
 
-    heads: dict[str, str | None] = {}
+    heads: dict[str | None, str | None] = {}
     stack = [root_spec]
     visited = 0
     while stack:
@@ -141,7 +146,8 @@ def _declared_harness_heads(root_spec: Any, *, max_nodes: int) -> dict[str, str 
             )
         node = stack.pop()
         raw_harness = effective_spec_harness(node, root_spec)
-        heads[getattr(node, "name", "") or ""] = (
+        head_key = None if node is root_spec else (getattr(node, "name", "") or "")
+        heads[head_key] = (
             _normalize_harness_id(raw_harness)
             if isinstance(raw_harness, str) and raw_harness
             else None
@@ -155,16 +161,29 @@ def _require_replacement_harnesses_allowed(
     agent: Agent,
     agent_cache: AgentCache | None,
     allowed: frozenset[str],
+    *,
+    check_session_head: bool,
+    sub_agent_name: str | None,
 ) -> None:
     """Refuse a replacement bundle that adds a disallowed harness to any spec head.
 
-    Runs off the event loop. A head whose harness is unchanged from the stored
-    bundle is not re-checked, so a pre-existing default can stay while the caller's
-    allowed override holds.
+    Runs off the event loop. The node bound runs before any head search, so an
+    oversized tree is refused without walking it. With *check_session_head*, the
+    session's own head (*sub_agent_name*, else the root) in the replacement must be
+    allowed too. A head whose harness is unchanged from the stored bundle is not
+    re-checked, so a pre-existing default can stay while the caller's allowed
+    override holds.
     """
-    from omnigent.server.server_config import require_harness_in_allowlist
+    from omnigent.runtime.workflow import _find_spec_by_name
+    from omnigent.server.server_config import effective_spec_harness, require_harness_in_allowlist
 
-    existing_heads: dict[str, str | None] = {}
+    new_heads = _declared_harness_heads(spec, max_nodes=_MAX_ALLOWLIST_CHECK_SPEC_NODES)
+    if check_session_head:
+        effective_spec = (
+            _find_spec_by_name(spec, sub_agent_name) if sub_agent_name else spec
+        ) or spec
+        require_harness_in_allowlist(allowed, effective_spec_harness(effective_spec, spec))
+    existing_heads: dict[str | None, str | None] = {}
     if agent.bundle_location and agent_cache is not None:
         try:
             existing_spec = agent_cache.load_spec(agent.id, agent.bundle_location)
@@ -174,9 +193,7 @@ def _require_replacement_harnesses_allowed(
             existing_heads = _declared_harness_heads(
                 existing_spec, max_nodes=_MAX_ALLOWLIST_CHECK_SPEC_NODES
             )
-    for head_name, new_harness in _declared_harness_heads(
-        spec, max_nodes=_MAX_ALLOWLIST_CHECK_SPEC_NODES
-    ).items():
+    for head_name, new_harness in new_heads.items():
         if new_harness != existing_heads.get(head_name):
             require_harness_in_allowlist(allowed, new_harness)
 
@@ -590,10 +607,8 @@ def register_agent_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
 
-        from omnigent.runtime.workflow import _find_spec_by_name
         from omnigent.server.server_config import (
             _normalize_harness_id,
-            effective_spec_harness,
             require_harness_in_allowlist,
             resolve_allowed_harnesses,
         )
@@ -610,18 +625,19 @@ def register_agent_routes(
                     )
             elif conv.harness_override:
                 require_harness_in_allowlist(allowed, conv.harness_override)
-            else:
-                effective_spec = (
-                    _find_spec_by_name(spec, conv.sub_agent_name) if conv.sub_agent_name else spec
-                ) or spec
-                require_harness_in_allowlist(allowed, effective_spec_harness(effective_spec, spec))
 
             # Updating a shared agent bundle affects every session referencing this
             # agent_id, so never allow a replacement to introduce a newly disallowed
-            # harness on the root or any sub-agent head. The tree walk is bounded and
-            # runs off the event loop.
+            # harness on the root or any sub-agent head. The tree walk, the bound, and
+            # the session's named-head search all run off the event loop.
             await asyncio.to_thread(
-                _require_replacement_harnesses_allowed, spec, agent, agent_cache, allowed
+                _require_replacement_harnesses_allowed,
+                spec,
+                agent,
+                agent_cache,
+                allowed,
+                check_session_head=not conv.harness_override,
+                sub_agent_name=conv.sub_agent_name,
             )
 
         if role_requires_approval(conv.labels):

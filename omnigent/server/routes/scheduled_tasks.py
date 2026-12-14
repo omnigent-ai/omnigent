@@ -1048,6 +1048,7 @@ async def _require_scheduled_request_harness_allowed(
             dataclasses.replace(conversation, harness_override=None)
             if routes_auto
             else conversation,
+            agent=agent,
         )
     if resolved is None:
         resolved = (
@@ -3130,6 +3131,10 @@ def create_scheduled_tasks_router(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        from omnigent.server.server_config import resolve_allowed_harnesses
+
+        # The session whose harness the launch check below has already verified, if any.
+        launch_checked_session_id: str | None = None
         authorized_projects: set[str] = set()
         if (
             agent_changed
@@ -3163,6 +3168,8 @@ def create_scheduled_tasks_router(
                 else None,
                 joins_session_sandbox=keeps_session_sandbox,
             )
+            if continues_session and resolve_allowed_harnesses(request) is not None:
+                launch_checked_session_id = fields.get("session_id", existing.session_id)
             if agent_changed and existing.source_session_id is not None:
                 # Runs rebuild the copied history in the new agent, so it must carry one
                 # and open the files it refers to.
@@ -3205,9 +3212,12 @@ def create_scheduled_tasks_router(
         )
         if fields.get("session_id") is not None:
             picked = await _require_continuable(request, continuing)
-            from omnigent.server.server_config import resolve_allowed_harnesses
-
-            if resolve_allowed_harnesses(request) is not None:
+            if (
+                resolve_allowed_harnesses(request) is not None
+                and launch_checked_session_id != fields["session_id"]
+            ):
+                # The launch check above read the same session and agent; only a PATCH
+                # that leaves placement alone reaches this read.
                 picked_agent = await asyncio.to_thread(agent_store.get, continuing.agent_id)
                 await _require_scheduled_request_harness_allowed(
                     request,
