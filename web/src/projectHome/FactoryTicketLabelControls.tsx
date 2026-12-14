@@ -331,7 +331,9 @@ export function TicketLabelEditor({
     write.mutate(
       labels.some((current) => current.key === label.key)
         ? labelRemoveEdit(label.key)
-        : labelAddEdit(label.key, label.value),
+        : label.key === ASSIGNEE_LABEL
+          ? assigneeEdit(label.identity_id ? apiRoleId(label.identity_id) : label.value)
+          : labelAddEdit(label.key, label.value),
     );
   }
   return (

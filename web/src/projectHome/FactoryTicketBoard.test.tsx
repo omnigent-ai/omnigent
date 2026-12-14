@@ -1418,88 +1418,143 @@ describe("Factory project home gate", () => {
 });
 
 describe("Factory ticket label picker", () => {
-  it("shows separate key and value rows, toggles labels and creates replacements with two fields", async () => {
-    const user = userEvent.setup();
-    const longValue = "upstream half is T-329 and the managed PR passes after the sync";
-    let labels = [
-      { key: "priority", value: "soon" },
-      { key: "waiting", value: longValue },
-    ];
-    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
-    let release: (() => void) | undefined;
-    const recorded = serve({
-      owned: false,
-      level: LEVEL_EDIT,
-      override: async (method, path, body) => {
-        if (path !== ticketPath) return undefined;
-        if (method === "PATCH") {
-          const edit = body as {
-            add_labels?: { key: string; value: string }[];
-            remove_labels?: string[];
-          };
-          if (edit.add_labels?.[0]?.key === "owner") {
-            await new Promise<void>((resolve) => {
-              release = resolve;
-            });
-          }
-          labels = labels.filter((label) => !edit.remove_labels?.includes(label.key));
-          for (const added of edit.add_labels ?? []) {
-            labels = labels.filter((label) => label.key !== added.key).concat(added);
-          }
-        }
-        return [200, ticket({ labels })];
+  it.each([
+    {
+      assignee: { key: "assignee", value: "Engineer 2", identity_id: "engineer-2" },
+      submittedValue: "engineer-2",
+      storedValue: "identity:engineer-2",
+    },
+    {
+      assignee: {
+        key: "assignee",
+        value: "Project Lead",
+        identity_id: "00000000000000000000000000000001",
       },
-    });
-    renderHome(true);
-    const panel = await openTicketCard();
-    await within(panel).findByText("priority: soon");
-    const longChip = within(panel).getByText(`waiting: ${longValue}`);
-    expect(longChip).toHaveClass("truncate");
-    longChip.closest<HTMLElement>("[tabindex='0']")?.focus();
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(`waiting: ${longValue}`);
-    const trigger = within(panel).getByRole("button", { name: "Add or remove labels" });
-    await user.click(trigger);
-    expect(screen.queryByPlaceholderText("Change or add labels…")).toBeNull();
-    const priority = screen.getByRole("option", { name: "priority: soon" });
-    expect(within(priority).getByText("priority", { exact: true })).toBeInTheDocument();
-    expect(within(priority).getByText("soon", { exact: true })).toBeInTheDocument();
-    const waiting = screen.getByRole("option", { name: `waiting: ${longValue}` });
-    expect(within(waiting).getByText(longValue)).toHaveAttribute("title", longValue);
-    await user.click(priority);
-    await waitFor(() => expect(priority).toHaveAttribute("aria-checked", "false"));
-    await user.click(priority);
-    await waitFor(() => expect(priority).toHaveAttribute("aria-checked", "true"));
-    await user.click(screen.getByRole("option", { name: "+ New label" }));
-    const key = screen.getByRole("textbox", { name: "Key" });
-    const value = screen.getByRole("textbox", { name: "Value" });
-    expect(key).toHaveFocus();
-    expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
-    await user.type(key, "owner");
-    await user.type(value, "payments{Enter}");
-    await waitFor(() => expect(release).toBeDefined());
-    // Edits made while the save is pending stay in the form.
-    await user.type(value, " team");
-    release?.();
-    await within(panel).findByText("owner: payments");
-    expect(value).toHaveValue("payments team");
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await user.click(screen.getByRole("option", { name: "+ New label" }));
-    await user.type(screen.getByRole("textbox", { name: "Key" }), "priority");
-    expect(screen.getByText("Replaces priority: soon")).toBeInTheDocument();
-    await user.type(screen.getByRole("textbox", { name: "Value" }), "later");
-    await user.click(screen.getByRole("button", { name: "Add" }));
-    await within(panel).findByText("priority: later");
-    expect(
-      recorded.filter((request) => request.method === "PATCH").map((request) => request.body),
-    ).toEqual([
-      { remove_labels: ["priority"] },
-      { add_labels: [{ key: "priority", value: "soon" }] },
-      { add_labels: [{ key: "owner", value: "payments" }] },
-      { add_labels: [{ key: "priority", value: "later" }] },
-    ]);
-    await user.keyboard("{Escape}");
-    await waitFor(() => expect(trigger).toHaveFocus());
-  });
+      submittedValue: "orchestrator",
+      storedValue: "identity:00000000000000000000000000000001",
+    },
+    {
+      assignee: { key: "assignee", value: "lee.park@example.test" },
+      submittedValue: "lee.park@example.test",
+      storedValue: "lee.park@example.test",
+    },
+  ])(
+    "shows separate label fields and round-trips $assignee.value through the picker",
+    async ({ assignee, submittedValue, storedValue }) => {
+      const user = userEvent.setup();
+      const longValue = "upstream half is T-329 and the managed PR passes after the sync";
+      let labels = [
+        { key: "priority", value: "soon" },
+        { key: "waiting", value: longValue },
+        { key: "assignee", value: storedValue },
+      ];
+      const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      let release: (() => void) | undefined;
+      const recorded = serve({
+        owned: false,
+        level: LEVEL_EDIT,
+        override: async (method, path, body) => {
+          if (path !== ticketPath) return undefined;
+          if (method === "PATCH") {
+            const edit = body as {
+              add_labels?: { key: string; value: string }[];
+              remove_labels?: string[];
+            };
+            if (edit.add_labels?.[0]?.key === "owner") {
+              await new Promise<void>((resolve) => {
+                release = resolve;
+              });
+            }
+            labels = labels.filter((label) => !edit.remove_labels?.includes(label.key));
+            for (const added of edit.add_labels ?? []) {
+              const stored =
+                added.key === "assignee" && added.value === submittedValue
+                  ? { key: added.key, value: storedValue }
+                  : added;
+              labels = labels.filter((label) => label.key !== added.key).concat(stored);
+            }
+          }
+          return [
+            200,
+            ticket({
+              labels: labels.map((label) =>
+                label.key === "assignee" && label.value === storedValue ? assignee : label,
+              ),
+            }),
+          ];
+        },
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      await within(panel).findByText("priority: soon");
+      const longChip = within(panel).getByText(`waiting: ${longValue}`);
+      expect(longChip).toHaveClass("truncate");
+      longChip.closest<HTMLElement>("[tabindex='0']")?.focus();
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(`waiting: ${longValue}`);
+      const trigger = within(panel).getByRole("button", { name: "Add or remove labels" });
+      await user.click(trigger);
+      expect(screen.queryByPlaceholderText("Change or add labels…")).toBeNull();
+      const priority = screen.getByRole("option", { name: "priority: soon" });
+      expect(within(priority).getByText("priority", { exact: true })).toBeInTheDocument();
+      expect(within(priority).getByText("soon", { exact: true })).toBeInTheDocument();
+      const waiting = screen.getByRole("option", { name: `waiting: ${longValue}` });
+      expect(within(waiting).getByText(longValue)).toHaveAttribute("title", longValue);
+      await user.click(priority);
+      await waitFor(() => expect(priority).toHaveAttribute("aria-checked", "false"));
+      await user.click(priority);
+      await waitFor(() => expect(priority).toHaveAttribute("aria-checked", "true"));
+      const assigneeRow = screen.getByRole("option", { name: `assignee: ${assignee.value}` });
+      await user.click(assigneeRow);
+      await waitFor(() => expect(assigneeRow).toHaveAttribute("aria-checked", "false"));
+      await user.click(assigneeRow);
+      await waitFor(() => expect(assigneeRow).toHaveAttribute("aria-checked", "true"));
+      expect(
+        recorded
+          .filter((request) => request.method === "PATCH")
+          .slice(-2)
+          .map((request) => request.body),
+      ).toEqual([
+        { remove_labels: ["assignee"] },
+        { add_labels: [{ key: "assignee", value: submittedValue }] },
+      ]);
+      expect(labels.find((label) => label.key === "assignee")).toEqual({
+        key: "assignee",
+        value: storedValue,
+      });
+      await user.click(screen.getByRole("option", { name: "+ New label" }));
+      const key = screen.getByRole("textbox", { name: "Key" });
+      const value = screen.getByRole("textbox", { name: "Value" });
+      expect(key).toHaveFocus();
+      expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+      await user.type(key, "owner");
+      await user.type(value, "payments{Enter}");
+      await waitFor(() => expect(release).toBeDefined());
+      // Edits made while the save is pending stay in the form.
+      await user.type(value, " team");
+      release?.();
+      await within(panel).findByText("owner: payments");
+      expect(value).toHaveValue("payments team");
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await user.click(screen.getByRole("option", { name: "+ New label" }));
+      await user.type(screen.getByRole("textbox", { name: "Key" }), "priority");
+      expect(screen.getByText("Replaces priority: soon")).toBeInTheDocument();
+      await user.type(screen.getByRole("textbox", { name: "Value" }), "later");
+      await user.click(screen.getByRole("button", { name: "Add" }));
+      await within(panel).findByText("priority: later");
+      expect(
+        recorded.filter((request) => request.method === "PATCH").map((request) => request.body),
+      ).toEqual([
+        { remove_labels: ["priority"] },
+        { add_labels: [{ key: "priority", value: "soon" }] },
+        { remove_labels: ["assignee"] },
+        { add_labels: [{ key: "assignee", value: submittedValue }] },
+        { add_labels: [{ key: "owner", value: "payments" }] },
+        { add_labels: [{ key: "priority", value: "later" }] },
+      ]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(trigger).toHaveFocus());
+    },
+  );
 
   it("moves between rows with arrows, toggles with Space and Enter, and cancels before closing", async () => {
     const user = userEvent.setup();
