@@ -1343,6 +1343,80 @@ async def test_a_create_throttled_after_its_conversation_committed_defers_only_o
         assert _unpublished_conversations(conversations) == 0
 
 
+def _fault_store_writes(monkeypatch: Any, faults: dict[str, BaseException]) -> None:
+    """Make the conversation store's next write under each label raise its error, once."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    real = sqlalchemy_store.run_write_transaction
+
+    def faulty(session_maker: Any, label: str, work: Any) -> Any:
+        if label in faults:
+            raise faults.pop(label)
+        return real(session_maker, label, work)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", faulty)
+
+
+@pytest.mark.parametrize("delete_fails", [False, True])
+async def test_a_source_fork_throttled_after_its_copy_committed_defers_only_once_undone(
+    store, db_uri, tmp_path, monkeypatch, delete_fails
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_id = _source_session(conversations)
+    claimed = _claim(store, source_session_id=source_id)
+    # The copy's conversation, items and labels are committed when its metadata write is throttled.
+    faults: dict[str, BaseException] = {"insert_fork_metadata": _Throttled("Too many requests")}
+    if delete_fails:
+        faults["discard_unpublished_fork"] = _Throttled("Too many requests")
+    _fault_store_writes(monkeypatch, faults)
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            file_store=_SourceFileStore(throttled=False),
+            artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = [(run.status, run.error_code) for run in _runs(store, claimed.task)]
+    copies = _unpublished_conversations(conversations) - 1  # less the source
+    if delete_fails:
+        assert runs == [("failed", "session_create_failed")] and copies == 1
+    else:
+        assert runs == [("scheduled", None), ("failed", "rate_limited")] and copies == 0
+
+
+async def test_a_create_whose_admission_cleanup_is_throttled_is_not_deferred(
+    store, db_uri, monkeypatch
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    claimed = _claim(store)
+    # Metadata admission rejects the create, and undoing its committed row is throttled.
+    _fault_store_writes(
+        monkeypatch,
+        {
+            "insert_conversation_metadata": OmnigentError(
+                "host is going away", code=ErrorCode.CONFLICT
+            ),
+            "discard_unbound_conversation": _Throttled("Too many requests"),
+        },
+    )
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = [(run.status, run.error_code) for run in _runs(store, claimed.task)]
+    assert runs == [("failed", "session_create_failed")]
+    assert _unpublished_conversations(conversations) == 1
+
+
 async def test_a_throttle_after_a_new_session_was_kept_is_not_deferred(store) -> None:
     claimed = _claim(store)
     conversations = _ConversationStore()

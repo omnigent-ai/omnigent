@@ -1948,7 +1948,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     insert_metadata,
                 )
             except OmnigentError:
-                self._discard_unbound_conversation(new_id)
+                try:
+                    self._discard_unbound_conversation(new_id)
+                except Exception as cleanup_exc:
+                    raise ConversationCreateIncompleteError(new_id) from cleanup_exc
                 raise
             except Exception:
                 if conversation_id is not None:
@@ -2025,6 +2028,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_session_immediate, "discard_unbound_conversation", write
         ):
             pass
+
+    def _discard_unpublished_fork(self, conversation_id: str) -> None:
+        """Undo a fork whose conversation committed but whose metadata write failed."""
+
+        def write(session: Session) -> None:
+            delete_fts_by_conversation_ids(session, [conversation_id])
+            for model in (SqlConversationItem, SqlConversationLabel):
+                session.execute(
+                    delete(model).where(
+                        model.workspace_id == current_workspace_id(),
+                        model.conversation_id == conversation_id,
+                    )
+                )
+            session.execute(
+                delete(SqlConversation).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
+                )
+            )
+
+        run_write_transaction(self._conv_session_immediate, "discard_unpublished_fork", write)
+        discard_fork_journal(self._session_immediate, conversation_id)
 
     def get_conversation(
         self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
@@ -9106,6 +9131,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             file_id_map=file_id_map,
             created_by=created_by,
             side_chat_parent_id=side_chat_parent_id,
+            discard_unpublished=conversation_id is None,
         )
 
     def _fork_conversation_with_id(
@@ -9141,6 +9167,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         file_id_map: Mapping[str, str] | None = None,
         created_by: str | None = None,
         side_chat_parent_id: str | None = None,
+        discard_unpublished: bool = False,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -9763,11 +9790,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             return fork_meta
 
-        fork_meta = run_write_transaction(
-            self._session_immediate,
-            "insert_fork_metadata",
-            insert_metadata,
-        )
+        try:
+            fork_meta = run_write_transaction(
+                self._session_immediate,
+                "insert_fork_metadata",
+                insert_metadata,
+            )
+        except Exception:
+            if not discard_unpublished:
+                raise
+            # The fork's conversation, items and labels are committed but unpublished;
+            # undo them rather than leave them behind.
+            try:
+                self._discard_unpublished_fork(new_conv_id)
+            except Exception as cleanup_exc:
+                raise ConversationCreateIncompleteError(new_conv_id) from cleanup_exc
+            raise
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 

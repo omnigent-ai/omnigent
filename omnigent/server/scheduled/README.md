@@ -174,9 +174,10 @@ is saved.
   host binding or file rows), its owner grant, or the record of a continue
   task's first session was throttled, as for any failure there; the run is
   deferred only once that delete succeeds, and otherwise fails as before. The
-  same holds inside the create: a store whose create fails after committing
-  the conversation undoes it, and raises `ConversationCreateIncompleteError`
-  when it can't, which fails the try as before. A throttle that escapes after the run kept a new session isn't
+  same holds inside the create: a store whose create or fork fails after
+  committing the conversation (including while undoing an admission error)
+  undoes it, and raises `ConversationCreateIncompleteError` when it can't,
+  which fails the try as before. A throttle that escapes after the run kept a new session isn't
   deferred: recovery settles that run, so a retry never adds a second. A new
   session's runner that already started is stopped, since the deferred try
   launches its own. Off, these fail as before (`session_create_failed`,
