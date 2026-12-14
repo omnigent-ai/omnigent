@@ -880,7 +880,7 @@ def host_trust_record_path() -> Path:
     return bridge_root() / _HOST_TRUST_FILE
 
 
-def clear_recorded_agy_workspace_trust() -> None:
+def clear_recorded_agy_workspace_trust() -> bool:
     """
     Forget every agy workspace-trust answer recorded on this host.
 
@@ -888,10 +888,15 @@ def clear_recorded_agy_workspace_trust() -> None:
     folder from agy's own ``trustedWorkspaces`` leaves it here, and sessions already
     seeded keep their copy, so clear the record to make new sessions ask again.
 
+    :returns: ``True`` when a record was deleted, ``False`` when there was none.
     :raises OSError: When the record cannot be locked or removed.
     """
-    with _host_trust_record_lock(), contextlib.suppress(FileNotFoundError):
-        host_trust_record_path().unlink()
+    with _host_trust_record_lock():
+        try:
+            host_trust_record_path().unlink()
+        except FileNotFoundError:
+            return False
+    return True
 
 
 def _host_trust_record_lock() -> FileLock:
@@ -1749,6 +1754,8 @@ _AGY_GENERATING_ROW_RE = re.compile(r"^Generating\.\.\.(?:\s|$)")
 _AGY_ACTIVITY_WINDOW_ROWS = 3
 # Bottom rows that can hold agy's footer when no prompt box is visible.
 _AGY_FOOTER_ROWS = 2
+# agy's prompt row drawn without rules; a numbered ``> 1. Yes`` row is a menu's cursor.
+_AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
@@ -1773,6 +1780,10 @@ _AGY_VERIFYING_MARKER = "verifying your account eligibility"
 # agy's workspace-trust menu, shown until the user answers it. It replaces the composer,
 # so no footer marker is drawn while it is up (see _agy_trust_prompt_shown).
 _AGY_TRUST_PROMPT_MARKER = "Do you trust the contents of this project?"
+# Text under the question on the live menu: its "Yes" choice and agy's menu key hints.
+_AGY_TRUST_MENU_CHOICE_MARKERS = ("Yes, I trust this folder", "↑/↓ Navigate", "enter Confirm")
+# Bottom rows that hold the live menu, with room for a description under the question.
+_AGY_TRUST_MENU_ROWS = 10
 # How long after a submit to watch for a running turn before reading the pane for
 # the verification notice. Both signals render effectively immediately (measured
 # against agy 1.1.8), so this only bounds the fail-open path.
@@ -1966,22 +1977,41 @@ def _capture_pane(socket_path: str, tmux_target: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
-def _pane_before_typing(bridge_dir: Path, socket_path: str, tmux_target: str) -> str:
+# Why typing stopped on an unreadable pane, by what Omnigent had typed so far.
+_UNREADABLE_BEFORE_TYPING = (
+    "could not read the agy terminal, so Omnigent typed nothing into it; try again"
+)
+_UNREADABLE_BEFORE_SUBMIT = (
+    "could not read the agy terminal after clearing its input box, so the message was "
+    "not sent; try again"
+)
+_UNREADABLE_AFTER_SUBMIT = (
+    "agy's screen couldn't be read after sending; check the Terminal before resending"
+)
+
+
+def _pane_before_typing(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    unreadable: str = _UNREADABLE_BEFORE_TYPING,
+) -> str:
     """
     Capture agy's pane for a decision to type into it.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
+    :param unreadable: Error when the capture fails, saying what was already typed,
+        e.g. :data:`_UNREADABLE_AFTER_SUBMIT` once a submit key went out.
     :returns: The pane text, which does not show agy's trust menu.
     :raises RuntimeError: When the capture fails, since keys sent blind could answer the
         trust menu, or when the menu is up.
     """
     pane = _capture_pane(socket_path, tmux_target)
     if pane is None:
-        raise RuntimeError(
-            "could not read the agy terminal, so Omnigent typed nothing into it; try again"
-        )
+        raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     return pane
 
@@ -2200,7 +2230,10 @@ def _agy_turn_running(pane: str) -> bool:
         return False
     above = [line.strip() for line in lines[: box[0]] if line.strip()]
     above = above[-_AGY_ACTIVITY_WINDOW_ROWS:]
-    if above and _AGY_GENERATING_ROW_RE.match(above[-1]):
+    # A bare label counts only right beside the composer, where no transcript is drawn.
+    if (above and _AGY_GENERATING_ROW_RE.match(above[-1])) or (
+        footer and _AGY_GENERATING_ROW_RE.match(footer[0])
+    ):
         return True
     return any(_AGY_ACTIVITY_ROW_RE.match(row) for row in [*above, *footer])
 
@@ -2208,13 +2241,24 @@ def _agy_turn_running(pane: str) -> bool:
 def _agy_composer_ready(pane: str) -> bool:
     """Return whether agy's composer is mounted and can take a paste, idle or mid-turn.
 
-    Accepts the idle footer, a running turn, or a structurally visible prompt box,
-    so a footer replaced by a status line does not stall delivery. agy's trust menu
-    is never ready, even when it is boxed like a composer.
+    Accepts a structurally visible prompt box, so a footer replaced by a status line
+    does not stall delivery, or the idle footer in agy's footer rows. A running footer
+    counts only under an unframed ``>`` prompt row, never under a menu such as a tool
+    approval. agy's trust menu is never ready, even when it is boxed like a composer.
     """
     if _agy_trust_prompt_shown(pane):
         return False
-    return _AGY_IDLE_MARKER in pane or _agy_turn_running(pane) or _agy_prompt_box(pane) is not None
+    lines = pane.splitlines()
+    if _agy_prompt_box_bounds(lines) is not None:
+        return True
+    rows = [line.strip() for line in lines if line.strip()]
+    footer = rows[-_AGY_FOOTER_ROWS:]
+    if any(_AGY_IDLE_MARKER in row for row in footer):
+        return True
+    for index in range(len(rows) - 1, len(rows) - 1 - len(footer), -1):
+        if any(marker in rows[index] for marker in _AGY_RUNNING_FOOTER_MARKERS):
+            return index > 0 and _AGY_UNFRAMED_PROMPT_RE.match(rows[index - 1]) is not None
+    return False
 
 
 def _agy_separator_line(line: str) -> bool:
@@ -2347,16 +2391,41 @@ def _agy_trust_prompt_shown(pane: str) -> bool:
     """
     Return whether agy is waiting on its unanswered workspace-trust menu.
 
-    The menu replaces the composer, so a pane that still shows a footer is a
-    transcript that merely quotes the question. Activity rows are not a footer:
-    a stale one left above the menu must not hide it.
+    The live menu replaces the composer at the bottom of the screen: the question,
+    then its "Yes" choice or key hints, among the last rows. A composer box under the
+    question, or a footer in agy's footer rows, means the transcript only quotes it.
+    Footer words elsewhere, or a stale activity row above the menu, never hide it.
 
     :param pane: Captured pane text.
-    :returns: ``True`` when the trust question is shown with no composer footer.
+    :returns: ``True`` when the trust menu is the screen's live bottom rows.
     """
-    if _AGY_TRUST_PROMPT_MARKER not in _collapse_ws(pane):
+    lines = pane.splitlines()
+    rows = [index for index, line in enumerate(lines) if line.strip()]
+    rows = [index for index in rows if not _agy_separator_line(lines[index])]
+    rows = rows[-_AGY_TRUST_MENU_ROWS:]
+
+    def text_from(start: int, end: int | None = None) -> str:
+        return _collapse_ws(" ".join(lines[start:end]))
+
+    # The last row where the question begins; it may wrap onto the rows after it.
+    question = next(
+        (index for index in reversed(rows) if _AGY_TRUST_PROMPT_MARKER in text_from(index)),
+        None,
+    )
+    if question is None or not any(
+        marker in text_from(question) for marker in _AGY_TRUST_MENU_CHOICE_MARKERS
+    ):
         return False
-    return not any(marker in pane for marker in (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS))
+    box = _agy_prompt_box_bounds(lines)
+    if box is not None and box[1] < question:
+        box = None  # an old box in the transcript above the menu
+    if box is not None and box[0] > question:
+        box_text = text_from(box[0] + 1, box[1])
+        if not any(marker in box_text for marker in _AGY_TRUST_MENU_CHOICE_MARKERS):
+            return False  # a composer under a quoted question
+    footer = _agy_footer_rows(lines, box)
+    footer_markers = (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS)
+    return not any(marker in row for row in footer for marker in footer_markers)
 
 
 def _raise_if_agy_trust_prompt(
@@ -2489,7 +2558,9 @@ def _submit_and_verify(
             "the agy terminal exited before the message could be submitted; restart the session"
         )
     # A submit key on agy's trust menu would answer its highlighted "Yes".
-    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    pane = _pane_before_typing(
+        bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
+    )
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if _agy_turn_running(pane):
         _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
@@ -2502,7 +2573,9 @@ def _submit_and_verify(
             timeout_s=_STEER_VERIFY_TIMEOUT_S,
         ):
             # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
-            _pane_before_typing(bridge_dir, socket_path, tmux_target)
+            _pane_before_typing(
+                bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_SUBMIT
+            )
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
     if not draft_seen:
@@ -2520,7 +2593,9 @@ def _submit_and_verify(
                 "restart the session"
             )
         if attempt:
-            last_pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+            last_pane = _pane_before_typing(
+                bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_SUBMIT
+            )
         _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
@@ -2609,7 +2684,11 @@ def _paste_and_submit(
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-a")
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-k")
-    baseline_region = _agy_input_region(_pane_before_typing(bridge_dir, socket_path, tmux_target))
+    baseline_region = _agy_input_region(
+        _pane_before_typing(
+            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
+        )
+    )
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
     paste_path: str | None = None

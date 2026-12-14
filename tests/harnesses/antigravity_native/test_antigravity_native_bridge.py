@@ -1368,9 +1368,28 @@ def agy_pane(monkeypatch: pytest.MonkeyPatch) -> _FakeAgyPane:
 def test_agy_trust_prompt_needs_the_menu_without_a_composer_footer() -> None:
     """The question alone can be transcript echo; the live menu replaces the footer."""
     assert _mod._agy_trust_prompt_shown(_AGY_TRUST_MENU_PANE)
-    assert _mod._agy_trust_prompt_shown("Do you trust the contents of\nthis project?\n> Yes")
+    assert _mod._agy_trust_prompt_shown(
+        "Do you trust the contents of\nthis project?\n> Yes, I trust this\nfolder"
+    )
     assert not _mod._agy_trust_prompt_shown(_AGY_TRUST_MENU_PANE + "? for shortcuts")
     assert not _mod._agy_trust_prompt_shown("> hi\n? for shortcuts")
+
+
+_QUOTED_FOOTERS = '_AGY_IDLE_MARKER = "? for shortcuts"\n_AGY_ACTIVE_MARKER = "esc to cancel"'
+
+
+@pytest.mark.parametrize(
+    ("pane", "shown"),
+    [
+        (f"{_QUOTED_FOOTERS}\n{_AGY_TRUST_MENU_PANE}  ↑/↓ Navigate · enter Confirm\n", True),
+        (f"{_AGY_TRUST_MENU_PANE}{'─' * 60}\n>\n{'─' * 60}\n  Hindsight", False),
+        (f"{_AGY_TRUST_MENU_PANE}{'─' * 60}\n>\n{'─' * 60}\nesc to cancel", False),
+    ],
+    ids=["menu-under-quoted-footers", "quoted-above-composer", "quoted-above-running-footer"],
+)
+def test_agy_trust_menu_is_read_from_the_bottom_of_the_screen(pane: str, shown: bool) -> None:
+    """The live menu is the screen's bottom rows; the transcript can quote it or a footer."""
+    assert _mod._agy_trust_prompt_shown(pane) is shown
 
 
 @pytest.mark.parametrize(
@@ -1438,18 +1457,70 @@ def test_agy_pane_that_cannot_be_read_is_never_typed_into(
     assert agy_pane.typed == []
 
 
+@pytest.mark.parametrize(
+    "screen",
+    [
+        f"{_QUOTED_FOOTERS}\n{_AGY_TOOL_APPROVAL_PANE}",
+        f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+        "Run `npm test`?\n  1. Yes\n  2. Yes, and don't ask again\n> 4. No\nesc to cancel",
+    ],
+    ids=["under-quoted-footers", "above-running-footer", "last-option-above-running-footer"],
+)
 def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, screen: str
 ) -> None:
-    """Once readiness gives up, a screen that is not agy's input box gets no paste."""
+    """Once readiness gives up, agy's tool-approval menu gets no paste, whatever surrounds it."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
+    agy_pane.screen = screen
 
     with pytest.raises(RuntimeError, match="input box is not showing"):
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
 
     assert agy_pane.typed == []
+
+
+_AGY_RUNNING_DRAFT_PANE = f"{'─' * 60}\n> hi\n{'─' * 60}\nesc to cancel"
+
+
+@pytest.mark.parametrize(
+    ("screen", "draft", "key", "error"),
+    [
+        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "C-k", "the message was not sent"),
+        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter", "check the Terminal before"),
+        (_AGY_RUNNING_PANE, _AGY_RUNNING_DRAFT_PANE, "M-m", "check the Terminal before"),
+    ],
+    ids=["after-clear", "after-enter", "after-alt-m"],
+)
+def test_unreadable_pane_after_omnigent_typed_says_what_was_sent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    screen: str,
+    draft: str,
+    key: str,
+    error: str,
+) -> None:
+    """After a submit key the message may be sent, so the error must not invite a resend."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = screen
+    agy_pane.reactions = {"paste-buffer": draft}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Lose the pane's screen once *key* has been typed; the draft stays in place."""
+        result = agy_pane.run(cmd, **kwargs)
+        if cmd[-1] == key:
+            agy_pane.capture_fault = "exit_status"
+        return result
+
+    monkeypatch.setattr("subprocess.run", _run)
+    with pytest.raises(RuntimeError, match=error) as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert "typed nothing" not in str(raised.value)
+    assert agy_pane.typed[-1][-1] == key
 
 
 def test_trust_note_written_while_omnigent_types_is_dropped(
@@ -1888,10 +1959,11 @@ def test_agy_turn_running_reads_agy_activity_rows_above_the_composer(activity_ro
     assert _mod._agy_turn_running(pane)
 
 
-def test_agy_turn_running_reads_agy_activity_row_below_the_composer() -> None:
+@pytest.mark.parametrize("activity_row", ["⣽ Running command... 3s", "Generating..."])
+def test_agy_turn_running_reads_agy_activity_row_below_the_composer(activity_row: str) -> None:
     """Rows under the composer are never transcript, so an activity row there counts."""
     sep = "─" * 60
-    pane = f"> fix the tests\n{sep}\n>\n{sep}\n⣽ Running command... 3s\n  Hindsight"
+    pane = f"> fix the tests\n{sep}\n>\n{sep}\n{activity_row}\n  Hindsight"
     assert _mod._agy_turn_running(pane)
 
 
@@ -2569,6 +2641,7 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
         "menu_seen_before_a_relaunch",
         "note_writable_by_others",
         "another_folder_written",
+        "trusted_before_the_menu",
     ],
 )
 def test_trust_written_without_an_observed_answer_is_never_recorded(
@@ -2579,7 +2652,8 @@ def test_trust_written_without_an_observed_answer_is_never_recorded(
 
     For example an older Omnigent pre-trusting the launch directory, a relaunched agy
     whose menu the bridge never saw (a new pane process, or a restarted container
-    reusing the pid), or a folder other than the one the menu asked about.
+    reusing the pid), a folder other than the one the menu asked about, or an entry
+    already there when the menu showed.
     """
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2588,6 +2662,8 @@ def test_trust_written_without_an_observed_answer_is_never_recorded(
     session = prepare_bridge_dir("bridge_session")
     seed_isolated_agy_home(session)
     agy_pane.workspace = str(repo)
+    if fault == "trusted_before_the_menu":
+        _record_agy_trust(session, repo)
     if fault != "no_menu_seen":
         _show_agy_trust_menu(session, agy_pane, repo)
     if fault == "menu_seen_in_an_earlier_agy":
@@ -2597,7 +2673,8 @@ def test_trust_written_without_an_observed_answer_is_never_recorded(
     elif fault == "note_writable_by_others":
         os.chmod(session / "trust_pending.json", 0o666)
 
-    _record_agy_trust(session, other if fault == "another_folder_written" else repo)
+    if fault != "trusted_before_the_menu":
+        _record_agy_trust(session, other if fault == "another_folder_written" else repo)
     _check_agy_ready(session, agy_pane)
     later = prepare_bridge_dir("bridge_later")
     seed_isolated_agy_home(later)

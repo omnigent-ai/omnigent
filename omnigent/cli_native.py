@@ -1286,11 +1286,20 @@ def register_native_commands(cli: click.Group) -> None:
                 host_trust_record_path,
             )
 
+            launch_options = (server, resume, session_id, model, *antigravity_args)
+            if any(option is not None for option in launch_options):
+                raise click.UsageError(
+                    "--forget-trusted-folders only forgets trust and exits; "
+                    "run it without launch options or agy arguments."
+                )
             try:
-                clear_recorded_agy_workspace_trust()
+                forgot = clear_recorded_agy_workspace_trust()
             except OSError as exc:
                 raise click.ClickException(f"Could not forget trusted folders: {exc}") from exc
-            click.echo(f"Forgot the agy folders recorded in {host_trust_record_path()}.")
+            if forgot:
+                click.echo(f"Forgot the agy folders recorded in {host_trust_record_path()}.")
+            else:
+                click.echo("No recorded agy folders to forget.")
             return
         # Validate option combinations BEFORE any side effects (daemon spawn,
         # server discovery) -- see the same comment in the claude command.
