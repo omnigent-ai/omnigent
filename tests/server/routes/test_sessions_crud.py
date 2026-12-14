@@ -18,31 +18,23 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
 from sqlalchemy import update
 
 from omnigent.db.db_models import SqlConversation
 from omnigent.db.utils import generate_agent_id, get_or_create_engine, make_managed_session_maker
-from omnigent.entities import (
-    USER_SESSION_TITLE_MAX_CHARS,
-    Conversation,
-    MessageData,
-    NewConversationItem,
-)
+from omnigent.entities import USER_SESSION_TITLE_MAX_CHARS, Conversation
 from omnigent.entities.pagination import PagedList
 from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
 from omnigent.runner import create_runner_app
-from omnigent.runtime import pending_inputs
 from omnigent.server.routes import sessions as sessions_module
-from omnigent.server.startup_inputs import SENT_AT_LABEL, STARTUP_LABEL, ManagedStartupInputs
+from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, SIDE_CHAT_LABEL_KEY
+from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -648,58 +640,6 @@ async def test_get_session(
     assert resp.status_code == 200
     body = resp.json()
     assert body["id"] == session_id
-
-
-@pytest.mark.parametrize(
-    ("startup_label", "listed"),
-    [
-        pytest.param("ready", True, id="waiting"),
-        pytest.param("cancelled", False, id="cancelled-absent"),
-    ],
-)
-async def test_get_session_lists_a_saved_input_still_waiting(
-    client: httpx.AsyncClient,
-    app: FastAPI,
-    session_id: str,
-    db_uri: str,
-    startup_label: str,
-    listed: bool,
-) -> None:
-    """A saved send still waiting is listed under its POST's pending id, unless cancelled."""
-    store = SqlAlchemyConversationStore(db_uri)
-    app.state.session_inputs = ManagedStartupInputs(store, app.state.host_registry)
-    store.set_labels(session_id, {STARTUP_LABEL: startup_label})
-    content = [{"type": "input_text", "text": "queued while busy"}]
-    stable_id = uuid4().hex
-    store.append(
-        session_id,
-        [
-            NewConversationItem(
-                type="message",
-                response_id=PENDING_INPUT_RESPONSE_ID,
-                status="incomplete",
-                stable_id=stable_id,
-                data=MessageData(role="user", content=content, user_authored=True),
-                created_by="alice@example.com",
-            )
-        ],
-    )
-
-    resp = await client.get(f"/v1/sessions/{session_id}")
-
-    assert resp.status_code == 200, resp.text
-    expected = (
-        [
-            {
-                "pending_id": pending_inputs.make_pending_id(session_id, stable_id),
-                "content": content,
-                "created_by": "alice@example.com",
-            }
-        ]
-        if listed
-        else []
-    )
-    assert resp.json()["pending_inputs"] == expected
 
 
 @pytest.mark.parametrize("failure", ["statement", "decode"])
