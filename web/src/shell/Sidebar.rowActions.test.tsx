@@ -1681,11 +1681,38 @@ describe("narrow session action panel", () => {
     expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
   });
 
-  it.each(["mobile", "touch", "editing"])("does not leave a panel open for %s", (mode) => {
+  it("keeps inline actions for a touch client with a narrow desktop sidebar", () => {
+    const mediaQuery = window.matchMedia("(pointer: coarse)");
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...mediaQuery,
+      media: query,
+      matches: query === "(pointer: coarse)",
+    }));
+    try {
+      renderSidebar();
+      const link = screen.getByRole("link", { name: "My Session" });
+      const row = within(link.closest("li")!);
+      for (const testId of [
+        "quick-pin-conversation",
+        "quick-archive-conversation",
+        "conversation-actions",
+      ]) {
+        expect(row.getByTestId(testId)).toBeInTheDocument();
+      }
+      fireEvent.pointerEnter(link, { pointerType: "touch" });
+      act(() => vi.advanceTimersByTime(1100));
+      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    } finally {
+      matchMedia.mockRestore();
+    }
+  });
+
+  it.each(["mobile", "editing"])("does not leave a panel open for %s", (mode) => {
     mocks.isMobile = mode === "mobile";
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
-    fireEvent.pointerEnter(link, { pointerType: mode === "touch" ? "touch" : "mouse" });
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
     if (mode === "editing") {
       expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
       fireEvent.doubleClick(link);

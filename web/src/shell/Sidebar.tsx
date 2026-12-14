@@ -335,6 +335,7 @@ import { sessionCodeHostLinks } from "@/shell/pullRequestReview";
 import { useFloatingPanes } from "@/shell/useFloatingPanes";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useTouchClient } from "@/hooks/useTouchClient";
 import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import {
@@ -1384,6 +1385,7 @@ function SidebarImpl({
     handleProps: resizeHandleProps,
   } = useResizableSidebar({ onCollapse: sideBySide ? onClose : undefined });
   const floatingPanes = useFloatingPanes();
+  const touchClient = useTouchClient();
 
   // On the mobile layout, a leftward swipe on the open drawer slides it shut and
   // a rightward swipe across the chat slides the closed one open, both under
@@ -1602,7 +1604,7 @@ function SidebarImpl({
 
   return (
     <NarrowSessionActionsContext.Provider
-      value={sidebarWidth < SESSION_ACTION_PANEL_WIDTH_THRESHOLD_PX}
+      value={sidebarWidth < SESSION_ACTION_PANEL_WIDTH_THRESHOLD_PX && !touchClient}
     >
       {/* Mobile: the drawer stops short of the right edge, leaving a strip of
       the chat visible; this scrim covers that strip so tapping it dismisses the

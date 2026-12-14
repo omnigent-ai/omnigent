@@ -412,10 +412,11 @@ the header menu), and each place is a separate entry point.
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
   unless the managed sandbox reaper has terminated it by then.
-- `row-quick-actions`: desktop sidebars narrower than 400px show Pin, Archive,
-  and the "…" menu in a panel beside the hovered row immediately. The same panel
-  expands to show session details after the usual hover delay; skimming to another
-  row preserves whether details are expanded. At 400px or wider, actions stay
+- `row-quick-actions`: on hover-capable (non-touch) clients, desktop sidebars
+  narrower than 400px show Pin, Archive, and the "…" menu in a panel beside the
+  hovered row immediately. Touch clients retain the existing inline controls.
+  The same panel expands to show session details after the usual hover delay;
+  skimming to another row preserves whether details are expanded. At 400px or wider, actions stay
   inside the row and the details flyout remains delayed. Keyboard focus opens the
   panel: ArrowRight enters its actions, Left/Right cycle them, and Escape returns
   to the row. Mobile and inline rename show no panel. Settings → Appearance →
