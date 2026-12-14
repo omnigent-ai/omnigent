@@ -1449,6 +1449,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._engine,
             query_name_prefix="omnigent.conversation_store",
         )
+        # Never joins an ambient ``shared_read_scope``: for batched reads whose
+        # chunks must each end their own transaction.
+        self._chunk_read_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.conversation_store",
+            reuse_shared_reads=False,
+        )
         # Immediate session: used for read-modify-write operations that must be
         # atomic. On SQLite, ``BEGIN IMMEDIATE`` acquires the write lock before
         # the first read, preventing ``SQLITE_BUSY_SNAPSHOT`` under concurrent
@@ -2086,10 +2093,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 errors[requested] = exc
                 continue
             spellings.setdefault(key, []).append(requested)
-        # One short transaction per chunk, so a large batch never holds a connection.
+        # One short transaction per chunk, so a large batch never holds a connection,
+        # even inside a caller's shared-read scope.
         for chunk in batched(spellings, _RUNNER_LIVENESS_BATCH_SIZE):
             try:
-                with self._session("get_runner_liveness_many") as session:
+                with self._chunk_read_session("get_runner_liveness_many") as session:
                     rows = session.execute(
                         select(
                             SqlConversationMetadata.id,

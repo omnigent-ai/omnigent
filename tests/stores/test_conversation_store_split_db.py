@@ -570,6 +570,7 @@ def test_get_runner_liveness_many_matches_single_reads_in_few_queries(
     from sqlalchemy import event
 
     from omnigent.db.db_models import workspace_scope
+    from omnigent.db.utils import shared_read_scope
 
     bound = [store.create_conversation(runner_id="runner_a") for _ in range(230)]
     other = store.create_conversation(runner_id="runner_b")
@@ -603,6 +604,11 @@ def test_get_runner_liveness_many_matches_single_reads_in_few_queries(
         found = store.get_runner_liveness_many([*ids, missing, ids[0]])
         batch_selects = len(selects)
         # Each chunk's query runs and finishes in its own transaction.
+        assert pool_events == ["checkout", "select", "checkin"] * 3
+        # Even inside a caller's shared-read scope, which pins one session per engine.
+        pool_events.clear()
+        with shared_read_scope():
+            assert store.get_runner_liveness_many([*ids, missing]) == found
         assert pool_events == ["checkout", "select", "checkin"] * 3
         assert found == {
             conversation_id: store.get_runner_liveness(conversation_id) for conversation_id in ids
