@@ -6,6 +6,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import mimetypes
 import os
 import posixpath
@@ -64,6 +65,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    RateLimitedError,
     WrongReplicaError,
     is_cancelled_rpc_error,
     is_permission_denied_rpc_error,
@@ -211,7 +213,7 @@ from omnigent.server.runner_session_init import (
     is_session_agent_removed,
     runner_response_error_body,
 )
-from omnigent.server.scheduled import ScheduledTaskScheduler
+from omnigent.server.scheduled import ScheduledTaskScheduler, session_triggers
 from omnigent.server.scheduled.config import ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
@@ -276,6 +278,25 @@ _logger = logging.getLogger(__name__)
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
+# The ``Retry-After`` a ``RATE_LIMITED`` error sends when the limit gave no hint, and
+# the most it sends: 60 s, matching its "try again in a minute".
+_RATE_LIMITED_RETRY_AFTER_S = 60
+
+
+def _rate_limited_retry_after_s(exc: OmnigentError) -> int:
+    """
+    Return the ``Retry-After`` a ``RATE_LIMITED`` error sends.
+
+    The limit's own hint, rounded up and kept to 1-60 s, so a caller like the CLI's
+    retry transport waits out a short limit instead of reporting it.
+
+    :param exc: The ``RATE_LIMITED`` error.
+    :returns: Whole seconds, e.g. ``2`` for a 1.2 s hint; 60 when it gave none.
+    """
+    hint = exc.retry_after_s if isinstance(exc, RateLimitedError) else None
+    if hint is None:
+        return _RATE_LIMITED_RETRY_AFTER_S
+    return max(1, min(_RATE_LIMITED_RETRY_AFTER_S, math.ceil(hint)))
 
 
 @dataclass(frozen=True)
@@ -533,6 +554,9 @@ class ServerInfoResponse(BaseModel):
     scheduled_task_projects: bool = False
     # Bounded latest-failure feed for the Inbox.
     scheduled_task_inbox: bool = False
+    # Scheduled tasks accept an ``omnigent`` ``trigger_config`` that runs them on
+    # Omnigent session/project events (``session_triggers``); older servers reject it.
+    scheduled_task_session_triggers: bool = False
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
     # ``automations_v2`` and a store that keeps them. Listing and removing need only the
     # store, through the API; the automation pages need the flag.
@@ -2706,6 +2730,15 @@ def create_app(
     )
     automations_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS)
     automations_v2_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS_V2)
+    # Only the database scheduler claims event runs. A server without this code runs an
+    # event-triggered task on its placeholder rule and can claim its event runs, so the
+    # flag goes on only once every server on the database has this code.
+    session_triggers_enabled = (
+        automations_enabled
+        and automations_v2_enabled
+        and scheduled_task_store is not None
+        and resolved_feature_flags.enabled(Feature.SESSION_TRIGGERS)
+    )
     # Without a store there are no automations, so neither mode starts a scheduler.
     if automations_enabled and automations_v2_enabled and scheduled_task_store is not None:
         if not isinstance(scheduled_task_store, ScheduledTaskDispatchStore):
@@ -3048,6 +3081,13 @@ def create_app(
         # The release flag selects one scheduler for the lifetime of this server.
         scheduler_start_retry: asyncio.Task[None] | None = None
         scheduled_task_scheduler: ScheduledTaskScheduler | PersistentTaskScheduler | None = None
+        session_triggers.configure(
+            scheduled_task_store if automations_enabled and automations_v2_enabled else None,
+            conversation_store,
+            permission_store,
+            factory_runtime=app_inst.state.factory,
+            is_enabled=lambda: app_inst.state.feature_flags.enabled(Feature.SESSION_TRIGGERS),
+        )
         if automations_enabled and scheduled_task_store is not None:
             from omnigent.server.scheduled.fire import (
                 ClaimedRunExecutor,
@@ -3281,6 +3321,8 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
+            # Another app in this process must not record into this one's stores.
+            session_triggers.configure(None)
             await pull_request_refresher.aclose()
             if app.state.factory_retention_task is not None:
                 app.state.factory_retention_task.cancel()
@@ -3517,6 +3559,16 @@ def create_app(
         )
 
     app.state.automations_available = automations_available
+
+    def session_triggers_available() -> bool:
+        """Whether event triggers are on now: automations, the database scheduler, the flag."""
+        return (
+            automations_available()
+            and automations_v2_enabled
+            and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
+        )
+
+    app.state.session_triggers_available = session_triggers_available
     user_inbox_gate: DeploymentGate = (
         resolved_feature_flags.enabled(Feature.USER_INBOX) if user_inbox is None else user_inbox
     )
@@ -3655,6 +3707,7 @@ def create_app(
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
     app.state.scheduled_task_dispatch_enabled = automations_v2_enabled
+    app.state.scheduled_task_session_triggers_enabled = session_triggers_enabled
     # Agent timers are scheduled tasks only the database scheduler fires. Creating them
     # waits for the release feature, until every server on the database reads them.
     app.state.session_timers_enabled = (
@@ -3770,6 +3823,8 @@ def create_app(
             sandbox_config=sandbox_config,
             deployment_gate=host_session_recovery,
             recovery_prompt=(server_config or {}).get("recovery_prompt"),
+            startup_inputs=factory_inputs,
+            app=app,
         )
         if host_store is not None and host_session_recovery is not False
         else None
@@ -3809,6 +3864,7 @@ def create_app(
                 bind=not allow_unbound and transfer_from_host_id is None,
                 sandbox_provider=host.sandbox_provider if host is not None else None,
                 user_id=host.user_id if host is not None else None,
+                host=host,
             )
 
         host_registry.launch_authorizer = admit_profiled_launch
@@ -4101,7 +4157,15 @@ def create_app(
             if isinstance(exc, WrongReplicaError)
             else {"code": exc.code, "message": exc.message}
         )
-        return JSONResponse(status_code=exc.http_status, content={"error": error})
+        # A rate limit says when to retry, as the server's own 429s do. It relays a
+        # limit that work for this request hit, not a server budget, so it names no
+        # ``error.limit``.
+        headers = (
+            {"Retry-After": str(_rate_limited_retry_after_s(exc))}
+            if exc.code == ErrorCode.RATE_LIMITED
+            else None
+        )
+        return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(
@@ -4255,7 +4319,6 @@ def create_app(
             },
         )
 
-    @app.exception_handler(Exception)
     async def _handle_unhandled_exception(
         request: Request,
         exc: Exception,
@@ -4350,6 +4413,23 @@ def create_app(
                 },
             },
         )
+
+    @app.exception_handler(Exception)
+    async def _answer_unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+        """
+        Answer an unhandled exception and close its connection.
+
+        The framework re-raises the exception after this response and the server
+        then closes the socket, so say so: a keep-alive client or proxy must not
+        send its next request on a connection that is about to close.
+
+        :param request: The incoming request.
+        :param exc: The unhandled exception.
+        :returns: The catch-all's response, marked ``Connection: close``.
+        """
+        response = await _handle_unhandled_exception(request, exc)
+        response.headers["Connection"] = "close"
+        return response
 
     def _host_is_online(host_id: str) -> bool:
         """
@@ -4772,7 +4852,8 @@ def create_app(
         # boolean about whether setup is pending, not a secret.
         needs_setup = False
         if accounts_enabled and account_store is not None:
-            needs_setup = not any(u.has_password for u in account_store.list_users())
+            users = await asyncio.to_thread(account_store.list_users)
+            needs_setup = not any(u.has_password for u in users)
         # databricks_features gates the Databricks-only UI hints (the
         # "Databricks Lakebox" connect tab). True only when the lakebox launcher
         # module is present; otherwise the SPA shows the provider-agnostic hints.
@@ -4879,6 +4960,9 @@ def create_app(
         dictation_available, _ = await asyncio.to_thread(engine_availability)
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
+        # Runners read this to offer the orchestrator skill.
+        session_triggers_on = app.state.session_triggers_available()
+        frontend_features[Feature.SESSION_TRIGGERS.value] = session_triggers_on
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
             app.state, permission_store
         )
@@ -4986,6 +5070,7 @@ def create_app(
                 },
                 "scheduled_task_projects": automations_enabled and project_store is not None,
                 "scheduled_task_inbox": automations_enabled,
+                "scheduled_task_session_triggers": session_triggers_on,
                 "scheduled_task_one_time": automations_enabled
                 and bool(app.state.one_time_automations_enabled),
                 "scheduled_task_sharing": automation_sharing,
@@ -5093,7 +5178,9 @@ def create_app(
         if user_id is None:
             return {"user_id": None, "is_admin": False}
         listed = admin_list.is_admin(user_id)
-        flagged = permission_store is not None and permission_store.is_admin(user_id)
+        flagged = permission_store is not None and await asyncio.to_thread(
+            permission_store.is_admin, user_id
+        )
         if listed and not flagged and permission_store is not None:
             # Same promotion OIDC runs at login (see routes/auth.py). Best-effort:
             # a failed write must not break identity resolution.

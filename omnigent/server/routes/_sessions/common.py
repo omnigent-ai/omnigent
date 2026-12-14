@@ -806,6 +806,17 @@ _model_options_stale: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 _MODEL_OPTIONS_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 2.0)
 
 
+# Failure holds on runner-backed catalog fetches (see
+# ``_hold_model_options_after_failure``): session id -> (hold in seconds, monotonic
+# time it ends). Snapshot invalidation leaves them alone, because the web invalidates
+# on every snapshot read.
+_model_options_failure_hold: WorkspaceScopedCache[str, tuple[float, float]] = (
+    WorkspaceScopedCache()
+)
+_MODEL_OPTIONS_FAILURE_HOLD_S = 15.0
+_MODEL_OPTIONS_FAILURE_HOLD_MAX_S = 120.0
+
+
 # Strong references to fire-and-forget catalog prefetches, so a task cannot be
 # garbage-collected mid-flight. Entries remove themselves when they finish.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
@@ -996,6 +1007,11 @@ _managed_launch_tasks: set[asyncio.Task[None]] = set()
 # session is bound, whichever replica its host tunnels to finishes the launch.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _unbound_managed_launch_tasks: set[asyncio.Task[Any]] = set()
+# The subset server shutdown cancelled. Only these may hand their session to a host
+# they started; another caller's cancel (a scheduled run's registration timeout)
+# settles the launch itself.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
+_shutdown_cancelled_managed_launch_tasks: set[asyncio.Task[Any]] = set()
 _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S = 5.0
 
 
@@ -1283,6 +1299,8 @@ __all__ = [
     "_MAX_TERMINAL_LAUNCH_ARG_LEN",
     "_MCP_ELICITATION_TYPE",
     "_MODEL_OPTIONS_ENDPOINT_BY_WRAPPER",
+    "_MODEL_OPTIONS_FAILURE_HOLD_MAX_S",
+    "_MODEL_OPTIONS_FAILURE_HOLD_S",
     "_MODEL_OPTIONS_RETRY_DELAYS_S",
     "_MODEL_TOKEN_KEYS",
     "_NATIVE_PERMISSION_HOOK_TIMEOUT_S",
@@ -1338,6 +1356,7 @@ __all__ = [
     "_logger",
     "_managed_launch_tasks",
     "_model_options_cache",
+    "_model_options_failure_hold",
     "_model_options_inflight",
     "_model_options_stale",
     "_native_ask_gate_locks",
@@ -1364,6 +1383,7 @@ __all__ = [
     "_session_status_cache",
     "_session_terminal_pending_cache",
     "_session_turn_end_notifications",
+    "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
     "deny_sentinel",
     "get_server_host_registry",

@@ -1,5 +1,5 @@
 // A chat PR link's right-click menu (long-press on touch, Shift+F10 or the Menu
-// key from the keyboard): link it to the chat's session, open it, or copy it.
+// key from the keyboard): open it where its click doesn't, link it to the chat's session, or copy it.
 // The app's menu replaces the browser's or desktop shell's for these links only.
 
 import { type ReactElement, useMemo } from "react";
@@ -13,10 +13,15 @@ import {
 } from "@/components/ui/context-menu";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import type { CodeHostPullRequest } from "@/lib/codeHosts";
+import {
+  pullRequestOpenIntentPreference,
+  usePullRequestOpenPolicy,
+} from "@/lib/pullRequestOpenDestination";
 
 import { PULL_REQUEST_COMMAND_ICONS } from "../pullRequestCommands/icons";
 import { useShowPullRequests, useShowsPullRequestTabs } from "../FileViewerContext";
 import { useFocusedPullRequestLinkSource, useRegisterPullRequestTabOpener } from "./linkRequests";
+import { leadWithOtherDestination } from "./pullRequestLinkOpening";
 import { useChatPullRequestLinkCommands } from "./useChatPullRequestLinkCommands";
 
 export function ChatPullRequestLinkMenu({
@@ -69,7 +74,13 @@ function ChatPullRequestLinkMenuItems({
   url: string;
   pullRequest?: CodeHostPullRequest;
 }) {
-  const commands = useChatPullRequestLinkCommands(sessionId, url, pullRequest);
+  // The link's click already opens it where the user chose, so the menu offers the other place.
+  const intent = pullRequestOpenIntentPreference.use();
+  const automatic = usePullRequestOpenPolicy();
+  const commands = leadWithOtherDestination(
+    useChatPullRequestLinkCommands(sessionId, url, pullRequest),
+    { intent, automatic },
+  );
   return commands.flatMap(({ command, run }, index) => {
     const Icon = PULL_REQUEST_COMMAND_ICONS[command.id];
     const { availability } = command;

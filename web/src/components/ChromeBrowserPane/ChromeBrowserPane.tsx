@@ -48,6 +48,7 @@ import {
 } from "./ChromeBrowserSetupCard";
 import { ChromeBrowserAddSignInsDialog, type SignInMethod } from "./ChromeBrowserAddSignInsDialog";
 import { ChromeBrowserNotConfiguredHint } from "./ChromeBrowserNotConfiguredHint";
+import { ChromeBrowserStartScreen } from "./ChromeBrowserStartScreen";
 import {
   CopyingSignInsCard,
   CopyRefusedCard,
@@ -64,6 +65,7 @@ import {
   pagePoint,
   parseServerMessage,
   chromeBrowserAttachPath,
+  isNewTabUrl,
   isRunnerOfflineClose,
   offlineRedialDelay,
   stopReasonForClose,
@@ -224,7 +226,34 @@ function profileText(profile: ChromeBrowserProfile): string | null {
 
 /** The address bar shows a blank page as empty, ready for a URL, as a new browser tab does. */
 function shownAddress(url: string): string {
-  return url === "about:blank" ? "" : url;
+  return isNewTabUrl(url) ? "" : url;
+}
+
+/** Longest a focus waits for the menu that opened the tab to close. */
+const MENU_CLOSE_WAIT_MS = 2_000;
+
+/**
+ * Run *focus* now, or once the menu holding focus closes: an open menu keeps focus inside it,
+ * and this one lets it fall to the page on close. Focus moved anywhere else meanwhile stays.
+ */
+function focusAfterMenu(focus: () => void): void {
+  const menu = document.activeElement?.closest('[role="menu"]');
+  if (!menu) {
+    focus();
+    return;
+  }
+  // Menus portal into the body or an app root inside it, so watch the whole tree, briefly.
+  const observer = new MutationObserver(() => {
+    if (menu.isConnected) return;
+    stop();
+    if (document.activeElement === null || document.activeElement === document.body) focus();
+  });
+  const timer = setTimeout(() => stop(), MENU_CLOSE_WAIT_MS);
+  function stop() {
+    observer.disconnect();
+    clearTimeout(timer);
+  }
+  observer.observe(document.body, { childList: true, subtree: true });
 }
 
 const TOOLBAR_BUTTON =
@@ -248,6 +277,12 @@ export interface ChromeBrowserPaneProps {
   onNewTabsDropped?: () => void;
   /** The rail's new tab with *requestId* went to the host. */
   onNewTabSent?: (requestId: string) => void;
+  /**
+   * Once the page shows, put the cursor in the address bar if the tab is new, then call
+   * `onFocused`; a tab with a page open keeps focus where it is.
+   */
+  focusAddress?: boolean;
+  onFocused?: () => void;
 }
 
 /** What one connection has told the host, and heard back, of the rail's requests. */
@@ -300,6 +335,8 @@ export function ChromeBrowserPane({
   onTabsChange,
   onNewTabsDropped,
   onNewTabSent,
+  focusAddress = false,
+  onFocused,
 }: ChromeBrowserPaneProps) {
   const info = useServerInfo();
   const [status, setStatus] = useState<Status>("connecting");
@@ -336,6 +373,11 @@ export function ChromeBrowserPane({
 
   const socketRef = useRef<WebSocket | null>(null);
   const addressBarRef = useRef<HTMLInputElement | null>(null);
+  // As in a new browser tab, the address bar takes the first keystrokes, from empty.
+  const focusEmptyAddressBar = useCallback(() => {
+    setAddress("");
+    addressBarRef.current?.focus();
+  }, []);
   // Rail state the socket's handlers read without reconnecting when it changes.
   const pickedTabRef = useRef(pickedTabId);
   pickedTabRef.current = pickedTabId;
@@ -452,10 +494,9 @@ export function ChromeBrowserPane({
       userActionsRef.current += 1;
       send({ type: "new_tab", ...(url !== undefined && { url }), request_id: requestId });
       onNewTabSentRef.current?.(requestId);
-      // As in a new browser tab, the address bar takes the first keystrokes.
       if (url === undefined && activeRef.current) {
         setAddress("");
-        addressBarRef.current?.focus();
+        focusAfterMenu(focusEmptyAddressBar);
       }
     }
     // Closes come straight from the rail, and from the session's state for ones a past
@@ -469,7 +510,7 @@ export function ChromeBrowserPane({
       rail.closesSent.add(id);
       send({ type: "close_tab", id });
     }
-  }, [dropNewTabs, send]);
+  }, [dropNewTabs, send, focusEmptyAddressBar]);
 
   const sendViewport = useCallback(() => {
     const { width, height } = stageSizeRef.current;
@@ -930,6 +971,30 @@ export function ChromeBrowserPane({
   }, [drawing]);
   // Input reaches the page only while it's visible, editable and not held still by Draw.
   const interactive = pageVisible && !viewOnly && !drawing;
+  // A blank tab the user or the host opened. A page can write into a blank pop-up without
+  // changing its address or title, and an older host doesn't say who opened the tab.
+  const onNewTab =
+    browser !== null &&
+    browser.openedByPage === false &&
+    isNewTabUrl(browser.url) &&
+    (browser.title === "" || browser.title === "about:blank");
+  // Chrome's new tab is an empty white page; the pane says what to do instead. It stays off
+  // while a page loads, so a typed address shows its progress at once.
+  const startScreen = pageVisible && !drawing && onNewTab && !browser?.loading;
+  const onFocusedRef = useRef(onFocused);
+  onFocusedRef.current = onFocused;
+  useEffect(() => {
+    if (!focusAddress || !active) return;
+    // Wait for the page; a pane that can't show one drops the ask.
+    if (status === "connecting" || status === "reconnecting" || status === "setting-up") return;
+    if (status === "live" && browser === null) return;
+    const focused = document.activeElement;
+    const typingElsewhere =
+      focused instanceof HTMLElement &&
+      (focused.isContentEditable || focused.matches("input, textarea, select"));
+    if (onNewTab && interactive && !typingElsewhere) focusAfterMenu(focusEmptyAddressBar);
+    onFocusedRef.current?.();
+  }, [focusAddress, active, status, browser, onNewTab, interactive, focusEmptyAddressBar]);
   // What the rail asked while Draw was open goes once it closes.
   useEffect(() => {
     if (!drawing) sendRailCommands();
@@ -1418,6 +1483,7 @@ export function ChromeBrowserPane({
               : undefined
           }
         />
+        {startScreen && <ChromeBrowserStartScreen viewOnly={viewOnly} />}
         {profileMessage !== null && (
           <div className="absolute inset-0 flex items-center justify-center bg-muted px-6 text-center text-muted-foreground text-sm">
             <p role="status">{profileMessage}</p>

@@ -43,6 +43,7 @@
 //     deduping by item id.
 
 import { startVisibleInterval } from "@/lib/visibleInterval";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
@@ -1559,12 +1560,15 @@ export interface ChatActions {
    * ``expectConfirmation`` marks the pick pending until the harness's own
    * report (or a not-applied error) settles it — pass it for sessions
    * whose chip renders the reported model (claude-/codex-native).
-   * ``sessionId`` targets that session instead of the active one.
+   * ``sessionId`` targets that session instead of the active one. Resolves
+   * ``false`` when the pick didn't stick (a newer pick replaced it while it waited
+   * out a rate limit, or the session isn't loaded), so a caller's follow-up steps
+   * for it don't run.
    */
   setModel: (
     model: string | null,
     opts?: { expectConfirmation?: boolean; sessionId?: string },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /**
    * Set the active session's cost-control switch — optimistic local
    * flip, then PATCH; the server's canonical value (or a rollback on
@@ -4766,10 +4770,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         pick.confirm(effort);
       } catch (err) {
         // Adopt the server's settled effort, not an earlier unconfirmed pick; keep a newer pick.
+        // A newer write that replaced this one while it waited out a rate limit may have come
+        // from outside the store, so this runs then too.
         const settled = await settledSessionSetting(conversationId, "reasoningEffort", pick);
         setterFor(conversationId)((s) =>
           s.sessionReasoningEffort === effort ? { sessionReasoningEffort: settled } : {},
         );
+        if (isSupersededWrite(err)) return;
         throw err;
       } finally {
         pick.done();
@@ -4780,7 +4787,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   setModel: async (model, opts) => {
     const sessionId = opts?.sessionId;
     const target = sessionId === undefined ? get() : setterForState(sessionId);
-    if (target === null) return;
+    if (target === null) return false;
     const conversationId = sessionId ?? target.conversationId;
     const previous = target.sessionModelOverride;
     (sessionId === undefined ? setActive : setterFor(sessionId))({ sessionModelOverride: model });
@@ -4810,8 +4817,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         session = await updateSession(conversationId, { modelOverride: model });
         pick.confirm(session.modelOverride ?? null);
       } catch (err) {
-        // Nothing will confirm a refused ask; adopt the server's settled model unless
-        // a newer pick replaced it.
+        // Nothing will confirm a refused ask; adopt the server's settled model unless a newer
+        // pick replaced it. A newer write that replaced this one while it waited out a rate
+        // limit may have come from outside the store (a host switch clears the model), so
+        // this runs then too.
         const settled = await settledSessionSetting(conversationId, "modelOverride", pick);
         setterFor(conversationId)((s) => ({
           ...(expectConfirmation && s.pendingModelChange === model
@@ -4819,6 +4828,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : {}),
           ...(s.sessionModelOverride === model ? { sessionModelOverride: settled } : {}),
         }));
+        if (isSupersededWrite(err)) return false;
         throw err;
       } finally {
         pick.done();
@@ -4830,6 +4840,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // even if the user has since switched away.
       setterFor(conversationId)({ sessionModelOverride: canonical });
     }
+    return true;
   },
 
   setCostControlMode: async (mode, sessionId) => {
@@ -4867,13 +4878,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         ...(clearModel ? { sessionModelOverride: session.modelOverride ?? null } : {}),
       });
     } catch (err) {
-      // Roll back so neither control claims a state the server never persisted.
-      // A disposed entry makes this a no-op, which is the only case worth
-      // skipping — there is no state left to correct.
-      patchSet({
-        costControlModeOverride: previous,
-        ...(clearModel ? { sessionModelOverride: previousModel } : {}),
-      });
+      // The server holds whatever landed: this change (a retry in flight can land after a
+      // newer write replaced it), a newer write, or neither. Show its routing, and the model
+      // this one cleared, wherever this one's pick is still on screen; a newer pick keeps its
+      // own. Without the server's values, assume this one didn't land.
+      const settled = await serverSettingAfter(conversationId, (session) => session, null);
+      patchSet((s) => ({
+        ...(s.costControlModeOverride === mode
+          ? {
+              costControlModeOverride: settled
+                ? (settled.costControlModeOverride ?? null)
+                : previous,
+            }
+          : {}),
+        ...(clearModel && s.sessionModelOverride === null
+          ? { sessionModelOverride: settled ? (settled.modelOverride ?? null) : previousModel }
+          : {}),
+      }));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4893,7 +4915,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { subagentRoutingOverride: mode });
       patchSet({ subagentRoutingOverride: session.subagentRoutingOverride ?? null });
     } catch (err) {
-      patchSet({ subagentRoutingOverride: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => session.subagentRoutingOverride ?? null,
+        previous,
+      );
+      patchSet((s) =>
+        s.subagentRoutingOverride === mode ? { subagentRoutingOverride: settled } : {},
+      );
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4932,7 +4965,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { codexPlanMode: enabled });
       patchSet({ codexPlanMode: codexPlanModeFromSession(session) });
     } catch (err) {
-      patchSet({ codexPlanMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => codexPlanModeFromSession(session),
+        previous,
+      );
+      patchSet((s) => (s.codexPlanMode === enabled ? { codexPlanMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4950,7 +4992,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { claudePermissionMode: mode });
       patchSet({ claudePermissionMode: claudePermissionModeFromSession(session) ?? "" });
     } catch (err) {
-      patchSet({ claudePermissionMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => claudePermissionModeFromSession(session) ?? "",
+        previous,
+      );
+      patchSet((s) => (s.claudePermissionMode === mode ? { claudePermissionMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4968,7 +5019,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { codexApprovalMode: mode });
       patchSet({ codexApprovalMode: codexApprovalModeFromSession(session) ?? "" });
     } catch (err) {
-      patchSet({ codexApprovalMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => codexApprovalModeFromSession(session) ?? "",
+        previous,
+      );
+      patchSet((s) => (s.codexApprovalMode === mode ? { codexApprovalMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -5629,6 +5689,26 @@ async function settledSessionSetting(
     return value;
   } catch {
     return pick.confirmed();
+  }
+}
+
+/**
+ * What a live setting holds on the server after a change of it failed or a newer write
+ * replaced it. The server may hold that change, a newer one, or neither, so a value the
+ * store remembered from before the change could be a pick that never landed.
+ *
+ * @param read - The setting, from the session.
+ * @param fallback - What to show when the session can't be read.
+ */
+async function serverSettingAfter<T>(
+  conversationId: string,
+  read: (session: Session) => T,
+  fallback: T,
+): Promise<T> {
+  try {
+    return read(await getSessionSlim(conversationId));
+  } catch {
+    return fallback;
   }
 }
 

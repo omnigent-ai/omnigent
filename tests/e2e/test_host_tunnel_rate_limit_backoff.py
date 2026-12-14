@@ -267,7 +267,7 @@ def _online_hosts(client: httpx.Client) -> set[str]:
 
 @pytest.mark.timeout(240)
 # Released hosts before this fix retry early and in lockstep, so the compat run skips them.
-@pytest.mark.min_runner_version("0.25.0")
+@pytest.mark.min_runner_version("0.26.0")
 def test_hosts_honor_retry_after_and_spread_reconnects_when_rate_limited(
     live_server: str,
     http_client: httpx.Client,
