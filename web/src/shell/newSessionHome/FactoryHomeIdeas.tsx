@@ -31,15 +31,13 @@ export default function FactoryHomeIdeas({
         <HomeAvatarMarquee />
       </div>
       <Tabs value={activeSection} onValueChange={setActiveSection} className="home-ideas">
-        <div className="home-ideas-tab-scroll">
-          <TabsList variant="pill" aria-label="Project idea categories" className="home-ideas-tabs">
-            {HOME_IDEA_SECTIONS.map((section) => (
-              <TabsTrigger key={section.id} value={section.id}>
-                {section.title}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </div>
+        <TabsList variant="pill" aria-label="Project idea categories" className="home-ideas-tabs">
+          {HOME_IDEA_SECTIONS.map((section) => (
+            <TabsTrigger key={section.id} value={section.id}>
+              {section.title}
+            </TabsTrigger>
+          ))}
+        </TabsList>
         <div className="home-idea-panels">
           {HOME_IDEA_SECTIONS.map((section) => (
             <FactoryIdeaPanel
