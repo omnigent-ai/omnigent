@@ -252,6 +252,32 @@ export interface TextAlignment {
 }
 
 /**
+ * Moves past a line's container prefix (quote markers and list indent) so the
+ * indentation the text itself retains, as in a code block, is not mistaken for
+ * it. Returns `cursor` unchanged when the line doesn't fit that shape.
+ */
+function skipContainerPrefix(
+  text: string,
+  index: number,
+  source: string,
+  cursor: number,
+  end: number,
+): number {
+  let kept = 0;
+  while (text[index + kept] === " " || text[index + kept] === "\t") kept += 1;
+  if (text[index + kept] === undefined || text[index + kept] === "\n") return cursor;
+  let prefixEnd = cursor;
+  while (prefixEnd < end && /[ \t>]/.test(source[prefixEnd])) prefixEnd += 1;
+  const drop = prefixEnd - cursor - kept;
+  if (drop <= 0) return cursor;
+  const retained = source.slice(prefixEnd - kept, prefixEnd);
+  if (retained !== text.slice(index, index + kept) || source[prefixEnd] !== text[index + kept]) {
+    return cursor;
+  }
+  return cursor + drop;
+}
+
+/**
  * Source range of each character of `text`, which renders `source[start, end)`,
  * or null when the text can't be matched to it. Prose may decode entities,
  * escapes and emoji shortcodes; `verbatim` (code) text matches as written. A
@@ -313,6 +339,7 @@ export function alignTextToSource(
   let index = Math.max(lead, 0);
   let lineStart = false;
   while (index < text.length) {
+    if (lineStart && cursor < end) cursor = skipContainerPrefix(text, index, source, cursor, end);
     const step = cursor < end ? match(index, cursor) : null;
     if (step) {
       const [rendered, raw] = step;
@@ -439,20 +466,28 @@ export function previewSelectionToSource(
   root: HTMLElement,
   source: string,
 ): PreviewSourceSelection | null {
-  // `unmapped` counts selected text with no source range (rendered math, an
-  // alert title) before each piece; the editor's quote would include it.
-  const pieces: { span: SourceSpan; from: number; to: number; unmapped: number }[] = [];
+  // Selected text with no source range (rendered math, an alert title) or a
+  // textless image anywhere in the selection: the editor's quote would include it.
+  const pieces: { span: SourceSpan; from: number; to: number }[] = [];
   let unmapped = 0;
-  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const walker = root.ownerDocument.createTreeWalker(
+    root,
+    NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+  );
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node instanceof Element) {
+      if (node.tagName === "IMG" && range.intersectsNode(node)) unmapped += 1;
+      continue;
+    }
     const text = node as Text;
     if (!range.intersectsNode(text)) continue;
     const slice = selectedSlice(range, text);
     if (!slice) continue;
     const span = mappedSpan(text, source);
-    if (span) pieces.push({ span, from: slice[0], to: slice[1], unmapped });
+    if (span) pieces.push({ span, from: slice[0], to: slice[1] });
     else if (text.data.slice(slice[0], slice[1]).trim()) unmapped += 1;
   }
+  if (unmapped > 0) return null;
   // Trim whitespace at both ends, dropping pieces that become empty.
   while (pieces.length > 0) {
     const first = pieces[0];
@@ -471,7 +506,7 @@ export function previewSelectionToSource(
   const last = pieces[pieces.length - 1];
   const firstAlignment = first.span.alignment;
   const lastAlignment = last.span.alignment;
-  if (first.unmapped !== last.unmapped || !firstAlignment || !lastAlignment) return null;
+  if (!firstAlignment || !lastAlignment) return null;
 
   let anchor_content = "";
   pieces.forEach((piece, index) => {

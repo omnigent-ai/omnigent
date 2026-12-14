@@ -193,6 +193,7 @@ describe("commenting on a selection in the Markdown preview", () => {
     ["escaped markup", "a \\*star\\* b\n", "*star*", "*star*", "\\*star\\*"],
     ["a decoded entity", "Tom &amp; Jerry\n", "Tom & Jerry", "Tom & Jerry", "Tom &amp; Jerry"],
     ["text after an emoji shortcode", "Ship it :rocket: now\n", "now", "now", "now"],
+    ["indented code in a quote", "> ```\n> a\n>  b\n> ```\n", "a\n b", "a\n b", "a\n>  b"],
     ["a quote's continuation line", "> alpha\n> beta\n", "pha\nbe", "pha\nbe", "pha\n> be"],
     [
       "two paragraphs",
@@ -320,6 +321,25 @@ describe("commenting on a selection in the Markdown preview", () => {
     const range = document.createRange();
     range.setStart(...domPoint(root, rendered.indexOf("Area")));
     range.setEnd(...domPoint(root, rendered.indexOf("grows") + "grows".length));
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseDown(root);
+    fireEvent.mouseUp(root);
+
+    expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+  });
+
+  it.each([
+    ["an image between mapped text", "left ![alt](picture.png) right\n", "left", "right"],
+    ["math at the start", "Area $$x^2$$ grows fast\n", "x^2", "grows"],
+    ["an alert title before its body", "> [!NOTE]\n> Body text here\n", "Note", "Body"],
+  ])("offers no button for a selection crossing %s", (_name, content, from, to) => {
+    renderPreview(content);
+    const root = previewRoot();
+    const rendered = root.textContent ?? "";
+    const range = document.createRange();
+    range.setStart(...domPoint(root, rendered.indexOf(from)));
+    range.setEnd(...domPoint(root, rendered.indexOf(to) + to.length));
     window.getSelection()!.removeAllRanges();
     window.getSelection()!.addRange(range);
     fireEvent.mouseDown(root);
