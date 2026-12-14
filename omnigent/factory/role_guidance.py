@@ -171,7 +171,7 @@ report, post once, exactly to the returned `channel_id` and root `thread_ts`, ne
 a destination inferred from the permalink's hostname. The slot checks the live channel
 link, duplicates, and the limits of 10 replies per thread and 20 per project each hour.
 If refused, do not post or work around it. After posting a ticket report, call
-`omnigent_factory__slack_thread_reply_record` with the returned reservation, `ok`, and
+`omnigent_factory__slack_thread_reply_record` with the returned reservation and attempt, `ok`, and
 Slack's `slack_ts` for a successful post. If the post answer is 429 with `after_waiting`,
 refused before anything was sent, record `ok=false`, `refused_before_send=true` and
 the answer's `retry_after` in seconds. Wait that long, then request a new slot for

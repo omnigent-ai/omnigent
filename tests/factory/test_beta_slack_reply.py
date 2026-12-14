@@ -40,6 +40,7 @@ def test_reply_destinations_have_independent_hourly_limits_and_stable_keys(
         "thread_ts": destination,
         "status": "pending",
         "reserved_at": reserved_at,
+        "attempt": 0,
     }
     if thread_ts is not None:
         assert marker.encode() == b"h0500000:C0123ABC:1700000000.000100:reply-0"
@@ -51,6 +52,12 @@ def test_reply_destinations_have_independent_hourly_limits_and_stable_keys(
     assert slack_reply.reserve_reply(
         store, project, "reply-0", DIGEST, CHANNEL, thread_ts
     ) == slack_reply.ReplyReservation("in_progress")
+    legacy_payload = {key: value for key, value in record.payload.items() if key != "attempt"}
+    assert store.put_doc(project, "slack_msg", record.key, legacy_payload)
+    assert slack_reply.reserve_reply(
+        store, project, "reply-0", DIGEST, CHANNEL, thread_ts
+    ) == slack_reply.ReplyReservation("in_progress", attempt=0)
+    assert slack_reply.record_reply_outcome(store, project, "reply-0", "failed")
     assert slack_reply.reserve_reply(
         store, project, "eleventh", DIGEST, CHANNEL, thread_ts
     ) == slack_reply.ReplyReservation("rate_limited", retry_after=3600 - int(clock.now) % 3600)
@@ -80,7 +87,7 @@ def test_reply_destinations_have_independent_hourly_limits_and_stable_keys(
     ) == slack_reply.ReplyReservation("reserved")
 
 
-@pytest.mark.parametrize("terminal", ["posted", "unconfirmed", "failed"])
+@pytest.mark.parametrize("terminal", ["posted", "unconfirmed", "failed", "replay"])
 def test_only_refused_before_send_can_reopen_after_its_wait(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, terminal: str
 ) -> None:
@@ -127,8 +134,29 @@ def test_only_refused_before_send_can_reopen_after_its_wait(
             )
         )
     assert sorted(result.status for result in attempts) == ["in_progress", "reserved"]
+    assert all(result.attempt == 1 for result in attempts)
+    if terminal == "replay":
+        pending = store.get_doc(project, "slack_msg", f"r:{reply_id}")
+        assert pending is not None and pending.payload["status"] == "pending"
+        for outcome in ("posted", "refused_before_send"):
+            assert not slack_reply.record_reply_outcome(
+                store,
+                project,
+                reply_id,
+                outcome,
+                attempt=original.payload["attempt"],
+                slack_ts="1700000001.000100" if outcome == "posted" else None,
+                retry_after=0 if outcome == "refused_before_send" else None,
+            )
+            assert store.get_doc(project, "slack_msg", f"r:{reply_id}") == pending
+        assert slack_reply.record_reply_outcome(
+            store, project, reply_id, "posted", attempt=1, slack_ts="1700000001.000100"
+        )
+        recorded = store.get_doc(project, "slack_msg", f"r:{reply_id}")
+        assert recorded is not None and recorded.payload["status"] == "posted"
+        return
     assert slack_reply.record_reply_outcome(
-        store, project, reply_id, "refused_before_send", retry_after=3601
+        store, project, reply_id, "refused_before_send", retry_after=3601, attempt=1
     )
     clock.now += 3601
     for number in range(10):
@@ -141,16 +169,18 @@ def test_only_refused_before_send_can_reopen_after_its_wait(
     clock.now += 3600
     assert slack_reply.reserve_reply(
         store, project, reply_id, DIGEST, CHANNEL, THREAD
-    ) == slack_reply.ReplyReservation("reserved")
+    ) == slack_reply.ReplyReservation("reserved", attempt=2)
     reopened = store.get_doc(project, "slack_msg", f"r:{reply_id}")
     assert reopened is not None and reopened.expires_day == original.expires_day
-    assert reopened.payload == {**original.payload, "reserved_at": int(clock.now)}
+    assert reopened.payload == {**original.payload, "reserved_at": int(clock.now), "attempt": 2}
     timestamp = "1700000001.000100" if terminal == "posted" else None
-    assert slack_reply.record_reply_outcome(store, project, reply_id, terminal, slack_ts=timestamp)
+    assert slack_reply.record_reply_outcome(
+        store, project, reply_id, terminal, slack_ts=timestamp, attempt=2
+    )
     assert not slack_reply.record_reply_outcome(
-        store, project, reply_id, "refused_before_send", retry_after=0
+        store, project, reply_id, "refused_before_send", retry_after=0, attempt=2
     )
     clock.now += 3600
     assert slack_reply.reserve_reply(
         store, project, reply_id, DIGEST, CHANNEL, THREAD
-    ) == slack_reply.ReplyReservation(terminal, slack_ts=timestamp)
+    ) == slack_reply.ReplyReservation(terminal, slack_ts=timestamp, attempt=2)

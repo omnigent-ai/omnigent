@@ -592,6 +592,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
         "channel_id": "C0FORWARD",
         "thread_ts": "1700000000.000100",
         "reservation": "a06ea99b69af7267ed2d4dd2931a2a49dbc5e8f7b2ee346ff7365ff61dbc1f83",
+        "attempt": 0,
     }
     if instructions:
         expected_slot["reply_instructions"] = instructions
@@ -1247,6 +1248,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
             headers,
             "slack_thread_reply_record",
             reservation=slot["reservation"],
+            attempt=slot["attempt"],
             ok=True,
             slack_ts=f"1700000001.{number:06d}",
         )

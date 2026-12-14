@@ -48,6 +48,7 @@ class ReplyReservation:
     status: ReplyStatus
     slack_ts: str | None = None
     retry_after: int | None = None
+    attempt: int = 0
 
 
 def reserve_reply(
@@ -78,31 +79,41 @@ def reserve_reply(
     hour = now // 3600
     prefix = f"h{hour:07d}:"
     fingerprint = {"digest": digest, "channel_id": channel_id, "thread_ts": destination}
+    payload = {"v": 1, **fingerprint, "status": "pending", "reserved_at": now, "attempt": 0}
+
+    def reopen(current: dict[str, Any]) -> dict[str, Any] | None:
+        if (
+            current.get("v") == 1
+            and current.get("status") == "refused_before_send"
+            and type(current.get("retry_at")) is int
+            and current["retry_at"] <= now
+            and type(current.get("attempt", 0)) is int
+            and all(current.get(key) == value for key, value in fingerprint.items())
+        ):
+            return {**payload, "attempt": current.get("attempt", 0) + 1}
+        return None
+
     reservation = store.reserve_doc(
         project_id,
         KIND,
         f"r:{reply_id}",
-        {"v": 1, **fingerprint, "status": "pending", "reserved_at": now},
+        payload,
         marker=f"{prefix}{channel_id}:{destination}:{reply_id}",
         limits=(
             (prefix, PROJECT_HOURLY_LIMIT),
             (f"{prefix}{channel_id}:{destination}:", THREAD_HOURLY_LIMIT),
         ),
-        replace_if=lambda payload: (
-            payload.get("v") == 1
-            and payload.get("status") == "refused_before_send"
-            and type(payload.get("retry_at")) is int
-            and payload["retry_at"] <= now
-            and all(payload.get(key) == value for key, value in fingerprint.items())
-        ),
+        reopen=reopen,
     )
     if reservation is None:
         return None
     if reservation.created:
-        return ReplyReservation("reserved")
+        assert reservation.payload is not None
+        return ReplyReservation("reserved", attempt=reservation.payload.get("attempt", 0))
     if reservation.full is not None:
         return ReplyReservation("rate_limited", retry_after=(hour + 1) * 3600 - now)
     payload = reservation.existing or {}
+    attempt = payload.get("attempt", 0)
     if any(payload.get(key) != value for key, value in fingerprint.items()):
         return ReplyReservation("conflict")
     if payload.get("v") != 1:
@@ -111,15 +122,15 @@ def reserve_reply(
     if status == "pending":
         reserved = payload.get("reserved_at")
         if type(reserved) is not int or now - reserved >= POST_TIMEOUT_SECONDS:
-            return ReplyReservation("unconfirmed")
-        return ReplyReservation("in_progress")
+            return ReplyReservation("unconfirmed", attempt=attempt)
+        return ReplyReservation("in_progress", attempt=attempt)
     if status == "posted":
-        return ReplyReservation("posted", slack_ts=payload.get("slack_ts"))
+        return ReplyReservation("posted", slack_ts=payload.get("slack_ts"), attempt=attempt)
     if status in ("failed", "unconfirmed"):
-        return ReplyReservation(status)
+        return ReplyReservation(status, attempt=attempt)
     if status == "refused_before_send" and type(payload.get("retry_at")) is int:
         return ReplyReservation(
-            "refused_before_send", retry_after=max(0, payload["retry_at"] - now)
+            "refused_before_send", retry_after=max(0, payload["retry_at"] - now), attempt=attempt
         )
     return ReplyReservation("unconfirmed")
 
@@ -132,12 +143,16 @@ def record_reply_outcome(
     *,
     slack_ts: str | None = None,
     retry_after: int | None = None,
+    attempt: int = 0,
 ) -> bool:
     """Move a pending reply to its outcome once, without extending its retention.
 
     A posted outcome needs Slack's message timestamp. Returns whether it changed
-    a pending record; terminal, missing, damaged and gated-off records stay as is.
+    a pending record for this attempt; stale, terminal, missing, damaged and gated-off
+    records stay as is. Missing attempts use generation 0 for legacy callers and records.
     """
+    if type(attempt) is not int or attempt < 0:
+        raise BetaStoreError("a reply attempt is a nonnegative integer")
     if outcome not in ("posted", "failed", "unconfirmed", "refused_before_send"):
         raise BetaStoreError(
             "a reply outcome is posted, failed, unconfirmed or refused_before_send"
@@ -156,11 +171,19 @@ def record_reply_outcome(
     retry_at = int(store.now()) + retry_after if retry_after is not None else None
 
     def change(payload: dict[str, Any]) -> dict[str, Any] | None:
-        if payload.get("v") != 1 or payload.get("status") != "pending":
-            return None
         result = {**payload, "status": outcome, "slack_ts": slack_ts}
         if retry_at is not None:
             result["retry_at"] = retry_at
         return result
 
-    return store.update_doc(project_id, KIND, f"r:{reply_id}", change)
+    return store.update_doc(
+        project_id,
+        KIND,
+        f"r:{reply_id}",
+        change,
+        matches=lambda payload: (
+            payload.get("v") == 1
+            and payload.get("status") == "pending"
+            and payload.get("attempt", 0) == attempt
+        ),
+    )

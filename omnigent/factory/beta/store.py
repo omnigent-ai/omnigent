@@ -363,6 +363,7 @@ class DocReservation:
     created: bool
     existing: dict[str, Any] | None = None
     full: str | None = None
+    payload: dict[str, Any] | None = None
 
 
 def is_reserved_scope(scope_id: str) -> bool:
@@ -1219,7 +1220,7 @@ class SqlAlchemyBetaFactoryStore:
         *,
         marker: str,
         limits: Sequence[tuple[str, int]],
-        replace_if: Callable[[dict[str, Any]], bool] | None = None,
+        reopen: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     ) -> DocReservation | None:
         """Reserve a new key and its marker atomically, under the kind counter's lock.
 
@@ -1227,8 +1228,8 @@ class SqlAlchemyBetaFactoryStore:
         limit counts marker keys only, bounded to ``most + 1`` rows. A full prefix
         returns without writing either document. Both new documents count toward
         the normal caps and expire under the kind's TTL. A closed gate returns None.
-        ``replace_if`` may reopen an existing key, keeping its expiry and reusing
-        its marker when present. It must have no effects and may run again on retry.
+        ``reopen`` may return a replacement payload for an existing key, keeping its
+        expiry and reusing its marker. It must have no effects and may run again on retry.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
@@ -1251,10 +1252,14 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> DocReservation:
             self._lock_kind(session, workspace, project, spec, now)
             row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
+            reserved_payload = payload
             if row is not None:
                 current = _readable(row[0])
-                if replace_if is None or not current or not replace_if(current):
+                replacement = reopen(current) if reopen is not None and current else None
+                if replacement is None:
                     return DocReservation(created=False, existing=current)
+                _require_version(replacement)
+                reserved_payload = replacement
             marker_exists = (
                 row is not None
                 and session.execute(
@@ -1273,15 +1278,17 @@ class SqlAlchemyBetaFactoryStore:
                         return DocReservation(created=False, full=prefix)
             if row is None:
                 self._upsert(
-                    session, workspace, project, spec, raw_key, now, payload, exists=False
+                    session, workspace, project, spec, raw_key, now, reserved_payload, exists=False
                 )
             else:
                 session.execute(
-                    update(SqlBetaFactoryDoc).where(*pk).values(payload=payload, updated_at=now)
+                    update(SqlBetaFactoryDoc)
+                    .where(*pk)
+                    .values(payload=reserved_payload, updated_at=now)
                 )
             if not marker_exists:
                 self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
-            return DocReservation(created=True)
+            return DocReservation(created=True, payload=reserved_payload)
 
         return self._write("reserve_doc", write)
 
@@ -1291,12 +1298,15 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         key: str,
         change: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        matches: Callable[[dict[str, Any]], bool] | None = None,
     ) -> bool:
         """Change an existing payload under its row lock, keeping its original expiry.
 
         The callback may run again after a transaction retry and must have no other
         effect. None leaves the document alone. Missing or damaged documents are
         left untouched. Returns whether it changed a document; False when gated off.
+        ``matches`` compares the current payload under the same lock before changing it.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
@@ -1311,6 +1321,8 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if not current:
+                return False
+            if matches is not None and not matches(current):
                 return False
             changed = change(current)
             if changed is None:

@@ -109,6 +109,7 @@ class ReplyRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reservation: str = Field(pattern=r"^[0-9a-f]{64}$")
+    attempt: int = Field(default=0, strict=True, ge=0)
     ok: StrictBool
     slack_ts: str | None = Field(default=None, max_length=32)
     refused_before_send: StrictBool = False
@@ -189,6 +190,7 @@ def slot_tool(call: BetaToolCall) -> str:
         "channel_id": destination.channel_id,
         "thread_ts": destination.thread_ts,
         "reservation": reservation,
+        "attempt": result.attempt,
     }
     if instructions:
         output["reply_instructions"] = instructions
@@ -202,7 +204,7 @@ def record_tool(call: BetaToolCall) -> str:
         body = ReplyRecord.model_validate(call.arguments)
     except ValidationError as exc:
         raise BetaStoreError(
-            "Give reservation, ok, and slack_ts for success; for a retryable refusal, "
+            "Give reservation, attempt, ok, and slack_ts for success; for a retryable refusal, "
             "give ok=false, refused_before_send=true and nonnegative retry_after seconds"
         ) from exc
     changed = record_reply_outcome(
@@ -212,5 +214,6 @@ def record_tool(call: BetaToolCall) -> str:
         "refused_before_send" if body.refused_before_send else "posted" if body.ok else "failed",
         slack_ts=body.slack_ts,
         retry_after=body.retry_after,
+        attempt=body.attempt,
     )
     return json.dumps({"recorded": changed})

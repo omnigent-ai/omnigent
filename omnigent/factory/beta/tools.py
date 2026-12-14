@@ -115,7 +115,7 @@ TOOLS: dict[str, BetaTool] = {
     ),
     "slack_thread_reply_record": BetaTool(
         "Record a reserved Slack post's outcome. Only the current router session may call. "
-        "Pass reservation, ok, and Slack's slack_ts when successful. "
+        "Pass the returned reservation and attempt, ok, and Slack's slack_ts when successful. "
         "For a 429 after_waiting refusal before send, pass ok=false, "
         "refused_before_send=true and retry_after seconds; reserve again after waiting. "
         "Other failed or uncertain attempts are never retryable.",
