@@ -161,7 +161,9 @@ def _open_fork(page: Page, session_id: str, entry: str) -> None:
         if entry == "sidebar-context":
             row.click(button="right")
         else:
-            row.get_by_test_id("conversation-actions").click()
+            page.get_by_test_id("session-actions-panel").get_by_test_id(
+                "conversation-actions"
+            ).click()
         page.get_by_role("menuitem", name="Fork", exact=True).click()
     else:
         page.get_by_test_id("header-conversation-actions").click()

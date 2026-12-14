@@ -663,7 +663,10 @@ def test_grid_mobile_entry_points(
         if width < 1181:
             row.click(button="right")
         else:
-            row.get_by_test_id("conversation-actions").click()
+            row.hover()
+            page.get_by_test_id("session-actions-panel").get_by_test_id(
+                "conversation-actions"
+            ).click()
         expect(page.get_by_role("menu")).to_be_visible()
         expect(page.get_by_role("menuitem", name="Open in grid", exact=True)).to_have_count(
             int(desktop)

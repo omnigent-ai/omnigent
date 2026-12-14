@@ -82,7 +82,7 @@ def _rename_from_header(page: Page, title: str) -> None:
 def _rename_from_row(page: Page, row: Locator, title: str) -> None:
     """Rename a session inline from its sidebar row's menu."""
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("rename-conversation").click()
     edit = page.get_by_test_id("rename-conversation-input")
     edit.fill(title)
