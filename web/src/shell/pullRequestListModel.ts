@@ -491,11 +491,26 @@ export function sortRows(
   order: PullRequestListOrder,
   direction: PullRequestListDirection = NATURAL_DIRECTIONS[order],
 ): PullRequestListRow[] {
-  const sign = direction === "ascending" ? 1 : -1;
   const readiness = readinessInEffect(rows);
+  return sortByKey(
+    rows,
+    (row) => sortKey(order, row, readiness),
+    direction,
+    (row) => row.number,
+  );
+}
+
+/** Orders by `key`, shared by every PR list so their ties and keyless rows behave alike. */
+export function sortByKey<T extends { url: string }>(
+  rows: readonly T[],
+  key: (row: T) => string | number | undefined,
+  direction: PullRequestListDirection,
+  number: (row: T) => number,
+): T[] {
+  const sign = direction === "ascending" ? 1 : -1;
   return [...rows].sort((left, right) => {
-    const leftKey = sortKey(order, left, readiness);
-    const rightKey = sortKey(order, right, readiness);
+    const leftKey = key(left);
+    const rightKey = key(right);
     // Rows without a value (no title yet, no stats) sit last in either direction.
     if (leftKey === undefined || rightKey === undefined) {
       if (leftKey !== rightKey) return leftKey === undefined ? 1 : -1;
@@ -507,7 +522,7 @@ export function sortRows(
       if (compared) return sign * compared;
     }
     // Ties keep the newest number first so equal keys never shuffle between polls.
-    return right.number - left.number || left.url.localeCompare(right.url);
+    return number(right) - number(left) || left.url.localeCompare(right.url);
   });
 }
 
