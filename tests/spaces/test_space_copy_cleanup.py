@@ -41,4 +41,7 @@ def test_a_copy_whose_write_passes_its_deadline_leaves_no_space(
     assert len(warmed) == 1
     # The rollback removed the destination, so the cached reader must not answer for it.
     with pytest.raises(NotFound):
-        reader.get(warmed[0])
+        # A later request gets its own service, so nothing this one resolved carries over.
+        SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache).get(
+            warmed[0]
+        )

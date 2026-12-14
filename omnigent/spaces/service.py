@@ -937,7 +937,10 @@ class SpaceService:
             self._forget_deleted(space_id)
 
     def _forget_deleted(self, space_id: str) -> None:
-        """Drop the owner cache's state for a space this request deleted."""
+        """Drop the owner cache's state for a space this request deleted, and what this service
+        resolved for it."""
+        self.__dict__.get("_resolved", {}).pop(space_id, None)
+        self.__dict__.get("_publications", {}).pop(space_id, None)
         if self._cache is not None:
             self._cache.drop_space(space_id)
         if self._on_gone is not None:
