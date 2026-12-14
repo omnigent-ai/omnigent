@@ -3935,7 +3935,7 @@ describe("large Markdown file routing", () => {
       wrapLines: false,
       stickyScroll: true,
     });
-  const selectMode = (mode: "Preview" | "Edit") => {
+  const selectMode = (mode: "Preview" | "Edit" | "Source") => {
     fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
     fireEvent.click(screen.getByRole("menuitem", { name: mode }));
   };
