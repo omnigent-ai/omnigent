@@ -11024,7 +11024,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     ("snapshot_liveness", "status_online", "expected"),
     [
         pytest.param(True, False, True, id="tunnel-on-another-replica"),
-        pytest.param(False, False, False, id="runner-offline"),
+        pytest.param(False, True, False, id="runner-offline"),
         pytest.param(None, True, True, id="server-without-liveness"),
     ],
 )

@@ -6,9 +6,10 @@ worker's host routes by its id, so it lives on replica B; unkeyed traffic
 reaches the default replica A. The lead's host routes unkeyed
 (``OMNIGENT_HOST_SLICE_KEY_ENABLED=0``), so the lead runner's message first
 reaches A, which refuses it with ``wrong_replica`` and names the worker's key.
-The lead's ``sys_session_get_info`` must likewise see the worker's runner online
-although its tunnel is on B. Both replicas, both hosts, their runners and the
-``openai-agents`` harness are real processes; only the model is scripted.
+Before any message, the lead's ``sys_session_get_info`` reads the worker through A,
+which lacks the worker's tunnel, and must still see its runner online. Both replicas,
+both hosts, their runners and the ``openai-agents`` harness are real processes; only
+the model is scripted.
 """
 
 from __future__ import annotations
@@ -175,6 +176,7 @@ class SliceKeyIngress:
         hop: dict[str, Any] = {
             "method": request.method,
             "path": request.url.path,
+            "query": request.url.query,
             "key": key,
             "replica": replica,
             "source": request.headers.get(ORCHESTRATION_SOURCE_HEADER),
@@ -394,8 +396,8 @@ def _read_worker_info_through_lead(
     client: httpx.Client, mock: str, lead: str, worker: str, run: str
 ) -> str:
     """Script one lead turn that reads the worker's info; return the tool result."""
-    # Longer than the message turns' markers, so the mock routes this turn here.
-    ask, read = f"LEAD_INFO_ASK_{run}", f"LEAD_INFO_READ_{run}"
+    # Shorter than the message turns' markers, so their later turns keep their own scripts.
+    ask, read = f"INFO_ASK_{run}", f"INFO_READ_{run}"
     call_id = f"info-{run}"
     call = {
         "name": "sys_session_get_info",
@@ -440,7 +442,7 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
 ) -> None:
     """Each message is refused by the lead's replica, then delivered by the worker's.
 
-    The lead then reads the worker's info and must see its runner online.
+    First the lead reads the worker's info through replica A and must see its runner online.
     """
     mock = isolated_mock_llm_server_url
     config = tmp_path / "config"
@@ -530,13 +532,22 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
         poll_until(lambda: _runner_online(client, lead, to_lead), timeout_s=60)
         poll_until(lambda: _runner_online(client, worker, to_worker), timeout_s=60)
         set_fallback_mock_llm(mock, key="_policy_llm_", text='{"action":"allow","reason":""}')
+        # No message has cached the worker's host yet, so this read stays unkeyed.
+        worker_info = _read_worker_info_through_lead(client, mock, lead, worker, run)
+        tunnel_on_a = _runner_online(client, worker, to_lead)
         # The second message starts with the worker's host cached by the lead's runner.
         # Equal-length labels let the mock pick each turn's own script.
         outcomes = [
             _message_worker_through_lead(client, mock, lead, worker, label, to_worker)
             for label in (f"1_{run}", f"2_{run}")
         ]
-        worker_info = _read_worker_info_through_lead(client, mock, lead, worker, run)
+        info_reads = [
+            hop["replica"]
+            for hop in ingress.hops
+            if hop["method"] == "GET"
+            and hop["path"] == f"/v1/sessions/{worker}"
+            and "include_live_status=true" in hop["query"]
+        ]
         attempts = [
             hop
             for hop in ingress.hops
@@ -553,6 +564,10 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
         "wrong_replica",
         worker_host,
     ), f"The lead's first message was not sent unkeyed and refused by replica A:\n{route}"
+    assert (info_reads, tunnel_on_a) == (["a"], False), (
+        f"The lead's info read did not reach replica A without the worker's tunnel: "
+        f"read on {info_reads}, tunnel on A: {tunnel_on_a}"
+    )
     failures = []
     if _result_field(worker_info, "runner_online") is not True:
         failures.append(
