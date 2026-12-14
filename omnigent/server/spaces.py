@@ -841,7 +841,7 @@ def create_spaces_router(
     # The last attestation seen from the provider (see ``SpaceOwnership.writers_fenced``).
     attested_seen: list[bool] = [False]
     # Acquisition state is owned by the event loop: no lock is shared with a worker thread. Other
-    # threads only queue a change in ``pending_changes`` and wake the loop (see ``_post``).
+    # threads only queue a change and wake the loop (see ``_post``).
     # One generation per acquisition: a catch-up retires only the one it started for.
     acquired_at: dict[str, tuple[int, float]] = {}
     # The generation of each acquisition still held. Catch-up does not clear it, so a write is
@@ -849,7 +849,11 @@ def create_spaces_router(
     held_generation: dict[str, int] = {}
     catching_up: dict[str, int] = {}
     generations = itertools.count(1)
-    pending_changes: collections.deque[tuple[Any, ...]] = collections.deque()
+    # The latest unapplied ownership change of each space: a burst of notifications for one space
+    # keeps only its last, so the backlog is bounded by the number of spaces.
+    pending_ownership: dict[str, tuple[Any, ...]] = {}
+    # Catch-up reports, at most one per reserved catch-up.
+    pending_reports: collections.deque[tuple[Any, ...]] = collections.deque()
     loop_box: list[asyncio.AbstractEventLoop | None] = [None]
     clock = time.monotonic
     # Spaces with an uncached request in flight. Only the event loop reads or changes this count.
@@ -982,7 +986,7 @@ def create_spaces_router(
         dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
         owns = ownership.owns(space_id)
         if owns is False:
-            return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
+            return _OwnerDecision(drop=dropping, routing_key=_routing_key(space_id))
         if owns is None:
             return _OwnerDecision(drop=dropping, watched=owner_cache, unknown=True)
         started = flag_on_since[0]
@@ -1033,18 +1037,28 @@ def create_spaces_router(
         return decision
 
     def _post(change: tuple[Any, ...]) -> None:
-        """Queue an acquisition change for the event loop. Safe from any thread; a deque append is
-        atomic, and the wake-up is skipped while no loop is known (the next request applies it)."""
-        pending_changes.append(change)
+        """Queue an acquisition change for the event loop. Safe from any thread: a dict store and a
+        deque append are atomic. The wake-up is skipped while no loop is known (the next request
+        applies the change)."""
+        if change[0] == "caught_up":
+            pending_reports.append(change)
+        else:
+            pending_ownership[change[1]] = change
         loop = loop_box[0]
         if loop is not None:
             with contextlib.suppress(RuntimeError):  # the loop is closed: nothing reads the state
                 loop.call_soon_threadsafe(_apply_pending)
 
     def _apply_pending() -> None:
-        """Apply the queued changes, in order. Runs on the event loop only."""
-        while pending_changes:
-            _apply(pending_changes.popleft())
+        """Apply the queued changes. Runs on the event loop only.
+
+        Ownership changes go first. A catch-up report applied after a later ownership change only
+        finds its acquisition gone, and its request falls back to an uncached, tracked one.
+        """
+        while pending_ownership:
+            _apply(pending_ownership.popitem()[1])
+        while pending_reports:
+            _apply(pending_reports.popleft())
 
     def _apply(change: tuple[Any, ...]) -> None:
         kind = change[0]

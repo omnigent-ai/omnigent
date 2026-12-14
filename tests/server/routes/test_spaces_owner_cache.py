@@ -282,19 +282,27 @@ async def test_the_off_path_makes_no_ownership_call(
     assert owner.fence_checks == 0
 
 
-async def test_a_refusal_drops_the_cache_off_the_event_loop(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "nothing-cached"])
+async def test_a_refusal_keeps_the_event_loop_running_while_another_thread_holds_the_cache_lock(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
 ) -> None:
-    # A refused request invalidates the cache in a worker. That invalidation waits for the cache
-    # lock, which another thread holds: the event loop must keep running meanwhile.
+    # A refusal for a space with cached entries drops them in a worker, which waits for the lock;
+    # a refusal for a space with nothing cached answers without waiting for it at all.
     caches = _record_owner_caches(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        space = await _published(client)
-        holder, release = _hold_lock(caches[-1])
+        if cached:
+            space = await _published(client)
+            path = f"/v1/spaces/{space['id']}/rpc"
+            body = _rpc(space, "list")
+            await client.post(path, json=body, headers=_as(ALICE))  # warm
+        else:
+            path, body = "/v1/spaces/" + "a" * 32 + "/rpc", {}
+            # The epoch change takes the lock, so this first request runs before it is held.
+            await client.get("/v1/spaces/" + "a" * 32, headers=_as(ALICE))
         ticks: list[float] = []
 
         async def ticker() -> None:
@@ -303,19 +311,27 @@ async def test_a_refusal_drops_the_cache_off_the_event_loop(
                 await asyncio.sleep(0.01)
 
         ticking = asyncio.create_task(ticker())
+        await asyncio.sleep(0.05)  # the ticker runs before the lock is taken
+        holder, release = _hold_lock(caches[-1])
         owner.answer = False
-        response = await client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
-        )
-        ticking.cancel()
-        release.set()
-        holder.join(10)
+        started = time.monotonic()
+        try:
+            response = await client.post(path, json=body, headers=_as(ALICE))
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(0.05)  # one more tick after the response
+        finally:
+            ticking.cancel()
+            release.set()
+            holder.join(10)
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "wrong_replica"
-    assert len(ticks) >= 2, "the event loop did not run while the refusal waited"
     gaps = [later - earlier for earlier, later in itertools.pairwise(ticks)]
+    assert ticks[-1] > started, "the event loop did not run after the refusal"
     assert max(gaps) < 1.0, f"the event loop stalled for {max(gaps):.2f}s"
+    if not cached:
+        # The lock is held for up to 5 s; a refusal that waited for it would take that long.
+        assert elapsed < 2.0, f"the refusal waited {elapsed:.2f}s for the cache lock"
 
 
 async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_passes(
@@ -377,6 +393,65 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
         assert after.json()["result"]["value"] == {"title": "v2"}
+
+
+async def test_a_burst_of_ownership_notifications_is_applied_as_its_last_one(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A provider can notify many times before the next request; only the last change per space
+    # counts, and the grace period is measured from that last acquisition.
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    owner = _Ownership(True)
+    owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    other_app = _app(stores, tmp_path, features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+
+        def burst() -> None:
+            for _ in range(1000):
+                owner.notify_lost(space["id"])
+                owner.notify_acquired(space["id"])
+            offset[0] += 40  # the last acquisition is notified 40 s after the first ones
+            owner.notify_lost(space["id"])
+            owner.notify_acquired(space["id"])
+
+        await asyncio.to_thread(burst)
+        offset[0] += 10  # 50 s after the first acquisition, 10 s after the last one
+        await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        replaced = await other.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r2",
+            ),
+            headers=_as(ALICE),
+        )
+        assert replaced.status_code == 200, replaced.text
+        # Still inside the last acquisition's grace period: the owner reads the store.
+        during = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert during.json()["result"]["value"] == {"title": "v2"}
 
 
 @pytest.mark.parametrize(
@@ -501,7 +576,9 @@ async def test_a_revoked_grant_is_refused_at_once_with_a_warm_owner_cache(
     stores: SimpleNamespace, tmp_path: Path, caller: str
 ) -> None:
     # The owner has cached the viewer's read. Revoking the grant must refuse the next request just
-    # as the same request is refused by an owner without the cache.
+    # as the same request is refused by an owner without the cache. The grant and revoke run
+    # through the real routes; their grants persist in the test store's memory, the only space
+    # grant store there is (the SQL store keeps none).
     owner = _Ownership(True)
     owned_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
@@ -725,8 +802,13 @@ async def test_the_event_loop_keeps_running_while_acquisition_work_waits_on_the_
                 await asyncio.sleep(0.01)
 
         ticking = asyncio.create_task(ticker())
+        for _ in range(500):  # the loop ticks before the request, so the window is measured
+            if len(ticks) >= 3:
+                break
+            await asyncio.sleep(0.01)
         owner.answer = False  # this replica does not own the other space: refused at the gate
         unrelated = await client.get(f"/v1/spaces/{'c' * 32}", headers=_as(ALICE))
+        await asyncio.sleep(0.05)  # a tick after the request, so a stall during it shows as a gap
         ticking.cancel()
         release.set()
         holder.join(10)
@@ -740,110 +822,12 @@ async def test_the_event_loop_keeps_running_while_acquisition_work_waits_on_the_
     assert max(gaps) < 1.0, f"the event loop stalled for {max(gaps):.2f}s"
 
 
-async def test_a_catch_up_that_finds_ownership_moved_tracks_its_write_until_it_commits(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The catch-up is queued behind a blocked executor while the space changes hands. It then finds
-    # the acquisition moved and falls back to a tracked write. The write is held before its commit;
-    # a read in the meantime must not fill the cache, so it reads the stored value once it commits.
-    from concurrent.futures import ThreadPoolExecutor
-
-    from omnigent.server import spaces as spaces_routes
-
-    real_monotonic = time.monotonic
-    offset = [0.0]
-    # Only the router's clock moves; the write deadline keeps real time.
-    monkeypatch.setattr(
-        spaces_routes, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + offset[0])
-    )
-    owner = _Ownership(True)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    # Both workers are blocked, so the catch-up queues; the write's own worker call runs after it.
-    executor = ThreadPoolExecutor(max_workers=2)
-    release_blocker = threading.Event()
-    entered = threading.Event()
-    resume_commit = threading.Event()
-    armed = {"on": False}
-    real_link = os.link
-
-    def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if armed["on"] and "/data/cards/" in os.fspath(target):
-            armed["on"] = False
-            entered.set()
-            resume_commit.wait(10)
-        return real_link(source, target, *args, **kwargs)
-
-    monkeypatch.setattr(os, "link", held_link)
-    asyncio.get_running_loop().set_default_executor(executor)
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            space = await _published(client)
-            base = f"/v1/spaces/{space['id']}"
-            rpc = f"{base}/rpc"
-            created = await client.post(
-                rpc,
-                json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-                headers=_as(ALICE),
-            )
-            record = created.json()["result"]
-            owner.notify_acquired(space["id"])
-            offset[0] += 46  # grace is over: the next request starts the catch-up
-
-            executor.submit(release_blocker.wait, 10)
-            executor.submit(release_blocker.wait, 10)
-            write = asyncio.create_task(
-                client.post(
-                    rpc,
-                    json=_rpc(
-                        space,
-                        "replace",
-                        id=record["id"],
-                        if_version=record["version"],
-                        value={"title": "v2"},
-                        operation_id="r2",
-                    ),
-                    headers=_as(ALICE),
-                )
-            )
-            # The write reaches its catch-up, which queues behind the blocker.
-            for _ in range(500):
-                if not executor._work_queue.empty():
-                    break
-                await asyncio.sleep(0.01)
-            owner.notify_lost(space["id"])
-            owner.notify_acquired(space["id"])  # a new acquisition, inside its grace period
-            offset[0] += 46  # ...which is then over
-            armed["on"] = True
-            release_blocker.set()
-            if not await asyncio.to_thread(entered.wait, 10):
-                done = await asyncio.wait_for(write, 5)
-                raise AssertionError(f"no commit: {done.status_code} {done.text}")
-
-            # The write is held before its commit. This read must not fill the cache with v1.
-            during = await client.post(
-                rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-            )
-            resume_commit.set()
-            assert (await write).status_code == 200
-            after = await client.post(
-                rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-            )
-    finally:
-        resume_commit.set()
-        release_blocker.set()
-        executor.shutdown(wait=True)
-
-    assert during.json()["result"]["value"] == {"title": "v1"}
-    assert after.json()["result"]["value"] == {"title": "v2"}
-
-
 async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_the_cache(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The catch-up falls back to a tracked write, held at its filesystem commit. A read during the
-    # hold must add nothing to the owner cache, and the read after the commit sees the new value.
+    # The catch-up is queued behind a blocked executor while the space changes hands; it finds
+    # the acquisition moved and falls back to a tracked write, held at its filesystem commit. A
+    # read during the hold must add nothing to the owner cache, and the read after it sees v2.
     from concurrent.futures import ThreadPoolExecutor
 
     from omnigent.server import spaces as spaces_routes
@@ -861,6 +845,7 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
     # Both workers are blocked, so the catch-up queues; the write's own worker call runs after it.
     executor = ThreadPoolExecutor(max_workers=2)
     release_blocker = threading.Event()
+    workers_started: list[int] = []
     entered = threading.Event()
     resume_commit = threading.Event()
     armed = {"on": False}
@@ -889,10 +874,19 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
             )
             record = created.json()["result"]
             owner.notify_acquired(space["id"])
-            offset[0] += 46  # grace is over: the next request starts the catch-up
+            offset[0] += 92  # grace and warm-up are over: the write's catch-up is reserved
 
-            executor.submit(release_blocker.wait, 10)
-            executor.submit(release_blocker.wait, 10)
+            def hold_a_worker() -> None:
+                workers_started.append(1)
+                release_blocker.wait(10)
+
+            executor.submit(hold_a_worker)
+            executor.submit(hold_a_worker)
+            for _ in range(500):  # both workers are running the blockers
+                if len(workers_started) == 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(workers_started) == 2
             write = asyncio.create_task(
                 client.post(
                     rpc,
@@ -907,14 +901,18 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
                     headers=_as(ALICE),
                 )
             )
-            # The write reaches its catch-up, which queues behind the blocker.
+            # The write's catch-up is the only job queued, behind both blocked workers. The
+            # acquisition moves only once that catch-up has reserved its generation.
             for _ in range(500):
-                if not executor._work_queue.empty():
+                if executor._work_queue.qsize() == 1:
                     break
                 await asyncio.sleep(0.01)
+            assert executor._work_queue.qsize() == 1
             owner.notify_lost(space["id"])
             owner.notify_acquired(space["id"])  # a new acquisition, inside its grace period
-            offset[0] += 46  # ...which is then over
+            offset[0] += (
+                46  # the new acquisition's grace is over: only the write keeps reads uncached
+            )
             armed["on"] = True
             release_blocker.set()
             if not await asyncio.to_thread(entered.wait, 10):
@@ -1321,20 +1319,15 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
     executor.shutdown(wait=True)
 
 
-async def test_a_second_read_while_a_catch_up_is_queued_does_not_start_another_catch_up(
+async def test_reads_while_a_catch_up_is_queued_serve_the_committed_name(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The catch-up waits for a worker behind blocked ones. Meanwhile another replica renames the
+    # space in the store. A read that waited for the catch-up, and one after it, see the new name.
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
 
     from omnigent.server import spaces as spaces_routes
-
-    class _Recording(ThreadPoolExecutor):
-        submitted: list[str] = []
-
-        def submit(self, fn, /, *args, **kwargs):  # type: ignore[override]
-            self.submitted.append(getattr(getattr(fn, "func", fn), "__name__", repr(fn)))
-            return super().submit(fn, *args, **kwargs)
 
     real_monotonic = time.monotonic
     offset = [0.0]
@@ -1342,49 +1335,31 @@ async def test_a_second_read_while_a_catch_up_is_queued_does_not_start_another_c
         spaces_routes, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + offset[0])
     )
     owner = _Ownership(True)
-    owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
-        # Both workers are blocked, so the first catch-up waits in the queue with its reservation.
-        executor = _Recording(max_workers=2)
+        base = f"/v1/spaces/{space['id']}"
+        owner.notify_acquired(space["id"])
+        offset[0] += 46  # the grace period is over: the next request starts the catch-up
+        executor = ThreadPoolExecutor(max_workers=2)
         release = threading.Event()
         asyncio.get_running_loop().set_default_executor(executor)
         executor.submit(release.wait, 10)
         executor.submit(release.wait, 10)
-        executor.submitted.clear()
         try:
-            owner.notify_acquired(space["id"])
-            offset[0] += 46
-            first = asyncio.create_task(
-                client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
-            )
-            for _ in range(500):
-                if executor.submitted.count("reset") == 1:
-                    break
-                await asyncio.sleep(0.01)
-            assert executor.submitted.count("reset") == 1
-            # While the reservation is outstanding, a second read must not submit another reset.
-            second = asyncio.create_task(
-                client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
-            )
-            for _ in range(50):
-                await asyncio.sleep(0.01)
-            assert executor.submitted.count("reset") == 1
+            queued = asyncio.create_task(client.get(base, headers=_as(ALICE)))
+            await asyncio.sleep(0.05)  # the catch-up is reserved and waits for a worker
+            stores.spaces.rename(space["id"], "Gamma")
         finally:
             release.set()
-            await first
-            served = await second
-            executor.shutdown(wait=True)
-    assert served.json()["result"]["value"] == {"title": "v1"}
+            served_during = await queued
+        served_after = await client.get(base, headers=_as(ALICE))
+        executor.shutdown(wait=True)
+
+    assert served_during.json()["name"] == "Gamma"
+    assert served_after.json()["name"] == "Gamma"
 
 
 async def test_nothing_read_during_the_flag_warm_up_is_served_once_it_is_over(

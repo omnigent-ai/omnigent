@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from omnigent.spaces.service import SpaceService, SpaceViewer
+from omnigent.stores.space_store import NotFound
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
 from omnigent.stores.space_store.group_commit import GroupCommit
@@ -29,20 +30,38 @@ def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
     assert owner.get(app["id"])["name"] == "Board"
 
 
-@pytest.mark.parametrize("operation", ["create", "use_template"])
+@pytest.mark.parametrize("operation", ["create", "template", "use_template"])
 def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     # The deadline passes while the third staged file of the creation is written, after the space
-    # exists. The cleanup, through the discard path, must leave no space behind.
+    # exists. A cached reader warms that space meanwhile. The cleanup, through its rollback path,
+    # must leave no space behind, and the reader must not answer for it.
     template = publish_template(spaces) if operation == "use_template" else None
-    service = spaces.service(1) if operation == "create" else spaces.service(2)
-    late_on_the_third_staged_file(monkeypatch)
+    user = 2 if operation == "use_template" else 1
+    cache = SpaceCache(commit=GroupCommit(linger_seconds=0))
+    service = SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache)
+    reader = SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache)
+    name = "My course" if operation == "use_template" else "Board"
+    warmed: list[str] = []
+
+    def warm_the_space() -> None:
+        for item in reader.list_owned()["items"]:
+            if item["name"] == name:
+                warmed.append(item["id"])
+                reader.get(item["id"])
+
+    late_on_the_third_staged_file(monkeypatch, warm_the_space)
 
     with pytest.raises(WriteDeadlineExceeded), write_fence(0.2, lambda: True):
         if operation == "create":
             service.create("Board")
+        elif operation == "template":
+            service.create("Board", as_template=True)
         else:
             service.use_template(template["template_id"], {"name": "My course"})
 
     assert service.list_owned()["items"] == []
+    assert len(warmed) == 1
+    with pytest.raises(NotFound):
+        reader.get(warmed[0])

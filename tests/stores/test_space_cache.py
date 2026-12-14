@@ -24,25 +24,21 @@ SPACE = "a" * 32
 SHARED = "shared"
 
 
-class CountingFiles(SpaceFiles):
-    """Delegates to *inner* and counts the store reads the cache lets through."""
+class DelegatingFiles(SpaceFiles):
+    """Delegates to *inner*: the store the cache wraps, seen only through its public calls."""
 
     supports_delete = True
 
     def __init__(self, inner: SpaceFiles) -> None:
         self.inner = inner
-        self.reads = 0
-        self.listings = 0
 
     def read_json(self, path: str) -> dict:
-        self.reads += 1
         return self.inner.read_json(path)
 
     def create_json(self, path: str, value: dict) -> None:
         self.inner.create_json(path, value)
 
     def list_paths(self, path: str) -> list[str]:
-        self.listings += 1
         return self.inner.list_paths(path)
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
@@ -87,7 +83,7 @@ def _overwrite(scope: LocalSpaceFiles, path: str, value: dict) -> None:
 
 def test_a_read_is_served_from_memory_after_the_first(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
 
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
     # The store changes behind the cache; the second read still returns what the first read saw.
@@ -97,7 +93,7 @@ def test_a_read_is_served_from_memory_after_the_first(scope: LocalSpaceFiles) ->
 
 def test_a_cached_value_cannot_be_changed_by_its_caller(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship", "tags": {"color": "red"}})
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     files.read_json("data/cards/one.json")["title"] = "changed by caller"
     # A shallow copy would still share this nested dictionary with the cache.
     files.read_json("data/cards/one.json")["tags"]["color"] = "changed by caller"
@@ -108,7 +104,7 @@ def test_a_cached_value_cannot_be_changed_by_its_caller(scope: LocalSpaceFiles) 
 def test_a_missing_file_is_answered_from_the_cache_until_the_owner_creates_it(
     scope: LocalSpaceFiles,
 ) -> None:
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     scope.mkdirs("data/cards")
     with pytest.raises(NotFound):
         files.read_json("data/cards/late.json")
@@ -120,15 +116,16 @@ def test_a_missing_file_is_answered_from_the_cache_until_the_owner_creates_it(
 
 def test_listings_are_cached_and_the_owners_writes_update_them(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
-    counting = CountingFiles(scope)
-    files = _cache().files(counting, SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
 
     assert files.list_paths("data/cards") == ["one.json"]
+    # A file added behind the cache is not listed while the cached listing is held.
+    _write(scope, "data/cards/outside.json", {"title": "Outside"})
     assert files.list_paths("data/cards") == ["one.json"]
-    assert counting.listings == 1
 
+    # The owner's own create refreshes the listing, which then reads the store again.
     files.create_json("data/cards/two.json", {"title": "Next"})
-    assert files.list_paths("data/cards") == ["one.json", "two.json"]
+    assert files.list_paths("data/cards") == ["one.json", "outside.json", "two.json"]
     assert files.read_json("data/cards/two.json") == {"title": "Next"}
 
 
@@ -137,7 +134,7 @@ def test_list_page_pages_through_a_cached_listing_and_leaves_an_uncached_one_to_
 ) -> None:
     for name in ("a", "b", "c"):
         _write(scope, f"data/cards/{name}.json", {"name": name})
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
 
     uncached, more = files.list_page("data/cards", after=None, limit=2)
     files.list_paths("data/cards")
@@ -150,7 +147,7 @@ def test_list_page_pages_through_a_cached_listing_and_leaves_an_uncached_one_to_
 
 
 def test_a_conflicting_create_leaves_the_stored_value_visible(scope: LocalSpaceFiles) -> None:
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     files.mkdirs("data/cards")
     files.create_json("data/cards/one.json", {"title": "Ship"})
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm before the conflict
@@ -164,7 +161,7 @@ def test_a_conflicting_create_leaves_the_stored_value_visible(scope: LocalSpaceF
 def test_a_create_is_not_cached_so_the_next_read_refills_from_the_store(
     scope: LocalSpaceFiles,
 ) -> None:
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     files.mkdirs("data/cards")
     files.create_json("data/cards/one.json", {"title": "Ship"})
     # If the create had been cached, the next read would return the created value.
@@ -177,7 +174,7 @@ def test_deleting_a_tree_drops_what_was_cached_under_it(
     scope: LocalSpaceFiles, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm file
     assert files.list_paths("data") == ["cards"]  # warm parent listing
 
@@ -207,7 +204,7 @@ def test_a_directory_created_by_mkdirs_refreshes_its_parent_listing(
     scope: LocalSpaceFiles,
 ) -> None:
     scope.mkdirs("data")
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     assert files.list_paths("data") == []
 
     files.mkdirs("data/cards")
@@ -228,9 +225,9 @@ def test_scopes_and_spaces_never_share_cached_files(
     _write(second_space, "data/cards/one.json", {"owner": "second space"})
     cache = _cache()
 
-    shared = cache.files(CountingFiles(scope), SPACE, SHARED)
-    viewer = cache.files(CountingFiles(other), SPACE, "viewer:key-of-bob")
-    other_space = cache.files(CountingFiles(second_space), "b" * 32, SHARED)
+    shared = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    viewer = cache.files(DelegatingFiles(other), SPACE, "viewer:key-of-bob")
+    other_space = cache.files(DelegatingFiles(second_space), "b" * 32, SHARED)
 
     assert shared.read_json("data/cards/one.json") == {"owner": "shared"}
     assert viewer.read_json("data/cards/one.json") == {"owner": "viewer"}
@@ -241,7 +238,7 @@ def test_scopes_and_spaces_never_share_cached_files(
 
 def _one_entry_bytes(scope: LocalSpaceFiles, path: str) -> int:
     probe = _cache()
-    probe.files(CountingFiles(scope), SPACE, SHARED).read_json(path)
+    probe.files(DelegatingFiles(scope), SPACE, SHARED).read_json(path)
     return probe.cached_bytes()
 
 
@@ -249,7 +246,7 @@ def test_the_least_recently_used_file_is_evicted_first(scope: LocalSpaceFiles) -
     for name in ("a", "b", "c"):
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 100})
     unit = _one_entry_bytes(scope, "data/cards/a.json")
-    counting = CountingFiles(scope)
+    counting = DelegatingFiles(scope)
     # Two entries fit in the budget; a third does not.
     cache = _cache(max_bytes=2 * unit + 1, per_space_bytes=10 * unit)
     files = cache.files(counting, SPACE, SHARED)
@@ -274,9 +271,9 @@ def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFil
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 200})
     unit = _one_entry_bytes(scope, "data/cards/a.json")
     cache = _cache(max_bytes=10 * unit, per_space_bytes=2 * unit + 1)
-    big = cache.files(CountingFiles(scope), SPACE, SHARED)
+    big = cache.files(DelegatingFiles(scope), SPACE, SHARED)
     small_space = "b" * 32
-    small = cache.files(CountingFiles(scope), small_space, SHARED)
+    small = cache.files(DelegatingFiles(scope), small_space, SHARED)
     small.read_json("data/cards/a.json")
 
     for name in ("a", "b", "c"):
@@ -286,19 +283,19 @@ def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFil
         _overwrite(scope, f"data/cards/{name}.json", {"name": name.upper(), "pad": "x" * 200})
     # The oversized space kept only its share: its oldest file was evicted and refills from the
     # store, while its newest file is still held with the value it had.
-    oversized_again = cache.files(CountingFiles(scope), SPACE, SHARED)
+    oversized_again = cache.files(DelegatingFiles(scope), SPACE, SHARED)
     assert oversized_again.read_json("data/cards/a.json")["name"] == "A"
     assert oversized_again.read_json("data/cards/c.json")["name"] == "c"
 
     # The small space's own entry was not evicted by the oversized space.
-    other = cache.files(CountingFiles(scope), small_space, SHARED)
+    other = cache.files(DelegatingFiles(scope), small_space, SHARED)
     assert other.read_json("data/cards/a.json")["name"] == "a"
 
 
 def test_a_file_larger_than_the_budget_is_not_cached(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/cards/big.json", {"pad": "x" * 2000})
     cache = _cache(max_bytes=100, per_space_bytes=100)
-    files = cache.files(CountingFiles(scope), SPACE, SHARED)
+    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
 
     assert files.read_json("data/cards/big.json") == {"pad": "x" * 2000}
     assert cache.cached_bytes() == 0  # the value was too large to retain
@@ -308,7 +305,7 @@ def test_a_file_larger_than_the_budget_is_not_cached(scope: LocalSpaceFiles) -> 
 def test_dropping_a_space_forgets_all_of_its_files(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
     cache = _cache()
-    counting = CountingFiles(scope)
+    counting = DelegatingFiles(scope)
     files = cache.files(counting, SPACE, SHARED)
     files.read_json("data/cards/one.json")
 
@@ -325,12 +322,12 @@ def test_a_read_inside_the_store_lock_sees_the_store_not_the_cache(
     # each service call wraps the space's files afresh, and a write it holds is not yet cached.
     _write(scope, "data/cards/one.json", {"title": "Ship"})
     cache = _cache()
-    holder = cache.files(CountingFiles(scope), SPACE, SHARED)
+    holder = cache.files(DelegatingFiles(scope), SPACE, SHARED)
     assert holder.read_json("data/cards/one.json") == {"title": "Ship"}
 
     (scope._root / "data/cards/one.json").write_text(json.dumps({"title": "Reclaimed!"}))
     reading = (
-        holder if reader == "same-wrapper" else cache.files(CountingFiles(scope), SPACE, SHARED)
+        holder if reader == "same-wrapper" else cache.files(DelegatingFiles(scope), SPACE, SHARED)
     )
     with holder.exclusive("cards"):
         assert reading.read_json("data/cards/one.json") == {"title": "Reclaimed!"}
@@ -550,14 +547,14 @@ def test_an_insert_after_evicting_a_spaces_last_entry_stays_reachable(
     unit = _one_entry_bytes(scope, "data/cards/a.json")
     # One entry per space fits, so the second read evicts the space's only other entry.
     cache = _cache(max_bytes=10 * unit, per_space_bytes=unit + 1)
-    files = cache.files(CountingFiles(scope), SPACE, SHARED)
+    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
     files.read_json("data/cards/a.json")
     files.read_json("data/cards/b.json")
+    # The store changes behind the cache; the retained entry must still answer with its old value.
+    _overwrite(scope, "data/cards/b.json", {"name": "B", "pad": "x" * 100})
 
-    counting = CountingFiles(scope)
-    again = cache.files(counting, SPACE, SHARED)
+    again = cache.files(DelegatingFiles(scope), SPACE, SHARED)
     assert again.read_json("data/cards/b.json")["name"] == "b"
-    assert counting.reads == 0
     cache.drop_space(SPACE)
     assert cache.cached_bytes() == 0
 
@@ -565,18 +562,22 @@ def test_an_insert_after_evicting_a_spaces_last_entry_stays_reachable(
 def test_a_global_eviction_of_a_spaces_last_entry_keeps_later_entries_reachable(
     scope: LocalSpaceFiles,
 ) -> None:
-    other = "b" * 32
     for name in ("a", "b"):
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 100})
     unit = _one_entry_bytes(scope, "data/cards/a.json")
+    # The global budget holds one entry; the space's own share would hold both.
     cache = _cache(max_bytes=unit + 1, per_space_bytes=10 * unit)
-    cache.files(CountingFiles(scope), SPACE, SHARED).read_json("data/cards/a.json")
-    cache.files(CountingFiles(scope), other, SHARED).read_json("data/cards/a.json")
+    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    files.read_json("data/cards/a.json")
+    # Inserting b evicts a, the space's only entry, through the global budget.
+    files.read_json("data/cards/b.json")
+    # The store changes behind the cache; the retained entry must still answer with its old value.
+    _overwrite(scope, "data/cards/b.json", {"name": "B", "pad": "x" * 100})
 
-    counting = CountingFiles(scope)
-    assert cache.files(counting, other, SHARED).read_json("data/cards/a.json")["name"] == "a"
-    assert counting.reads == 0
-    cache.drop_space(other)
+    again = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    assert again.read_json("data/cards/b.json")["name"] == "b"
+    assert again.read_json("data/cards/a.json")["name"] == "a"  # a was evicted: read again
+    cache.drop_space(SPACE)
     assert cache.cached_bytes() == 0
 
 
@@ -585,26 +586,27 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
 ) -> None:
     _write(scope, "data/cards/a.json", {"name": "a"})
     _write(scope, "data/cards/b.json", {"name": "b"})
-    counting = CountingFiles(scope)
-    files = _cache().files(counting, SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     files.read_json("data/cards/a.json")
-    reads = counting.reads
+    # The store changes behind the cache: a hit answers with the old value, a miss with the new.
+    _overwrite(scope, "data/cards/a.json", {"name": "A"})
+    _overwrite(scope, "data/cards/b.json", {"name": "B"})
 
     results = files.read_json_batch(
         ["data/cards/a.json", "data/cards/b.json", "data/cards/gone.json"]
     )
 
-    assert [r.value for r in results[:2]] == [{"name": "a"}, {"name": "b"}]
+    assert [r.value for r in results[:2]] == [{"name": "a"}, {"name": "B"}]
     assert isinstance(results[2].error, NotFound)
-    assert counting.reads - reads == 2  # b and the missing file; a came from memory
-    assert files.read_json_batch(["data/cards/b.json"])[0].value == {"name": "b"}
-    assert counting.reads - reads == 2  # the second batch is answered from memory entirely
+    # The batch cached what it read: b now answers from memory too.
+    _overwrite(scope, "data/cards/b.json", {"name": "b"})
+    assert files.read_json_batch(["data/cards/b.json"])[0].value == {"name": "B"}
 
 
 def test_deleting_one_file_drops_its_cached_contents(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/claims/one.json", {"claim": 1})
     _write(scope, "data/claims/two.json", {"claim": 2})
-    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     files.read_json("data/claims/one.json")
     files.read_json("data/claims/two.json")
 
@@ -767,10 +769,17 @@ def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cach
     hold = _hold_link(monkeypatch, lambda path: "/.capacity/" in path)
     files = _cache().files(store.space_files(space.id), space.id, SHARED)
     documents = ImmutableDocumentStore(files, "state", limits=StoreLimits())
-    creator = threading.Thread(
-        target=documents.create,
-        args=("settings", "current", {"a": 1}, "o1", "alice@example.com"),
-    )
+    outcome: list[object] = []
+
+    def create() -> None:
+        try:
+            outcome.append(
+                documents.create("settings", "current", {"a": 1}, "o1", "alice@example.com")
+            )
+        except Exception as error:  # the test asserts on it below
+            outcome.append(error)
+
+    creator = threading.Thread(target=create)
     creator.start()
     assert hold.reached.wait(10)
     assert hold.path is not None
@@ -783,6 +792,8 @@ def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cach
     creator.join(10)
 
     assert not creator.is_alive()
+    # The creator finds its reservation reclaimed and asks for a retry instead of writing.
+    assert len(outcome) == 1 and isinstance(outcome[0], Conflict), outcome
     with pytest.raises(NotFound):
         files.read_json(claim)
     with pytest.raises(NotFound):
@@ -802,22 +813,43 @@ def test_an_entry_is_weighed_with_its_key_as_well_as_its_value() -> None:
     assert cache.cached_bytes() - before >= len(long_directory) * 3
 
 
-class PauseAfterRead(CountingFiles):
-    """Holds the first read after the store has returned its value, before the cache inserts it."""
+def _hold_the_next_read_after_its_bytes(
+    monkeypatch: pytest.MonkeyPatch, file_name: str
+) -> tuple[threading.Event, threading.Event]:
+    """Hold the next binary read of *file_name* once the file's bytes have been read, at the
+    filesystem boundary. Returns (taken, resume): *taken* is set while the read is held."""
+    real_open = io.open
+    taken = threading.Event()
+    resume = threading.Event()
+    armed = {"on": True}
 
-    def __init__(self, inner: SpaceFiles) -> None:
-        super().__init__(inner)
-        self.snapshot_taken = threading.Event()
-        self.resume = threading.Event()
-        self._armed = True
+    class HeldRead:
+        def __init__(self, handle: Any) -> None:
+            self._handle = handle
 
-    def read_json(self, path: str) -> dict:
-        value = self.inner.read_json(path)
-        if self._armed:
-            self._armed = False
-            self.snapshot_taken.set()
-            self.resume.wait(10)
-        return value
+        def __enter__(self) -> HeldRead:
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *exc_info: object) -> object:
+            return self._handle.__exit__(*exc_info)
+
+        def read(self, *args: Any) -> bytes:
+            data = self._handle.read(*args)
+            if armed["on"]:
+                armed["on"] = False
+                taken.set()
+                resume.wait(10)
+            return data
+
+    def opened(file: Any, mode: str = "r", *args: Any, **keywords: Any) -> Any:
+        handle = real_open(file, mode, *args, **keywords)
+        if armed["on"] and "b" in mode and os.fspath(file).endswith(file_name):
+            return HeldRead(handle)
+        return handle
+
+    monkeypatch.setattr(io, "open", opened)
+    return taken, resume
 
 
 def _outcome(read) -> object:  # type: ignore[no-untyped-def]
@@ -865,24 +897,26 @@ def test_an_entry_written_behind_the_owners_back_is_stale_until_the_max_age(
 
 
 def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afterwards(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(scope, "data/cards/one.json", {"title": "v1"})
     clock = FakeClock()
-    pausing = PauseAfterRead(scope)
-    files = _cache(max_age_seconds=60, clock=clock).files(pausing, SPACE, SHARED)
+    taken, resume = _hold_the_next_read_after_its_bytes(monkeypatch, "data/cards/one.json")
+    files = _cache(max_age_seconds=60, clock=clock).files(DelegatingFiles(scope), SPACE, SHARED)
     returned: list[dict] = []
     reader = threading.Thread(
         target=lambda: returned.append(files.read_json("data/cards/one.json"))
     )
     reader.start()
-    assert pausing.snapshot_taken.wait(10)
-
-    # The store changes while the old snapshot is held; the snapshot then ages past the max age.
-    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
-    clock.advance(61)
-    pausing.resume.set()
-    reader.join(10)
+    try:
+        # The file's bytes are read; the read is held before the cache inserts what it read.
+        assert taken.wait(10)
+        # The store changes while the old snapshot is held, and the snapshot ages past the max age.
+        _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
+        clock.advance(61)
+    finally:
+        resume.set()
+        reader.join(10)
 
     assert returned == [{"title": "v1"}]  # the paused read itself returns what it read
     assert files.read_json("data/cards/one.json") == {"title": "v2"}
@@ -903,12 +937,11 @@ def test_an_invalid_path_is_refused_before_any_lookup_or_write(
     scope: LocalSpaceFiles, path: str
 ) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
-    counting = CountingFiles(scope)
-    files = _cache().files(counting, SPACE, SHARED)
-    assert files.read_json("data/cards/one.json") == {
-        "title": "Ship"
-    }  # warm, so hits are possible
-    reads_before = counting.reads
+    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm: hits are possible
+    # The store changes behind the cache, so a cache hit shows as the old value.
+    _overwrite(scope, "data/cards/one.json", {"title": "Changed outside"})
+    stored_before = sorted(p.relative_to(scope._root) for p in scope._root.rglob("*"))
 
     with pytest.raises(InvalidInput):
         files.read_json(path)
@@ -924,11 +957,12 @@ def test_an_invalid_path_is_refused_before_any_lookup_or_write(
         files.mkdirs(path)
     # Batches answer the valid path and give the invalid one its own error.
     [valid, refused] = files.read_json_batch(["data/cards/one.json", path])
-    assert valid.value == {"title": "Ship"}
+    assert valid.value == {"title": "Ship"}  # from memory
     assert isinstance(refused.error, InvalidInput)
     [_listed, refused_listing] = files.list_paths_batch(["data/cards", path])
     assert isinstance(refused_listing.error, InvalidInput)
 
-    assert counting.reads == reads_before  # nothing was looked up
-    assert scope.read_json("data/cards/one.json") == {"title": "Ship"}
+    # Nothing was written or removed, and the valid path is still answered from memory.
+    assert sorted(p.relative_to(scope._root) for p in scope._root.rglob("*")) == stored_before
+    assert scope.read_json("data/cards/one.json") == {"title": "Changed outside"}
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
