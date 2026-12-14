@@ -4295,6 +4295,15 @@ function NewChatLandingContent({
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
     : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
+  // A host lookup that failed for any reason (its check, or a 502/504 from an older
+  // host) reads the same short line with Try again; the detail stays on the error.
+  const hostModelsLookupFailed =
+    !sandboxSelected &&
+    pickerModelsError != null &&
+    !(
+      pickerModelsError instanceof HostModelCatalogUnavailable &&
+      pickerModelsError.status !== "unavailable"
+    );
   // The host answered "still checking": the catalog is loading, not unavailable.
   const hostStillCheckingModels =
     pickerModelsError instanceof HostModelCatalogUnavailable &&
@@ -4576,18 +4585,19 @@ function NewChatLandingContent({
                     className="whitespace-normal px-2 py-1 text-xs text-muted-foreground"
                     data-testid="new-chat-model-catalog-reason"
                   >
-                    {pickerModelsError?.message ?? "Models unavailable"}
-                    {pickerModelsError instanceof HostModelCatalogUnavailable &&
-                      pickerModelsError.status === "unavailable" && (
-                        <button
-                          type="button"
-                          className="ml-1 underline"
-                          data-testid="new-chat-model-check-retry"
-                          onClick={retryHostModelCheck}
-                        >
-                          Try again
-                        </button>
-                      )}
+                    {hostModelsLookupFailed
+                      ? "Couldn't load models."
+                      : (pickerModelsError?.message ?? "Models unavailable")}
+                    {hostModelsLookupFailed && (
+                      <button
+                        type="button"
+                        className="ml-1 underline"
+                        data-testid="new-chat-model-check-retry"
+                        onClick={retryHostModelCheck}
+                      >
+                        Try again
+                      </button>
+                    )}
                   </div>
                 )}
             </>

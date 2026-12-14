@@ -121,9 +121,7 @@ async def _drive_catalog_availability(
                 await expect(picker).to_contain_text("Models unavailable")
                 await expect(models.get_by_role("menuitemcheckbox")).to_have_count(0)
                 await expect(models).to_contain_text(
-                    "Codex catalog probe failed"
-                    if catalog_state == "failed"
-                    else "Models unavailable"
+                    "Couldn't load models." if catalog_state == "failed" else "Models unavailable"
                 )
                 return
 

@@ -135,6 +135,7 @@ import type { ServerInfo } from "@/lib/capabilities";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
+import { ApiError } from "@/lib/sessionsApi";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import {
   HostModelCatalogUnavailable,
@@ -5966,6 +5967,32 @@ describe("NewChatLandingScreen", () => {
       expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
         accessibleName,
       );
+    },
+  );
+
+  it.each([504, 502])(
+    "reads the short failure with Try again when an older host's lookup returns %i",
+    async (status) => {
+      const detail = "host 'host_1' did not resolve model options within 15s";
+      mockModelQueries((harness) =>
+        harness === "claude-native"
+          ? {
+              ...SUCCESS_QUERY_STATE,
+              data: undefined,
+              status: "error" as const,
+              isError: true,
+              isSuccess: false,
+              error: new ApiError(detail, status, null),
+            }
+          : CODEX_MODEL_OPTIONS_RESULT,
+      );
+      renderLanding();
+      fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
+
+      const reason = await screen.findByTestId("new-chat-model-catalog-reason");
+      expect(reason).toHaveTextContent("Couldn't load models.");
+      expect(reason).not.toHaveTextContent(detail);
+      expect(within(reason).getByTestId("new-chat-model-check-retry")).toBeVisible();
     },
   );
 
