@@ -217,8 +217,10 @@ describe("ticket card stall note", () => {
       );
       const view = render(tree(observed(start)));
       const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+      // Below the limit, the card shows neither the note nor Wake.
       advance(5_000);
       expect(screen.queryByTestId("factory-card-stall")).toBeNull();
+      expect(screen.queryByRole("button", { name: /Wake/ })).toBeNull();
       advance(10_000);
       expect(screen.getByTestId("factory-card-stall")).toBeInTheDocument();
       // A minute after receipt the observation is expired: no note, no Wake, though the limit has passed.
@@ -259,14 +261,6 @@ describe("ticket card stall note", () => {
     const wake = await screen.findByRole("button", { name: "Wake the Lead" });
     await waitFor(() => expect(wake).toBeDisabled());
     fireEvent.click(wake);
-    expect(comments).toHaveLength(0);
-  });
-
-  it("shows neither the note nor Wake on a card that is moving again", () => {
-    const comments = stubNetwork();
-    renderCard(cardWith({ idle_since: nowSeconds() - 5 * 60, after_s: 1800 }));
-    expect(screen.queryByText(/Stalled ·/)).toBeNull();
-    expect(screen.queryByRole("button", { name: /Wake/ })).toBeNull();
     expect(comments).toHaveLength(0);
   });
 });

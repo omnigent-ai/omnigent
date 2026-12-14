@@ -94,7 +94,11 @@ import {
   FactoryTicketDescription,
   type TicketEditField,
 } from "./FactoryTicketInlineEditor";
-import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
+import {
+  FactoryTicketPullRequests,
+  refreshTicketPullRequests,
+  useLoadedTicketPullRequests,
+} from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import {
   clearSentFactoryDrafts,
@@ -211,6 +215,7 @@ function FactoryTicketPanelBody({
   const viewerId = useViewerId();
   const identities = useFactoryIdentities(projectId);
   const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
+  const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const [scrollRequest, setScrollRequest] = useState<{ position: number; count: number } | null>(
     null,
   );
@@ -574,6 +579,7 @@ function FactoryTicketPanelBody({
             {ticket.ask && (
               <FactoryTicketDecision
                 ask={ticket.ask}
+                linkedPullRequests={linkedPullRequests}
                 viewerId={viewerId}
                 identities={identities.data}
                 canAnswer={canEdit}

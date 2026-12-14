@@ -163,6 +163,7 @@ from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.upload_file import (
     _OPEN_BENEATH_SUPPORTED,
+    FACTORY_IMAGE_UPLOAD_TOOL,
     UploadFileTool,
     safe_open,
     safe_resolve,
@@ -334,7 +335,14 @@ _OS_ENV_TOOLS = frozenset(tool_cls.name() for tool_cls in OS_ENV_TOOL_TYPES)
 _REST_TOOLS: frozenset[str] = frozenset()
 
 # Priority 5c: File tools — runner calls the server's session file APIs.
-_FILE_TOOLS = frozenset({UploadFileTool.name(), ListFilesTool.name(), DownloadFileTool.name()})
+_FILE_TOOLS = frozenset(
+    {
+        UploadFileTool.name(),
+        ListFilesTool.name(),
+        DownloadFileTool.name(),
+        FACTORY_IMAGE_UPLOAD_TOOL,
+    }
+)
 
 # Priority 5d: Terminal tools — runner-local TerminalRegistry.
 _TERMINAL_TOOLS = frozenset(
@@ -8946,6 +8954,10 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
+    if tool_name == FACTORY_IMAGE_UPLOAD_TOOL:
+        if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+            return "Error: factory_project_id and factory_ticket_id must be provided together"
+        tool_name = UploadFileTool.name()
     # MCP dispatch resolves the target against the spec inside the MCP
     # manager; every other branch is gated on the spec's granted surface.
     if mcp_manager is None:
@@ -10154,6 +10166,26 @@ async def _execute_file_tool(
     files_path = f"{_session_url(conversation_id)}/resources/files"
 
     if tool_name == UploadFileTool.name():
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+        from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+
+        factory_upload = any(key in args for key in ("factory_project_id", "factory_ticket_id"))
+        if not factory_upload and agent_spec is not None and not agent_spec.tool_groups.files:
+            return "Error: A Factory destination is required; session uploads are disabled"
+        if factory_upload:
+            if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+                return "Error: factory_project_id and factory_ticket_id must be provided together"
+            if agent_spec is None or not any(
+                server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+                for server in agent_spec.mcp_servers
+            ):
+                return "Error: Factory ticket images require this session's Factory tool selection"
+            try:
+                project = _route_identifier(args["factory_project_id"], "Project")
+                ticket = _route_identifier(args["factory_ticket_id"], "Ticket")
+            except ValueError as exc:
+                return f"Error: {exc}"
+            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments/images/v1"
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "Error: sys_files_upload failed: empty path"
@@ -10175,15 +10207,38 @@ async def _execute_file_tool(
         filename = resolved.name
         try:
             with safe_open(resolved, workspace) as f:
-                content = f.read()
+                content = f.read(MAX_IMAGE_UPLOAD_BYTES + 1) if factory_upload else f.read()
+            if factory_upload and len(content) > MAX_IMAGE_UPLOAD_BYTES:
+                return (
+                    f"Error: Image exceeds the {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+                )
             resp = await server_client.post(
                 files_path,
                 files={"file": (filename, content)},
+                data={"image_only": "true"} if factory_upload else None,
+                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if factory_upload else None,
                 timeout=60.0,
             )
             if resp.status_code in (200, 201):
                 data = resp.json()
+                if factory_upload:
+                    label = re.sub(r"[\\\[\]\r\n]", " ", data["filename"])
+                    label = re.sub(r"([`*_<>~|#&])", r"\\\1", label).strip() or "Attachment"
+                    return json.dumps(
+                        {
+                            "file_id": data["id"],
+                            "url": data["url"],
+                            "markdown": f"![{label}]({data['url']})",
+                        }
+                    )
                 return json.dumps({"file_id": data.get("id"), "filename": filename})
+            if factory_upload:
+                if resp.status_code == 404:
+                    return (
+                        "Error: Server does not support agent image uploads, "
+                        "or the Factory ticket is unavailable (404)"
+                    )
+                return f"Error: Factory image upload returned {resp.status_code}: {resp.text}"
             return f"Error: upload returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: sys_files_upload failed: {exc}"

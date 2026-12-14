@@ -40,7 +40,7 @@ from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
-from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
+from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id, identity_key
 from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import tool_turn
 from omnigent.factory.project_settings import factory_settings
@@ -57,6 +57,7 @@ from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_READ
+from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
@@ -296,6 +297,20 @@ def _in_thread(action: Callable[..., Any], *names: str, **fixed: Any) -> _Run:
         )
 
     return run
+
+
+async def _update_identity(call: _Call, arguments: BaseModel) -> Any:
+    """Update an identity, then carry a changed name or persona into its running sessions."""
+    assert isinstance(arguments, _IdentityUpdate)
+    updated = await _in_thread(identities.update_identity, "identity_id")(call, arguments)
+    edited = arguments.model_fields_set
+    if call.request is not None and ("name" in edited or "instructions" in edited):
+        # The store accepts other spellings of an id; sessions carry its stored form.
+        stored_id = identity_key(arguments.identity_id) or arguments.identity_id
+        refresh_after_project_text_edit(
+            call.request.app, call.caller.project, identity_id=stored_id
+        )
+    return updated
 
 
 def _fenced_file_write(action: Callable[..., Any], *names: str) -> _Run:
@@ -643,10 +658,10 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_update",
         "Rename an identity, or change its project-specific instructions or overrides "
         "(Manager). The Lead, the router and the reviewers are the owner's to edit, in "
-        "person. Running sessions keep the old instructions until they're "
-        "updated." + _SCOPE,
+        "person. Running sessions on runners that take updates get the new instructions; "
+        "others keep the old ones until their next launch." + _SCOPE,
         _IdentityUpdate,
-        _in_thread(identities.update_identity, "identity_id"),
+        _update_identity,
     ),
     _Tool(
         "identity_session",
