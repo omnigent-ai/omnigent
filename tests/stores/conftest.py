@@ -71,13 +71,6 @@ _SPACE_STORE_LOCAL_ONLY = frozenset(
         "test_corrupt_and_oversized_files_fail_closed",
     }
 )
-# Cases whose local variant repeats existing local coverage; only the
-# volume side carries new evidence.
-_SPACE_STORE_VOLUME_ONLY = frozenset(
-    {
-        "test_owned_spaces_page_through_with_no_stale_markers",
-    }
-)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -93,9 +86,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         name = getattr(item, "originalname", item.name)
         if backend == "volume" and name in _SPACE_STORE_LOCAL_ONLY:
             deselected.append(item)
-        if backend == "local" and name in _SPACE_STORE_VOLUME_ONLY:
-            deselected.append(item)
     if deselected:
-        kept = [item for item in items if item not in deselected]
+        dropped = {id(item) for item in deselected}
+        kept = [item for item in items if id(item) not in dropped]
         config.hook.pytest_deselected(items=deselected)
         items[:] = kept

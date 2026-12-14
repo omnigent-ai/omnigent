@@ -514,8 +514,6 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         # Nonblocking admission for drains, so cleanup never holds every
         # pool connection waiting for one more of its own.
         self._drain_admission = threading.Semaphore(_DRAIN_CONCURRENCY)
-        # Notes this instance scanned and retained without progress: the next
-        # step's candidate window starts past them instead of re-reading them.
         # This thread's open lease and the lock keys it holds, with how deeply.
         self._held = threading.local()
         # This thread's nesting of record-lock scopes: the piggybacked
@@ -618,6 +616,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             self._end_hold(state, lease, owns_lease, scope)
             if isinstance(error, StoreError):
                 raise
+            # A broken database (credentials, connection, pool) must not read as contention.
+            _LOG.warning("A space lock acquisition failed; answering busy", exc_info=True)
             raise Busy("The space locks are busy; try again") from error
         if not got:
             self._release_covered(keys, covered)
@@ -733,33 +733,38 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         except errors.NotFound:
             return None
         contents = response.contents
-        return contents.read() if contents is not None else b""
+        if contents is None:
+            return b""
+        try:
+            # One byte past the limit is enough for every decoder to refuse an
+            # oversized file without the store holding its whole body.
+            return contents.read(MAX_FILE_BYTES + 1)
+        finally:
+            with contextlib.suppress(Exception):
+                contents.close()
 
     def _upload(self, path: str, data: bytes, *, overwrite: bool = False) -> None:
         """Upload *data*, treating a failure that still stored these bytes as success.
 
         The SDK can store the file and fail the call anyway: its logger can
         raise, a lost response can time out, and its own retry of a create-only
-        upload can meet the first attempt's file. Reading back settles each.
+        upload can meet the first attempt's file. Reading back settles each,
+        on the logger failure's one retry as on the first attempt.
         """
-        payload = io.BytesIO(data)
-        self._spend_calls()
-        try:
-            self._client.files.upload(path, payload, overwrite=overwrite)
-            return
-        except TypeError:
-            pass  # The SDK logger failed; retry once below.
-        except Exception:  # Re-raised unless the bytes landed.
-            if self._try_download(path) == data:
+        for attempt in range(2):
+            self._spend_calls()
+            try:
+                self._client.files.upload(path, io.BytesIO(data), overwrite=overwrite)
                 return
-            raise
-        errors = _errors()
-        payload.seek(0)
-        self._spend_calls()
-        try:
-            self._client.files.upload(path, payload, overwrite=overwrite)
-        except (errors.AlreadyExists, errors.ResourceConflict):
-            if self._try_download(path) != data:
+            except TypeError:
+                if attempt == 0:
+                    continue  # The SDK logger failed; retry once.
+                if self._try_download(path) == data:
+                    return
+                raise
+            except Exception:  # Re-raised unless the bytes landed.
+                if self._try_download(path) == data:
+                    return
                 raise
 
     def _upload_create_only(self, path: str, data: bytes) -> bool:
@@ -774,35 +779,30 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         errors = _errors()
         if self._file_exists(path):
             return False
-        payload = io.BytesIO(data)
-        self._spend_calls()
-        try:
-            self._client.files.upload(path, payload, overwrite=False)
-            return True
-        except errors.ResourceConflict:
-            return False  # A directory is at the path; the server rejects it.
-        except errors.AlreadyExists:
-            # Absent a moment ago: these bytes are this attempt's own retry.
-            return self._try_download(path) == data
-        except TypeError:
-            # The store may have persisted the file before the logger raised:
-            # absent before, present now with these bytes, is this attempt's
-            # own success; anything else is a collision or a real absence.
-            if self._try_download(path) == data:
-                return True
-            if self._file_exists(path) or self._directory_exists(path):
-                return False
-            payload.seek(0)
+        for attempt in range(2):
             self._spend_calls()
             try:
-                self._client.files.upload(path, payload, overwrite=False)
+                self._client.files.upload(path, io.BytesIO(data), overwrite=False)
                 return True
-            except (errors.AlreadyExists, errors.ResourceConflict):
+            except errors.ResourceConflict:
+                return False  # A directory is at the path; the server rejects it.
+            except errors.AlreadyExists:
+                # Absent a moment ago: these bytes are this attempt's own retry.
                 return self._try_download(path) == data
-        except Exception:  # Re-raised unless the bytes landed.
-            if self._try_download(path) == data:
-                return True
-            raise
+            except TypeError:
+                # The store may have persisted the file before the logger raised.
+                if self._try_download(path) == data:
+                    return True
+                if self._file_exists(path) or self._directory_exists(path):
+                    return False
+                if attempt == 0:
+                    continue  # Nothing landed; retry once.
+                raise
+            except Exception:  # Re-raised unless the bytes landed.
+                if self._try_download(path) == data:
+                    return True
+                raise
+        return False
 
     def _delete_file(self, path: str) -> None:
         """Remove one file, tolerating its absence."""
@@ -1328,6 +1328,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         raw = self._try_download(self._join(owner_dir, _HEAD_FILE))
         if raw is None:
             return 0, 0, False
+        if len(raw) > MAX_FILE_BYTES:
+            raise CorruptData("Invalid space owner index")
         try:
             value = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as exc:
@@ -2352,10 +2354,8 @@ class _VolumeSpaceFiles(SpaceFiles):
                 parent_exists = optimistic[0]
             else:
                 parent_exists = self._store._directory_exists(parent)
-            # A directory can occupy the same logical path at a generation
-            # address (the live replacement, a conflict), or as the retired
-            # tree the deferred cleanup has not removed (no collision: the
-            # file's slot is cleared within one cleanup step's budgets).
+            # A live directory at the generation address is a conflict; a
+            # retired one still at the plain slot is cleared first.
             target = f"{parent}/{parts[-1]}"
             directory = self._resolve(parts, include_self=True, snapshot=snapshot)
             if directory is not None and directory[0] != target:
@@ -2447,8 +2447,8 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     def delete_tree(self, path: str) -> None:
         parts = _validate_segments(path)
-        # A file has no generations: one physical delete — atomic in the API —
-        # and no lock, since no other operation locks a file's own key.
+        # A file has no generations: one physical delete, atomic in the API,
+        # which a racing create of the same path either precedes or follows.
         resolved = self._directory(parts, alive=True)
         if resolved is None:
             return  # The scope is gone; nothing of it is left to delete.

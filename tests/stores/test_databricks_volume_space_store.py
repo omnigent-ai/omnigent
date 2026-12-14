@@ -136,12 +136,13 @@ def test_construction_touches_no_storage() -> None:
 # ── Files API collisions ───────────────────────────────────
 
 
-@pytest.mark.parametrize("fault", ["lost", "persisted", "collision"])
+@pytest.mark.parametrize("fault", ["lost", "persisted", "collision", "lost-then-unreported"])
 def test_an_sdk_logger_failure_is_answered_by_the_file_it_left(fault: str) -> None:
     # Some SDK versions raise a TypeError from the request logger around an
     # upload; what the path holds afterwards decides the answer. A lost upload
     # is retried; one the store kept is this upload's own success; a collision
-    # met at the SDK boundary (the pre-existence probe missed) is a Conflict.
+    # met at the SDK boundary (the pre-existence probe missed) is a Conflict;
+    # a retry that stores the file and then times out is settled the same way.
     store, files_api, _ = make_volume_space_store(upload_conflict_raises=TypeError)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("data")
@@ -155,8 +156,11 @@ def test_an_sdk_logger_failure_is_answered_by_the_file_it_left(fault: str) -> No
         return
     if fault == "lost":
         files_api.lost_uploads = 1
-    else:
+    elif fault == "persisted":
         files_api.unreported_uploads = 1
+    else:
+        files_api.lost_uploads = files_api.unreported_uploads = 1
+        files_api.unreported_error = TimeoutError("the retry's response was lost")
     handle.create_json("data/x.json", {"n": 2})
     assert handle.read_json("data/x.json") == {"n": 2}
     assert files_api.lost_uploads == files_api.unreported_uploads == 0, "the fault fired"
@@ -1070,6 +1074,49 @@ def test_a_batch_racing_a_committed_delete_answers_what_the_tree_is_now(
     assert handle.read_json_batch(["data/c.json"])[0].value == {"n": 3}
 
 
+def test_an_oversized_file_is_refused_without_reading_its_whole_body() -> None:
+    # A file past the size limit — corrupt, or written around the store — is
+    # refused after reading at most one byte beyond the limit, and its
+    # download stream is closed, so it never sits whole in memory.
+    import io
+
+    from omnigent.stores.space_store import MAX_FILE_BYTES
+
+    class CountingStream(io.BytesIO):
+        consumed = 0
+
+        def read(self, size: int | None = -1) -> bytes:
+            data = super().read(size)
+            self.consumed += len(data)
+            return data
+
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("data")
+    oversized = b"{" + b" " * (3 * MAX_FILE_BYTES) + b"}"
+    files.write_raw(f"{VOLUME_ROOT}/spaces/{space.id}/files/data/big.json", oversized)
+    head = f"{VOLUME_ROOT}/{store._owner_dir(ALICE, None)}/head.json"
+    streams: list[CountingStream] = []
+    real_download = files.download
+
+    def counting_download(file_path: str):  # type: ignore[no-untyped-def]
+        response = real_download(file_path)
+        response.contents = CountingStream(response.contents.getvalue())
+        streams.append(response.contents)
+        return response
+
+    files.download = counting_download  # type: ignore[method-assign]
+    with pytest.raises(CorruptData):
+        handle.read_json("data/big.json")
+    big = streams[-1]
+    assert big.consumed <= MAX_FILE_BYTES + 1 and big.closed
+    files.write_raw(head, oversized)  # the owner index, read without a decoder
+    with pytest.raises(CorruptData):
+        store.list_owned_page(ALICE, limit=10)
+    assert all(stream.consumed <= MAX_FILE_BYTES + 1 and stream.closed for stream in streams)
+
+
 def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
     # The document store's listing reads its pages through the volume
     # store's batch hooks, so a page's record downloads fly together.
@@ -1368,27 +1415,34 @@ def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone(db_
         engine.dispose()
 
 
-@pytest.mark.parametrize(
-    "reserved",
-    ["a/.ptr", "a/.ptr/x.json", ".ptr", "a/.p", "a/.p/x.json", ".p", "a/item.g1", "item.g12"],
-)
-def test_the_internal_storage_names_are_refused_as_space_paths(reserved: str) -> None:
-    # The pointer leaf's own name, the mirror tree's segment and a generation
-    # suffix are reserved: an accepted path using one could alias the
-    # pointer or generation storage.
-    with pytest.raises(InvalidInput):
-        volume_module._validate_segments(reserved)
-
-
 def test_an_accepted_pointer_leaf_path_never_poisons_an_ancestor() -> None:
-    # Every file operation refuses a reserved name through the shared
-    # validator, while a lookalike name lives and deletes cleanly.
-    store, _, _ = make_volume_space_store(maintain=False)
+    # The pointer leaf's own name, the mirror tree's segment and a generation
+    # suffix are reserved: an accepted path using one could alias pointer or
+    # generation storage, so every operation refuses it and stores nothing,
+    # while a lookalike name lives and deletes cleanly.
+    store, files, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
-    with pytest.raises(InvalidInput):
-        handle.create_json("a/.ptr/x.json", {"n": 1})
-    with pytest.raises(InvalidInput):
-        store.user_files("other@example.com").mkdirs(".p")
+    user = store.user_files("other@example.com")
+    before = files.tree()
+    for reserved in (
+        "a/.ptr",
+        "a/.ptr/x.json",
+        ".ptr",
+        "a/.p",
+        "a/.p/x.json",
+        ".p",
+        "a/item.g1",
+        "item.g12",
+    ):
+        for operation in (
+            lambda: handle.mkdirs(reserved),  # noqa: B023 - run at once
+            lambda: handle.create_json(f"{reserved}/x.json", {"n": 1}),  # noqa: B023
+            lambda: handle.read_json(f"{reserved}/x.json"),  # noqa: B023
+            lambda: user.mkdirs(reserved),  # noqa: B023
+        ):
+            with pytest.raises(InvalidInput):
+                operation()
+    assert files.tree() == before, "no refused operation stored anything"
     handle.mkdirs("a/@ptr")
     handle.create_json("a/@ptr/x.json", {"n": 1})
     handle.delete_tree("a/@ptr")
@@ -2416,6 +2470,9 @@ def test_maintenance_follows_the_off_and_on_of_its_live_flag() -> None:
         handle.create_json("data/z.json", {"n": 3})
     assert any("/.trash/" in call for call in files.calls)
     assert handle.read_json("data/y.json") == {"n": 2}
+    # That step drained the small pending tree and its note.
+    assert not [path for path in files.tree() if "/files/data/old" in path]
+    assert not [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
     # Off again: the deletion of a whole space still commits, only its
     # cleanup waits for the flag.
     serving["on"] = False

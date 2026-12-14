@@ -282,8 +282,8 @@ def test_writes_after_a_deletion_fail_and_never_bring_its_files_back(
             files.list_paths("data/cards")
     assert store.rename(space.id, "Renamed") is None
     if case.fake is None:
-        # The local store detaches the scope at once.
-        assert not case.space_scope_files(space.id)
+        # The local store detaches the scope at once: the whole directory goes.
+        assert not (case.root / "spaces" / space.id).exists()
     else:
         # The volume store's deferred cleanup empties it.
         case.drain_to_completion()
@@ -663,6 +663,12 @@ def test_owned_spaces_page_through_once_and_skip_markers_left_by_a_deletion(
     case: SpaceStoreCase, store: SpaceStore
 ) -> None:
     made = sorted(store.create(ALICE, f"Board {n}").id for n in range(5))
+    # A page that fills on the last item of its read wave keeps a cursor while
+    # unread markers remain: every page but the last is full, and each space
+    # comes once, in order.
+    pages = _owned_pages(store, ALICE, limit=2)
+    assert [len(page) for page in pages] == [2, 2, 1]
+    assert [space_id for page in pages for space_id in page] == made
     # A deletion that stopped before removing its owner marker.
     stale = made[1]
     store.delete(stale)
@@ -682,21 +688,6 @@ def test_owned_spaces_page_through_once_and_skip_markers_left_by_a_deletion(
     for cursor in ("../x", "s00000000", "s1/abc", made[0]):
         with pytest.raises(InvalidInput):
             store.list_owned_page(ALICE, limit=2, after=cursor)
-
-
-def test_owned_spaces_page_through_with_no_stale_markers(store: SpaceStore) -> None:
-    # A page that fills on the last item of its read wave keeps a same-segment
-    # cursor while unread markers remain: paging never stops a page early.
-    made = sorted(store.create(ALICE, f"Board {n}").id for n in range(5))
-    pages: list[list[str]] = []
-    cursor = None
-    while True:
-        page, cursor = store.list_owned_page(ALICE, limit=2, after=cursor)
-        pages.append([space.id for space in page])
-        if cursor is None:
-            break
-    assert [space_id for page in pages for space_id in page] == made
-    assert all(len(page) == 2 for page in pages[:-1])
 
 
 def test_a_page_of_owned_spaces_reads_a_bounded_part_of_a_large_account(
