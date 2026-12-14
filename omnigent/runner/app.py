@@ -87,6 +87,11 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODE_LABEL_KEY,
+    ACP_PERMISSION_MODE_TURN_KEY,
+    ACP_PERMISSION_MODES,
+)
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -3976,6 +3981,9 @@ def create_runner_app(
                     session_id=session_id,
                     model_override=_model_override,
                     resource_registry=resource_registry,
+                    acp_permission_mode=(init_context.labels or {}).get(
+                        ACP_PERMISSION_MODE_LABEL_KEY
+                    ),
                 )
             except (OmnigentError, HarnessSandboxValidationError) as exc:
                 policy_error = exc.__cause__ if isinstance(exc, OmnigentError) else exc
@@ -7329,6 +7337,7 @@ def create_runner_app(
                 model_override=cast(str | None, msg_body.get("model_override")),
                 session_id=conv,
                 resource_registry=resource_registry,
+                acp_permission_mode=cast(str | None, msg_body.get(ACP_PERMISSION_MODE_TURN_KEY)),
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
@@ -7794,6 +7803,7 @@ def create_runner_app(
                     on_unresolved_sub_agent=functools.partial(
                         _reject_unresolved_sub_agent, generation=spec_cache_generation
                     ),
+                    acp_permission_mode=cast(str | None, body.get(ACP_PERMISSION_MODE_TURN_KEY)),
                 )
                 harness_name, spawn_env = launch.harness, launch.spawn_env
                 selected_spec_entry = launch.spec_entry
@@ -11410,6 +11420,7 @@ async def _resolve_harness_launch(
     resource_registry: SessionResourceRegistry | None = None,
     effective_spec_entry: _SpecEntry | None = None,
     on_unresolved_sub_agent: _UnresolvedSubAgentHandler | None = None,
+    acp_permission_mode: str | None = None,
 ) -> _HarnessLaunch:
     """Resolve harness type + spawn-env from the agent spec.
 
@@ -11487,6 +11498,7 @@ async def _resolve_harness_launch(
                 model_override=model_override,
                 session_id=session_id,
                 resource_registry=resource_registry,
+                acp_permission_mode=acp_permission_mode,
             )
             return _HarnessLaunch(harness, spawn_env, _rewrap_like(spec_entry, spec, workdir))
 
@@ -11618,6 +11630,7 @@ def _build_spawn_env_from_spec(
     model_override: str | None = None,
     session_id: str | None = None,
     resource_registry: SessionResourceRegistry | None = None,
+    acp_permission_mode: str | None = None,
 ) -> dict[str, str] | None:
     """Build spawn-env from spec — mirrors workflow.py's helpers.
 
@@ -11635,6 +11648,9 @@ def _build_spawn_env_from_spec(
         via ``--model`` in :func:`_build_claude_native_base_args`; the
         SDK harnesses have no such arg, so the override must land in the
         env var here.)
+    :param acp_permission_mode: The session's ACP permission mode, e.g.
+        ``"acceptEdits"``, or ``None`` to keep the spec's. Only ACP harnesses that
+        take a session mode read it.
     :returns: The spawn-env dict, or ``None`` for native / unknown harnesses.
     """
     # Namespaced generic-ACP ids (``acp:<slug>``) canonicalize to ``acp`` so the
@@ -11784,6 +11800,10 @@ def _build_spawn_env_from_spec(
                 return None
     except ImportError:
         return None
+
+    # The session's own mode (set at create) outranks the spec's permission_mode.
+    if env is not None and acp_permission_mode and harness in ACP_PERMISSION_MODES:
+        env["HARNESS_ACP_PERMISSION_MODE"] = acp_permission_mode
 
     if env is not None:
         from omnigent.inner.agent_env import desktop_session_passthrough, strip_desktop_session_env

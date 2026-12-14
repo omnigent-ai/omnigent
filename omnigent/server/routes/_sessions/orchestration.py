@@ -9527,6 +9527,7 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
+    from omnigent.native.permission_modes import acp_permission_turn_flag
     from omnigent.tools.browser_agent_tools import (
         browser_agent_tools_turn_flag,
         host_chrome_turn_flag,
@@ -9562,6 +9563,7 @@ async def _forward_event_to_runner(
         **browser_agent_tools_turn_flag(conv.labels),
         # So a runner hears host Chrome turned on without asking the server.
         **host_chrome_turn_flag(),
+        **acp_permission_turn_flag(conv.labels),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
@@ -15548,6 +15550,16 @@ async def _create_session_from_existing_agent(
     # Server-set after the reserved-label check: the HTTP resolution's and a role's launch window.
     initial_labels.update(project_resolution.launch_labels)
     initial_labels.update(getattr(request.state, "role_launch_labels", None) or {})
+    # A client's ACP label was dropped by _reject_server_reserved_label_seed; the mode is
+    # the validated permission_mode.
+    from omnigent.native.permission_modes import (
+        ACP_PERMISSION_MODE_LABEL_KEY,
+        ACP_PERMISSION_MODES,
+    )
+
+    acp_permission_mode = body.permission_mode
+    if acp_permission_mode is not None and selected_harness in ACP_PERMISSION_MODES:
+        initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if role_session is not None and role_session.started_by is not None:
         from omnigent.stores.conversation_store import FACTORY_STARTED_BY_LABEL_KEY
 
