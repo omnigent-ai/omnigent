@@ -7737,6 +7737,13 @@ def create_runner_app(
                             given_instructions,
                             publication=publication,
                         )
+                    except asyncio.CancelledError:
+                        # Nothing reached the harness, so no finalizer will settle this turn.
+                        if _owns_live_turn():
+                            _on_proxy_stream_end(
+                                conv_id, owner_response_id=_response_id, cancelled=True
+                            )
+                        raise
                     except OSError:
                         _logger.warning(
                             "Could not deliver changed project instructions for session=%s",

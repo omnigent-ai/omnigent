@@ -170,7 +170,6 @@ async def test_hidden_update_lifecycle(
                     assert task.cancelled() == (mode == "cancel-delivery")
                     if mode == "cancel-delivery":
                         assert await asyncio.to_thread(written.wait, 10)
-                        runner.state.on_proxy_stream_end(session_id, cancelled=True)
                         assert not terminal.posted_bodies
                 assert session_id not in runner.state.active_turns
             if mode in {"restart", "relaunch"}:
@@ -231,7 +230,6 @@ async def test_hidden_update_lifecycle(
                             task = asyncio.create_task(turn())
                             with contextlib.suppress(asyncio.CancelledError):
                                 await task
-                            runner.state.on_proxy_stream_end(session_id, cancelled=True)
                         else:
                             await turn()
                 await turn()
