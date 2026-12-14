@@ -34,6 +34,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -162,6 +163,24 @@ def _hop_rows(hops_file: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in hops_file.read_text().splitlines() if line.strip()]
 
 
+def _await_snapshot_rows(hops_file: Path, count: int) -> list[dict[str, object]]:
+    """Return the snapshot GETs' hop rows once ``count`` have been recorded.
+
+    The server writes a request's row after its response has gone out, so the
+    last row can land just after the client has read the body.
+    """
+    deadline = time.monotonic() + 30.0
+    while True:
+        rows = [
+            row
+            for row in _hop_rows(hops_file)
+            if row["method"] == "GET" and row["route"] == _ROUTE
+        ]
+        if len(rows) >= count or time.monotonic() > deadline:
+            return rows
+        time.sleep(0.05)
+
+
 @pytest.fixture(scope="module")
 def reads(tmp_path_factory: pytest.TempPathFactory) -> Iterator[list[Read]]:
     """Read one bound session's snapshot repeatedly; the tests judge the reads."""
@@ -198,20 +217,20 @@ def reads(tmp_path_factory: pytest.TempPathFactory) -> Iterator[list[Read]]:
             bind_session_runner(client.patch, "", session_id, stack.runner_id)
 
             measured: list[Read] = []
+            # Snapshot GETs recorded so far (none are expected before the warm-up).
+            recorded = len(_await_snapshot_rows(hops_file, 0))
             for label, params in _QUERIES.items():
                 for _ in range(_WARMUP_READS):
                     client.get(f"/v1/sessions/{session_id}", params=params).raise_for_status()
-                start = len(_hop_rows(hops_file))
+                recorded += _WARMUP_READS
+                _await_snapshot_rows(hops_file, recorded)
                 bodies = []
                 for _ in range(_READS_PER_QUERY):
                     response = client.get(f"/v1/sessions/{session_id}", params=params)
                     response.raise_for_status()
                     bodies.append(response.json())
-                rows = [
-                    row
-                    for row in _hop_rows(hops_file)[start:]
-                    if row["method"] == "GET" and row["route"] == _ROUTE
-                ]
+                rows = _await_snapshot_rows(hops_file, recorded + _READS_PER_QUERY)[recorded:]
+                recorded += _READS_PER_QUERY
                 assert len(rows) == _READS_PER_QUERY, rows
                 for row, body in zip(rows, bodies, strict=True):
                     print(json.dumps({"session_get_hops": label, **row}))
