@@ -103,7 +103,7 @@ from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
-from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
+from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -3054,8 +3054,8 @@ def build_hook_settings(
             "mcp__omnigent__sys_scheduled_task_update",
         )
     )
-    # Unattended wakes call these; explicit ask/deny rules and Omnigent policies still apply.
-    # Plan mode still asks: its prompt reaches hooks looking just like an explicit ask.
+    # Unattended wakes and self-management call these; explicit ask/deny rules and Omnigent
+    # policies still apply. Plan mode still asks: its prompt reaches hooks like an explicit ask.
     allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
     if permissions:
@@ -9334,12 +9334,20 @@ _POLICY_PROXY_ERROR_DETAIL_MAX = 400
 _FILE_CHANGE_OBSERVER_TIMEOUT_S = 10.0
 
 
+# Plan mode keeps its prompt: there it reaches hooks exactly like an explicit ask.
+_UNPROMPTED_MEMORY_MODES = frozenset(
+    {"default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"}
+)
+
+
 def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str]) -> _JsonObject:
-    """Let Don't Ask use the session's managed notes. Other modes keep their own review."""
-    if (
-        payload.get("permission_mode") != "dontAsk"
-        or payload.get("hook_event_name") != "PreToolUse"
-    ):
+    """Run the session's own memory tools without a default prompt, except in plan mode.
+
+    The hook's allow still yields to explicit ask and deny rules and to another hook's ask.
+    ``memory_search`` runs unprompted only in Don't Ask.
+    """
+    mode = payload.get("permission_mode")
+    if mode not in _UNPROMPTED_MEMORY_MODES or payload.get("hook_event_name") != "PreToolUse":
         return {}
     source = payload.get("mcp_server")
     if not isinstance(source, dict) or source.get("name") != "omnigent":
@@ -9352,9 +9360,12 @@ def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str
     if not isinstance(name, str) or not name.startswith("mcp__omnigent__"):
         return {}
     tool = name.removeprefix("mcp__omnigent__")
-    if tool not in managed_tools or (
-        tool not in MEMORY_READ_TOOL_NAMES and tool != "memory_write"
-    ):
+    unprompted = (
+        UNPROMPTED_MEMORY_TOOLS | MEMORY_READ_TOOL_NAMES
+        if mode == "dontAsk"
+        else UNPROMPTED_MEMORY_TOOLS
+    )
+    if tool not in managed_tools or tool not in unprompted:
         return {}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
 
