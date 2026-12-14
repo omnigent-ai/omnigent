@@ -166,10 +166,15 @@ async def _serve_noting_loop_thread(self, *args, **kwargs):
 uvicorn.server.Server.serve = _serve_noting_loop_thread
 
 
+# A per-thread CPU clock isn't available on every platform (e.g. macOS); without
+# one the test skips its unslowed CPU measurement.
+_getcpuclockid = getattr(time, "pthread_getcpuclockid", None)
+
+
 def _report_loop_cpu():
     while True:
         if _loop_threads:
-            clock = time.pthread_getcpuclockid(_loop_threads[0])
+            clock = _getcpuclockid(_loop_threads[0])
             stats = {"loop_cpu_s": time.clock_gettime(clock), "at": time.time()}
             with open(_LOOP_CPU_FILE + ".tmp", "w") as out:
                 out.write(_dumps(stats))
@@ -177,7 +182,8 @@ def _report_loop_cpu():
         time.sleep(0.02)
 
 
-threading.Thread(target=_report_loop_cpu, daemon=True).start()
+if _getcpuclockid is not None:
+    threading.Thread(target=_report_loop_cpu, daemon=True).start()
 
 from omnigent.cli import main
 
@@ -259,7 +265,10 @@ def _longest_block_s(path: Path, start: float, end: float) -> float:
     return max((float(late) for at, late in rows if start <= float(at) <= end), default=0.0)
 
 
+# A runner older than 0.26.0 lacks ``request_body_chunks_v1``, so the server keeps
+# the legacy JSON path that this test's fault slows on purpose.
 @pytest.mark.min_server_version("0.26.0")
+@pytest.mark.min_runner_version("0.26.0")
 def test_saving_a_large_file_keeps_other_requests_fast(tmp_path: Path) -> None:
     delay = tmp_path / "large-body-delay-seconds"
     hits = tmp_path / "large-body-hits"
@@ -292,21 +301,23 @@ def test_saving_a_large_file_keeps_other_requests_fast(tmp_path: Path) -> None:
             target = stack.workspace / "big.txt"
 
             # Unslowed saves first, fault off and no probe running: event-loop CPU
-            # per MiB and the longest single loop block.
-            client.put(url, content=body, headers=headers).raise_for_status()
-            idle_before, idle_start = _loop_cpu_s(loop_cpu)
-            time.sleep(2.0)
-            idle_after, idle_end = _loop_cpu_s(loop_cpu)
-            idle_rate = (idle_after - idle_before) / (idle_end - idle_start)
-            cpu_before, started = _loop_cpu_s(loop_cpu)
-            for _ in range(_TIMED_SAVES):
+            # per MiB and the longest single loop block. Only with CPU budgets on,
+            # and where a per-thread CPU clock exists.
+            if cpu_budgets_enabled() and hasattr(time, "pthread_getcpuclockid"):
                 client.put(url, content=body, headers=headers).raise_for_status()
-            cpu_after, ended = _loop_cpu_s(loop_cpu)
-            loop_cpu_per_mib_s = ((cpu_after - cpu_before) - idle_rate * (ended - started)) / (
-                _TIMED_SAVES * len(body) / (1024 * 1024)
-            )
-            longest_block_s = _longest_block_s(blocks, started, ended)
-            target.unlink()
+                idle_before, idle_start = _loop_cpu_s(loop_cpu)
+                time.sleep(2.0)
+                idle_after, idle_end = _loop_cpu_s(loop_cpu)
+                idle_rate = (idle_after - idle_before) / (idle_end - idle_start)
+                cpu_before, started = _loop_cpu_s(loop_cpu)
+                for _ in range(_TIMED_SAVES):
+                    client.put(url, content=body, headers=headers).raise_for_status()
+                cpu_after, ended = _loop_cpu_s(loop_cpu)
+                loop_cpu_per_mib_s = ((cpu_after - cpu_before) - idle_rate * (ended - started)) / (
+                    _TIMED_SAVES * len(body) / (1024 * 1024)
+                )
+                longest_block_s = _longest_block_s(blocks, started, ended)
+                target.unlink()
 
             with (
                 rest_probe(stack.base_url, "/health") as health_call,
