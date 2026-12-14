@@ -2131,18 +2131,18 @@ def test_close_cuts_a_linger_short_and_ships_every_row(monkeypatch: pytest.Monke
 def test_close_never_waits_on_a_linger(monkeypatch: pytest.MonkeyPatch) -> None:
     """An idle close stays prompt, and a backlog still drains in full, under a long linger."""
     monkeypatch.setattr(dl, "_BATCH_LINGER_S", _LONG_LINGER_S, raising=False)
-    idle = dl.DebugLogHandler("runner", lambda batch: None)
+    idle = dl.DebugLogHandler("server", lambda batch: None)
     started = time.monotonic()
     idle.close(timeout=5.0)
     assert time.monotonic() - started < dl._FLUSH_INTERVAL_S / 2
 
     recorder = _Recorder()
-    sink = dl.DebugLogHandler("runner", recorder)
+    sink = dl.DebugLogHandler("server", recorder)
     logger = _sink_logger("test.debug_logging.linger_backlog", sink)
     try:
         for i in range(dl._BATCH_MAX_RECORDS + 51):
             logger.info("row %d", i)
-        logger.critical("runner exiting")
+        logger.critical("server exiting")
         started = time.monotonic()
         sink.close(timeout=5.0)
         elapsed = time.monotonic() - started
@@ -2151,7 +2151,7 @@ def test_close_never_waits_on_a_linger(monkeypatch: pytest.MonkeyPatch) -> None:
 
     delivered = recorder.messages()
     assert len(delivered) == dl._BATCH_MAX_RECORDS + 52
-    assert delivered[-1] == "runner exiting"
+    assert delivered[-1] == "server exiting"
     assert elapsed < dl._FLUSH_INTERVAL_S / 2, elapsed
 
 
@@ -2490,6 +2490,37 @@ def test_only_the_server_sink_waits_for_more_rows(source: str) -> None:
         sink.close(timeout=5.0)
 
     assert [batch for _, batch in recorder.batches] == [["row"]]
+
+
+class _WakeupTakesFreedSlotQueue(queue.Queue):  # type: ignore[type-arg]
+    """A full queue where a shutdown wakeup lands right after emit() sheds a row."""
+
+    def get_nowait(self):  # type: ignore[no-untyped-def]
+        item = super().get_nowait()
+        dl.end_debug_log_linger()  # queues its wakeup into the slot just freed
+        return item
+
+
+def test_a_shutdown_wakeup_racing_a_full_queue_never_raises_into_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """emit() on a full queue drops its row, not raises, when a wakeup takes the freed slot."""
+    stop_worker = threading.Event()
+    # A worker that never drains, so the queue stays exactly as the test sets it.
+    monkeypatch.setattr(dl.DebugLogHandler, "_run", lambda self: stop_worker.wait(10.0))
+    sink = dl.DebugLogHandler("server", lambda batch: None)
+    racing: queue.Queue[object] = _WakeupTakesFreedSlotQueue(maxsize=1)
+    racing.put_nowait({"message": "oldest"})
+    sink._queue = racing  # type: ignore[assignment]
+    record = logging.LogRecord("omnigent.test", logging.INFO, __file__, 1, "newest", None, None)
+    try:
+        sink.emit(record)  # must not raise queue.Full
+        assert dl._linger_ended
+        assert racing.get_nowait() is dl._CLOSE_WAKEUP
+    finally:
+        stop_worker.set()
+        sink._thread.join(timeout=5.0)
+        sink.close(timeout=1.0)
 
 
 _HARNESS_CHILD = """

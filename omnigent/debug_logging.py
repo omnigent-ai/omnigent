@@ -1129,9 +1129,11 @@ class DebugLogHandler(logging.Handler):
                 try:
                     self._queue.get_nowait()
                     self._queue.put_nowait(row)
-                except queue.Empty:
-                    # The uploader drained the queue between our full put and
-                    # get; dropping this row is acceptable for a best-effort sink.
+                except (queue.Empty, queue.Full):
+                    # The uploader drained the queue between our full put and get,
+                    # or a close()/end_debug_log_linger() wakeup (queued without this
+                    # lock) took the freed slot; dropping this row is acceptable for
+                    # a best-effort sink, raising into the caller's logging is not.
                     pass
 
     def _run(self) -> None:
