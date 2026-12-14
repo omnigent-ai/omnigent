@@ -277,7 +277,10 @@ def _agent_authored(event: TicketEvent) -> bool:
 
 
 def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
-    """Whether a move to *stage_id* lands before the review stage and not on an end stage."""
+    """Whether a move to *stage_id* lands at or before the review stage, not on an end stage.
+
+    A move into review is routine for the router; the reviewer hand-off there is separate.
+    """
     stages = project_stages(settings)
     review = review_stage(settings, stages)
     stage = stages.get(stage_id) if isinstance(stage_id, str) else None
