@@ -91,7 +91,11 @@ class DisabledServerWriteError(ValueError):
         super().__init__(f"Cannot update disabled MCP servers: {code}")
 
 
-def _validate(key: ServerKey) -> None:
+def validate_server_key(key: ServerKey) -> None:
+    """Reject keys no harness can disable: unknown family, reserved or malformed names.
+
+    :raises DisabledServerWriteError: With the stable code for the rejection.
+    """
     if not isinstance(key.harness, str) or key.harness not in HARNESS_EXECUTORS:
         raise DisabledServerWriteError("unsupported_harness")
     if key.server == "omnigent":
@@ -109,6 +113,43 @@ def _validate(key: ServerKey) -> None:
             raise DisabledServerWriteError("invalid_name")
     if key.harness != "claude" and key.plugin is not None:
         raise DisabledServerWriteError("invalid_name")
+
+
+def parse_server_keys(entries: object) -> list[ServerKey]:
+    """Read stored ``{harness, server, plugin?}`` entries, skipping invalid ones and duplicates."""
+    result: list[ServerKey] = []
+    for entry in entries if isinstance(entries, list) else ():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            harness, server, plugin = (
+                entry.get("harness"),
+                entry.get("server"),
+                entry.get("plugin"),
+            )
+            if harness not in HARNESS_EXECUTORS or not isinstance(server, str):
+                continue
+            if plugin is not None and not isinstance(plugin, str):
+                continue
+            key = ServerKey(harness, server, plugin)
+            validate_server_key(key)
+        except (DisabledServerWriteError, TypeError):
+            continue
+        if key not in result:
+            result.append(key)
+    return result
+
+
+def server_key_entries(keys: Iterable[ServerKey]) -> list[dict[str, str]]:
+    """Serialize keys in the stored ``{harness, server, plugin?}`` form."""
+    return [
+        {
+            "harness": key.harness,
+            "server": key.server,
+            **({"plugin": key.plugin} if key.plugin is not None else {}),
+        }
+        for key in keys
+    ]
 
 
 def _log_read_failure(
@@ -135,27 +176,7 @@ def _read(path: Path, *, for_write: bool = False) -> list[ServerKey]:
             or not isinstance(document.get("disabled"), list)
         ):
             raise ValueError("invalid format")
-        result: list[ServerKey] = []
-        for entry in document["disabled"]:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                harness, server, plugin = (
-                    entry.get("harness"),
-                    entry.get("server"),
-                    entry.get("plugin"),
-                )
-                if harness not in HARNESS_EXECUTORS or not isinstance(server, str):
-                    continue
-                if plugin is not None and not isinstance(plugin, str):
-                    continue
-                key = ServerKey(harness, server, plugin)
-                _validate(key)
-            except (DisabledServerWriteError, TypeError):
-                continue
-            if key not in result:
-                result.append(key)
-        return result
+        return parse_server_keys(document["disabled"])
     except (OSError, ValueError, RecursionError) as error:
         _log_read_failure(path, type(error).__name__)
         if for_write and not isinstance(error, FileNotFoundError):
@@ -165,7 +186,7 @@ def _read(path: Path, *, for_write: bool = False) -> list[ServerKey]:
 
 def set_disabled(key: ServerKey, disabled: bool) -> None:
     """Atomically update exactly one key, preserving unknown-to-inventory entries."""
-    _validate(key)
+    validate_server_key(key)
     temporary: str | None = None
     try:
         path = global_config_path().parent / FILENAME
@@ -178,17 +199,7 @@ def set_disabled(key: ServerKey, disabled: bool) -> None:
                     entries.append(key)
                 elif not disabled:
                     entries = [entry for entry in entries if entry != key]
-                document = {
-                    "version": 1,
-                    "disabled": [
-                        {
-                            "harness": entry.harness,
-                            "server": entry.server,
-                            **({"plugin": entry.plugin} if entry.plugin is not None else {}),
-                        }
-                        for entry in entries
-                    ],
-                }
+                document = {"version": 1, "disabled": server_key_entries(entries)}
                 payload = (json.dumps(document, indent=2) + "\n").encode()
                 if len(payload) > _MAX_BYTES:
                     raise DisabledServerWriteError("io")
