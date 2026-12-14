@@ -17,6 +17,7 @@ import pytest
 from playwright.sync_api import Browser, Locator, Page, expect
 
 from tests._helpers.session import post_session_bundle
+from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.conftest import _build_hello_world_bundle
 
 
@@ -128,7 +129,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
         assert _padding(link) == {"left": 32, "right": 80}
         return
 
-    panel = page.get_by_test_id("session-actions-panel")
+    panel = session_actions_panel(page)
     expect(panel).to_be_visible()
     expect(panel).to_have_css("transform", "none")
     panel_element = panel.element_handle()

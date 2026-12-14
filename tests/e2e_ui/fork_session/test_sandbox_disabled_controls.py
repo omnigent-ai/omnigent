@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.conftest import fetch_with_retry
 
 _SWITCH_REASON = "Switching hosts is not supported for this sandbox session yet."
@@ -158,7 +159,7 @@ def test_sandbox_fork_enabled_and_switch_host_disabled(
     row = page.locator(f'li[data-sidebar-session-id="{session_id}"]')
     row.hover()
     if viewport_width >= 1181:
-        page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
+        session_actions_panel(page).get_by_test_id("conversation-actions").click()
         expect(page.get_by_test_id("fork-conversation")).to_be_enabled()
         _close_menu(page)
     row.locator(f'a[href="/c/{session_id}"]').click(button="right")
@@ -224,7 +225,7 @@ def test_arclet_session_forks_onto_connected_hosts_and_a_new_arclet(
 
     row = page.locator(f'li[data-sidebar-session-id="{session_id}"]')
     row.hover()
-    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
+    session_actions_panel(page).get_by_test_id("conversation-actions").click()
     expect(page.get_by_test_id("fork-conversation")).to_be_enabled()
     _close_menu(page)
     assistant.hover()

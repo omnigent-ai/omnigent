@@ -1462,6 +1462,7 @@ describe("narrow session action panel", () => {
       fireEvent.pointerEnter(link, { pointerType: "mouse" });
 
       const panel = screen.getByTestId("session-actions-panel");
+      expect(panel).toHaveAttribute("data-state", "open");
       expect(panel).toHaveClass("w-fit", "p-1.5");
       for (const testId of [
         "quick-pin-conversation",

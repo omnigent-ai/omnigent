@@ -12,6 +12,7 @@ import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests._helpers.polling import poll_until
+from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.sessions._sidebar_helpers import patch_session, session_archived
 
 
@@ -63,9 +64,7 @@ def test_archived_session_opened_from_search_shows_unarchive_in_sidebar(
     expect(row).to_be_visible(timeout=15_000)
     expect(row).to_be_in_viewport()
     row.hover()
-    unarchive = page.get_by_test_id("session-actions-panel").get_by_role(
-        "button", name="Unarchive conversation"
-    )
+    unarchive = session_actions_panel(page).get_by_role("button", name="Unarchive conversation")
     expect(unarchive).to_be_visible()
     unarchive.click()
 
@@ -74,7 +73,5 @@ def test_archived_session_opened_from_search_shows_unarchive_in_sidebar(
     expect(page).to_have_url(f"{base_url}/c/{session_id}")
     row.hover()
     expect(
-        page.get_by_test_id("session-actions-panel").get_by_role(
-            "button", name="Archive conversation"
-        )
+        session_actions_panel(page).get_by_role("button", name="Archive conversation")
     ).to_be_visible()

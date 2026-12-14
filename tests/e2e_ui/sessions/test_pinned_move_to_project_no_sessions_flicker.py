@@ -21,6 +21,8 @@ import uuid
 import httpx
 from playwright.sync_api import Locator, Page, expect
 
+from tests._helpers.sidebar import session_actions_panel
+
 # Records, for the given session link, the set of sidebar sections containing
 # it on every DOM mutation and every rendered frame. Consecutive identical
 # states are deduped; `sawInSessions` flips if the flat "Sessions" section
@@ -101,9 +103,7 @@ def _pin_session(page: Page, session_id: str) -> Locator:
     row = page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]'))
     expect(row).to_be_visible()
     row.hover()
-    pin_button = page.get_by_test_id("session-actions-panel").get_by_test_id(
-        "quick-pin-conversation"
-    )
+    pin_button = session_actions_panel(page).get_by_test_id("quick-pin-conversation")
     expect(pin_button).to_have_attribute("aria-label", "Pin conversation")
     pin_button.click()
     link_in_pinned = _section(page, "Pinned").locator(f'a[href="/c/{session_id}"]')
