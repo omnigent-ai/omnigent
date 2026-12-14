@@ -29,6 +29,13 @@ carries ``tab_requests: true`` once a runner does this.
 ``state`` carries ``opened_by_page``: whether a page opened the shown tab, as with a
 pop-up, rather than the user or the host. An older runner omits it.
 
+A writable viewer's ``ready`` lists ``design_ops``, the design tools' page operations
+this runner answers (``chrome_browser_design``); an older runner omits it. A ``design``
+message asks one: ``{"type": "design", "id", "op": "hit_test", "x", "y"}``, a point in
+the page's CSS pixels, or ``{"type": "design", "id", "op": "react", "key"}``, a hit's
+key. Its ``design_result`` carries the same ``id`` and either ``result``, the page's
+JSON answer as a string, or ``error``.
+
 A read-only viewer gets frames and state. Of what it sends, only ``frame_ack``
 and ``resize`` are used, and its ``resize`` only caps its own frames, never the
 page's size.
@@ -65,6 +72,13 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from fastapi import FastAPI, Query, WebSocket
 
+from omnigent.runner.chrome_browser_design import (
+    DESIGN_OPS,
+    DesignOpError,
+    DesignWorld,
+    design_request_point,
+    design_result,
+)
 from omnigent.runner.chrome_browser_profile import (
     ChromeBrowserProfileSetup,
     ProfileStateReader,
@@ -161,6 +175,10 @@ _AGENT_EXCLUSIVE_CONTROLS: Final[frozenset[str]] = frozenset(
 )
 _AGENT_BUSY_NOTICE: Final[str] = "The agent is using this tab; your input was ignored."
 _AGENT_BUSY_NOTICE_INTERVAL_S: Final[float] = 3.0
+# Design requests a viewer may have running at once; it asks one at a time per kind.
+_MAX_DESIGN_REQUESTS: Final[int] = 4
+# Longer than a page script takes, unless the page is stuck (paused in DevTools, or busy).
+_DESIGN_DEADLINE_S: Final[float] = 2.0
 
 # Per session, the tab its viewer shows now, so the agent acts where the user looks.
 _shown_tabs: dict[str, str] = {}
@@ -269,7 +287,7 @@ class _FailedTabAction:
 
 
 def _request_id(value: object) -> str | None:
-    """*value* when it is a usable new-tab request id, else ``None``."""
+    """*value* when it is a usable request id, else ``None``."""
     return value if isinstance(value, str) and _REQUEST_ID.fullmatch(value) else None
 
 
@@ -844,6 +862,9 @@ class ChromeBrowserSession:
         self._agent_notice_at = float("-inf")
         # Keys and buttons the viewer pressed and hasn't released, with each one's release.
         self._viewer_held: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._design = DesignWorld(cdp)
+        # Design requests still running; each answers on its own, so input isn't held up.
+        self._design_requests: set[asyncio.Task[None]] = set()
 
     async def run(self) -> None:
         """Serve the viewer until either side goes away."""
@@ -863,6 +884,7 @@ class ChromeBrowserSession:
                 "read_only": self._read_only,
                 "tab_controls": True,
                 "tab_requests": True,
+                **({} if self._read_only else {"design_ops": list(DESIGN_OPS)}),
                 **self._request_answers_message(),
             }
         )
@@ -878,7 +900,14 @@ class ChromeBrowserSession:
             for task in done:
                 task.result()
         finally:
-            for task in (events, inputs, profile, owned, self._reconcile_retry):
+            for task in (
+                events,
+                inputs,
+                profile,
+                owned,
+                self._reconcile_retry,
+                *self._design_requests,
+            ):
                 if task is None:
                     continue
                 task.cancel()
@@ -1018,6 +1047,7 @@ class ChromeBrowserSession:
             self._target_id = target_id
             self._session_id = session_id
             self._main_frame_id = main_frame_id
+            self._design.forget()
             self._loading = False
             self._applied_viewport = applied_viewport
             self._applied_screencast = applied_screencast
@@ -1317,6 +1347,7 @@ class ChromeBrowserSession:
                 await self._send_state()
         elif method == "Page.frameNavigated":
             if params.get("frame", {}).get("id") == self._main_frame_id:
+                self._design.forget()
                 await self._forget_page_size()
                 await self._reconcile_or_retry()
                 await self._send_state()
@@ -1407,6 +1438,9 @@ class ChromeBrowserSession:
         # A read-only viewer may still size its own frames, but not the page.
         if self._read_only and kind != "resize":
             return
+        if kind == "design":
+            await self._start_design_request(payload)
+            return
         if kind in _AGENT_EXCLUSIVE_CONTROLS and agent_is_driving_tab(self._target_id):
             await self._note_agent_busy(kind, payload)
             return
@@ -1423,6 +1457,55 @@ class ChromeBrowserSession:
         except TimeoutError:
             # A slow page answers a navigation late; the stream keeps going meanwhile.
             await self._send_notice("The browser is taking a while to respond.", failed)
+
+    async def _start_design_request(self, payload: Mapping[str, Any]) -> None:
+        """Answer a design request beside the viewer's input, which it mustn't hold up."""
+        request_id = _request_id(payload.get("id"))
+        if request_id is None:
+            return
+        if len(self._design_requests) >= _MAX_DESIGN_REQUESTS:
+            await self._send_design_result(request_id, error="Too many requests at once.")
+            return
+        task = asyncio.create_task(self._answer_design_request(request_id, payload))
+        self._design_requests.add(task)
+        task.add_done_callback(self._design_requests.discard)
+
+    async def _answer_design_request(self, request_id: str, payload: Mapping[str, Any]) -> None:
+        try:
+            result = await asyncio.wait_for(self._design_op(payload), timeout=_DESIGN_DEADLINE_S)
+        except DesignOpError as exc:
+            await self._send_design_result(request_id, error=str(exc))
+        except TimeoutError:
+            await self._send_design_result(request_id, error="The page didn't answer in time.")
+        except (CdpCommandError, ConnectionError):
+            # Chrome refuses while a page is being replaced; the viewer asks again as it moves.
+            await self._send_design_result(request_id, error="The browser didn't answer.")
+        else:
+            await self._send_design_result(request_id, result=result)
+
+    async def _design_op(self, payload: Mapping[str, Any]) -> str:
+        session_id, frame_id = self._session_id, self._main_frame_id
+        if session_id is None or frame_id is None:
+            raise DesignOpError("No page is shown.")
+        if payload.get("op") == "hit_test":
+            point = design_request_point(payload, _MAX_COORDINATE)
+            if point is None:
+                raise DesignOpError("That isn't a point on the page.")
+            return await self._design.hit_test(session_id, frame_id, *point)
+        if payload.get("op") == "react":
+            key = payload.get("key")
+            if not isinstance(key, str):
+                raise DesignOpError("That isn't an element on the page.")
+            return await self._design.components(session_id, key)
+        raise DesignOpError("This runner doesn't know that design operation.")
+
+    async def _send_design_result(
+        self, request_id: str, *, result: str | None = None, error: str | None = None
+    ) -> None:
+        # The viewer may have gone meanwhile; its pump ends the session.
+        with contextlib.suppress(Exception):
+            async with self._send_lock:
+                await self._viewer.send_text(design_result(request_id, result=result, error=error))
 
     async def _note_agent_busy(self, kind: object, payload: Mapping[str, Any]) -> None:
         """Tell the viewer, now and then, that its input lost to the agent's action."""

@@ -89,6 +89,21 @@ _OPENER_PAGE = (
     "</script></body></html>"
 )
 _EMPTY_MARKUP = "<html><head></head><body></body></html>"
+# A button with its words in a span, rendered by components as React keeps them: a fiber
+# on the node, its `return` chain through a forwardRef, a context provider and a minified one.
+_ANNOTATE_PAGE = (
+    '<html><head><title>Annotate</title></head><body style="margin: 0">'
+    '<button id=save data-testid=save-order style="position: absolute; left: 100px; '
+    'top: 100px; width: 200px; height: 50px"><span>Save</span></button>'
+    "<script>"
+    "function Toolbar() {} function a() {} function SaveButton() {}"
+    "var toolbar = { type: Toolbar, return: null };"
+    "var minified = { type: a, return: toolbar };"
+    "var provider = { type: { $$typeof: 1, _context: {} }, return: minified };"
+    "var field = { type: { $$typeof: 2, render: SaveButton }, return: provider };"
+    "document.getElementById('save')['__reactFiber$test'] = { type: 'button', return: field };"
+    "</script></body></html>"
+)
 
 
 class _PageHandler(BaseHTTPRequestHandler):
@@ -98,6 +113,8 @@ class _PageHandler(BaseHTTPRequestHandler):
             body = _FORM_PAGE
         elif self.path == "/opener":
             body = _OPENER_PAGE
+        elif self.path == "/annotate":
+            body = _ANNOTATE_PAGE
         elif self.path == "/controls":
             body = _CONTROLS_PAGE.replace("{port}", str(self.server.server_address[1]))
         encoded = body.encode()
@@ -422,6 +439,57 @@ async def test_real_chrome_shows_the_agent_no_blank_page_another_page_filled(
         "(() => { try { return String(opener.document.body); } catch (e) { return e.name; } })()"
     )
     assert await _evaluate_in(real_chrome, popup_id, reach) == "SecurityError"
+
+    viewer.disconnect()
+    await asyncio.wait_for(bridge, timeout=10)
+
+
+async def test_real_chrome_answers_annotate_from_an_isolated_world_and_the_pages_components(
+    real_chrome: ChromeBrowserHost, page_url: str
+) -> None:
+    viewer, bridge = await _attach(real_chrome, "session-a")
+    assert viewer.of_type("ready")[0]["design_ops"] == ["hit_test", "react"]
+    viewer.say(type="navigate", url=f"{page_url}annotate")
+    await poll_until_async(
+        lambda: any(state["title"] == "Annotate" for state in viewer.of_type("state")),
+        timeout_s=30,
+    )
+
+    def answer(request_id: str) -> object:
+        for message in viewer.of_type("design_result"):
+            if message["id"] == request_id:
+                assert "error" not in message, message
+                return json.loads(message["result"])
+        return None
+
+    # Over the button's word: the button is what's meant, not the span holding the word.
+    viewer.say(type="design", id="d1", op="hit_test", x=150, y=125)
+    await poll_until_async(lambda: answer("d1") is not None, timeout_s=10)
+    hit = answer("d1")
+    assert isinstance(hit, dict)
+    assert hit["element"]["tag"] == "button"
+    assert hit["element"]["testId"] == "save-order"
+    assert hit["rect"] == {"x": 100, "y": 100, "width": 200, "height": 50}
+    assert re.fullmatch(r"\d+-e\d+", hit["key"])
+    # Nothing that means anything outside it.
+    viewer.say(type="design", id="d2", op="hit_test", x=700, y=500)
+    await poll_until_async(
+        lambda: any(message["id"] == "d2" for message in viewer.of_type("design_result")),
+        timeout_s=10,
+    )
+    assert answer("d2") is None
+
+    tab_id = viewer.of_type("state")[-1]["tab_id"]
+    # Hovering added nothing to the page's own world, and its keys stay out of the page's reach.
+    probe = "typeof window.__omnigentComponentProbe + ' ' + typeof window.omnigentElementKeys"
+    assert await _evaluate_in(real_chrome, tab_id, probe) == "undefined undefined"
+
+    viewer.say(type="design", id="d3", op="react", key=hit["key"])
+    await poll_until_async(lambda: answer("d3") is not None, timeout_s=10)
+    # Names only, the nearest first: through the forwardRef, past the provider and the
+    # minified name.
+    assert answer("d3") == {"components": ["SaveButton", "Toolbar"]}
+    assert await _evaluate_in(real_chrome, tab_id, probe) == "boolean undefined"
 
     viewer.disconnect()
     await asyncio.wait_for(bridge, timeout=10)
