@@ -33,7 +33,9 @@ deletion's own commit record and scope before anything it names is removed.
 
 Reads take no advisory locks; the pointer consult is their atomicity.
 Writers hold their path's locks shared and deletions exclusive, in
-Postgres transaction-scoped advisory locks. Pointer files and generation
+Postgres transaction-scoped advisory locks. Those locks are no fence: a
+deletion whose session drops before it publishes its pointer can later
+overwrite a newer one, a known limit the deployment README describes. Pointer files and generation
 directories are store-internal: a logical segment named ``.p`` or ``.ptr``,
 or ending ``.g<digits>``, is refused.
 
@@ -118,6 +120,43 @@ def _canonical_path(path: str) -> bool:
     """
     body = path[1:] if path.startswith("/") else path
     return all(part not in ("", ".", "..") for part in body.split("/"))
+
+
+def _plan_well_formed(plan: dict) -> bool:
+    """Whether a cleanup note's fields have the types its writers give them.
+
+    Checked before any field is used, so a note of the wrong shape is kept
+    aside instead of failing the step partway through it.
+    """
+
+    def text(name: str) -> bool:
+        return isinstance(plan.get(name), str)
+
+    def number(value: object) -> bool:
+        return value is None or (isinstance(value, int) and not isinstance(value, bool))
+
+    def strings(name: str) -> bool:
+        value = plan.get(name)
+        return value is None or (
+            isinstance(value, list) and all(isinstance(item, str) for item in value)
+        )
+
+    kind = plan.get("kind")
+    if not text("doomed") or not strings("frontier") or not number(plan.get("generation")):
+        return False
+    if kind == "space":
+        return text("space_id")
+    if kind == "user":
+        return text("key")
+    if kind == "dir":
+        resolved = plan.get("resolved")
+        return (
+            text("scope")
+            and strings("parts")
+            and number(plan.get("root"))
+            and (resolved is None or (isinstance(resolved, list) and all(map(number, resolved))))
+        )
+    return False
 
 
 def _with_ancestors(stack: Sequence[str], root: str) -> list[str]:
@@ -694,30 +733,40 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         return contents.read() if contents is not None else b""
 
     def _upload(self, path: str, data: bytes, *, overwrite: bool = False) -> None:
+        """Upload *data*, treating a failure that still stored these bytes as success.
+
+        The SDK can store the file and fail the call anyway: its logger can
+        raise, a lost response can time out, and its own retry of a create-only
+        upload can meet the first attempt's file. Reading back settles each.
+        """
         payload = io.BytesIO(data)
         self._spend_calls()
         try:
             self._client.files.upload(path, payload, overwrite=overwrite)
+            return
         except TypeError:
-            # The SDK logger can fail after upload; retry once and reconcile
-            # identical stored bytes.
-            errors = _errors()
-            payload.seek(0)
-            self._spend_calls()
-            try:
-                self._client.files.upload(path, payload, overwrite=overwrite)
-            except (errors.AlreadyExists, errors.ResourceConflict):
-                if self._try_download(path) != data:
-                    raise
+            pass  # The SDK logger failed; retry once below.
+        except Exception:  # Re-raised unless the bytes landed.
+            if self._try_download(path) == data:
                 return
+            raise
+        errors = _errors()
+        payload.seek(0)
+        self._spend_calls()
+        try:
+            self._client.files.upload(path, payload, overwrite=overwrite)
+        except (errors.AlreadyExists, errors.ResourceConflict):
+            if self._try_download(path) != data:
+                raise
 
     def _upload_create_only(self, path: str, data: bytes) -> bool:
         """Upload create-only; ``False`` when the path already holds anything.
 
-        Existence is established before the upload: a file that was there
-        before this attempt is never this attempt's, whatever its bytes, so
-        only an initially absent path can be reconciled as this upload's
-        own success after the SDK fails reporting it.
+        Existence is established before the upload, under the path's lock: a
+        file that was there before this attempt is never this attempt's,
+        whatever its bytes, so only an initially absent path can be settled
+        as this upload's own success after the SDK fails reporting it — a
+        logger failure, a lost response, or its retry meeting this write.
         """
         errors = _errors()
         if self._file_exists(path):
@@ -727,9 +776,11 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         try:
             self._client.files.upload(path, payload, overwrite=False)
             return True
-        except (errors.AlreadyExists, errors.ResourceConflict):
-            # ResourceConflict is a directory at the path; the server rejects it.
-            return False
+        except errors.ResourceConflict:
+            return False  # A directory is at the path; the server rejects it.
+        except errors.AlreadyExists:
+            # Absent a moment ago: these bytes are this attempt's own retry.
+            return self._try_download(path) == data
         except TypeError:
             # The store may have persisted the file before the logger raised:
             # absent before, present now with these bytes, is this attempt's
@@ -745,6 +796,10 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 return True
             except (errors.AlreadyExists, errors.ResourceConflict):
                 return self._try_download(path) == data
+        except Exception:  # Re-raised unless the bytes landed.
+            if self._try_download(path) == data:
+                return True
+            raise
 
     def _delete_file(self, path: str) -> None:
         """Remove one file, tolerating its absence."""
@@ -1480,6 +1535,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         try:
             plan = _decode_stored_json(raw)
         except CorruptData:
+            plan = None
+        if plan is None or not _plan_well_formed(plan):
             _LOG.warning("A cleanup note cannot be read; it is kept aside", extra={"note": note})
             self._retain_note(note, raw)
             return 0, False, True
@@ -2461,6 +2518,24 @@ class _VolumeSpaceFiles(SpaceFiles):
         """List several directories together, each outcome its own listing's."""
         return self._read_batch(paths, self._list_one)
 
+    @staticmethod
+    def _read_each(
+        outcomes: list[BatchResult | None],
+        entries: Sequence[tuple[int, tuple[str, ...]]],
+        read_one: Callable[..., Any],
+    ) -> list[BatchResult]:
+        """Answer each path by its own resolution, as reading it alone does.
+
+        The shared probe met a corrupt pointer under one branch; resolving
+        each path apart keeps the others' answers.
+        """
+        for index, parts in entries:
+            try:
+                outcomes[index] = BatchResult(value=read_one(parts, snapshot=None))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                outcomes[index] = BatchResult(error=error)
+        return [outcome or BatchResult() for outcome in outcomes]
+
     def _read_batch(
         self,
         paths: Sequence[str],
@@ -2485,7 +2560,10 @@ class _VolumeSpaceFiles(SpaceFiles):
             covering[index] = own
             targets.extend(own)
         liveness = self._alive_path()
-        batch_snapshot, alive, _, _ = self._probe_scope(targets, liveness=liveness)
+        try:
+            batch_snapshot, alive, _, _ = self._probe_scope(targets, liveness=liveness)
+        except CorruptData:
+            return self._read_each(outcomes, entries, read_one)
         snapshot = batch_snapshot
 
         def read_at(parts: tuple[str, ...]) -> BatchResult:
@@ -2504,7 +2582,10 @@ class _VolumeSpaceFiles(SpaceFiles):
         # Re-probe the window's pointers and the space's liveness — a
         # whole-space delete commits without advancing a pointer — and read
         # a moved path once more; a pointer-free scope costs one call.
-        fresh, still_alive, _, _ = self._probe_scope(targets, liveness=self._alive_path())
+        try:
+            fresh, still_alive, _, _ = self._probe_scope(targets, liveness=self._alive_path())
+        except CorruptData:
+            return self._read_each(outcomes, entries, read_one)
         moved_keys = {key for key, generation in fresh.items() if snapshot.get(key) != generation}
         if not still_alive:
             moved_keys.add("__space_gone__")

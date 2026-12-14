@@ -998,6 +998,28 @@ def test_batch_reads_answer_each_path_as_reading_it_alone_does(
     with pytest.raises(NotFound):
         files.read_json("data/cards")
 
+    # A malformed pointer under one branch spoils only that branch: a
+    # healthy sibling and an invalid path keep their own answers, in both
+    # batch reads, as reading each alone does.
+    if case.fake is not None:
+        files.mkdirs("data/good")
+        files.create_json("data/good/x.json", {"n": 1})
+        files.mkdirs("data/bad")
+        files.create_json("data/bad/x.json", {"n": 2})
+        files.delete_tree("data/bad")
+        pointer = next(path for path in case.fake.tree() if path.endswith("/.p/data/bad/.ptr"))
+        case.fake.write_raw(pointer, b"not a number")
+        with pytest.raises(CorruptData):
+            files.read_json("data/bad/x.json")
+        reads = files.read_json_batch(["data/good/x.json", "data/bad/x.json", "../escape"])
+        assert reads[0].value == {"n": 1}
+        assert isinstance(reads[1].error, CorruptData)
+        assert isinstance(reads[2].error, InvalidInput)
+        listings = files.list_paths_batch(["data/good", "data/bad", "../escape"])
+        assert listings[0].value == ["x.json"]
+        assert isinstance(listings[1].error, CorruptData)
+        assert isinstance(listings[2].error, InvalidInput)
+
 
 class _Noting(SpaceFiles):
     """The local files, noting the batch calls that reach them."""

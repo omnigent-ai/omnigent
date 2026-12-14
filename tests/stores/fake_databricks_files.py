@@ -130,6 +130,10 @@ class FakeDatabricksFiles:
         # still recorded in ``calls``, like the real SDK making the call.
         self.directory_delete_failures = 0
         self.unreported_uploads = 0
+        # What an unreported upload raises after storing the file: the SDK's
+        # logger failure by default, or a lost response's timeout or its
+        # retry's AlreadyExists.
+        self.unreported_error: Exception = TypeError("the request logger failed")
         self.lost_uploads = 0
         # Path suffixes whose next metadata probe misses once, as a race does.
         self.missed_probes: list[str] = []
@@ -229,9 +233,9 @@ class FakeDatabricksFiles:
                 is_directory=False, content=data, last_modified_ms=int(time.time() * 1000)
             )
             if self.unreported_uploads > 0:
-                # The file persisted; the SDK's request logger then failed.
+                # The file persisted; the SDK then failed the call.
                 self.unreported_uploads -= 1
-                raise TypeError("the request logger failed")
+                raise self.unreported_error
 
     def download(self, file_path: str) -> _DownloadResponse:
         file_path = _normalized(file_path)

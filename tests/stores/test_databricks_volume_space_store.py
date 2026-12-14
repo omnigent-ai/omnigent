@@ -2085,6 +2085,38 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped(
     assert len(_kept_notes(files)) - kept_before == 24
     assert victim_files.read_json("cards/x.json") == {"n": 1}
 
+    # Notes whose fields have the wrong types — `parts` that is no list of
+    # names, a scalar frontier — are kept aside with their bytes intact
+    # before any field is used, and a valid deletion queued behind them
+    # still drains.
+    shapes = {
+        "parts-number": {"kind": "dir", "scope": "x", "parts": 7, "doomed": other_root},
+        "parts-numbers": {"kind": "dir", "scope": "x", "parts": [1], "doomed": other_root},
+        "frontier-number": {
+            "kind": "space",
+            "space_id": victim.id,
+            "doomed": other_root,
+            "frontier": 7,
+        },
+    }
+    for name, plan in shapes.items():
+        files.write_raw(f"{VOLUME_ROOT}/.trash/{name}", json.dumps(plan).encode("utf-8"))
+    after = store.create("kim@example.com", "After")
+    after_files = store.space_files(after.id)
+    after_files.mkdirs("cards")
+    after_files.create_json("cards/x.json", {"n": 1})
+    after_files.delete_tree("cards")
+    for _ in range(10):
+        if not trash_notes():
+            break
+        store._drain_step()
+    assert not trash_notes(), "the ill-formed notes left the queue"
+    for name, plan in shapes.items():
+        kept = files.tree()[f"{VOLUME_ROOT}/.trash-kept/{name}"].content
+        assert json.loads(kept) == plan, name
+    assert not [path for path in files.tree() if f"/spaces/{after.id}/files/cards" in path]
+    assert victim_files.read_json("cards/x.json") == {"n": 1}
+
 
 def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:
     # A branch deeper than one step's call budget: every step saves its
@@ -2164,6 +2196,32 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
     listed = [space.name for space in store.list_owned_page(ALICE, limit=10)[0]]
     assert sorted(listed) == ["Backlog", "Board"]
     assert store.get(recovered.id) is not None
+
+    # The same holds when the stored metadata's response is lost (a timeout)
+    # or the SDK's retry of the create-only upload meets the first attempt's
+    # file (AlreadyExists): each create still lands and lists.
+    from databricks.sdk.errors import AlreadyExists
+
+    for name, error in (
+        ("Timed out", TimeoutError("the response was lost")),
+        ("Retried", AlreadyExists("the retry met the first attempt")),
+    ):
+        original_upload = files.upload
+
+        def metadata_unreported(  # type: ignore[no-untyped-def]
+            path, contents, *, overwrite=False, _error=error, _upload=original_upload
+        ):
+            if path.endswith("/space.json") and "/owners/" not in path:
+                files.upload = _upload
+                files.unreported_uploads, files.unreported_error = 1, _error
+            return _upload(path, contents, overwrite=overwrite)
+
+        files.upload = metadata_unreported
+        landed = store.create(ALICE, name)
+        files.upload = original_upload
+        assert files.unreported_uploads == 0, "the fault fired"
+        assert store.get(landed.id) is not None
+        assert name in [space.name for space in store.list_owned_page(ALICE, limit=10)[0]]
 
 
 def test_a_listing_charges_every_page_the_transport_makes(

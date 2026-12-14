@@ -293,8 +293,14 @@ commits by uploading a generation pointer, which every read consults first.
 Advisory locks are not a fence: if a lock session drops mid-operation (a
 database failover, say), its locks release while that operation's Files API
 calls continue, so another writer or a deletion can briefly overlap it and
-that operation's outcome is not guaranteed. A session that fails to close
-is logged.
+that operation's outcome is not guaranteed. It can also undo other writes:
+a deletion whose session dropped after it read a directory's generation and
+before it uploaded the next pointer can overwrite a newer pointer when it
+resumes, rolling the directory back to an older generation, so deleted files
+reappear and newer ones become unreachable. This is a known limit of the
+interim store; pointers a stale writer cannot overwrite, such as create-only
+generation markers, or the database-backed store would close it. A session
+that fails to close is logged.
 
 ## Configuration reference
 
