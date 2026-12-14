@@ -524,7 +524,7 @@ def create_imports_router(
             except ConversationAlreadyExistsError as exc:
                 # Taken by a finished import, or by one that never got its external id.
                 existing = await asyncio.to_thread(
-                    conversation_store.get_conversation, conversation_id
+                    conversation_store.get_conversation, conversation_id, label_keys=()
                 )
                 if existing is not None and existing.external_session_id is None:
                     raise _IncompleteImportError(source, external_session_id) from exc
