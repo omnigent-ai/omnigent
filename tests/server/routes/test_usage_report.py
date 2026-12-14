@@ -370,6 +370,59 @@ def test_build_usage_report_json_matches_one_tree_at_a_time_byte_for_byte(
     assert batched.model_dump_json() == one_by_one.model_dump_json()
 
 
+@pytest.mark.parametrize("include_page_details", [False, True])
+def test_build_usage_report_json_is_unchanged_when_trees_reach_the_batched_read_limit(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, include_page_details: bool
+) -> None:
+    """Trees at or past the batched read's row limit give the same report bytes.
+
+    With a small limit, some trees span the batched member reads and others reach
+    the limit, which the store leaves out for the route to read one at a time. The
+    report must not change either way. ``raising=False``: the limit is a no-op name
+    on stores that read every tree in one statement.
+    """
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_TREE_USAGE_BATCH_ROWS", 4, raising=False)
+    monkeypatch.setattr(
+        "omnigent.server.routes.usage._resolve_session_harness",
+        lambda conv: conv.labels.get("harness", "claude-native"),
+    )
+    monkeypatch.setattr("omnigent.server.routes.usage._resolve_llm_model", lambda _conv: "m")
+    store = SqlAlchemyConversationStore(db_uri)
+    # Members per tree, root included: under, at and past the limit of 4.
+    for index, members in enumerate((1, 3, 4, 2, 7, 3)):
+        root = store.create_conversation(title=f"tree {index}", agent_id=_AGENT_ID)
+        store.set_session_usage(
+            root.id, {"total_cost_usd": 0.1, "by_model": {"model-root": {"total_cost_usd": 0.1}}}
+        )
+        for child_index in range(members - 1):
+            cost = (0.2, 0.3, 0.7, 0.1, 0.4, 0.6)[child_index]
+            child = store.create_conversation(
+                kind="sub_agent",
+                parent_conversation_id=root.id,
+                agent_id=_AGENT_ID,
+                labels={"harness": "codex-native"} if child_index == 1 else None,
+            )
+            store.set_session_usage(
+                child.id,
+                {
+                    "total_cost_usd": cost,
+                    "by_model": {f"model-{(child_index + index) % 3}": {"total_cost_usd": cost}},
+                },
+            )
+            if child_index == 0:
+                store.update_conversation(child.id, archived=True)
+
+    batched = _build_usage_report(store, None, include_page_details=include_page_details)
+    one_by_one = _build_usage_report(
+        _OneTreeAtATimeStore(db_uri), None, include_page_details=include_page_details
+    )
+
+    assert len(batched.sessions) == 6
+    assert batched.model_dump_json() == one_by_one.model_dump_json()
+
+
 def test_build_usage_report_reads_trees_in_a_fixed_number_of_statements(db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     _seed_spawn_trees(store, 2)
