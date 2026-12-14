@@ -69,7 +69,15 @@ export function FactoryProjectMemory({
       if (entryPath) setSelectedPath(entryPath);
     },
   });
-  useEffect(() => model.resetPaths(paths), [model, paths]);
+  const openMemoryPath = useRef(selectedPath);
+  openMemoryPath.current = selectedPath;
+  useEffect(() => {
+    // Display paths can be reassigned when a later page occupies a synthetic name.
+    for (const path of model.getSelectedPaths()) model.deselectPath(path);
+    model.resetPaths(paths);
+    const selectedRow = [...treeEntries].find(([, path]) => path === openMemoryPath.current);
+    if (selectedRow) model.selectPath(selectedRow[0]);
+  }, [model, paths, treeEntries]);
 
   return (
     <section

@@ -3126,13 +3126,13 @@ describe("Factory Summary navigation", () => {
     expect(screen.getByTestId("location").textContent).not.toContain("tab=");
   });
 
-  // Guards entries with descendants across pages; missed because memory fixtures had only leaves.
+  // Guards canonical selection across pages; missed because collisions arrived before selection.
   it.each([
-    { laterPaths: ["/project/a/b"], entryLabel: "a (entry)" },
-    { laterPaths: ["/project/a/b", "/project/a/a (entry)/note"], entryLabel: "a (entry) 2" },
+    { laterPaths: ["/project/a/b"], entryLabel: "a (entry)", collision: false },
+    { laterPaths: ["/project/a/a (entry)"], entryLabel: "a (entry) 2", collision: true },
   ])(
     "opens a memory entry and its paged descendants: $entryLabel",
-    async ({ laterPaths, entryLabel }) => {
+    async ({ laterPaths, entryLabel, collision }) => {
       const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
       serve({
         owned: false,
@@ -3148,7 +3148,12 @@ describe("Factory Summary navigation", () => {
           return [
             200,
             {
-              entries: (nextPage ? laterPaths : ["/project/a"]).map((entryPath) => ({
+              entries: (nextPage
+                ? laterPaths
+                : collision
+                  ? ["/project/a", "/project/a/b"]
+                  : ["/project/a"]
+              ).map((entryPath) => ({
                 path: entryPath,
                 snippet: "Saved note",
               })),
@@ -3161,12 +3166,30 @@ describe("Factory Summary navigation", () => {
       const tree = within(await screen.findByRole("tree", { name: "Memory entries" }));
       fireEvent.click(tree.getByRole("treeitem", { name: "project" }));
       fireEvent.click(tree.getByRole("treeitem", { name: "a" }));
+      if (collision) fireEvent.click(tree.getByRole("treeitem", { name: "a (entry)" }));
       expect(await screen.findByText("Saved text for /project/a")).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-      await waitFor(() =>
-        expect(tree.getByRole("treeitem", { name: "a" })).toHaveAttribute("aria-expanded", "false"),
-      );
-      fireEvent.click(tree.getByRole("treeitem", { name: "a" }));
+      if (collision) {
+        await tree.findByRole("treeitem", { name: entryLabel });
+        expect(tree.getByRole("treeitem", { name: entryLabel })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        expect(screen.getByText("Saved text for /project/a")).toBeVisible();
+        const realEntry = tree.getByRole("treeitem", { name: "a (entry)" });
+        expect(realEntry).toHaveAttribute("aria-selected", "false");
+        fireEvent.click(realEntry);
+        expect(await screen.findByText("Saved text for /project/a/a (entry)")).toBeVisible();
+        expect(realEntry).toHaveAttribute("aria-selected", "true");
+      } else {
+        await waitFor(() =>
+          expect(tree.getByRole("treeitem", { name: "a" })).toHaveAttribute(
+            "aria-expanded",
+            "false",
+          ),
+        );
+        fireEvent.click(tree.getByRole("treeitem", { name: "a" }));
+      }
       fireEvent.click(tree.getByRole("treeitem", { name: "b" }));
       expect(await screen.findByText("Saved text for /project/a/b")).toBeVisible();
       fireEvent.click(tree.getByRole("treeitem", { name: entryLabel }));
