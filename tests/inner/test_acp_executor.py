@@ -3235,3 +3235,50 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["before-initialize", "process-exited", "no-open-turn"])
+async def test_a_mid_turn_message_waits_without_a_live_steering_turn(state: str) -> None:
+    """
+    Steering needs an agent that steers, a live process and an open turn.
+
+    Otherwise the runtime keeps the message for its next turn; a steer sent anyway
+    would run unseen after the turn ended.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        extension=AcpExtension(name="steer", steers_with_prompt=lambda _: True),
+    )
+    ex._steering_supported = state != "before-initialize"
+    ex._proc = Mock(returncode=0 if state == "process-exited" else None)
+    ex._session_id = "s1"
+    ex._turn_prompts = None if state == "no-open-turn" else {}
+    ex._send = AsyncMock()  # type: ignore[method-assign]
+
+    assert ex.supports_live_message_queue() is (state == "no-open-turn")
+    assert await ex.enqueue_session_message("key", "steer") is False
+    ex._send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_steer_that_fails_to_send_is_left_for_the_next_turn() -> None:
+    """
+    A steer the write fails to deliver is withdrawn, so the turn never waits on it.
+
+    Returning ``False`` keeps the message with the runtime for its next turn, so it is
+    not delivered twice.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        extension=AcpExtension(name="steer", steers_with_prompt=lambda _: True),
+    )
+    ex._steering_supported = True
+    ex._proc = Mock(returncode=None)
+    ex._session_id = "s1"
+    ex._turn_prompts = {}
+    ex._send = AsyncMock(side_effect=BrokenPipeError("agent stdin closed"))  # type: ignore[method-assign]
+
+    assert await ex.enqueue_session_message("key", "steer") is False
+    assert ex._turn_prompts == {}
+    assert ex._pending == {}
