@@ -468,8 +468,10 @@ async def ensure_responder(
             )
             # Slack text is untrusted: the project's own agent, harness and permission
             # mode never apply here, only the locked-down Claude agent.
-            for key in ("harness_override", "permission_mode", "sandbox_provider", "git"):
+            for key in ("harness_override", "permission_mode", "sandbox_provider"):
                 payload.pop(key, None)
+            # An explicit null, since a missing git would take the project's default again.
+            payload["git"] = None
             payload["agent_id"] = await responder_agent_id(request, payload.get("host_id"))
             payload["terminal_launch_args"] = responder_launch_args()
             if role.model:

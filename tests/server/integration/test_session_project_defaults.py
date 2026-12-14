@@ -300,6 +300,36 @@ async def test_a_persona_session_prefers_its_identitys_model_and_effort(identity
     assert (payload["model_override"], payload["reasoning_effort"]) == expected
 
 
+@pytest.mark.parametrize(
+    ("pinned_host", "online_host", "keeps_git"),
+    [(None, None, False), ("pinned-host", None, True), (None, "owners-host", True)],
+    ids=["no-host", "pinned-host", "owners-host-online"],
+)
+async def test_a_project_git_default_applies_only_with_a_host_to_make_the_worktree(
+    pinned_host, online_host, keeps_git
+):
+    """With no host, an explicit null stops the default; a pinned host keeps it, even offline."""
+    from types import SimpleNamespace
+
+    from omnigent.entities import Project
+    from omnigent.server.project_main_session import project_session_payload
+
+    git = {"branch_name": "feature/project"}
+    config = {"workspace": "/work/repo", "git": git}
+    if pinned_host:
+        config["host_id"] = pinned_host
+    project = Project(id="p1", name="Defaults", user_id="alice", created_at=0, config=config)
+    connection = SimpleNamespace(owner="alice", registered_with_managed_token=False)
+    registry = SimpleNamespace(
+        online_host_ids=lambda: [online_host] if online_host else [],
+        get=lambda host_id: connection if host_id == online_host else None,
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(host_registry=registry)))
+    payload = await project_session_payload(request, project, {"project_id": "p1"})
+    assert "git" in payload
+    assert payload["git"] == (git if keeps_git else None)
+
+
 def test_a_persona_made_the_router_keeps_its_harnesss_compaction_size():
     from omnigent.entities import Project
     from omnigent.entities.project import ProjectIdentity

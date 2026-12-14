@@ -223,6 +223,12 @@ async def test_relay_carries_mentions_follow_ups_and_late_replies_once(
     """The watcher only carries messages: a thread's responder gets each once, answers later."""
     client = multi_user_client
     project = await _project(client, ALICE, "zz-slack-relay (throwaway)")
+    # A git default the responder must not take: none of the project's own launch settings apply.
+    git_default = {"config": {"git": {"branch_name": "project-default"}}}
+    saved = await client.patch(
+        f"/v1/projects/{project['id']}", json=git_default, headers=_as_user(ALICE)
+    )
+    assert saved.status_code == 200, saved.text
     base = f"/v1/projects/{project['id']}/slack"
     assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
     slack = multi_user_app.state.project_slack_store
@@ -317,6 +323,8 @@ async def test_relay_carries_mentions_follow_ups_and_late_replies_once(
     assert launched["agent_id"] == claude.id
     assert launched["terminal_launch_args"] == responder_launch_args()
     assert not {"permission_mode", "harness_override"} & set(launched)
+    # Explicitly null: a missing git would take the project's default again at create.
+    assert "git" in launched and launched["git"] is None
     assert "report the blocker only in this factory session and stop" in inbox.turns[0][1]
     assert "Never use Slack MCP, chat.postMessage" in inbox.turns[0][1]
 

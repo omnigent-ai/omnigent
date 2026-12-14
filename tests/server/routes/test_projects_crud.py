@@ -252,6 +252,38 @@ async def test_create_with_a_git_default_and_no_host_online_starts_the_lead_with
     assert lead.git_branch is None
 
 
+async def test_role_sessions_and_a_new_lead_start_without_a_worktree_while_no_host_is_online(
+    project_client: httpx.AsyncClient, project_app: FastAPI, db_uri: str
+) -> None:
+    """A git default doesn't stop a role's session or a replacement Lead from starting."""
+    from omnigent.server.project_orchestrator_rollover import start_fresh_main_session
+
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    cfg = {"workspace": "/work/repo", "git": {"branch_name": "feature/project"}}
+    saved = await project_client.patch(f"/v1/projects/{created['id']}", json={"config": cfg})
+    assert saved.status_code == 200, saved.text
+    conversations = SqlAlchemyConversationStore(db_uri)
+
+    pm = await project_client.post(
+        f"/v1/projects/{created['id']}/identities", json={"name": "PM", "instructions": "Plan."}
+    )
+    assert pm.status_code == 200, pm.text
+    role = conversations.get_conversation(pm.json()["active_session_id"])
+    assert role is not None and role.git_branch is None
+
+    conversations.update_conversation(created["main_session_id"], archived=True)
+    project = SqlAlchemyProjectStore(db_uri).get(created["id"], user_id=created["owner_user_id"])
+    new_lead_id = await start_fresh_main_session(
+        project_app,
+        project,
+        user_id=created["owner_user_id"],
+        expected_main_session_id=created["main_session_id"],
+    )
+    new_lead = conversations.get_conversation(new_lead_id)
+    assert new_lead is not None and new_lead.project_id == created["id"]
+    assert new_lead.git_branch is None
+
+
 @pytest.mark.parametrize(
     "repository",
     [
