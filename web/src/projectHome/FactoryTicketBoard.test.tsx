@@ -1426,16 +1426,22 @@ describe("Factory ticket label picker", () => {
       { key: "waiting", value: longValue },
     ];
     const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    let release: (() => void) | undefined;
     const recorded = serve({
       owned: false,
       level: LEVEL_EDIT,
-      override: (method, path, body) => {
+      override: async (method, path, body) => {
         if (path !== ticketPath) return undefined;
         if (method === "PATCH") {
           const edit = body as {
             add_labels?: { key: string; value: string }[];
             remove_labels?: string[];
           };
+          if (edit.add_labels?.[0]?.key === "owner") {
+            await new Promise<void>((resolve) => {
+              release = resolve;
+            });
+          }
           labels = labels.filter((label) => !edit.remove_labels?.includes(label.key));
           for (const added of edit.add_labels ?? []) {
             labels = labels.filter((label) => label.key !== added.key).concat(added);
@@ -1473,16 +1479,37 @@ describe("Factory ticket label picker", () => {
       ),
     );
     await waitFor(() => expect(search).toHaveValue(""));
+    // Enter on an exactly typed label toggles that label off.
+    await user.type(search, "context: first: second{Enter}");
+    await waitFor(() =>
+      expect(screen.queryByRole("option", { name: "context: first: second" })).toBeNull(),
+    );
+    // A typed key that already has a value says which label it replaces.
+    await user.clear(search);
+    await user.type(search, "priority");
+    expect(
+      screen.getByRole("option", { name: "Add “priority” (replaces priority: soon)" }),
+    ).toBeInTheDocument();
+    await user.clear(search);
     await user.click(screen.getByRole("option", { name: "priority: soon" }));
     await waitFor(() =>
       expect(screen.queryByRole("option", { name: "priority: soon" })).toBeNull(),
     );
+    // Text typed while a save is pending stays in the search box.
+    await user.type(search, "owner: a{Enter}");
+    await waitFor(() => expect(release).toBeDefined());
+    await user.type(search, "x");
+    release?.();
+    await within(panel).findByText("owner: a");
+    expect(search).toHaveValue("owner: ax");
     expect(
       recorded.filter((request) => request.method === "PATCH").map((request) => request.body),
     ).toEqual([
       { add_labels: [{ key: "prior", value: "" }] },
       { add_labels: [{ key: "context", value: "first: second" }] },
+      { remove_labels: ["context"] },
       { remove_labels: ["priority"] },
+      { add_labels: [{ key: "owner", value: "a" }] },
     ]);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(trigger).toHaveFocus());

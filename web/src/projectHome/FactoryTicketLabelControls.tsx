@@ -279,6 +279,13 @@ export function TicketLabelEditor({
   );
   const canCreate =
     text.length > 0 && !labels.some((label) => label.key === key && label.value === value);
+  // Adding a key that already has a label replaces it, so the Add item names that label.
+  const sameKey = labels.find((label) => label.key === key);
+  const replaced = sameKey
+    ? sameKey.value
+      ? `${sameKey.key}: ${sameKey.value}`
+      : sameKey.key
+    : null;
   function add() {
     const found =
       labelProblem(labels, key) ??
@@ -289,8 +296,10 @@ export function TicketLabelEditor({
           : null);
     setProblem(found);
     if (found || write.isPending) return;
+    const submitted = search;
     write.mutate(labelAddEdit(key, value), {
-      onSuccess: () => setSearch(""),
+      // Text typed while the save was pending is kept.
+      onSuccess: () => setSearch((current) => (current === submitted ? "" : current)),
     });
   }
   function remove(labelKey: string) {
@@ -363,7 +372,9 @@ export function TicketLabelEditor({
             {canCreate && (
               <CommandItem value={ADD_LABEL_VALUE} disabled={write.isPending} onSelect={add}>
                 <PlusIcon />
-                <span className="min-w-0 truncate">Add “{text}”</span>
+                <span className="min-w-0 truncate">
+                  Add “{text}”{replaced ? ` (replaces ${replaced})` : ""}
+                </span>
               </CommandItem>
             )}
             {matching.map((label) => (

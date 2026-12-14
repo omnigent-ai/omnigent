@@ -849,8 +849,10 @@ the header menu), and each place is a separate entry point.
   page at every screen size through **Open chat** or **Respond**; browser Back
   returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
   the project side pane; Escape or **Close** returns to the ticket. The link button
-  copies the ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
-  pick the role from **Assignee**. The person an open question waits on answers it
+  copies the ticket's URL. Long labels stay on one line, with the full text on hover or
+  focus. Editors use **+** after the labels to open a searchable checklist: Enter adds
+  typed text as "key" or "key: value", replacing a label with the same key, and
+  unchecking a label removes it. They pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
