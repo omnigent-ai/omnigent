@@ -1149,11 +1149,15 @@ class ConversationStore(ABC):
 
         Walks the children in ``list_conversations(kind="sub_agent",
         parent_conversation_id=...)`` order, so archived children are left out
-        and the store's usual visibility rules apply. Each call examines a
-        bounded number of children and returns the ones that match; a caller
-        that needs every match, or the first one, pages until ``has_more`` is
-        false. This default examines one listing page. A store that can match
-        labels without hydrating every child overrides it.
+        and the store's usual visibility rules apply. Each call covers the next
+        stretch of children and returns the ones that match; a caller that needs
+        every match, or the first one, pages until ``has_more`` is false.
+
+        What a call bounds depends on the store. This default is one listing
+        page: it bounds the children returned, as the listing always has, not
+        the rows the listing reads to produce them. A store that matches labels
+        without hydrating every child overrides it; the SQL store's window bounds
+        the rows examined.
 
         :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
         :param label_values: Accepted values per label key, e.g.

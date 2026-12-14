@@ -3007,6 +3007,9 @@ async def test_external_subagent_start_idempotency_pages_beyond_first_100(
         },
     )
     older_child_id = older.json()["child_session_id"]
+    # Renamed, so only the label can find it again: the retry's title no longer collides.
+    renamed = await client.patch(f"/v1/sessions/{older_child_id}", json={"title": "renamed"})
+    assert renamed.status_code == 200, renamed.text
 
     # 100 mirrors the page limit; push enough to require a second page.
     for index in range(101):

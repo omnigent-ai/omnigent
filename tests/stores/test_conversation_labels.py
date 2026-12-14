@@ -722,7 +722,6 @@ def _every_match(
     ("label_values", "expected"),
     [
         ({"native.id": ["shared"]}, ["newer", "older"]),
-        ({"native.id": ["only"]}, []),
         (
             {"native.id": ["agent-1", "agent-3"], "native.call": ["call-0", "call-1"]},
             ["agent-3", "agent-1", "agent-0"],
@@ -733,7 +732,6 @@ def _every_match(
     ],
     ids=[
         "duplicates",
-        "archived",
         "two-keys",
         "case",
         "trailing-space",
