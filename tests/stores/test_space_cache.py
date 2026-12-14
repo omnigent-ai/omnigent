@@ -88,6 +88,8 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
     files = _cache().files(scope, SPACE, SHARED)
     files.read_json("data/cards/one.json")
     files.read_json("data/cards/two.json")
+    # A listing not yet cached is paged by the store.
+    assert files.list_page("data/cards", after=None, limit=1) == (["one.json"], True)
     files.list_paths("data")
     files.list_paths("data/cards")
     with pytest.raises(NotFound):
@@ -116,23 +118,15 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
                 assert reader.read_json(path) == value
     for path, names in listings.items():
         assert files.list_paths(path) == names == scope.list_paths(path)
-
-
-def test_list_page_pages_through_a_cached_listing_and_leaves_an_uncached_one_to_the_store(
-    scope: LocalSpaceFiles,
-) -> None:
-    for name in ("a", "b", "c"):
-        _write(scope, f"data/cards/{name}.json", {"name": name})
-    files = _cache().files(scope, SPACE, SHARED)
-
-    uncached, more = files.list_page("data/cards", after=None, limit=2)
-    files.list_paths("data/cards")
-    first, more_first = files.list_page("data/cards", after=None, limit=2)
-    second, more_second = files.list_page("data/cards", after=first[-1], limit=2)
-
-    assert (uncached, more) == (["a.json", "b.json"], True)
-    assert (first, more_first) == (["a.json", "b.json"], True)
-    assert (second, more_second) == (["c.json"], False)
+        # The cached listing pages as the store does, one name at a time.
+        paged, after = [], None
+        while True:
+            page, more = files.list_page(path, after=after, limit=1)
+            paged += page
+            if not more:
+                break
+            after = page[-1]
+        assert paged == names
 
 
 def test_deleting_a_tree_drops_what_was_cached_under_it(
@@ -291,11 +285,12 @@ def _retained_by(work: Callable[[], None]) -> int:
         tracemalloc.stop()
 
 
-def test_scoped_drops_are_charged_and_past_the_limit_the_whole_space_goes(
+def test_scoped_drops_are_charged_and_past_a_bound_the_whole_space_goes(
     scope: LocalSpaceFiles,
 ) -> None:
     # One cached entry keeps its space's scoped drops; each distinct delete adds one. What they
-    # retain, measured, is within what they are charged; the 1,025th drops the whole space.
+    # retain, measured, is within what they are charged; the 1,025th drops the whole space, and
+    # so does a drop past the space's share or, once no entry is left to evict, the total.
     _write(scope, "data/cards/one.json", {"title": "Ship"})
     cache = _cache(max_bytes=2_000_000, per_space_bytes=2_000_000)
     files = cache.files(scope, SPACE, SHARED)
@@ -317,29 +312,27 @@ def test_scoped_drops_are_charged_and_past_the_limit_the_whole_space_goes(
     assert cache.cached_bytes() == 0  # the space, its entry and its drops went together
     assert files.read_json("data/cards/one.json") == {"title": "Changed"}
 
-
-def test_scoped_drops_never_hold_more_than_the_spaces_share(scope: LocalSpaceFiles) -> None:
-    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    # A space with a smaller share: its drops never hold more than it.
     budget = 100_000
     cache = _cache(max_bytes=budget, per_space_bytes=budget)
     files = cache.files(scope, SPACE, SHARED)
     files.read_json("data/cards/one.json")
-    charged: list[int] = []
+    held: list[int] = []
 
     def drop_many() -> None:
         for index in range(1024):
             cache.drop_subtree(SPACE, SHARED, f"data/notes/{index:04d}")
-            charged.append(cache.cached_bytes())
+            held.append(cache.cached_bytes())
 
     retained = _retained_by(drop_many)
 
-    assert max(charged) <= budget
+    assert max(held) <= budget
     assert retained <= budget * 1.25, retained
 
     # Spaces with fills in flight and nothing cached share a smaller total: a drop that does
     # not fit in it gives way to a whole-space drop, which refuses that space's fill too.
     shared_total = _cache(max_bytes=1000, per_space_bytes=500)
-    charged.clear()
+    held.clear()
     with contextlib.ExitStack() as filling:
         fills = {}
         for index in range(8):
@@ -347,14 +340,14 @@ def test_scoped_drops_never_hold_more_than_the_spaces_share(scope: LocalSpaceFil
             filling.enter_context(shared_total.filling(space_id))
             fills[space_id] = shared_total.begin_fill(space_id)
             shared_total.drop_subtree(space_id, SHARED, "data/notes/gone")
-            charged.append(shared_total.cached_bytes())
+            held.append(shared_total.cached_bytes())
         for space_id, fill in fills.items():
             key = (space_id, SHARED, "data/notes", "f", "gone.json")
             shared_total.put_document(key, {"stale": True}, fill)
             assert shared_total.get(key) is _MISS
 
-    assert 8 * charged[0] > 1000  # the drops alone would pass the total
-    assert max(charged) <= 1000, charged
+    assert 8 * held[0] > 1000  # the drops alone would pass the total
+    assert max(held) <= 1000, held
 
 
 def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFiles) -> None:

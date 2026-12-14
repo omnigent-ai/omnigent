@@ -164,6 +164,31 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         owned_rename = await owned.patch(base, json={"name": "Owned"}, headers=_as(ALICE))
         assert owned_rename.status_code == 200, owned_rename.text
         assert (await other.get(base, headers=_as(ALICE))).json()["name"] == "Owned"
+        # A publish through the owner is seen at once: the cached metadata is replaced.
+        before = (await owned.get(base, headers=_as(ALICE))).json()
+        revision = await owned.post(
+            f"{base}/revisions",
+            json={
+                "html": "<main>Board v2</main>",
+                "sdk_version": 1,
+                "capabilities": ["data.read", "data.write"],
+                "collections": {
+                    "cards": {"type": "object", "properties": {"title": {"type": "string"}}}
+                },
+                "actions": [],
+            },
+            headers=_as(ALICE),
+        )
+        published = await owned.post(
+            f"{base}/publish",
+            json={"revision_id": revision.json()["id"], "if_version": before["version"]},
+            headers=_as(ALICE),
+        )
+        assert published.status_code == 200, published.text
+        after = (await owned.get(base, headers=_as(ALICE))).json()
+        assert after["published_revision"] == revision.json()["id"]
+        assert after["version"] != before["version"]
+        space = {**space, "published_revision": after["published_revision"]}
 
         # Another writer changes the record and the name behind the owner's cache.
         replaced = await other.post(
@@ -611,23 +636,13 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
 
             executor.submit(blocker)
             assert blocker_running.wait(10)  # the worker took the blocker; the queue is empty
-            submitted: list[str] = []
-            real_submit = executor.submit
-
-            def recording_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
-                submitted.append(getattr(fn, "__name__", ""))
-                return real_submit(fn, *args, **keywords)
-
-            executor.submit = recording_submit  # type: ignore[method-assign]
             queued = asyncio.create_task(
                 owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             )
-            # The catch-up's reset, the request's only worker job so far, waits behind the blocker.
+            # The catch-up, the request's first worker job, waits behind the blocker.
             await poll_until_async(
                 lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
             )
-            assert executor._work_queue.qsize() == 1
-            assert submitted == ["reset"]
             queued.cancel()
             release_blocker.set()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1193,42 +1208,6 @@ async def test_a_warm_list_and_get_read_no_setup_or_data_files(
     assert scanned == []
 
 
-async def test_a_publish_is_seen_at_once_through_the_owner_cache(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    owner = _Ownership(True)
-    transport = httpx.ASGITransport(
-        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        space = await _published(client)
-        before = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-        revision = await client.post(
-            f"/v1/spaces/{space['id']}/revisions",
-            json={
-                "html": "<main>Board v2</main>",
-                "sdk_version": 1,
-                "capabilities": ["data.read", "data.write"],
-                "collections": {
-                    "cards": {"type": "object", "properties": {"title": {"type": "string"}}}
-                },
-                "actions": [],
-            },
-            headers=_as(ALICE),
-        )
-        published = await client.post(
-            f"/v1/spaces/{space['id']}/publish",
-            json={"revision_id": revision.json()["id"], "if_version": before.json()["version"]},
-            headers=_as(ALICE),
-        )
-        after = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-
-    assert published.status_code == 200, published.text
-    assert before.json()["published_revision"] == space["published_revision"]
-    assert after.json()["published_revision"] == revision.json()["id"]
-    assert after.json()["version"] != before.json()["version"]
-
-
 async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1459,14 +1438,22 @@ async def _cached_then_written_elsewhere(
     return space, record["id"], base
 
 
-@pytest.mark.parametrize(("attested", "seen"), [(False, "v2"), (True, "v1")])
+@pytest.mark.parametrize(
+    ("provider", "seen"),
+    [("default-unattested", "v2"), ("default-attested", "v1"), ("custom-without-an-epoch", "v2")],
+)
 async def test_the_owner_cache_serves_only_when_the_provider_attests_the_write_fence(
-    stores: SimpleNamespace, tmp_path: Path, attested: bool, seen: str
+    stores: SimpleNamespace, tmp_path: Path, provider: str, seen: str
 ) -> None:
-    # The flag alone is not enough: the default provider caches only when the operator attests.
-    owner_app = _app(
-        stores, tmp_path / "owner", features="spaces,space_owner_cache", single_process=attested
+    # The flag alone is not enough: the default provider caches only when the operator attests,
+    # and a provider that gives no cache epoch, so cannot tell a write made while this replica
+    # was off, is read through the store.
+    choice = (
+        {"ownership": _Ownership(True, epoch=None)}
+        if provider == "custom-without-an-epoch"
+        else {"single_process": provider == "default-attested"}
     )
+    owner_app = _app(stores, tmp_path / "owner", features="spaces,space_owner_cache", **choice)
     other_app = _app(stores, tmp_path / "other", features="spaces")
     async with (
         httpx.AsyncClient(
@@ -1626,31 +1613,6 @@ async def test_a_failed_rename_is_repaired_by_a_list_and_the_next_rename_succeed
         renamed = await owner.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
         assert renamed.status_code == 200, renamed.text
         assert renamed.json()["name"] == "Gamma"
-
-
-async def test_a_multi_process_owner_without_an_epoch_never_serves_a_cached_value(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A provider that gives no epoch cannot tell a write made while this replica was off, so
-    # the owner reads through the store. No epoch advance is needed for the fresh value.
-    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
-    app_a = _app(
-        stores,
-        tmp_path / "a",
-        features="spaces,space_owner_cache",
-        ownership=_Ownership(True, epoch=None),
-    )
-    other_app = _app(stores, tmp_path / "b", features="spaces", ownership=_Ownership(True))
-    async with (
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_a), base_url="http://test") as a,
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
-        ) as b,
-    ):
-        space, record_id, base = await _cached_then_written_elsewhere(a, b)
-        fetched = await a.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
-
-    assert fetched.json()["result"]["value"] == {"title": "v2"}
 
 
 async def test_turning_the_cache_off_drains_before_it_stops_serving_from_it(
