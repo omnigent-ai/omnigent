@@ -2885,6 +2885,7 @@ class AcpExecutor(Executor):
         self._cancel_grace_deadline = None
         await self._send_prompt(session_id, first)
         # Steers are accepted only once the first prompt is on the wire, so they follow it.
+        queue_get: asyncio.Task[_AcpJsonObject] | None = None
         self._turn_prompts = turns
         try:
             deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
@@ -2947,12 +2948,20 @@ class AcpExecutor(Executor):
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)
                     return
 
-                try:
-                    notification = await asyncio.wait_for(
-                        self._queue.get(), timeout=min(remaining, 2.0)
-                    )
-                except TimeoutError:
+                # Wake on the next notification or on any outstanding answer, so the turn ends
+                # as soon as its last prompt answers. The get task is kept across wake-ups.
+                if queue_get is None:
+                    queue_get = asyncio.ensure_future(self._queue.get())
+                answers = {turn.future for turn in turns.values() if not turn.future.done()}
+                await asyncio.wait(
+                    {queue_get, *answers},
+                    timeout=min(remaining, 2.0),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not queue_get.done():
                     continue
+                notification = queue_get.result()
+                queue_get = None
 
                 method = notification.get("method", "")
                 params = notification.get("params", {})
@@ -2975,6 +2984,8 @@ class AcpExecutor(Executor):
                 # Inbound message = progress; reset the idle deadline.
                 deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
         finally:
+            if queue_get is not None:
+                queue_get.cancel()
             self._turn_prompts = None
 
     def _turn_error_text(self, text: str) -> str | None:
