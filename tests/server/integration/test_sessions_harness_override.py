@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_identity_sessions import (
@@ -651,3 +652,101 @@ async def test_override_growth_rejects_patch_without_mutation(client: httpx.Asyn
     assert conv.harness_override == harness
     assert conv.model_override is None
     assert conv.title != "must not persist"
+
+
+async def test_acp_permission_mode_is_stamped_on_the_session_and_forwarded_each_turn(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A New Chat ACP mode is validated, kept as the session's label, and sent on each turn.
+
+    A client-supplied label for the key is replaced by the validated mode, so a label
+    can't set a mode the create path would refuse.
+    """
+    captured = _stub_runner_client(monkeypatch)
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "initial_items": [],
+            "harness_override": "antigravity-acp",
+            "permission_mode": "acceptEdits",
+            "labels": {ACP_PERMISSION_MODE_LABEL_KEY: "bypassPermissions"},
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["labels"][ACP_PERMISSION_MODE_LABEL_KEY] == "acceptEdits"
+
+    event = await client.post(
+        f"/v1/sessions/{resp.json()['id']}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        },
+    )
+    assert event.status_code == 202, event.text
+    assert captured["body"].get("acp_permission_mode") == "acceptEdits"
+
+
+async def test_acp_create_refuses_a_mode_that_skips_approval(client: httpx.AsyncClient) -> None:
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "antigravity-acp",
+            "permission_mode": "bypassPermissions",
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert "skips approval" in resp.text
+
+
+async def test_acp_create_without_a_mode_keeps_the_label_absent(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session without a picked mode forwards none, so the agent's own mode applies."""
+    captured = _stub_runner_client(monkeypatch)
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "initial_items": [],
+            "harness_override": "antigravity-acp",
+            "labels": {ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"},
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    assert ACP_PERMISSION_MODE_LABEL_KEY not in resp.json()["labels"]
+    event = await client.post(
+        f"/v1/sessions/{resp.json()['id']}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        },
+    )
+    assert event.status_code == 202, event.text
+    assert "acp_permission_mode" not in captured["body"]
+
+
+async def test_acp_permission_mode_cannot_be_edited_after_create(
+    client: httpx.AsyncClient,
+) -> None:
+    """Only create sets the ACP mode, so an edit can't bypass its validation."""
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "antigravity-acp",
+            "permission_mode": "acceptEdits",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    edit = await client.patch(
+        f"/v1/sessions/{resp.json()['id']}",
+        json={"labels": {ACP_PERMISSION_MODE_LABEL_KEY: "bypassPermissions"}},
+    )
+    assert edit.status_code == 400, edit.text
+    assert "set when it is created" in edit.text
