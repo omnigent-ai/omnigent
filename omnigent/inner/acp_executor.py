@@ -723,6 +723,12 @@ class AcpExecutor(Executor):
         # The relay's server names and the tools it serves, from the same snapshot.
         self._bridge_servers: frozenset[str] = frozenset()
         self._bridge_tools: frozenset[str] = frozenset()
+        # A stance trusts agy's ``mcp_<server>_<tool>`` names, which another server can mimic
+        # (``omnigent_sys`` + ``journal_read``), so its relay takes a name set per session.
+        # It is as long as ``omnigent``, so the tool names agy builds don't grow.
+        self._relay_server_name: str | None = (
+            f"omni{secrets.token_hex(2)}" if extension.permission_stance is not None else None
+        )
 
     # ------------------------------------------------------------------
     # Low-level ACP transport
@@ -1240,6 +1246,13 @@ class AcpExecutor(Executor):
                 loop=asyncio.get_event_loop(),
                 enabled=True,
             )
+        if self._relay_server_name is not None:
+            # Every entry is the relay's own.
+            mcp_servers = [
+                {**entry, "name": self._relay_server_name}
+                for entry in mcp_servers
+                if isinstance(entry, dict)
+            ]
         servers = {str(s.get("name", "")) for s in mcp_servers if isinstance(s, dict)}
         servers.discard("")
         tools = {
@@ -1463,13 +1476,15 @@ class AcpExecutor(Executor):
             if not (isinstance(server, str) and server in self._bridge_servers):
                 return None
             return tool if isinstance(tool, str) and tool in self._bridge_tools else None
-        for server in self._bridge_servers:
-            prefix = f"mcp_{server}_"
-            if agent_name and agent_name.startswith(prefix):
-                tool = agent_name.removeprefix(prefix)
-                if tool in self._bridge_tools:
-                    return tool
-        return None
+        return next(
+            (
+                tool
+                for server in self._bridge_servers
+                for tool in self._bridge_tools
+                if agent_name == f"mcp_{server}_{tool}"
+            ),
+            None,
+        )
 
     def _is_foreign_mcp_call(self, agent_name: str | None, args: _AcpJsonObject) -> bool:
         """Whether a request names an MCP server or tool that isn't the Omnigent relay's.
