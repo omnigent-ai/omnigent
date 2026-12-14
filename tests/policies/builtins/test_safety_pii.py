@@ -373,10 +373,9 @@ def test_allows_clean_request_dict() -> None:
     assert policy(event)["result"] == "ALLOW"
 
 
-# ── Email matcher: same matches as the regex it replaced ─────────────────────
+# ── Email matcher: agrees with the reference regex ───────────────────────────
 
-# The email regex the policy searched with before its linear-time matcher, kept as
-# the reference the matcher must agree with on every input.
+# Reference email regex; the linear-time matcher must agree with it on every input.
 _REFERENCE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
 
 # Hand-picked shapes around the regex's quirks: "|" counts as a TLD character, a match
@@ -385,7 +384,7 @@ _REFERENCE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,
 _EMAIL_QUIRK_CASES = [
     "",
     "alice@example.com",
-    "Contact alice@example.com, or bob.smith+tag@mail.example.co.uk.",
+    "Contact alice@example.com, or bob.smith+tag@mail.corp.example.",
     "a@b.c|m",
     "a@b.||",
     "x@a.|a|a|a",

@@ -1021,11 +1021,8 @@ class _PiiPattern(Protocol):
         ...
 
 
-# The email pattern. Searched directly, it is quadratic on a long run of local-part
-# characters with no "@" after it (base64, dash- or dot-joined tokens): it retries the
-# local part from every word boundary in the run. One search is one C call holding the
-# GIL, so 100 KB of such text froze the server's event loop for seconds even from a
-# worker thread. ``_EmailMatcher`` finds its matches in linear time instead.
+# Searched directly, this is quadratic on long "@"-less runs of local-part characters
+# (it retries from every word boundary); ``_EmailMatcher`` finds the same matches in linear time.
 _EMAIL = _re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
 _EMAIL_LOCAL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-"
 # An "@" followed by ``_EMAIL``'s domain part. A domain holds no "@", so each "@"
@@ -1041,6 +1038,10 @@ class _EmailMatcher:
     run of local-part characters before it, and its domain is decided by the text after
     that "@" alone. So each "@" whose domain matches yields one match, starting at the
     first word boundary in its run (past any earlier match), and other text costs a scan.
+
+    One ``_EMAIL.search`` is a single C call that holds the GIL, so on 100 KB of
+    dash-joined tokens it froze the server's event loop for seconds, even from a worker
+    thread.
     """
 
     def finditer(self, text: str) -> Iterator[_re.Match[str]]:

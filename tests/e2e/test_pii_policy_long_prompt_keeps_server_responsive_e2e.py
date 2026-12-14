@@ -17,7 +17,8 @@ through the session-policy API, confirms the policy denies a short prompt carryi
 email address, then posts a 200 KB prompt of dash-joined tokens, with no "@" and no PII,
 through the same hook-shaped request while a probe calls ``/health`` back to back.
 The prompt is allowed, and every ``/health`` call that overlapped the check must finish
-within 1 s. The check's own latency is asserted only in the CPU lane.
+within 1 s; if the check fits between two probe calls, it must itself finish within 1 s.
+The check's own latency is asserted only in the CPU lane.
 
 Run with::
 
@@ -92,7 +93,14 @@ def test_pii_policy_scan_of_a_long_prompt_keeps_the_server_responsive(tmp_path: 
 
     print(json.dumps({"check_s": round(check_s, 3), "health": window.as_dict()}))
     assert verdict["result"] == "POLICY_ACTION_ALLOW", verdict
-    assert_responsive(window, max_latency_s=_MAX_HEALTH_LATENCY_S, min_samples=1)
+    if window.samples:
+        assert_responsive(window, max_latency_s=_MAX_HEALTH_LATENCY_S, min_samples=1)
+    else:
+        # The check fit between two probe calls, so it held the loop no longer than it took.
+        assert check_s <= _MAX_HEALTH_LATENCY_S, (
+            f"no /health call overlapped the check, which took {check_s:.2f} s "
+            f"(limit {_MAX_HEALTH_LATENCY_S} s)"
+        )
     if cpu_budgets_enabled():
         assert check_s < _MAX_CHECK_LATENCY_S, (
             f"the PII check of a {len(_LONG_PROMPT) // 1024} KB prompt took {check_s:.2f} s "
