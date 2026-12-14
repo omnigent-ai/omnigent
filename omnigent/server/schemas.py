@@ -396,6 +396,10 @@ class AgentObject(BaseModel):
         bundle cannot be loaded. Lets the Web UI Add Agent picker
         recognise an agent's kind (Codex vs Claude) without
         hardcoding by name slug.
+    :param default_model: Model configured in the agent spec, or ``None``
+        when the spec has no model or cannot be loaded.
+    :param supports_model_override: Whether the agent's harness accepts a
+        per-session model override.
     :param mcp_servers: MCP servers the agent is connected to
         (secret fields omitted). Empty list when the spec
         declares no MCP servers or when the bundle cannot be
@@ -449,6 +453,8 @@ class AgentObject(BaseModel):
     created_at: int
     updated_at: int | None = None
     harness: str | None = None
+    default_model: str | None = None
+    supports_model_override: bool = False
     mcp_servers: list[MCPServerSummary] = Field(default_factory=list)
     mcp_servers_editable: bool = False
     loads_user_settings: bool = True
