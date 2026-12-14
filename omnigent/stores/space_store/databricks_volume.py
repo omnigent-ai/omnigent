@@ -1290,13 +1290,17 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """Clear a retired tree that still occupies a file's physical slot.
 
         The pointer already hid the tree from every reader, so this is the
-        deferred cleanup brought forward, inside the same piggyback-sized
-        allowance a cleanup step after a committed write gets — a create
-        never pays more inline cleanup than that. A tree too big for it
-        answers busy, and the drain's own steps finish it. Tolerates a
-        concurrent drain of the same tree: both only remove entries, and an
-        emptied or vanished directory ends the walk.
+        deferred cleanup brought forward. Inside a request it spends that
+        request's one cleanup allowance — the step after the write is then
+        skipped, and a second retired slot answers busy — so a request never
+        makes more than one piggyback-sized step of cleanup calls. A tree too
+        big for it answers busy, and the drain's own steps finish it.
         """
+        request = request_cleanup_state.get()
+        if request is not None:
+            if request["drained"]:
+                raise Busy("A retired directory is still clearing; try again")
+            request["drained"] = True
         self._drain_budget.state = _CallBudget(_DRAIN_PIGGYBACK_READS)
         try:
             _, complete, _ = self._drain_subtree([directory], _DRAIN_PIGGYBACK_REMOVALS)
@@ -1407,8 +1411,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         )
 
     def _drain_piggyback(self) -> None:
-        """Run this request's one budgeted cleanup step after its outermost
-        committed write; skip while disabled and never raise."""
+        """Run one request-scoped bounded cleanup step after a committed outer
+        write; skip while disabled or inside an open record scope."""
         state = getattr(self._cleanup_depth, "state", None)
         if state is not None and state["depth"] > 0:
             return  # A record-lock scope is still open; its exit runs it.

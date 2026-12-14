@@ -3293,7 +3293,7 @@ def test_a_change_left_half_done_is_finished_by_the_next_writer(
 
 def _stop_once_before_epoch_revision(monkeypatch: pytest.MonkeyPatch, epoch: str) -> list[str]:
     """Make the first write of *epoch*'s first revision fail after its directory exists."""
-    real_create = HookedFiles.create_json
+    real_create = LocalSpaceFiles.create_json
     stopped: list[str] = []
 
     def create_json(self, path: str, value: dict) -> None:
@@ -3302,7 +3302,7 @@ def _stop_once_before_epoch_revision(monkeypatch: pytest.MonkeyPatch, epoch: str
             raise RuntimeError("writer stopped")
         real_create(self, path, value)
 
-    monkeypatch.setattr(HookedFiles, "create_json", create_json)
+    monkeypatch.setattr(LocalSpaceFiles, "create_json", create_json)
     return stopped
 
 

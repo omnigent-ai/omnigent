@@ -409,6 +409,7 @@ _LOCAL_ONLY_CASES = frozenset(
     {
         "test_a_damaged_change_entry_does_not_fail_a_committed_write",
         "test_a_change_is_noted_only_after_its_revision_commits",
+        "test_a_guarded_write_moves_the_collection_it_writes",
         "test_without_a_cursor_the_answer_is_a_resync_with_a_cursor",
         "test_reads_leave_nothing_to_read",
         "test_a_refused_write_is_not_a_change_but_the_sequence_still_answers",

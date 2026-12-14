@@ -178,6 +178,65 @@ async def test_a_disabled_server_hides_every_route_before_reading_the_body(
     assert not list((stores.root / "spaces").glob("*"))
 
 
+async def test_a_volume_store_does_no_work_while_spaces_is_off(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    """With the flag off, a request reaches neither the Files API nor the lock
+    coordinator; turned on live, the same app serves through the store, and
+    turned off again it does no further work."""
+    from omnigent.server.feature_flags import resolve_feature_flags as resolve
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    from tests.stores.fake_databricks_files import (
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    files = FakeDatabricksFiles()
+    locks = InProcessLocks()
+    leases: list[str] = []
+    real_open = locks.open_lease
+
+    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
+        leases.append(query_name)
+        return real_open(query_name)
+
+    locks.open_lease = counting_open  # type: ignore[method-assign]
+    store = DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        lock_coordinator=locks,
+        workspace_client=FakeWorkspaceClient(files),
+    )
+    volume_stores = SimpleNamespace(
+        db_uri=stores.db_uri,
+        conversations=stores.conversations,
+        permissions=stores.permissions,
+        spaces=store,
+    )
+    app = _app(volume_stores, tmp_path, features="-spaces")
+    async for client in _client(app):
+
+        async def requests(client: httpx.AsyncClient = client) -> list[int]:
+            created = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+            listed = await client.get("/v1/spaces", headers=_as(ALICE))
+            return [created.status_code, listed.status_code]
+
+        files.reset_calls()
+        assert await requests() == [404, 404]
+        assert files.calls == [] and leases == [], "off: no Files API call, no lock session"
+
+        app.state.feature_flags = resolve({"OMNIGENT_FEATURES": "spaces"})
+        assert await requests() == [201, 200]
+        assert files.calls and leases, "on: the store serves the request"
+
+        app.state.feature_flags = resolve({"OMNIGENT_FEATURES": "-spaces"})
+        files.reset_calls()
+        leases.clear()
+        assert await requests() == [404, 404]
+        assert files.calls == [] and leases == [], "off again: no further work"
+        break
+
+
 async def test_rules_of_the_wrong_type_get_the_space_error_shape(
     client: httpx.AsyncClient,
 ) -> None:
