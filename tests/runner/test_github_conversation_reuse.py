@@ -86,8 +86,15 @@ def test_an_unchanged_pr_reuses_its_conversation_until_it_moves_or_ages(
     # The host's own change to the conversation reads it fresh.
     github_resource.conversation_changed(_URL)
     assert _bodies(_refresh("2026-12-11T12:01:00Z")) == ["Read 4"]
-    # So does an answer without updatedAt, as from an older gh.
-    assert _bodies(_refresh(None)) == ["Read 5"]
+    # Without updatedAt, as from an older gh, nothing is kept: gh's cached read stands as
+    # with the flag off, and an empty updatedAt never matches a kept copy.
+    github_resource._CHANGED_CONVERSATIONS.clear()
+    github_resource._kept_conversations.clear()
+    for missing in (None, "", ""):
+        _refresh(missing)
+        assert "--cache" in conversation_reads[-1]
+    assert len(conversation_reads) == 7
+    assert not github_resource._kept_conversations
 
 
 def test_the_hosts_own_edit_or_reaction_stays_after_gh_cache_window_ends(
