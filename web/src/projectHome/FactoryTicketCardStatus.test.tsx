@@ -38,6 +38,8 @@ function cardWith(stall: TicketCardStatus["stall"]) {
 interface NetworkOptions {
   /** The project's router; the Lead unless a custom role is named here. */
   router?: { id: string; name: string };
+  /** Other roles in the project, listed before the router. */
+  others?: { id: string; name: string }[];
   /** Identities reads that fail before the first success. */
   identityFailures?: number;
   /** Comment posts that fail before the first success. */
@@ -52,6 +54,7 @@ function stubNetwork({
   identityFailures = 0,
   commentFailures = 0,
   identitiesThenFail = false,
+  others = [],
 }: NetworkOptions = {}) {
   const comments: { url: string; text: string }[] = [];
   let identityReads = identityFailures;
@@ -64,7 +67,7 @@ function stubNetwork({
         if (identityReads-- > 0 || (identitiesThenFail && identityReads < -1))
           return Response.json({ error: { message: "busy" } }, { status: 500 });
         return Response.json({
-          data: [{ id: router.id, name: router.name, router: true }],
+          data: [...others, { id: router.id, name: router.name, router: true }],
           router_identity_id: router.id === LEAD_IDENTITY_ID ? null : router.id,
         });
       }
@@ -231,18 +234,21 @@ describe("ticket card stall note", () => {
   });
 
   // The server blanks inline code and case-folds names, so neither of these resolves.
-  it.each(["Ops `Lead`", "Straße", "İpek"])(
-    "disables Wake, with a reason, for router %s",
-    async (name) => {
-      const comments = stubNetwork({ router: { id: "ops-role", name } });
-      renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
-      expect(await screen.findByText(/can't @-mention this router's name/)).toBeInTheDocument();
-      const wake = screen.getByRole("button", { name: "Wake" });
-      expect(wake).toBeDisabled();
-      fireEvent.click(wake);
-      expect(comments).toHaveLength(0);
-    },
-  );
+  it.each<[string, { id: string; name: string }[]]>([
+    ["Ops `Lead`", []],
+    ["Straße", []],
+    ["İpek", []],
+    // An older role named "ıris" would take a mention of the router "Iris".
+    ["Iris", [{ id: "older-role", name: "ıris" }]],
+  ])("disables Wake, with a reason, for router %s", async (name, others) => {
+    const comments = stubNetwork({ router: { id: "ops-role", name }, others });
+    renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
+    expect(await screen.findByText(/can't @-mention this router's name/)).toBeInTheDocument();
+    const wake = screen.getByRole("button", { name: "Wake" });
+    expect(wake).toBeDisabled();
+    fireEvent.click(wake);
+    expect(comments).toHaveLength(0);
+  });
 
   it("shows the stall note to a read-only viewer, with Wake disabled and nothing sent", async () => {
     const comments = stubNetwork();

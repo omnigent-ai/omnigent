@@ -199,6 +199,14 @@ export function routerMentionable(name: string): boolean {
   );
 }
 
+/**
+ * The form the server's mention matcher compares names in: two roles whose names share it
+ * compete for one @-mention, and the earlier one can take it.
+ */
+function mentionForm(name: string): string {
+  return name.normalize("NFKC").toLowerCase().replace(/ı/g, "i");
+}
+
 /** The card's stall note and Wake the Lead; shown only while the card reads as stalled. */
 export function TicketCardStall({
   ticketId,
@@ -238,7 +246,14 @@ function StalledNote({
     ? null
     : (identities.data?.data.find((identity) => identity.id === routerId)?.name ?? null);
   const who = routerName === null ? "" : routerName === "Lead" ? "the Lead" : routerName;
-  const mentionable = routerName !== null && routerMentionable(routerName);
+  // Another role whose name the matcher can't tell apart would take the router's mention.
+  const shared =
+    routerName !== null &&
+    (identities.data?.data ?? []).some(
+      (identity) =>
+        identity.id !== routerId && mentionForm(identity.name) === mentionForm(routerName),
+    );
+  const mentionable = routerName !== null && routerMentionable(routerName) && !shared;
   const wake = useMutation({
     mutationFn: (name: string) =>
       commentOnTicket(

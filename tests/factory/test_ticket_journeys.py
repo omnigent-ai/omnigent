@@ -1479,7 +1479,9 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
             }
 
 
-@pytest.mark.parametrize("scenario", ["quiet", "moving", "reminded", "waiting", "subagents"])
+@pytest.mark.parametrize(
+    "scenario", ["quiet", "moving", "reminded", "waiting", "subagents", "failed-background"]
+)
 async def test_list_card_stall_clock_follows_the_scanner(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
@@ -1508,19 +1510,24 @@ async def test_list_card_stall_clock_follows_the_scanner(
     monkeypatch.setattr(ticket_store, "now_epoch", real_now)
     if scenario == "moving":
         await board.request("POST", f"/{ticket.id}/comments", text="Still on it")
-    if scenario == "subagents":
+    if scenario in ("subagents", "failed-background"):
         from omnigent.db.utils import now_epoch
         from omnigent.stores.conversation_store.sqlalchemy_store import (
             SqlAlchemyConversationStore,
         )
         from tests.server.test_project_access_provider import _seed_session
 
-        # The one linked session is waiting on its sub-agents, so work is still going on.
+        # The one linked session is waiting on its sub-agents, or its turn failed while its
+        # background work still runs: either way, work is still going on.
         sessions = SqlAlchemyConversationStore(db_uri)
         session_id = _seed_session(db_uri, ALICE)
         sessions.set_conversation_project(session_id, board.project)
         sessions.set_runner_id(session_id, "busy-runner")
-        sessions.set_session_live_status(session_id, "waiting")
+        if scenario == "subagents":
+            sessions.set_session_live_status(session_id, "waiting")
+        else:
+            sessions.set_session_live_status(session_id, "failed")
+            sessions.set_background_work_running(session_id, True, runner_id="busy-runner")
         sessions.touch_runner_liveness(["busy-runner"], now_epoch())
         await board.request("PUT", f"/{ticket.id}/sessions/{session_id}")
     if scenario == "reminded":
@@ -1532,7 +1539,7 @@ async def test_list_card_stall_clock_follows_the_scanner(
         )
     listed = (await board.request("GET"))["data"][0]
     stall = listed["card_status"]["stall"]
-    if scenario in ("waiting", "subagents"):
+    if scenario in ("waiting", "subagents", "failed-background"):
         assert stall is None
     elif scenario == "quiet" or scenario == "reminded":
         assert stall == {"idle_since": long_ago, "after_s": 1800}

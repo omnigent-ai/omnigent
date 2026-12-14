@@ -284,6 +284,7 @@ def _stall_claimable(
     agents: list[dict[str, Any]] | None,
     totals: Mapping[str, int] | None,
     links: Mapping[str, list[str]],
+    sessions: Mapping[str, Conversation],
 ) -> bool:
     """Whether the card may claim a stall: every linked session is in view and not working.
 
@@ -291,6 +292,13 @@ def _stall_claimable(
     can't be checked and makes no claim.
     """
     if totals is None or totals.get(ticket_id, 0) > len(links.get(ticket_id, [])):
+        return False
+    # A failed turn reads as "error" even while the session's background work still runs.
+    if any(
+        sessions[session_id].background_work_running
+        for session_id in links.get(ticket_id, [])
+        if session_id in sessions
+    ):
         return False
     return not any(agent["state"] in _WORKING_OR_UNKNOWN for agent in agents or [])
 
@@ -412,7 +420,7 @@ def enrich_ticket_page(
             if totals is not None
             else None,
             "stall": stalls.get(row["id"])
-            if _stall_claimable(row["id"], agents, totals, links)
+            if _stall_claimable(row["id"], agents, totals, links, named.sessions)
             else None,
         }
     return page
