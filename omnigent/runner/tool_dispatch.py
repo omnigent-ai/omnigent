@@ -115,6 +115,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
     reminder_rrule,
+    reminder_title,
     resolve_reminder_time,
 )
 from omnigent.tools.builtins.session_compact import SysSessionCompactTool
@@ -5953,8 +5954,8 @@ async def _execute_reminder_set(
     ``scheduled_task_one_time``; elsewhere the call is refused before anything is
     created.
 
-    :param args: Parsed ``sys_reminder_set`` arguments: ``message`` plus ``at`` or
-        ``delay_seconds``.
+    :param args: Parsed ``sys_reminder_set`` arguments: ``message``, an optional
+        ``title``, plus ``at`` or ``delay_seconds``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: The calling session, e.g. ``"conv_abc123"``.
     :returns: Tool output JSON with the new ``scheduled_task_id`` and fire time.
@@ -5965,6 +5966,7 @@ async def _execute_reminder_set(
     message = args.get("message")
     if not isinstance(message, str) or not message.strip():
         return json.dumps({"error": f"{tool_name}: message must be a non-empty string"})
+    title = reminder_title(args.get("title"))
     when = resolve_reminder_time(args, datetime.now(UTC))
     if isinstance(when, str):
         return json.dumps({"error": f"{tool_name}: {when}"})
@@ -6009,8 +6011,8 @@ async def _execute_reminder_set(
         resp = await server_client.post(
             "/v1/scheduled-tasks",
             json={
-                "name": reminder_name(message),
-                "prompt": reminder_prompt(message, when),
+                "name": reminder_name(message, title),
+                "prompt": reminder_prompt(message, when, title),
                 "rrule": reminder_rrule(when),
                 "timezone": "UTC",
                 "agent_id": agent_id,
@@ -6057,6 +6059,7 @@ async def _execute_reminder_set(
             "next_run_at": task.get("next_run_at"),
             "message": message,
             "cancel_with": "sys_scheduled_task_delete",
+            **({"title": title} if title is not None else {}),
         }
     )
 

@@ -1,7 +1,7 @@
 /** Live canvas and input for Chrome on the session host. */
 
 import { ChevronLeftIcon, ChevronRightIcon, EllipsisIcon, RotateCwIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -92,7 +92,8 @@ import {
   isChromeBrowserDrawing,
   useChromeBrowserDrawing,
 } from "./chromeBrowserDrawing";
-import { ChromeBrowserDrawTools } from "./LazyChromeBrowserDrawTools";
+import { ChromeBrowserDesignChannel } from "./chromeBrowserDesignChannel";
+import { ChromeBrowserDesignTools } from "./LazyChromeBrowserDesignTools";
 
 type Status =
   | "connecting"
@@ -427,9 +428,9 @@ export function ChromeBrowserPane({
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
 
   /**
-   * Send on the current connection; false when there is none open to take it. While Draw is
-   * open nothing that acts on the page goes, whatever asks; only `settling` (letting go of
-   * keys and buttons held as it opened) does, so nothing stays pressed in Chrome.
+   * Send on the current connection; false when there is none open to take it. While a design
+   * tool is open nothing that acts on the page goes, whatever asks; only `settling` (letting go
+   * of keys and buttons held as it opened, or the open tool's own wheel turns) does.
    */
   const send = useCallback((message: ChromeBrowserClientMessage, settling = false): boolean => {
     if (!settling && actsOnPage(message) && isChromeBrowserDrawing(sessionRef.current)) {
@@ -440,6 +441,12 @@ export function ChromeBrowserPane({
     socket.send(JSON.stringify(message));
     return true;
   }, []);
+
+  // Annotate's questions to the host about its page; the open tool's own input goes too.
+  const design = useMemo(
+    () => new ChromeBrowserDesignChannel((message) => send(message, true)),
+    [send],
+  );
 
   /** Tell the rail the session's tabs, once the host has said whether it opens and closes them. */
   const reportTabs = useCallback((failed?: ChromeBrowserTabsReport["failed"]) => {
@@ -717,6 +724,7 @@ export function ChromeBrowserPane({
           // them; one that opens tabs without them gets the dropdown, which only switches.
           const railTabs = message.tabControls && message.tabRequests;
           setTabControls(railTabs);
+          design.connect(message.designOps);
           railRef.current.ready = true;
           railRef.current.railTabs = railTabs;
           // The profile was reset on connect; the runner may have reported it before ready.
@@ -754,6 +762,8 @@ export function ChromeBrowserPane({
           if (shownId !== null && shownId === rail.pickSent) rail.pickSent = null;
           reportTabs();
           sendRailCommands();
+        } else if (message.type === "design_result") {
+          design.answer(message);
         } else if (message.type === "profile") {
           setProfile(message.profile);
           // The page needs a sign-in this profile lacks: open it elsewhere, and keep the card.
@@ -792,6 +802,7 @@ export function ChromeBrowserPane({
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
         liveRef.current = false;
+        design.disconnect();
         // Not ready until the next connection says so: rail requests wait for it meanwhile.
         railRef.current.ready = false;
         if (event.code === WS_CLOSE_WRONG_REPLICA && isDatabricksWorkspace()) {
@@ -852,6 +863,7 @@ export function ChromeBrowserPane({
     return () => {
       disposed = true;
       liveRef.current = false;
+      design.disconnect();
       railRef.current.ready = false;
       if (retryTimer !== null) clearTimeout(retryTimer);
       socketRef.current?.close(1000);
@@ -871,6 +883,7 @@ export function ChromeBrowserPane({
     reportTabs,
     sendRailCommands,
     dropNewTabs,
+    design,
   ]);
 
   // A new pick is a new request, even of a tab the host refused before.
@@ -1348,12 +1361,14 @@ export function ChromeBrowserPane({
             </SelectContent>
           </Select>
         )}
-        <ChromeBrowserDrawTools
+        <ChromeBrowserDesignTools
           tabId={chromeBrowserDesignTabId(conversationId)}
           url={browser?.url ?? ""}
           page={`${browser?.tabId ?? ""} ${browser?.url ?? ""}`}
           frame={canvasRef}
           stage={stageRef}
+          pageSize={pageSize}
+          design={viewOnly ? null : design}
           usable={pageVisible && pageSize.width > 0}
           active={active}
         />

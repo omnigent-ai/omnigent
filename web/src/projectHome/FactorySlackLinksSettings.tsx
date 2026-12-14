@@ -28,6 +28,7 @@ import {
   type SlackManagerRecovery,
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { projectHomePath } from "@/projectHome/projectHomeNavigation";
 import { ApiError } from "@/lib/sessionsApi";
 
 function slackChannelInput(value: string, teamInferred: boolean) {
@@ -435,7 +436,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
       </div>
       {link.isError && (
         <p id={linkErrorId} role="alert" className="text-destructive text-sm">
-          {writeErrorMessage(link.error)}
+          <LinkErrorMessage error={link.error} />
         </p>
       )}
       <div>
@@ -450,5 +451,24 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
         </Button>
       </div>
     </section>
+  );
+}
+
+/** A link conflict's message, with the holding project's name linked when the server says which. */
+function LinkErrorMessage({ error }: { error: unknown }) {
+  const text = writeErrorMessage(error);
+  const holder = error instanceof ApiError ? error.responseDetails?.holder_project : undefined;
+  if (holder === null || typeof holder !== "object") return text;
+  const { id, name } = holder as { id?: unknown; name?: unknown };
+  const at = typeof name === "string" && name ? text.indexOf(name) : -1;
+  if (typeof id !== "string" || typeof name !== "string" || at < 0) return text;
+  return (
+    <>
+      {text.slice(0, at)}
+      <Link to={projectHomePath(name, id)} className="underline">
+        {name}
+      </Link>
+      {text.slice(at + name.length)}
+    </>
   );
 }

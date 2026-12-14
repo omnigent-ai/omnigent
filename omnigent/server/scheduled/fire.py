@@ -1645,11 +1645,19 @@ async def _continue_session(
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):
             raise
-        _logger.exception(
-            "scheduled fire: dispatch into continued session %s failed for task %s",
-            session_id,
-            task.id,
-        )
+        if _is_unreachable_session(exc):
+            _logger.warning(
+                "scheduled fire: continued session %s is unreachable for task %s: %s",
+                session_id,
+                task.id,
+                exc,
+            )
+        else:
+            _logger.exception(
+                "scheduled fire: dispatch into continued session %s failed for task %s",
+                session_id,
+                task.id,
+            )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
         await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
@@ -3238,6 +3246,17 @@ async def _stop_unused_runner(
     await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
 
 
+class _SessionUnreachableError(RuntimeError):
+    """A continued session's runner cannot be reached or woken for this automation."""
+
+
+def _is_unreachable_session(exc: Exception) -> bool:
+    """Unreachable sessions are expected until the owner reconnects or wakes them."""
+    return isinstance(exc, _SessionUnreachableError) or (
+        isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_UNAVAILABLE
+    )
+
+
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
     if isinstance(exc, RunnerConnectRateLimited):
@@ -3387,7 +3406,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
             ):
                 # A sandbox automation's prompt never goes to a runner outside its
                 # sandbox, such as a local one a hostless session may have.
-                raise RuntimeError(f"session {conv.id} is not bound to the automation's sandbox")
+                raise _SessionUnreachableError(
+                    f"session {conv.id} is not bound to the automation's sandbox"
+                )
             runner_client, conv = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,
@@ -3403,7 +3424,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     else None
                 )
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
-                raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
+                raise _SessionUnreachableError(
+                    f"no runner can be reached or woken for session {conv.id}"
+                )
         await _send_prompt(deps, conv, runner_client, task)
 
     return _dispatch
@@ -4238,24 +4261,33 @@ class ClaimedRunExecutor:
                         error_code="session_triggers_off",
                     )
                     return
-                # The run's key names its event; details are read now, as the owner,
-                # once the event is checked to still be within the task's projects.
-                try:
-                    prompt = await asyncio.to_thread(
-                        session_triggers.render_event_prompt,
-                        task.prompt,
-                        lease.run.trigger_key,
-                        owner_user_id=task.user_id,
-                        status_lookup=_session_status_from_cache,
-                        task=task,
-                    )
-                except session_triggers.EventOutOfScope as exc:
+                # Each run's key names its event; details are read now, as the owner,
+                # once the event is checked to still be within the task's projects. The
+                # runs claimed together go out in one prompt.
+                runs = sorted(
+                    [lease.run, *lease.followers], key=lambda run: (run.scheduled_at, run.id)
+                )
+                prompt, left_out = await asyncio.to_thread(
+                    session_triggers.render_events_prompt,
+                    task.prompt,
+                    [run.trigger_key for run in runs],
+                    owner_user_id=task.user_id,
+                    status_lookup=_session_status_from_cache,
+                    task=task,
+                )
+                if len(left_out) == len(runs):
                     await recorder.finish(
                         "skipped",
-                        error=f"The event was not delivered: {exc}.",
+                        error=f"The event was not delivered: {left_out[-1][1]}.",
                         error_code="event_out_of_scope",
                     )
                     return
+                if left_out:
+                    await lease.leave_out(
+                        [runs[position] for position, _ in left_out],
+                        error=f"The event was not delivered: {left_out[0][1]}.",
+                        error_code="event_out_of_scope",
+                    )
                 task = replace(task, prompt=prompt)
             if task.kind == "timer":
                 await _fire_timer(

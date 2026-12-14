@@ -1,12 +1,14 @@
-// Draw for the Chrome browser tab, whose page is frames: the Browser pane's Draw layer, in the
-// app's own document, over a still of the frame shown when Draw opened. The still is what's
-// marked up and sent, so a page that changes meanwhile doesn't move under the marks.
-import { PencilLineIcon } from "lucide-react";
+// Annotate and Draw for the Chrome browser tab, whose page is frames: the Browser pane's layers,
+// in the app's own document. Draw's is over a still of the frame shown when Draw opened; the
+// still is what's marked up and sent, so a page that changes meanwhile doesn't move under the
+// marks. Annotate's is over the live frame, and the host says what's on the page beneath it.
+import { MousePointerClickIcon, PencilLineIcon } from "lucide-react";
 import {
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
@@ -25,36 +27,45 @@ import {
   type LayerRect,
 } from "@/components/BrowserPane/designTools/layerParts";
 import { useToolNotice } from "@/components/BrowserPane/designTools/outboxNotices";
-import { DrawLayer } from "@/components/BrowserPane/designTools/toolLayers";
+import { AnnotateLayer, DrawLayer } from "@/components/BrowserPane/designTools/toolLayers";
 import { Separator } from "@/components/ui/separator";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { cn } from "@/lib/utils";
+import type { ChromeBrowserDesignChannel } from "./chromeBrowserDesignChannel";
 import {
-  chromeBrowserDrawPlatform,
+  chromeBrowserDesignPlatform,
   copyFrame,
   fitFrame,
   scaleShapes,
-} from "./chromeBrowserDrawPlatform";
+  type LivePage,
+} from "./chromeBrowserDesignPlatform";
 
 const NO_FRAME_TO_DRAW = "Draw can open once the page is on screen.";
 const PAGE_CHANGED = "The page changed, so the tool closed.";
-/** How long the page may be away (a quick reconnect) before Draw closes. */
+/** How long the page may be away (a quick reconnect) before a tool closes. */
 export const PAGE_AWAY_GRACE_MS = 1_500;
 
-export interface ChromeBrowserDrawToolsProps {
+export interface ChromeBrowserDesignToolsProps {
   /** The design tools' tab for this browser (chromeBrowserDrawing.ts). */
   tabId: string;
   url: string;
-  /** Which page is shown (its tab and address); Draw closes when it changes. */
+  /** Which page is shown (its tab and address); a tool closes when it changes. */
   page: string;
   /** The canvas the page's frames are painted on, centered in `stage`. */
   frame: RefObject<HTMLCanvasElement | null>;
   stage: RefObject<HTMLElement | null>;
-  /** The live page is on screen, nothing covering it; Draw closes soon after it isn't. */
+  /** The page's size in CSS pixels, as the frames say; the frame is shown at its shape. */
+  pageSize?: { width: number; height: number };
+  /** The host's answers about the page; Annotate is offered only while it gives them. */
+  design?: ChromeBrowserDesignChannel | null;
+  /** The live page is on screen, nothing covering it; a tool closes soon after it isn't. */
   usable: boolean;
-  /** The pane is shown; Draw closes at once when it isn't. Default true. */
+  /** The pane is shown; a tool closes at once when it isn't. Default true. */
   active?: boolean;
 }
+
+const NO_PAGE_SIZE = { width: 0, height: 0 };
+const noSubscribe = () => () => {};
 
 interface FrameShown {
   image: HTMLCanvasElement;
@@ -99,45 +110,69 @@ function useClientRect(element: RefObject<HTMLElement | null>, enabled: boolean)
 
 const CONTROLS = "input, textarea, button, select, [contenteditable]";
 
-/** The Draw toolbar button for the Chrome browser tab, and Draw over its page while open. */
-export function ChromeBrowserDrawTools({
+/** The Annotate and Draw toolbar buttons for the Chrome browser tab, and the open tool. */
+export function ChromeBrowserDesignTools({
   tabId,
   url,
   page,
   frame,
   stage,
+  pageSize = NO_PAGE_SIZE,
+  design = null,
   usable,
   active = true,
-}: ChromeBrowserDrawToolsProps) {
+}: ChromeBrowserDesignToolsProps) {
   const { tool, session, phase } = useTabTools(tabId);
   const open = tool === "draw";
+  const annotating = tool === "annotate";
+  // An older host doesn't say what's on its page, so it gets no Annotate.
+  const canAnnotate = useSyncExternalStore(
+    design?.subscribe ?? noSubscribe,
+    () => design?.supports("hit_test") ?? false,
+  );
   // The frame as it was when Draw opened, and the page it showed. Also in a ref, set as Draw
   // opens: the platform reads it, and an opening without one closes.
   const [still, setStill] = useState<FrameShown | null>(null);
   const stillRef = useRef<FrameShown | null>(null);
+  // The page shown when Annotate opened.
+  const [annotatedPage, setAnnotatedPage] = useState<string | null>(null);
   const [notice, setNotice] = useToolNotice(tabId);
   // Nothing shows while the pane is hidden, notices included: they'd float over the app.
-  const mode = !active ? null : open && still ? "tool" : notice !== null ? "notice" : null;
+  const toolShown = (open && still !== null) || annotating;
+  const mode = !active ? null : toolShown ? "tool" : notice !== null ? "notice" : null;
   const stageRect = useClientRect(stage, mode !== null);
-  const rect = mode === "tool" && still && stageRect ? fitFrame(stageRect, still.image) : null;
+  let rect: LayerRect | null = null;
+  if (mode === "tool" && stageRect) {
+    if (open && still) rect = fitFrame(stageRect, still.image);
+    else if (annotating && pageSize.width > 0) rect = fitFrame(stageRect, pageSize);
+  }
+  // Where Annotate's live page is, for the platform, which reads it as the layer asks.
+  const liveRef = useRef<LivePage | null>(null);
+  useLayoutEffect(() => {
+    liveRef.current = annotating && rect ? { frame: frame.current, rect, page: pageSize } : null;
+  });
   // The width the marks were drawn at; they're scaled with the still when it's resized.
   const marksWidthRef = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  // Esc is Draw's only while focus is in it, so elsewhere it stays the app's (lib/hotkeys.ts).
+  // Esc is the open tool's only while focus is in it, so elsewhere it stays the app's (lib/hotkeys.ts).
   const [focused, setFocused] = useState(false);
 
   useLayoutEffect(
     () =>
       setTabDesignPlatform(
         tabId,
-        chromeBrowserDrawPlatform(() => {
-          const image = stillRef.current?.image;
-          const width = marksWidthRef.current;
-          if (!image || !width) return null;
-          return { image, viewport: { width, height: (width * image.height) / image.width } };
-        }),
+        chromeBrowserDesignPlatform(
+          () => {
+            const image = stillRef.current?.image;
+            const width = marksWidthRef.current;
+            if (!image || !width) return null;
+            return { image, viewport: { width, height: (width * image.height) / image.width } };
+          },
+          () => liveRef.current,
+          design,
+        ),
       ),
-    [tabId],
+    [tabId, design],
   );
 
   useEffect(() => {
@@ -146,26 +181,31 @@ export function ChromeBrowserDrawTools({
     if (open) return;
     stillRef.current = null;
     setStill(null);
-    setFocused(false);
-  }, [open, session, tabId]);
-  // A hidden pane, or one squeezed to nothing, closes Draw at once: nothing there can be seen.
+    if (!annotating) setFocused(false);
+  }, [open, annotating, session, tabId]);
+  // A host that no longer answers (the stream came back from an older one) can't keep Annotate.
+  useEffect(() => {
+    if (annotating && !canAnnotate) closeTool(tabId);
+  }, [annotating, canAnnotate, tabId]);
+  // A hidden pane, or one squeezed to nothing, closes the tool at once: nothing there can be seen.
   const roomless = rect !== null && (rect.width < 1 || rect.height < 1);
   useEffect(() => {
     if (!active || roomless) closeTool(tabId);
   }, [active, roomless, tabId]);
-  // The page went (the stream dropped, a card or another browser action covers it): Draw
+  // The page went (the stream dropped, a card or another browser action covers it): the tool
   // closes, as the Browser pane's does, unless it's back within a quick reconnect.
+  const toolOpen = tool !== null;
   useEffect(() => {
-    if (!open || usable) return;
+    if (!toolOpen || usable) return;
     const timer = setTimeout(() => closeTool(tabId), PAGE_AWAY_GRACE_MS);
     return () => clearTimeout(timer);
-  }, [open, usable, tabId]);
+  }, [toolOpen, usable, tabId]);
   useEffect(() => () => closeTool(tabId), [tabId]);
 
   // Keep the marks on the still: resizing the pane rescales it, and them with it. The layer
   // has already put down what was still being drawn, at the old size. While a send holds the
   // marks, the rescale waits for them to be editable again (the send may fail).
-  const width = rect?.width;
+  const width = open ? rect?.width : undefined;
   useEffect(() => {
     if (width === undefined || width < 1) return;
     const from = marksWidthRef.current;
@@ -178,14 +218,15 @@ export function ChromeBrowserDrawTools({
     }
   }, [width, tabId, phase]);
 
-  // The page shown changed under the still (an agent navigated, the tab closed or switched
-  // elsewhere): Draw closes, as the Browser pane's does when its page navigates.
-  const openedOn = still?.page;
+  // The page shown changed under the still, or under Annotate's pick (an agent navigated, the
+  // tab closed or switched elsewhere): the tool closes, as the Browser pane's does when its
+  // page navigates.
+  const openedOn = open ? still?.page : annotating ? annotatedPage : undefined;
   useEffect(() => {
-    if (!open || openedOn === undefined || page === openedOn) return;
+    if (!toolOpen || openedOn === undefined || openedOn === null || page === openedOn) return;
     closeTool(tabId);
     setNotice(PAGE_CHANGED);
-  }, [open, openedOn, page, tabId, setNotice]);
+  }, [toolOpen, openedOn, page, tabId, setNotice]);
 
   const toggle = () => {
     if (open) {
@@ -201,41 +242,49 @@ export function ChromeBrowserDrawTools({
     setStill(stillRef.current);
     openTool(tabId, "draw");
   };
+  const toggleAnnotate = () => {
+    if (annotating) {
+      closeTool(tabId);
+      return;
+    }
+    setAnnotatedPage(page);
+    openTool(tabId, "annotate");
+  };
 
-  // A press on the still (not a field or button) keeps focus in Draw, so Esc then closes it.
+  // A press on the tool (not a field or button) keeps focus in it, so Esc then closes it.
   const holdFocus = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!(event.target instanceof Element) || event.target.closest(CONTROLS)) return;
     rootRef.current?.focus({ preventScroll: true });
-    // Draw owns Esc again even when focus never left it (a press elsewhere on a control that
+    // The tool owns Esc again even when focus never left it (a press elsewhere on a control that
     // keeps focus where it is gave Esc back, and focusing the root again fires no focus event).
     setFocused(true);
   };
-  // Draw owns Esc while focus is in it, or was left on the page's body by a field Draw took
+  // The tool owns Esc while focus is in it, or was left on the page's body by a field it took
   // away (words placed or cancelled). Focus going anywhere else gives Esc back to the app.
   useEffect(() => {
-    if (!open || !focused) return;
-    const inDraw = (target: EventTarget | null) =>
+    if (!toolOpen || !focused) return;
+    const inTool = (target: EventTarget | null) =>
       target instanceof Node && !!rootRef.current?.contains(target);
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (isImeCompositionKeyEvent({ nativeEvent: event })) return;
-      if (event.target !== document.body && !inDraw(event.target)) return;
+      if (event.target !== document.body && !inTool(event.target)) return;
       event.preventDefault();
       closeTool(tabId);
     };
     // Focus going elsewhere, or a press elsewhere (even on something that takes no focus).
-    const leftDraw = (event: Event) => {
-      if (!inDraw(event.target)) setFocused(false);
+    const leftTool = (event: Event) => {
+      if (!inTool(event.target)) setFocused(false);
     };
     window.addEventListener("keydown", escape);
-    window.addEventListener("focusin", leftDraw);
-    window.addEventListener("pointerdown", leftDraw, true);
+    window.addEventListener("focusin", leftTool);
+    window.addEventListener("pointerdown", leftTool, true);
     return () => {
       window.removeEventListener("keydown", escape);
-      window.removeEventListener("focusin", leftDraw);
-      window.removeEventListener("pointerdown", leftDraw, true);
+      window.removeEventListener("focusin", leftTool);
+      window.removeEventListener("pointerdown", leftTool, true);
     };
-  }, [open, focused, tabId]);
+  }, [toolOpen, focused, tabId]);
 
   return (
     <div role="group" aria-label="Design tools" className="flex items-center gap-0.5">
@@ -243,6 +292,16 @@ export function ChromeBrowserDrawTools({
         orientation="vertical"
         className="mx-1 h-3.5 bg-border-strong data-vertical:self-center"
       />
+      {canAnnotate && (
+        <ToolButton
+          label="Annotate an element"
+          icon={MousePointerClickIcon}
+          active={annotating}
+          disabled={!annotating && !usable}
+          onClick={toggleAnnotate}
+          onEscape={() => closeTool(tabId)}
+        />
+      )}
       <ToolButton
         label="Draw on the page"
         icon={PencilLineIcon}
@@ -258,7 +317,7 @@ export function ChromeBrowserDrawTools({
             tabIndex={-1}
             className="outline-none"
             data-testid="chrome-browser-draw"
-            data-escape-owner={open && focused ? "" : undefined}
+            data-escape-owner={toolOpen && focused ? "" : undefined}
             onFocus={() => setFocused(true)}
             onBlur={(event) => {
               const next = event.relatedTarget;
@@ -271,7 +330,7 @@ export function ChromeBrowserDrawTools({
             }}
             onPointerDownCapture={holdFocus}
           >
-            {rect && still && (
+            {rect && open && still && (
               <>
                 <FrameStillBackdrop image={still.image} rect={rect} />
                 <DrawLayer
@@ -282,6 +341,15 @@ export function ChromeBrowserDrawTools({
                   onNotice={setNotice}
                 />
               </>
+            )}
+            {rect && annotating && (
+              <AnnotateLayer
+                key={session}
+                tabId={tabId}
+                url={url}
+                rect={rect}
+                onNotice={setNotice}
+              />
             )}
             {notice && <Notice rect={rect ?? stageRect}>{notice}</Notice>}
           </div>,

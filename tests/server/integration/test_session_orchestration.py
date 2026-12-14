@@ -1788,6 +1788,48 @@ async def test_scheduled_origin_workers_use_the_automation_permission_mode(
     )
 
 
+@pytest.mark.parametrize("scheduled_origin", [False, True], ids=["agent-made", "automation"])
+async def test_a_worker_ignores_a_request_for_automatic_review(
+    auth_client, auth_app, peers, db_uri, monkeypatch, scheduled_origin
+):
+    """A session an agent or its automation starts keeps its own permission rules."""
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    source, _target, _captured = peers
+    worker_agent_id = await _upload_native_worker(auth_client)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if scheduled_origin:
+        schedules = SqlAlchemyScheduledTaskStore(db_uri)
+        task = schedules.create(
+            scheduled_task_id=uuid4().hex,
+            name="Trigger watcher",
+            prompt="Start a worker for each new item",
+            rrule="FREQ=HOURLY",
+            user_id="alice",
+            agent_id=worker_agent_id,
+            timezone="UTC",
+            execution_target="managed_sandbox",
+        )
+        monkeypatch.setattr(auth_app.state, "scheduled_task_store", schedules)
+        conversations.set_labels(source["id"], {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id})
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    created = await auth_client.post(
+        "/v1/sessions/orchestrated",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"agent_id": worker_agent_id, "host_type": "managed", "automatic_approval": True},
+    )
+
+    assert created.status_code == 201, created.text
+    worker = conversations.get_conversation(created.json()["id"])
+    assert worker is not None
+    assert worker.terminal_launch_args is None
+
+
 @pytest.mark.parametrize(
     ("automation_mode", "requested_mode", "launch_args"),
     [
@@ -2894,6 +2936,68 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
     )
     assert "skips approval" in raw, raw
     assert "conversation_id" not in raw
+
+
+async def test_factory_worker_reuses_activity_for_creator_permission_inheritance(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+):
+    # Guards worker Lead reads; missed because admission and inheritance checked separately.
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.statements import recorded_statements
+    from tests.server.helpers import FakeSandboxLauncher
+    from tests.server.routes.test_factory_identity_sessions import _project_with_identity
+
+    client = factory_client_for("factory")
+    app = client._transport.app
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    client.headers["X-Forwarded-Email"] = ALICE_EMAIL
+    _stub_late_runner_bind(monkeypatch)
+    creator = await _codex_creator(
+        client,
+        app,
+        db_uri,
+        monkeypatch,
+        "approve-for-me",
+        project_id=project_id,
+        owner=ALICE_EMAIL,
+    )
+    app.state.sandbox_config = ManagedSandboxDeployment(
+        configs=(
+            ManagedSandboxConfig(
+                server_url="https://sandbox.example.test",
+                token_ttl_s=3600,
+                provider="provider-a",
+                launcher_factory=FakeSandboxLauncher,
+            ),
+        ),
+        factory_allowed_providers=("provider-a",),
+    )
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    with recorded_statements(db_uri) as statements:
+        raw = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "managed"}),
+            server_client=client,
+            conversation_id=creator["session_id"],
+        )
+    result = json.loads(raw)
+    assert result.get("conversation_id"), result
+    worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
+    assert worker.project_id == project_id
+    assert worker.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+    lead_reads = [
+        sql
+        for sql in statements
+        if "select project_identities.id from project_identities" in " ".join(sql.lower().split())
+    ]
+    assert len(lead_reads) == 1, lead_reads
 
 
 async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(
