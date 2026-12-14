@@ -13,10 +13,11 @@ the canonical retry modules:
 
 A *server call* is an httpx-style verb call (``get``, ``post``, ``request``, ...) or a
 WebSocket ``connect`` whose URL is a string or f-string naming a ``/v1/`` route. It is
-retried when the function making it uses a name from one of those modules, when that
-function is passed to one (``wait_out_rate_limits(send)``), or when the call sits inside
-the arguments of one. The rule matches modules, not function names, so a new entry point
-added to them counts at once.
+retried when an enclosing function uses a name from one of those modules or is passed to
+one (``wait_out_rate_limits(send)``), when it sits inside the arguments of one, or when it
+sits inside a ``with`` on one or on a retrying factory, a function whose body uses one such
+as ``open_daemon_client``. A helper is retried when every call of it in its file is. The
+rule matches modules, not function names, so a new entry point added to them counts at once.
 
 Not scanned: server-side packages, which call runners rather than the server; route
 decorators; and the Python SDK's calls on its own client, which sends through the
@@ -40,8 +41,9 @@ import re
 import subprocess
 import sys
 import tokenize
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 from dev.lint._framework import disabled_rules_by_line
 
@@ -71,6 +73,8 @@ WEBSOCKET_CONNECTS = frozenset({"connect", "ws_connect"})
 URL_KEYWORDS = frozenset({"url", "uri"})
 # A /v1 path at the start of the URL or right after an interpolated base URL.
 _SERVER_ROUTE = re.compile(r"(?:^|\{\})/v1(?:/|$)")
+# Files that cannot name a retrying factory skip parsing in the pre-pass.
+_MENTIONS_CANONICAL = re.compile(r"http_retry|sdk_rate_limit|server_rejection")
 _REASON = re.compile(r"custom-lint:\s*disable(?:-next)?=[a-z0-9,\s-]*\bserver-call-retry\b(.*)")
 
 
@@ -191,10 +195,50 @@ def _passed_to_canonical(tree: ast.AST, names: set[str], modules: set[str]) -> s
     return passed
 
 
+class _Site(NamedTuple):
+    """A call with its enclosing functions, and whether a retry helper or block wraps it."""
+
+    call: ast.Call
+    functions: tuple[ast.AST, ...]
+    wrapped: bool
+
+
+class _Context:
+    def __init__(self, names: set[str], modules: set[str], factories: frozenset[str]) -> None:
+        self.names = names
+        self.modules = modules
+        self.factories = factories
+        self.decorators: set[int] = set()
+
+
+def _local_callee(call: ast.Call) -> str | None:
+    """The name a call targets for ``name(...)``, ``self.name(...)`` or ``cls.name(...)``."""
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id in {"self", "cls"}
+    ):
+        return call.func.attr
+    return None
+
+
+def _retrying_block(node: ast.With | ast.AsyncWith, context: _Context) -> bool:
+    """Whether a ``with`` opens a canonical object or a client from a retrying factory."""
+    for item in node.items:
+        if _uses(item.context_expr, context.names, context.modules):
+            return True
+        for sub in ast.walk(item.context_expr):
+            if isinstance(sub, ast.Call) and _call_verb(sub) in context.factories:
+                return True
+    return False
+
+
 def _walk(
     node: ast.AST, functions: tuple[ast.AST, ...], in_canonical_call: bool, context: _Context
-) -> Iterator[tuple[ast.Call, ast.AST | None, bool]]:
-    """Yield each call with its innermost enclosing function and whether a helper wraps it."""
+) -> Iterator[_Site]:
+    """Yield each call with its enclosing functions and whether a retry wraps it."""
     for child in ast.iter_child_nodes(node):
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for decorator in child.decorator_list:
@@ -203,18 +247,48 @@ def _walk(
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             inner = (*functions, child)
         wrapped = in_canonical_call
+        if isinstance(child, (ast.With, ast.AsyncWith)) and _retrying_block(child, context):
+            wrapped = True
         if isinstance(child, ast.Call):
             if id(child) not in context.decorators:
-                yield child, inner[-1] if inner else None, in_canonical_call
+                yield _Site(child, functions, in_canonical_call)
             wrapped = in_canonical_call or _uses(child.func, context.names, context.modules)
         yield from _walk(child, inner, wrapped, context)
 
 
-class _Context:
-    def __init__(self, names: set[str], modules: set[str]) -> None:
-        self.names = names
-        self.modules = modules
-        self.decorators: set[int] = set()
+def _covered_functions(
+    tree: ast.AST, sites: list[_Site], passed: set[str], names: set[str], modules: set[str]
+) -> set[str]:
+    """Names of functions in the file that a retry covers, directly or through their callers.
+
+    A function is covered when it uses a canonical name or is passed to one, or when it has
+    call sites in the file and every one is covered. The last rule runs to a fixed point.
+    """
+    functions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    covered = {
+        node.name for node in functions if node.name in passed or _uses(node, names, modules)
+    }
+    callers: dict[str, list[_Site]] = {}
+    defined = {node.name for node in functions}
+    for site in sites:
+        callee = _local_callee(site.call)
+        if callee in defined:
+            callers.setdefault(callee, []).append(site)
+    changed = True
+    while changed:
+        changed = False
+        for name, calls in callers.items():
+            if name in covered or not all(
+                site.wrapped or any(f.name in covered for f in site.functions) for site in calls
+            ):
+                continue
+            covered.add(name)
+            changed = True
+    return covered
 
 
 def _opt_outs_without_reason(source: str) -> list[int]:
@@ -231,22 +305,54 @@ def _opt_outs_without_reason(source: str) -> list[int]:
     return lines
 
 
-def unretried_server_calls(source: str, path: str) -> list[int]:
+def retrying_factories(sources: Mapping[str, str]) -> frozenset[str]:
+    """Names of the functions in *sources* whose body uses a canonical name.
+
+    A call of one of these, e.g. ``open_daemon_client(...)``, returns a client that retries.
+
+    :param sources: Repo-relative path to Python source for each file in the scanned tree.
+    :returns: The factory function names.
+    """
+    factories: set[str] = set()
+    for path, source in sources.items():
+        if _MENTIONS_CANONICAL.search(source) is None:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        names, modules = _canonical_names(tree, _module_name(path), path)
+        factories.update(
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and _uses(node, names, modules)
+        )
+    return frozenset(factories)
+
+
+def unretried_server_calls(
+    source: str, path: str, factories: frozenset[str] = frozenset()
+) -> list[int]:
     """Return the first line of each server call in *source* that no retry helper covers.
 
     :param source: Python source of the file.
     :param path: Repo-relative path, e.g. ``"omnigent/runner/app.py"``; it decides how
         relative imports resolve and whether SDK rules apply.
+    :param factories: Retrying factory names from :func:`retrying_factories`, pre-passed
+        over the whole scanned tree.
     :returns: Sorted line numbers, plus the line of any opt-out that lacks a reason.
     """
     tree = ast.parse(source)
     names, modules = _canonical_names(tree, _module_name(path), path)
-    context = _Context(names, modules)
+    context = _Context(names, modules, factories)
     passed = _passed_to_canonical(tree, names, modules)
     httpx_aliases = _httpx_aliases(tree)
     disabled = disabled_rules_by_line(source)
+    sites = list(_walk(tree, (), False, context))
+    covered = _covered_functions(tree, sites, passed, names, modules)
     lines = set()
-    for call, function, wrapped in _walk(tree, (), False, context):
+    for call, functions, wrapped in sites:
         if wrapped or not _is_server_call(call):
             continue
         if path.startswith(SDK_ROOT) and not (
@@ -255,9 +361,7 @@ def unretried_server_calls(source: str, path: str) -> list[int]:
             and call.func.value.id in httpx_aliases
         ):
             continue  # The SDK's own client sends through its caller's transport.
-        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
-            function.name in passed or _uses(function, names, modules)
-        ):
+        if any(function.name in covered for function in functions):
             continue
         if RULE_NAME in disabled.get(call.lineno, ()):
             continue
@@ -296,22 +400,31 @@ def _scanned(name: str) -> bool:
     )
 
 
-def _file_lines(name: str) -> tuple[str, list[int]]:
+def _read(name: str) -> str | None:
     try:
-        source = Path(name).read_text()
-        # Most modules never name a /v1 route; skip parsing them.
-        if "/v1" not in source and RULE_NAME not in source:
-            return name, []
-        return name, unretried_server_calls(source, name)
-    except (OSError, SyntaxError, UnicodeDecodeError):
-        return name, []
+        return Path(name).read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def scan() -> dict[str, list[int]]:
     """Map each scanned file with unretried server calls to their lines."""
     output = subprocess.check_output(["git", "ls-files", "-z", *SCANNED_ROOTS])
     names = sorted(name for name in output.decode().split("\0") if name and _scanned(name))
-    return {name: lines for name, lines in map(_file_lines, names) if lines}
+    sources = {name: source for name in names if (source := _read(name)) is not None}
+    factories = retrying_factories(sources)
+    found = {}
+    for name, source in sources.items():
+        # Most modules never name a /v1 route; skip parsing them.
+        if "/v1" not in source and RULE_NAME not in source:
+            continue
+        try:
+            lines = unretried_server_calls(source, name, factories)
+        except SyntaxError:
+            continue
+        if lines:
+            found[name] = lines
+    return found
 
 
 def check() -> list[str]:

@@ -128,6 +128,80 @@ async def fetch(client):
     assert _flagged(source) == []
 
 
+_FACTORY_MODULE = """\
+from contextlib import asynccontextmanager
+
+import httpx
+
+from omnigent.sdk_rate_limit import RateLimitRetryTransport
+
+
+@asynccontextmanager
+async def open_daemon_client(base_url):
+    transport = RateLimitRetryTransport(httpx.AsyncHTTPTransport())
+    async with httpx.AsyncClient(base_url=base_url, transport=transport) as client:
+        yield client
+"""
+
+
+def _flagged_with_factories(source: str) -> list[int]:
+    factories = lint.retrying_factories({"omnigent/host/daemon_launch.py": _FACTORY_MODULE})
+    return lint.unretried_server_calls(source, _RUNNER, factories)
+
+
+def test_a_helper_whose_callers_all_pass_a_retrying_factory_client_passes() -> None:
+    source = """\
+async def post_events(client, session_id):
+    return await client.post(f"/v1/sessions/{session_id}/events", json={})
+
+
+async def send_all(client, session_ids):
+    for session_id in session_ids:
+        await post_events(client, session_id)
+
+
+async def run(base_url, session_ids):
+    async with open_daemon_client(base_url) as client:
+        await send_all(client, session_ids)
+"""
+    assert _flagged(source) == [2]
+    assert _flagged_with_factories(source) == []
+
+
+def test_a_helper_also_called_from_a_plain_client_stays_flagged() -> None:
+    source = """\
+async def post_events(client, session_id):
+    return await client.post(f"/v1/sessions/{session_id}/events", json={})
+
+
+async def retried(base_url, session_id):
+    async with open_daemon_client(base_url) as client:
+        await post_events(client, session_id)
+
+
+async def plain(base_url, session_id):
+    async with open_server_client(base_url) as client:
+        await post_events(client, session_id)
+"""
+    assert _flagged_with_factories(source) == [2]
+
+
+def test_a_nested_function_in_a_covered_outer_function_passes() -> None:
+    source = """\
+from omnigent.server_rejection import RateLimitRetryingClient
+
+
+def session_import(base_url, body):
+    client = RateLimitRetryingClient(base_url=base_url)
+
+    async def _create():
+        return await client.post("/v1/sessions", json=body)
+
+    return _create()
+"""
+    assert _flagged(source) == []
+
+
 def test_an_opt_out_needs_a_reason() -> None:
     source = """\
 async def probe(client):
