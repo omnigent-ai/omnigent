@@ -1,19 +1,18 @@
 """E2E: a turn whose agent-spec fetch is rate limited is answered once the limit lifts.
 
-A host-launched runner fetches its session's agent spec
-(``GET /v1/sessions/{id}/agent/contents``) for a turn when it holds no copy, as on
-the turn after the message a session was created with. When the server, or a
-proxy in front of it, rate limits that fetch with HTTP 429, the runner must wait
-the limit out and run the turn, rather than fail the turn and leave the message
-unanswered.
+A host-launched runner keeps the agent spec its session started with, and fetches
+it again (``GET /v1/sessions/{id}/agent/contents``) for a turn whose agent revision
+changed, as after the agent is reinstalled. When the server, or a proxy in front of
+it, rate limits that fetch with HTTP 429, the runner must wait the limit out and run
+the turn, rather than fail the turn and leave the message unanswered.
 
 The test puts a real TCP proxy in front of the e2e ``live_server`` and connects a
 real host daemon through it, so the host and its runner reach the server only
 through the proxy. The proxy forwards every plain HTTP request with
 ``Connection: close``, so it sees each request's head, and pipes WebSocket
 upgrades (the tunnels) unchanged. While a limit lasts, it answers the spec fetch
-with 429 and ``Retry-After: 1``. A first turn shows the path works; a second
-turn is sent while the spec fetch is limited for 20 s.
+with 429 and ``Retry-After: 1``. A first turn shows the path works; the agent is
+then reinstalled, and a second turn is sent while the spec fetch is limited for 20 s.
 
 Run with::
 
@@ -36,14 +35,14 @@ from urllib.parse import urlparse
 import httpx
 import pytest
 
+from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.host import isolated_host
 from tests._helpers.polling import poll_until
 from tests.e2e.conftest import (
+    build_agent_bundle,
     configure_mock_llm,
-    lookup_agent_id,
     poll_session_until_terminal,
     send_user_message_to_session,
-    upload_agent,
 )
 from tests.e2e.helpers import final_assistant_text
 from tests.e2e.test_runner_token_mint_429_e2e import _runner_log_tail
@@ -165,13 +164,12 @@ class _SpecFetchLimiter:
         self._server.server_close()
 
 
-def _write_agent(root: Path) -> Path:
+def _write_agent(agent_dir: Path, prompt: str) -> Path:
     """An openai-agents agent with a sub-agent tool, like the bundled hello_world example."""
-    agent_dir = root / f"spec-429-agent-{uuid.uuid4().hex[:6]}"
-    agent_dir.mkdir()
+    agent_dir.mkdir(exist_ok=True)
     (agent_dir / f"{agent_dir.name}.yaml").write_text(
         f"name: {agent_dir.name}\n"
-        "prompt: Follow the user's instruction exactly.\n"
+        f"prompt: {prompt}\n"
         "executor:\n"
         "  harness: openai-agents\n"
         "  model: gpt-5.4\n"
@@ -184,6 +182,17 @@ def _write_agent(root: Path) -> Path:
         "      model: gpt-5.4\n"
     )
     return agent_dir
+
+
+def _install(http_client: httpx.Client, agent_dir: Path) -> str:
+    """Install (or reinstall) *agent_dir* as the caller's agent; return its id."""
+    response = http_client.post(
+        "/v1/agents",
+        headers={"Origin": OMNIGENT_INTERNAL_WS_ORIGIN},
+        files={"bundle": ("agent.tar.gz", build_agent_bundle(agent_dir), "application/gzip")},
+    )
+    assert response.is_success, f"install failed: HTTP {response.status_code} {response.text}"
+    return response.json()["id"]
 
 
 def _message(marker: str) -> dict[str, object]:
@@ -234,14 +243,17 @@ def test_turn_with_a_rate_limited_spec_fetch_is_answered_after_the_limit(
             env={"OPENAI_BASE_URL": f"{mock_llm_server_url}/v1", "OPENAI_API_KEY": "mock-key"},
             ready=lambda host: host.wait_online(http_client, timeout=60),
         ) as host:
-            agent_name = upload_agent(http_client, _write_agent(tmp_path))
+            agent_dir = tmp_path / f"spec-429-agent-{uuid.uuid4().hex[:6]}"
+            agent_id = _install(
+                http_client, _write_agent(agent_dir, "Follow the user's instruction exactly.")
+            )
             workspace = tmp_path / "workspace"
             workspace.mkdir()
             # The session starts with its first message, as the web composer's new chat does.
             created = http_client.post(
                 "/v1/sessions",
                 json={
-                    "agent_id": lookup_agent_id(http_client, agent_name),
+                    "agent_id": agent_id,
                     "host_id": host.host_id,
                     "workspace": str(workspace),
                     "initial_items": [_message(markers["WARM"])],
@@ -250,9 +262,15 @@ def test_turn_with_a_rate_limited_spec_fetch_is_answered_after_the_limit(
             assert created.is_success, f"create failed: HTTP {created.status_code} {created.text}"
             session_id = created.json()["id"]
 
-            # Positive control: that first turn, whose spec fetch goes through, is answered.
+            # Positive control: that first turn, with no limit in the way, is answered.
             poll_until(lambda: _replied(http_client, session_id, markers["WARM"]), timeout_s=120)
 
+            # The runner keeps the spec its session started with; a reinstall gives the agent
+            # a new revision, so the next turn has to fetch the bundle again.
+            reinstalled = _install(
+                http_client, _write_agent(agent_dir, "Follow the user's instructions exactly.")
+            )
+            assert reinstalled == agent_id
             proxy.limit(_LIMIT_S)
             limited_at = time.monotonic()
             held = _turn(http_client, session_id, markers["HELD"])
