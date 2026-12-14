@@ -134,72 +134,30 @@ def test_construction_touches_no_storage() -> None:
 # ── Files API collisions ───────────────────────────────────
 
 
-def test_a_collision_the_sdk_reports_as_a_logger_failure_still_conflicts() -> None:
-    # Some SDK versions fail reporting a lost create race with a TypeError from
-    # the request logger; the file the winner wrote decides the outcome. The
-    # collision is set at the SDK boundary — the pre-existence probe misses,
-    # so the upload itself meets the winner's file — and the differing bytes
-    # answer Conflict with the winner's file standing.
-    from databricks.sdk.errors import NotFound as SdkNotFound
-
+@pytest.mark.parametrize("fault", ["lost", "persisted", "collision"])
+def test_an_sdk_logger_failure_is_answered_by_the_file_it_left(fault: str) -> None:
+    # Some SDK versions raise a TypeError from the request logger around an
+    # upload; what the path holds afterwards decides the answer. A lost upload
+    # is retried; one the store kept is this upload's own success; a collision
+    # met at the SDK boundary (the pre-existence probe missed) is a Conflict.
     store, files_api, _ = make_volume_space_store(upload_conflict_raises=TypeError)
-    files = store.space_files(store.create(ALICE, "Board").id)
-    files.mkdirs("data")
-    files.create_json("data/x.json", {"n": 1})
-    real_metadata = files_api.get_metadata
-    missed = {"once": False}
-
-    def missing_once_metadata(path: str) -> None:  # type: ignore[no-untyped-def]
-        if not missed["once"] and path.endswith("/data/x.json"):
-            missed["once"] = True  # The probe misses; the upload collides.
-            raise SdkNotFound(f"no file at {path}")
-        return real_metadata(path)
-
-    files_api.get_metadata = missing_once_metadata  # type: ignore[method-assign]
-    with pytest.raises(Conflict):
-        files.create_json("data/x.json", {"n": 2})
-    files_api.get_metadata = real_metadata
-    assert files.read_json("data/x.json") == {"n": 1}
-
-
-def test_an_absent_file_the_sdk_persisted_before_failing_its_report_is_ours() -> None:
-    # The other half of the logger failure: an initially absent file the SDK
-    # stored before its logger raised is this upload's own success.
-    store, files_api, _ = make_volume_space_store()
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("data")
-    real_upload = files_api.upload
-    reported = {"failed": False}
-
-    def unreported_upload(path: str, contents: object, *, overwrite: bool = False) -> None:
-        if not reported["failed"] and path.endswith("x.json") and not overwrite:
-            reported["failed"] = True
-            real_upload(path, contents, overwrite=overwrite)
-            raise TypeError("the request logger failed after the store saved the file")
-        return real_upload(path, contents, overwrite=overwrite)
-
-    files_api.upload = unreported_upload
-    handle.create_json("data/x.json", {"n": 1})
-    files_api.upload = real_upload
-    assert handle.read_json("data/x.json") == {"n": 1}
-
-
-def test_a_logger_failure_that_left_no_file_is_retried() -> None:
-    store, files_api, _ = make_volume_space_store()
-    handle = store.space_files(store.create(ALICE, "Board").id)
-    handle.mkdirs("data")
-    real_upload = files_api.upload
-    once = {"failed": False}
-
-    def failing_upload(path: str, contents: object, *, overwrite: bool = False) -> None:
-        if not once["failed"] and path.endswith("x.json"):
-            once["failed"] = True
-            raise TypeError("the request logger failed")
-        real_upload(path, contents, overwrite=overwrite)
-
-    files_api.upload = failing_upload
-    handle.create_json("data/x.json", {"n": 1})
-    assert handle.read_json("data/x.json") == {"n": 1}
+    if fault == "collision":
+        handle.create_json("data/x.json", {"n": 1})
+        files_api.missed_probes.append("/data/x.json")
+        with pytest.raises(Conflict):
+            handle.create_json("data/x.json", {"n": 2})
+        assert handle.read_json("data/x.json") == {"n": 1}, "the winner's file stands"
+        assert files_api.missed_probes == [], "the probe missed"
+        return
+    if fault == "lost":
+        files_api.lost_uploads = 1
+    else:
+        files_api.unreported_uploads = 1
+    handle.create_json("data/x.json", {"n": 2})
+    assert handle.read_json("data/x.json") == {"n": 2}
+    assert files_api.lost_uploads == files_api.unreported_uploads == 0, "the fault fired"
 
 
 def test_a_file_and_a_directory_cannot_be_created_at_one_path_together(
@@ -530,7 +488,9 @@ def test_drain_notes_are_held_one_instance_at_a_time(db_uri: str) -> None:
         engine.dispose()
 
 
-def test_incomplete_notes_do_not_starve_a_later_small_one() -> None:
+def test_incomplete_notes_do_not_starve_a_later_small_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Eight pending notes whose trees exceed one step's shared budget still
     # leave a later small note room in the same step.
     store, files, _ = make_volume_space_store(maintain=False)
@@ -562,6 +522,42 @@ def test_incomplete_notes_do_not_starve_a_later_small_one() -> None:
         steps += 1
         assert steps < 100
     assert not [path for path in files.tree() if "/.trash/" in path]
+
+    # A retained prefix longer than the cursor remembers still cannot fence a
+    # later note out: past the cap the scanned prefix is kept as a count, so
+    # the scan keeps moving forward instead of starting over.
+    monkeypatch.setattr(volume_module, "_DRAIN_NOTE_CANDIDATES", 2)
+    monkeypatch.setattr(volume_module, "_DRAIN_CURSOR_MAX", 4)
+
+    def notes() -> set[str]:
+        return {
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        }
+
+    elsewhere = f"{VOLUME_ROOT}/spaces/{owner.id}/files"
+    for number in range(10):
+        filler = store.space_files(store.create(ALICE, f"Filler {number}").id)
+        filler.mkdirs("cards")
+        filler.create_json("cards/x.json", {"n": number})
+        before = notes()
+        filler.delete_tree("cards")
+        (note,) = notes() - before
+        plan = json.loads(store._download(note))
+        plan["doomed"] = elsewhere  # Names another scope: retained, never acted on.
+        store._upload(note, json.dumps(plan).encode("utf-8"), overwrite=True)
+    late = store.create(ALICE, "Late")
+    late_files = store.space_files(late.id)
+    late_files.mkdirs("cards")
+    late_files.create_json("cards/x.json", {"n": 1})
+    late_files.delete_tree("cards")
+    for _ in range(20):
+        if not [path for path in files.tree() if f"/spaces/{late.id}/files/cards" in path]:
+            break
+        store._drain_step()
+    assert not [path for path in files.tree() if f"/spaces/{late.id}/files/cards" in path]
+    assert len(notes()) == 10, "the retained notes stay"
 
 
 def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> None:
@@ -1988,22 +1984,33 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     assert plan["generation"] == 0, "the note dooms the generation-0 tree"
     plan["doomed"] = f"{live_root}/old.g1"  # the live generation's tree
     store._upload(live_note, json.dumps(plan).encode("utf-8"), overwrite=True)
+
     # Generous steps walk past every retained note — the candidate window
     # widens by what the cursor remembers — so the forged note is truly
     # reached and rejected, not merely fenced out of a listing.
+    def rejected(note_path: str) -> bool:
+        return note_path.rsplit("/", 1)[-1] in store._drain_examined
+
     for _ in range(4):
         store._drain_step(reads=4000)
+    assert rejected(live_note), "the forged note was reached and rejected"
     assert live_files.read_json("data/old/fresh.json") == {"n": 2}, "the live tree stands"
 
-    # A same-length sibling name with a generation suffix is not the logical
-    # name either: every segment must match its part in full.
+    # A same-length sibling name at the declared generation is not the
+    # logical name either: every segment must match its part in full. A
+    # fresh deletion's own note carries the forgery, so it is validated anew.
     files.write_raw(f"{live_root}/olq.g1/x.json", b"{}")
+    before_sibling = trash_notes()
+    live_files.delete_tree("data/old")  # dooms generation 1, the declared one
+    sibling_note = (trash_notes() - before_sibling).pop()
+    plan = json.loads(store._download(sibling_note))
+    assert plan["generation"] == 1, "the note dooms the generation-1 tree"
     plan["doomed"] = f"{live_root}/olq.g1"
-    store._upload(live_note, json.dumps(plan).encode("utf-8"), overwrite=True)
+    store._upload(sibling_note, json.dumps(plan).encode("utf-8"), overwrite=True)
     for _ in range(4):
         store._drain_step(reads=4000)
+    assert rejected(sibling_note), "the sibling forgery was reached and rejected"
     assert f"{live_root}/olq.g1/x.json" in files.tree(), "the sibling content stands"
-    assert live_files.read_json("data/old/fresh.json") == {"n": 2}
 
     # A note whose doomed path is valid but whose saved frontier escapes the
     # retired tree through a `..` component — the transport normalizes it, so
@@ -2012,24 +2019,24 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     # directory survive, and the note is kept.
     escape = store.create("grace@example.com", "Escape")
     escape_files = store.space_files(escape.id)
-    escape_files.mkdirs("data/old")
-    escape_files.create_json("data/old/x.json", {"n": 1})
     escape_files.mkdirs("data/keep")
     escape_files.create_json("data/keep/live.json", {"n": 2})
-    before_escape = trash_notes()
-    escape_files.delete_tree("data/old")
-    escape_note = (trash_notes() - before_escape).pop()
-    plan = json.loads(store._download(escape_note))
-    doomed_tree = plan["doomed"]
-    assert escape_files.read_json("data/keep/live.json") == {"n": 2}
-    for frontier in (f"{doomed_tree}/../keep", f"{doomed_tree}//x"):
-        plan["frontier"] = [frontier]
+    for number, escaping in enumerate(("/../keep", "//x")):
+        # Each corruption rides a fresh deletion's own note.
+        escape_files.mkdirs(f"data/old{number}")
+        escape_files.create_json(f"data/old{number}/x.json", {"n": 1})
+        before_escape = trash_notes()
+        escape_files.delete_tree(f"data/old{number}")
+        escape_note = (trash_notes() - before_escape).pop()
+        plan = json.loads(store._download(escape_note))
+        plan["frontier"] = [plan["doomed"] + escaping]
         store._upload(escape_note, json.dumps(plan).encode("utf-8"), overwrite=True)
         for _ in range(4):
             store._drain_step(reads=4000)
-        assert escape_files.read_json("data/keep/live.json") == {"n": 2}, frontier
-        assert escape_files.list_paths("data") == ["keep"], frontier
-    assert escape_note in files.tree(), "the corrupt-frontier note is kept"
+        assert rejected(escape_note), escaping
+        assert escape_note in files.tree(), "the corrupt-frontier note is kept"
+        assert escape_files.read_json("data/keep/live.json") == {"n": 2}, escaping
+        assert escape_files.list_paths("data") == ["keep"], escaping
 
 
 def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:

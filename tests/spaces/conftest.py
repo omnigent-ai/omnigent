@@ -439,16 +439,14 @@ def _selected_volume_store(item: pytest.Item) -> bool:
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep the volume store's parametrization to the files that exercise it."""
-    kept = [
-        item
-        for item in items
-        if not _selected_volume_store(item)
-        or (
+    kept: list[pytest.Item] = []
+    deselected: list[pytest.Item] = []
+    for item in items:
+        keep = not _selected_volume_store(item) or (
             Path(item.fspath).name in _VOLUME_STORE_TEST_FILES
             and getattr(item, "originalname", item.name) not in _LOCAL_ONLY_CASES
         )
-    ]
-    deselected = [item for item in items if item not in kept]
+        (kept if keep else deselected).append(item)
     if deselected:
         config.hook.pytest_deselected(items=deselected)
     items[:] = kept

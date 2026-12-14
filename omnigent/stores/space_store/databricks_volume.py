@@ -221,7 +221,7 @@ _DRAIN_NOTES_PER_STEP = 8
 _DRAIN_NOTE_CANDIDATES = 32
 # How many retained notes one instance remembers scanning past: the listing
 # window widens by that count, so a retained prefix cannot occupy it. Beyond
-# the cap the cursor resets and the scan starts over.
+# the cap the scanned prefix is kept as a count and the names are dropped.
 _DRAIN_CURSOR_MAX = 1024
 # Drains one instance may hold a note's session at once: each also opens a
 # second short session to validate the note, so this many keep at most
@@ -511,6 +511,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         # Notes this instance scanned and retained without progress: the next
         # step's candidate window starts past them instead of re-reading them.
         self._drain_examined: set[str] = set()
+        self._drain_skip = 0
         # This thread's open lease and the lock keys it holds, with how deeply.
         self._held = threading.local()
         # This thread's nesting of record-lock scopes: the piggybacked
@@ -1447,13 +1448,18 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         try:
             examined = self._drain_examined
             if len(examined) >= _DRAIN_CURSOR_MAX:
-                examined.clear()  # A pathological prefix: scan from the top again.
+                # A long retained prefix: keep scanning forward past it by count.
+                self._drain_skip += len(examined)
+                examined.clear()
+            skip = self._drain_skip
+            bound = skip + _DRAIN_NOTE_CANDIDATES + len(examined)
             try:
-                candidates = self._list_directory(
-                    self._join(_TRASH_DIR), bound=_DRAIN_NOTE_CANDIDATES + len(examined)
-                )
+                candidates = self._list_directory(self._join(_TRASH_DIR), bound=bound)
             except (_BudgetSpent, NotFound):
                 return 0
+            if skip and len(candidates) <= skip:
+                self._drain_skip = skip = 0  # The listing ends inside the prefix: wrap.
+            candidates = candidates[skip:]
             # A retained note occupies its listing slot forever, so the window
             # widens past the ones this instance already scanned and kept, and
             # a retained note spends no part of the step's note allowance.
@@ -1496,6 +1502,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                     self._drain_admission.release()
             if progressed:
                 examined.clear()  # The trash changed: rescan from the top.
+                self._drain_skip = 0
             return removed
         finally:
             self._drain_budget.state = None

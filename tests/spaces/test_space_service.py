@@ -24,6 +24,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
 )
+from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests.spaces.conftest import DATA_EDIT, EDIT, READ, Fixture, HookedFiles, person
 
 CARDS = {
@@ -845,11 +846,9 @@ def test_publishing_waits_out_a_discard_that_is_checking(
 ) -> None:
     # Another tab publishes while the discard has checked and is deleting: the publish
     # can't land between the two, so it is told the space is busy, not silently lost.
-    import omnigent.stores.space_store.databricks_volume as volume_module
     import omnigent.stores.space_store.local as local_module
 
     monkeypatch.setattr(local_module, "_EXCLUSIVE_WAIT_S", 0.05)
-    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
     service = spaces.service()
     app, revision = _blank(service)
     other_tab = spaces.service()
@@ -3054,22 +3053,13 @@ def test_deleting_a_referenced_record_reads_only_the_records_that_name_it(
     )
     listed: list[str] = []
     for name in ("list_paths", "list_page"):
-        original = getattr(HookedFiles, name)
+        original = getattr(LocalSpaceFiles, name)
 
         def counting(self, path, *args, _original=original, **kwargs):  # type: ignore[no-untyped-def]
             listed.append(path)
             return _original(self, path, *args, **kwargs)
 
-        monkeypatch.setattr(HookedFiles, name, counting)
-    # The native batch forwarders run beside the per-path methods, so their
-    # work is recorded too: each batched path counts as one read or listing.
-    listed_original = HookedFiles.list_paths_batch
-
-    def counting_listed_batch(self, paths, *args, **kwargs):  # type: ignore[no-untyped-def]
-        listed.extend(paths)
-        return listed_original(self, paths, *args, **kwargs)
-
-    monkeypatch.setattr(HookedFiles, "list_paths_batch", counting_listed_batch)
+        monkeypatch.setattr(LocalSpaceFiles, name, counting)
 
     rpc(service, app, "delete", id="quiet", if_version=quiet["version"], operation_id="d-q")
 
@@ -3079,20 +3069,13 @@ def test_deleting_a_referenced_record_reads_only_the_records_that_name_it(
     # More dependents than one change may touch are refused, not cut short, after reading
     # one more entry than that and listing no index directory, however many there are.
     read: list[str] = []
-    original_read = HookedFiles.read_json
+    original_read = LocalSpaceFiles.read_json
 
     def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
         read.append(path)
         return original_read(self, path, *args, **kwargs)
 
-    monkeypatch.setattr(HookedFiles, "read_json", counting_read)
-    read_original = HookedFiles.read_json_batch
-
-    def counting_read_batch(self, paths, *args, **kwargs):  # type: ignore[no-untyped-def]
-        read.extend(paths)
-        return read_original(self, paths, *args, **kwargs)
-
-    monkeypatch.setattr(HookedFiles, "read_json_batch", counting_read_batch)
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
     listed.clear()
     with pytest.raises(CapacityExceeded):
         rpc(service, app, "delete", id="busy", if_version=busy["version"], operation_id="d-b")

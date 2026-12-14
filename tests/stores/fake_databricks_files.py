@@ -130,6 +130,9 @@ class FakeDatabricksFiles:
         # still recorded in ``calls``, like the real SDK making the call.
         self.directory_delete_failures = 0
         self.unreported_uploads = 0
+        self.lost_uploads = 0
+        # Path suffixes whose next metadata probe misses once, as a race does.
+        self.missed_probes: list[str] = []
         # How many listing entries callers have consumed, so a test can assert
         # a bounded step never drains an unbounded iterator.
         self._listed_entries = 0
@@ -210,6 +213,10 @@ class FakeDatabricksFiles:
         data = contents.read() if hasattr(contents, "read") else contents
         assert isinstance(data, bytes)
         with self._lock:
+            if self.lost_uploads > 0:
+                # Nothing stored; the SDK's request logger then failed.
+                self.lost_uploads -= 1
+                raise TypeError("the request logger failed")
             found = self._get(file_path)
             if found is not None and found.is_directory:
                 raise _sdk_errors().ResourceConflict(f"a directory is at {file_path}")
@@ -267,6 +274,10 @@ class FakeDatabricksFiles:
         self._gated(file_path)
         self._calls.append(f"get_metadata:{file_path}")
         with self._lock:
+            missed = next((end for end in self.missed_probes if file_path.endswith(end)), None)
+            if missed is not None:
+                self.missed_probes.remove(missed)
+                raise _sdk_errors().NotFound(f"no file at {file_path}")
             found = self._get(file_path)
             if found is None or found.is_directory:
                 raise _sdk_errors().NotFound(f"no file at {file_path}")

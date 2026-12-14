@@ -274,6 +274,15 @@ pointers, and a cold owner's `data.v1.list` about one call per entry. The
 document layer's capacity probes (64 create-only slot reads per record) make a
 write request take 15–40 s end to end; that cost sits above this store.
 
+With `spaces` on, the store opens its own lazy pool of at most 16 Lakebase
+connections per app instance, with no overflow, beside the app's own pool, so
+R replicas hold at most 16 × R of them. A record create makes about 76 short
+lock statements (each file or directory operation inside it takes its locks
+in a savepoint and releases them when it ends) and keeps one connection for
+its whole write, about 320 Files API calls. Concurrent writes, not request
+rate, set that occupancy: an instance serves up to 16 writes at once, and a
+further one waits up to 15 s for a connection, then answers busy.
+
 ## Configuration reference
 
 Environment variables read by `src/app.py`:

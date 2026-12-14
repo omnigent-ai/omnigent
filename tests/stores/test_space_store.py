@@ -329,6 +329,8 @@ def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
         for thread in threads:
             thread.join()
         assert failures == [], (trial, failures)
+        if case.kind == "local":
+            assert not (case.root / "spaces" / space.id).exists(), trial
         case.drain_to_completion()
         assert not case.space_scope_files(space.id), trial
         assert store.get(space.id) is None
@@ -963,6 +965,8 @@ def test_batch_reads_answer_each_path_as_reading_it_alone_does(
 
     # A re-created directory — the live generation address — reads back
     # as corrupt data, matching a directory read on either store.
+    files.mkdirs("data/swap")
+    files.create_json("data/swap/old.json", {"n": 1})
     files.delete_tree("data/swap")
     files.mkdirs("data/swap")
     with pytest.raises(CorruptData, match="found a directory"):
