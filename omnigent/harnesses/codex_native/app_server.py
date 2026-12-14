@@ -121,6 +121,7 @@ from omnigent.inner.databricks_executor import (
 )
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
     harness_stderr_capture_enabled,
@@ -330,13 +331,14 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Pre-approve session self-management so it can run without an interactive prompt.
-# Automation mutations still require Omnigent's server-side human approval.
+#: Pre-approve session self-management and the unattended journal, timer and reminder
+# tools. Automation mutations still require Omnigent's server-side human approval.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
     "sys_session_compact",
     "sys_session_rename",
     "sys_scheduled_task_create",
     "sys_scheduled_task_update",
+    *UNPROMPTED_OMNIGENT_TOOLS,
 )
 
 #: Additionally pre-approved for an auto-harness Smart Routing session, whose

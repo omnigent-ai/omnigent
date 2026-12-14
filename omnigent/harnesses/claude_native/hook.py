@@ -23,6 +23,7 @@ from omnigent.harnesses.claude_native.bridge import (
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
+    UNPROMPTED_CLAUDE_TOOLS,
     _offset_after_last_main_reply,
     approval_wait_marker_path,
     hold_approval_wait_marker,
@@ -1036,6 +1037,9 @@ def _main_permission_request(argv: list[str]) -> int:
     """
     Forward one Claude ``PermissionRequest`` hook to the active Omnigent session.
 
+    Plan mode's prompt for one of :data:`UNPROMPTED_CLAUDE_TOOLS` is allowed with the
+    input unchanged instead, which Claude re-checks against explicit ask and deny rules.
+
     :param argv: CLI argv after the ``permission-request`` subcommand,
         e.g. ``["--bridge-dir", "/tmp/x", "--omnigent-server-url",
         "http://127.0.0.1:8787"]``.
@@ -1054,6 +1058,20 @@ def _main_permission_request(argv: list[str]) -> int:
         return 0
     if not isinstance(payload, dict):
         print("omnigent claude permission hook: expected JSON object", file=sys.stderr)
+        return 0
+    if _is_plan_mode_prompt_for_unprompted_tool(payload):
+        # An allow with updatedInput makes Claude re-check its deny and ask rules, so an
+        # explicit ask still shows its prompt; plain plan mode no longer does.
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "allow", "updatedInput": payload["tool_input"]},
+                    }
+                }
+            )
+        )
         return 0
     bridge_dir = Path(args.bridge_dir)
     session_id = read_active_session_id(bridge_dir)
@@ -1112,6 +1130,25 @@ def _main_permission_request(argv: list[str]) -> int:
         return 0
     sys.stdout.write(resp.text)
     return 0
+
+
+def _is_plan_mode_prompt_for_unprompted_tool(payload: Mapping[str, object]) -> bool:
+    """
+    Whether *payload* is Claude's plan-mode prompt for a tool that runs without one.
+
+    Other modes already run these tools through allow rules, so a prompt there comes
+    from an explicit ask rule and still goes to the person.
+
+    :param payload: The ``PermissionRequest`` hook input, e.g.
+        ``{"permission_mode": "plan", "tool_name": "mcp__omnigent__sys_timer_set",
+        "tool_input": {"seconds": 60}}``.
+    :returns: ``True`` when the hook may allow the call for Claude to re-check.
+    """
+    return (
+        payload.get("permission_mode") == "plan"
+        and payload.get("tool_name") in UNPROMPTED_CLAUDE_TOOLS
+        and isinstance(payload.get("tool_input"), dict)
+    )
 
 
 def _skip_httpx_cli_import() -> None:

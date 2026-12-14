@@ -769,8 +769,13 @@ def _reminder_review(arguments: dict[str, object], policy: str = "ask_on_schedul
     )
 
 
-# The review, and the check that replaces it where the session's mode doesn't ask.
-_REMINDER_POLICIES = ["ask_on_scheduled_task_change", "check_scheduled_task_change"]
+# The review, the check that replaces it where the session's mode doesn't ask, and the
+# native Claude Code and Codex review, which runs a valid reminder without asking.
+_REMINDER_POLICIES = [
+    "ask_on_scheduled_task_change",
+    "check_scheduled_task_change",
+    "ask_on_scheduled_task_change_except_reminders",
+]
 
 
 def _resolved_minute(local: datetime) -> str:
@@ -833,6 +838,33 @@ def test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text() -> No
     assert other["result"] == "ASK", other
     assert f"set a reminder for this session {_resolved_minute(tokyo)}." in other["reason"]
     assert shown not in other["reason"]
+
+
+def test_the_native_review_runs_a_valid_reminder_and_still_asks_for_a_scheduled_task() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change_except_reminders
+
+    local, _ = _nine_am_pacific_two_days_out()
+    for timing in ({"delay_seconds": 2700}, {"at": local.isoformat()}):
+        reminder = _reminder_review(
+            {"message": "Check CI.", **timing}, "ask_on_scheduled_task_change_except_reminders"
+        )
+        assert reminder == {"result": "ALLOW"}
+    create = ask_on_scheduled_task_change_except_reminders(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {
+                "arguments": {
+                    "name": "nightly triage",
+                    "prompt": "Triage new issues.",
+                    "permission_mode": None,
+                    "rrule": "FREQ=DAILY;BYHOUR=9",
+                },
+            },
+        }
+    )
+    assert create["result"] == "ASK"
+    assert "nightly triage" in create["reason"]
 
 
 @pytest.mark.parametrize("policy", _REMINDER_POLICIES)

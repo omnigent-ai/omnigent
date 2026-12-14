@@ -219,6 +219,12 @@ def test_scheduled_task_review_follows_the_session_mode(
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
     assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    # Native Claude Code and Codex keep the review for everything but a reminder.
+    function = "ask_on_scheduled_task_change" if reviewed else "check_scheduled_task_change"
+    if reviewed and harness in (_CLAUDE, _CODEX):
+        function = "ask_on_scheduled_task_change_except_reminders"
+    path = engine.policies[1].spec.function.path
+    assert path == f"omnigent.policies.builtins.safety.{function}"
 
 
 @pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
