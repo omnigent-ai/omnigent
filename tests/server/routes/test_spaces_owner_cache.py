@@ -2918,18 +2918,24 @@ def test_a_socket_disconnect_while_its_catch_up_is_queued_releases_the_reservati
 def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A joiner shares the leader's data AND the leader's cursor: a change that commits
-    # between the leader's first collection read and the joiner's join is delivered to the
-    # joiner as the next frame, not skipped past a cursor it never saw.
+    # A joiner shares the leader's load, data AND cursor: the collection is read from storage
+    # once for both, and a change that commits between the leader's first collection read and
+    # the joiner's join is delivered to the joiner as the next frame, not skipped past a
+    # cursor it never saw.
     real_open = io.open
     armed = {"on": False}
     held = threading.Event()
     release = threading.Event()
+    # Each read of the cards collection's order while only snapshot walks run.
+    cards_order_reads: list[str] = []
+    walks_only = {"on": False}
 
     def held_notes_open(file: Any, *args: Any, **kwargs: Any) -> Any:
         # The leader's second collection read is held at the filesystem — the first open
         # of the notes collection's files — across the joiner's join and the commit that
         # lands in between.
+        if walks_only["on"] and "/.order/cards" in str(file):
+            cards_order_reads.append(str(file))
         if armed["on"] and "/notes/" in str(file) and not held.is_set():
             held.set()
             release.wait(10)
@@ -2957,11 +2963,13 @@ def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
         _create(client, space, "Card", "c1")
         _create(client, space, "Note", "n1", collection="notes")
 
-        armed["on"] = True  # setup's own notes writes are done
+        armed["on"] = walks_only["on"] = True  # setup's own notes writes are done
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as leader:
             leader.send_json(_subscribe(space, collections=["cards", "notes"]))
             assert held.wait(10)  # the leader is between its two collection reads
+            walks_only["on"] = False  # the late create reads the order too
             late = _create(client, space, "Late card", "c9")
+            walks_only["on"] = True
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as joiner:
                 joiner.send_json(_subscribe(space, collections=["cards", "notes"]))
                 # Release only once the joiner has provably joined the held load; a
@@ -2971,8 +2979,12 @@ def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
                 release.set()
                 leader_snapshot = leader.receive_json()
                 joiner_snapshot = joiner.receive_json()
-                # The joiner shared the leader's answer: the late card is not in it.
+                walks_only["on"] = False
+                # The joiner shared the leader's answer: the late card is not in it, and a
+                # second walk would have read every order file again.
                 assert joiner_snapshot["collections"] == leader_snapshot["collections"]
+                assert cards_order_reads
+                assert len(set(cards_order_reads)) == len(cards_order_reads), cards_order_reads
                 assert late["id"] not in {
                     record["id"] for record in joiner_snapshot["collections"]["cards"]
                 }
@@ -3173,28 +3185,28 @@ def test_turning_the_feature_off_stops_a_snapshot_between_its_collections(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-    from omnigent.stores.space_store.local import LocalSpaceFiles
-
-    reads: list[str] = []
+    real_open = io.open
+    armed = {"on": False}
+    opened: list[str] = []
     listing = threading.Event()
     release = threading.Event()
-    original_read = LocalSpaceFiles.read_json
 
-    def held_read(self, path: str) -> dict:
-        if "cards" in path and not listing.is_set():
-            # The snapshot's first storage read of the collection; the real read is held.
-            listing.set()
-            release.wait(10)
-        reads.append(path)
-        return original_read(self, path)
+    def held_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if armed["on"]:
+            if "/.order/cards" in str(file) and not listing.is_set():
+                # The snapshot's first storage read of the collection is held at the filesystem.
+                listing.set()
+                release.wait(10)
+            opened.append(str(file))
+        return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(LocalSpaceFiles, "read_json", held_read)
+    monkeypatch.setattr(io, "open", held_open)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
         _create(client, space, "A note", "n1", collection="notes")
-        reads.clear()
+        armed["on"] = True  # setup's own reads are done
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(space, collections=["cards", "notes"]))
@@ -3205,7 +3217,8 @@ def test_turning_the_feature_off_stops_a_snapshot_between_its_collections(
 
     assert closed.value.code == 4404
     # The disable reached the load between its collections: notes was never read.
-    assert not any("notes" in path for path in reads)
+    assert any("/.order/cards" in path for path in opened)
+    assert not any("/notes" in path for path in opened)
 
 
 def test_a_write_that_outlives_the_feature_turning_off_pushes_nothing(
@@ -3249,121 +3262,53 @@ def test_a_write_that_outlives_the_feature_turning_off_pushes_nothing(
     assert [item["id"] for item in listed.json()["result"]["items"]] == [created["id"]]
 
 
-def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
+def test_a_viewer_revoked_while_its_snapshot_load_is_held_is_closed_and_cannot_rejoin_it(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A member's snapshot load is held at the filesystem across a revoke of its grant: the
+    # access re-check closes the socket while the load is still held, and a new socket of the
+    # revoked viewer for the same set is refused instead of joining that load.
     real_open = io.open
     armed = {"on": False}
-    first = threading.Event()
-    first_check = threading.Event()
-    release = threading.Event()
-    walk_threads: set[int] = set()
-    cards_order_reads: list[str] = []  # each storage read of the cards collection's order
+    member_held = threading.Event()
+    member_release = threading.Event()
 
-    def held_order_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        # A snapshot walk's first cards order read is held at the filesystem. Each walk
-        # runs on its own worker thread, so the first thread's read holds the shared
-        # load a second subscriber joins, and the next thread's holds the next viewer's
-        # load across that viewer's revoke. Setup writes create entries, not reads.
-        if armed["on"] and "/.order/cards" in str(file):
-            cards_order_reads.append(str(file))
-            thread = threading.get_ident()
-            if thread not in walk_threads:
-                walk_threads.add(thread)
-                if not first.is_set():
-                    first.set()
-                    release.wait(10)
-                elif not first_check.is_set():
-                    first_check.set()
-                    release.wait(10)
+    def held_notes_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if armed["on"] and "/.order/notes" in str(file) and not member_held.is_set():
+            member_held.set()
+            member_release.wait(10)
         return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(io, "open", held_order_open)
-    from omnigent.server import spaces as spaces_routes
-
-    joined = threading.Event()
-    single_flight_calls = [0]
-    original_single_flight = spaces_routes._single_flight
-
-    def counting_single_flight(inflight, key, load):  # type: ignore[no-untyped-def]
-        task = original_single_flight(inflight, key, load)
-        single_flight_calls[0] += 1
-        if single_flight_calls[0] == 2:
-            # The second subscriber reached the shared load: it joins the first's task.
-            joined.set()
-        return task
-
-    monkeypatch.setattr(spaces_routes, "_single_flight", counting_single_flight)
-    # One loop serves both sockets: the shared load is a task on it, which separate test
-    # portals would not be able to await.
+    monkeypatch.setattr(io, "open", held_notes_open)
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
-        record = _create(client, space, "Ship", "c1")
         _grant_read(client, space, BOB)
-        armed["on"] = True  # setup's writes are done; only snapshot walks count now
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as one:
-            one.send_json(_subscribe(space))
-            assert first.wait(10)
-            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as two:
-                two.send_json(_subscribe(space))
-                # Release only once the second subscriber has provably joined the load.
-                assert joined.wait(10)
-                release.set()
-                first_snapshot = one.receive_json()
-                second_snapshot = two.receive_json()
-                # One load read the collection from storage for both subscribers: a second
-                # walk would have read every order file again.
-                assert cards_order_reads
-                assert len(set(cards_order_reads)) == len(cards_order_reads), cards_order_reads
+        armed["on"] = True  # setup's own reads are done
+        try:
+            with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+                member.send_json(_subscribe(space, collections=["notes"]))
+                assert member_held.wait(10)
+                removed = client.delete(
+                    f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+                )
+                assert removed.status_code == 204, removed.text
+                revoked = member.receive_json()
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    member.receive_json()
+                with pytest.raises(WebSocketDisconnect) as refused:
+                    with client.websocket_connect(
+                        _socket_path(space), headers=_as(BOB)
+                    ) as newcomer:
+                        newcomer.send_json(_subscribe(space, collections=["notes"]))
+                        newcomer.receive_json()
+        finally:
+            member_release.set()
 
-                # The member subscribes to notes — never read before, so its walk reads
-                # cold storage. Its load is held at the filesystem across the revoke.
-                member_held = threading.Event()
-                member_release = threading.Event()
-                member_thread: list[int] = []
-                real_open2 = real_open
-
-                def held_notes_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-                    if armed["on"] and "/.order/notes" in str(file):
-                        thread = threading.get_ident()
-                        if not member_thread or thread != member_thread[0]:
-                            member_thread.append(thread)
-                            member_held.set()
-                            member_release.wait(10)
-                    return real_open2(file, *args, **kwargs)
-
-                monkeypatch.setattr(io, "open", held_notes_open)
-                with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
-                    member.send_json(_subscribe(space, collections=["notes"]))
-                    assert member_held.wait(10)
-                    removed = client.delete(
-                        f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
-                    )
-                    assert removed.status_code == 204, removed.text
-                    # The re-check completes while the member's load is still held.
-                    assert member.receive_json()["type"] == "revoked"
-                    with pytest.raises(WebSocketDisconnect) as closed:
-                        member.receive_json()
-                    assert closed.value.code == 4403
-                    # A new socket of the revoked viewer, with the same set, joins the
-                    # held load only with its own permission check — which refuses it.
-                    with pytest.raises(WebSocketDisconnect) as refused:
-                        with client.websocket_connect(
-                            _socket_path(space), headers=_as(BOB)
-                        ) as newcomer:
-                            newcomer.send_json(_subscribe(space, collections=["notes"]))
-                            newcomer.receive_json()
-                    assert refused.value.code == 4404
-                    member_release.set()
-
-    assert first_snapshot["type"] == "snapshot"
-    assert second_snapshot["type"] == "snapshot"
-    assert first_snapshot["collections"] == second_snapshot["collections"]
-    assert first_snapshot["collections"]["cards"] == [
-        {"id": record["id"], "version": record["version"]}
-    ]
+    assert revoked["type"] == "revoked"
+    assert closed.value.code == 4403
+    assert refused.value.code == 4404
 
 
 def test_a_snapshot_waits_out_the_flag_warm_up(
@@ -3409,27 +3354,25 @@ def test_losing_ownership_mid_stream_closes_with_the_routing_key(
 def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import threading
-
-    from omnigent.stores.space_store.local import LocalSpaceFiles
-
-    original_read = LocalSpaceFiles.read_json
+    real_open = io.open
+    armed = {"on": False}
     listing = threading.Event()
     release = threading.Event()
 
-    def held_read(self, path: str) -> dict:
-        if "cards" in path and not listing.is_set():
-            # The snapshot's first storage read of the collection; the real read is held.
+    def held_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if armed["on"] and "/.order/cards" in str(file) and not listing.is_set():
+            # The snapshot's first storage read of the collection is held at the filesystem.
             listing.set()
             release.wait(10)
-        return original_read(self, path)
+        return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(LocalSpaceFiles, "read_json", held_read)
+    monkeypatch.setattr(io, "open", held_open)
     owner = _Ownership(True)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
+        armed["on"] = True  # setup's own reads are done
         try:
             with pytest.raises(WebSocketDisconnect) as closed:
                 with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
@@ -3446,37 +3389,32 @@ def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
 def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_with_4409(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The socket authenticates and registers, and the client holds its subscribe frame: the
+    # loss that lands then, before the socket has subscribed, closes it with the routing key.
     owner = _Ownership(True)
     registered = threading.Event()
-    lost: list[str] = []
-
     original_subscribe = SpaceUpdateHub.subscribe
 
-    def registering(
-        self: SpaceUpdateHub, space_id: str, user_id: str, *rest: Any, **keywords: Any
-    ) -> Any:
-        subscriber = original_subscribe(self, space_id, user_id, *rest, **keywords)
+    def observed(self: SpaceUpdateHub, *args: Any, **keywords: Any) -> Any:
+        subscriber = original_subscribe(self, *args, **keywords)
         if subscriber is not None:
             registered.set()
-            if lost:
-                owner.answer = False
-                owner.notify_lost(lost.pop())
         return subscriber
 
-    monkeypatch.setattr(SpaceUpdateHub, "subscribe", registering)
+    monkeypatch.setattr(SpaceUpdateHub, "subscribe", observed)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
-        lost.append(space["id"])
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                assert registered.wait(10)
+                owner.answer = False
+                owner.notify_lost(space["id"])
                 socket.receive_json()
 
-    # The handshake completed its authentication and the socket registered; the loss that
-    # lands with the registration closes it with the routing key.
-    assert registered.is_set()
     assert closed.value.code == 4409
+    assert _ROUTING_KEY.fullmatch(closed.value.reason or "")
 
 
 def test_a_grant_leaves_existing_sockets_open(stores: SimpleNamespace, tmp_path: Path) -> None:
