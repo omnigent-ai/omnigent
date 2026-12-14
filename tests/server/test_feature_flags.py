@@ -417,6 +417,24 @@ def test_sibling_room_precheck_follows_serving_capacity_unless_named(
     assert "sibling_room_precheck" not in flags.frontend_dict()
 
 
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("serving_capacity", True),
+        ("serving_capacity,-transient_read_retries", False),
+        ("transient_read_retries", True),
+    ],
+)
+def test_transient_read_retries_follow_serving_capacity_and_reach_the_web(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.TRANSIENT_READ_RETRIES) is enabled
+    assert flags.frontend_dict()["transient_read_retries"] is enabled
+
+
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
     # The followed feature turning on by default carries Automatic along, but not an explicit off.
     ramped = tuple(

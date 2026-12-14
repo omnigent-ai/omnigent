@@ -97,16 +97,28 @@ def _open(page: Page, base_url: str, gateway: _Gateway) -> None:
     assert gateway.failed, "the workflows list was never read"
 
 
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        # An ingress's page: three in a row with no answer between also look like a restart.
+        ("text/plain", "Bad Gateway"),
+        # A structured 502 from one route, which the restart check leaves alone.
+        ("application/json", json.dumps({"detail": "Upstream unavailable."})),
+    ],
+    ids=["ingress-502", "route-502"],
+)
 def test_list_recovers_by_itself_after_a_502_outage(
-    page: Page, live_server: str, workflow_name: str
+    page: Page, live_server: str, workflow_name: str, content_type: str, body: str
 ) -> None:
     """A list that gave up during a 502 outage loads by itself once the gateway answers.
 
     :param page: Playwright page fixture.
     :param live_server: Base URL of the shared server.
     :param workflow_name: A saved workflow the list shows once it loads.
+    :param content_type: The 502's content type.
+    :param body: The 502's body.
     """
-    gateway = _Gateway(502, "text/plain", "Bad Gateway")
+    gateway = _Gateway(502, content_type, body)
     _open(page, live_server, gateway)
     started = gateway.failed[0]
     # Within the read budget the page may still be retrying, or may have given up.
@@ -122,7 +134,7 @@ def test_list_recovers_by_itself_after_a_502_outage(
     # Within the outage the reads backed off: no more than one a second on average.
     assert len(gateway.failed) <= _OUTAGE_S, gateway.failed
     print(
-        f"502 reads during the outage: {len(gateway.failed)}; "
+        f"502 reads during the outage at {[round(t - started, 1) for t in gateway.failed]} s; "
         f"recovered {gateway.served[0] - lifted:.1f} s after the lift"
     )
 
