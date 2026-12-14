@@ -139,6 +139,14 @@ def slot_tool(call: BetaToolCall) -> str:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
     value = next((label["value"] for label in ticket.labels if label["key"] == THREAD_LABEL), "")
     destination = resolve_thread(call.runtime, call.project, value)
+    # Before reserving, so a failing hook can't strand the reservation for this text.
+    instructions = (
+        call.runtime.slack_reply_instructions(
+            call.conversation, destination.channel_id, destination.reply_as_bot
+        )
+        if call.runtime.slack_reply_instructions is not None
+        else None
+    )
     digest = hashlib.sha256(body.text.encode()).hexdigest()
     reservation = hashlib.sha256(
         json.dumps([destination.channel_id, destination.thread_ts, digest]).encode()
@@ -165,12 +173,8 @@ def slot_tool(call: BetaToolCall) -> str:
         "thread_ts": destination.thread_ts,
         "reservation": reservation,
     }
-    if call.runtime.slack_reply_instructions is not None:
-        instructions = call.runtime.slack_reply_instructions(
-            call.conversation, destination.channel_id, destination.reply_as_bot
-        )
-        if instructions:
-            output["reply_instructions"] = instructions
+    if instructions:
+        output["reply_instructions"] = instructions
     return json.dumps(output)
 
 

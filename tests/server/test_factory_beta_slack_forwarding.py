@@ -597,6 +597,23 @@ async def test_slack_reply_instructions_in_forward_and_slot(
         expected_slot["reply_instructions"] = instructions
     assert slot == json.dumps(expected_slot)
     assert received == expected_calls * 2
+    if hook == "text" and reply_as_bot is None:
+        # A failing hook must not use up the reservation for a retry of the same text.
+        def failing(session: Conversation, channel_id: str, as_bot: bool) -> str | None:
+            raise RuntimeError("hook unavailable")
+
+        retry = BetaToolCall(
+            env.factory,
+            lead,
+            env.factory.project(env.project),
+            {"ticket_id": ticket.json()["id"], "text": "Retry after a hook failure."},
+            {"run_as": ALICE},
+        )
+        env.factory.slack_reply_instructions = failing
+        with pytest.raises(RuntimeError):
+            slot_tool(retry)
+        env.factory.slack_reply_instructions = reply_instructions
+        assert json.loads(slot_tool(retry))["reply_instructions"] == "Reply as the bot."
 
 
 @pytest.mark.asyncio
