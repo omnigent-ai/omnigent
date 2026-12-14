@@ -748,9 +748,7 @@ async def test_one_servers_failure_does_not_hide_another_servers_tools(
     assert output == "stub-output"
 
 
-async def test_each_check_opens_and_closes_its_own_connection(
-    home, tmp_path, stubs
-) -> None:
+async def test_each_check_opens_and_closes_its_own_connection(home, tmp_path, stubs) -> None:
     # Request-scoped connections: each check opens its matching server, lists
     # or calls, and closes it before the route returns — so no child process
     # and no background task remain after a check, on every path. A later
@@ -981,9 +979,7 @@ async def test_a_real_server_that_never_initializes_is_abandoned_and_reaped(
     poll_until(lambda: not github.alive(), timeout_s=15, interval_s=0.1)
 
 
-async def test_concurrent_listings_each_open_their_own_connection(
-    home, tmp_path, stubs
-) -> None:
+async def test_concurrent_listings_each_open_their_own_connection(home, tmp_path, stubs) -> None:
     # Request-scoped: two concurrent listings each open their own connection
     # to the same server, both answer, and both are closed with their
     # requests — no shared process, nothing left behind.
