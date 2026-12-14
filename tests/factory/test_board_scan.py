@@ -103,6 +103,12 @@ def _reminders(board: _Board, project, ticket):
     ]
 
 
+def _turns_to(board: _Board, session_id: str, marker: str) -> list:
+    return [
+        turn for turn in board.sent.turns if turn.session_id == session_id and marker in turn.text
+    ]
+
+
 async def _flush_usage(board: _Board) -> None:
     delivery = board.factory._stores.get("usage_delivery")
     if delivery is not None:
@@ -283,7 +289,7 @@ async def test_wait_generations_revalidate_labels_and_choose_one_recipient(
     assert stored is not None
     if case in {"malformed", "timezone-less", "empty"}:
         assert len(wakes) == 1
-        assert wakes[0].notification_state == ticket_store.NOTIFICATION_DIGEST_PENDING
+        assert ticket_store.notification_singleton_recipient(wakes[0]) == role.active_session_id
         assert {"key": "waiting", "value": until} in stored.labels
         assert "invalid waits=1" not in caplog.text
         return
@@ -497,18 +503,17 @@ async def test_finished_wait_cursor_rotates_without_adding_another_write_budget(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner", ["role", "label", "link"])
+@pytest.mark.parametrize("owner", ["label", "link"])
 async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(scan_board, owner):
     # Durable generations prevent duplicate wakes while genuine activity starts a new clock.
+    # A person's ticket worked by their own agent: the router gets the digest, no follow-up.
     board, clock = scan_board
     project = board.project()
     lead, inputs, deliver = _lead_delivery(board, project)
     board.worker = _worker(board, clock, deliver=deliver)
     role = board.role(project, "Engineer")
-    ticket = _ticket(board, project, role if owner == "role" else None)
-    if owner != "role":
-        # A person's ticket worked by their own agent, recorded at handoff.
-        _assign_person_with_agent(board, project, ticket, owner, role.active_session_id)
+    ticket = _ticket(board, project)
+    _assign_person_with_agent(board, project, ticket, owner, role.active_session_id)
     try:
         clock.now += 1801
         await board.worker._run_owned_pass()
@@ -523,9 +528,8 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
         pending = board.conversations.list_pending_inputs(lead)
         assert len(pending) == 1
         assert "stalled" in str(pending[0].data)
-        if owner != "role":
-            reason = "agent: their-own-agent" if owner == "label" else "a linked agent session"
-            assert f"Assignee: someone@example.com ({reason})" in str(pending[0].data)
+        reason = "agent: their-own-agent" if owner == "label" else "a linked agent session"
+        assert f"Assignee: someone@example.com ({reason})" in str(pending[0].data)
         board.worker = _worker(board, clock, deliver=deliver)
         for _ in range(2):
             await board.worker._board_scan.maybe_scan(leased=False)
@@ -552,14 +556,61 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("running", [True, False], ids=["live-role", "no-live-role"])
+async def test_stall_reminder_goes_to_the_assigned_role_or_the_router(scan_board, running):
+    # A live role session gets the singleton; without one, the router keeps the digest.
+    board, clock = scan_board
+    project = board.project()
+    lead = board.lead(project)
+    role = board.role(project, "Engineer", running=running)
+    ticket = _ticket(board, project, role)
+    clock.now += 1801
+    await board.worker._board_scan.maybe_scan(leased=False)
+    clock.now += 181
+    await board.worker.run_pass()
+    assert len(_turns_to(board, role.active_session_id, "stalled")) == (1 if running else 0)
+    assert len(_turns_to(board, lead, "stalled")) == (0 if running else 1)
+    assert len(_reminders(board, project, ticket)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_acts", [False, True], ids=["quiet-role", "role-acts"])
+async def test_one_router_follow_up_when_the_assigned_role_stays_quiet(scan_board, role_acts):
+    # One threshold after the reminder, the router hears once; a role's action restarts the clock.
+    board, clock = scan_board
+    project = board.project()
+    lead = board.lead(project)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    clock.now += 1801
+    await board.worker._board_scan.maybe_scan(leased=False)
+    clock.now += 181
+    await board.worker.run_pass()
+    if role_acts:
+        board.comment(project, ticket["id"], "Investigating the import", by=role.active_session_id)
+    clock.now += 1801
+    board.worker = _worker(board, clock)
+    await board.worker._board_scan.maybe_scan(leased=False)
+    await board.worker.run_pass()
+    follow_ups = _turns_to(board, lead, "has not acted")
+    assert len(follow_ups) == (0 if role_acts else 1)
+    assert len(_turns_to(board, role.active_session_id, "stalled")) == (2 if role_acts else 1)
+    if not role_acts:
+        clock.now += 1801
+        await board.worker._board_scan.maybe_scan(leased=False)
+        await board.worker.run_pass()
+        assert len(_turns_to(board, lead, "has not acted")) == 1
+
+
+@pytest.mark.asyncio
 async def test_prose_wait_relabels_remind_until_the_linked_work_starts(scan_board):
     """Model the Lead's hand-off by relabelling its queue, then moving to Building."""
     board, clock = scan_board
     project = board.project()
-    lead, inputs, deliver = _lead_delivery(board, project)
-    board.worker = _worker(board, clock, deliver=deliver)
+    lead, inputs, _ = _lead_delivery(board, project)
     role = board.role(project, "Engineer")
     ticket = _ticket(board, project, role)
+
     controls = [_ticket(board, project, role) for _ in range(2)]
     for control, label in zip(
         controls,
@@ -589,15 +640,13 @@ async def test_prose_wait_relabels_remind_until_the_linked_work_starts(scan_boar
             clock.now += 1799
             await board.worker._run_owned_pass()
             assert len(_reminders(board, project, ticket)) == generation - 1
-            assert len(board.conversations.list_pending_inputs(lead)) == generation - 1
+            assert len(_turns_to(board, role.active_session_id, "stalled")) == generation - 1
             clock.now += 61
             await board.worker._run_owned_pass()
             assert len(_reminders(board, project, ticket)) == generation
             clock.now += 181
             await board.worker.run_pass()
-            pending = board.conversations.list_pending_inputs(lead)
-            assert len(pending) == generation
-            assert "stalled" in str(pending[-1].data)
+            assert len(_turns_to(board, role.active_session_id, "stalled")) == generation
             stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
             assert stored is not None and {"key": "waiting", "value": prose} in stored.labels
             clock.now += 40
@@ -621,13 +670,7 @@ async def test_prose_wait_relabels_remind_until_the_linked_work_starts(scan_boar
             clock.now += 1801
             await board.worker._run_owned_pass()
         assert len(_reminders(board, project, ticket)) == 2
-        assert (
-            sum(
-                "stalled" in str(item.data)
-                for item in board.conversations.list_pending_inputs(lead)
-            )
-            == 2
-        )
+        assert len(_turns_to(board, role.active_session_id, "stalled")) == 2
         assert all(_reminders(board, project, control) == [] for control in controls)
     finally:
         await inputs.shutdown()
@@ -659,7 +702,8 @@ async def test_prose_wait_generation_dedupes_across_scans_activity_and_restart(s
             )
         clock.now += 1801
         await board.worker._board_scan.maybe_scan(leased=False)
-        assert len(_reminders(board, project, ticket)) == 1
+        # One reminder to the role, then one router follow-up; the unchanged queue adds no more.
+        assert len(_reminders(board, project, ticket)) == min(scan + 1, 2)
 
 
 @pytest.mark.asyncio

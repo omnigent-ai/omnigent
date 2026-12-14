@@ -447,43 +447,68 @@ class BoardScan:
                                 ticket.number,
                             )
                         continue
+                    reminder_key = generation or genuine.id
+                    reminder_kind = "untriaged" if triage else "stall"
                     event_id = reminder_id(
-                        workspace,
-                        project_id,
-                        ticket.id,
-                        generation or genuine.id,
-                        kind="untriaged" if triage else "stall",
+                        workspace, project_id, ticket.id, reminder_key, kind=reminder_kind
+                    )
+                    follow_up_id = reminder_id(
+                        workspace, project_id, ticket.id, reminder_key, kind="stall-follow-up"
                     )
                     minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
                     minutes = positive_minutes(minutes, rules.default_minutes)
                     age = self._clock() - genuine.created_at
+                    reminded = any(event.id == event_id for event in events)
                     if (
                         age < minutes * 60
-                        or any(event.id == event_id for event in events)
+                        or any(event.id == follow_up_id for event in events)
                         or attempts >= 10
                     ):
                         continue
+                    # The follow-up waits one more threshold and applies only to an assigned role.
+                    if reminded and (not assignee_role(ticket.labels) or age < 2 * minutes * 60):
+                        continue
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
                         return
+                    if reminded:
+                        if not router_loaded:
+                            router_session = await asyncio.to_thread(self._router, project)
+                            router_loaded = True
+                        target = router_session
+                        if target is None:
+                            continue
+                    else:
+                        # Untriaged tickets have no assignee, so this returns None without reads.
+                        target = await asyncio.to_thread(
+                            self._assignee_session, project, ticket, roles
+                        )
                     attempts += 1
                     active_attempted = True
                     resume_after = f"{ticket.created_at}:{ticket.id}"
-                    text = (
-                        self._triage_message(ticket, scan_stages[ticket.stage_id], age)
-                        if triage
-                        else (
+                    if triage:
+                        text = self._triage_message(ticket, scan_stages[ticket.stage_id], age)
+                    elif reminded:
+                        text = (
+                            f'"{ticket.title[:80]}" has stalled for {int(age // 60)} minutes, '
+                            f"and its assignee {self._assignee_name(ticket, roles.names)} "
+                            "has not acted on the earlier reminder. "
+                            f"Stage: {rules.watched[ticket.stage_id]}. "
+                            "Please check the work and decide the next step."
+                        )
+                    else:
+                        text = (
                             f'"{ticket.title[:80]}" has stalled for {int(age // 60)} minutes. '
                             f"Assignee: {self._assignee_name(ticket, roles.names)}; "
                             f"stage: {rules.watched[ticket.stage_id]}. "
                             "Please check the work and decide the next step."
                         )
-                    )
                     await asyncio.to_thread(
                         self._runtime.tickets.append_scan_reminder,
                         ticket,
-                        event_id=event_id,
+                        event_id=follow_up_id if reminded else event_id,
                         actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
                         text=SYSTEM_MESSAGE_PREFIX + text,
+                        recipient=None if target is None else target.id,
                     )
                 if finished:
                     if attempts < 10:
