@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { XIcon } from "lucide-react";
 import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileTree, useFileTree } from "@/components/file-tree/vendored";
@@ -20,6 +20,10 @@ export function FactoryProjectMemory({
   onClose: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
+  const entryHeading = useRef<HTMLHeadingElement>(null);
+  const treeContainer = useRef<HTMLDivElement>(null);
+  const [readingEntry, setReadingEntry] = useState(selectedPath !== null);
+  const wasReadingEntry = useRef(readingEntry);
   const focusHeading = useRef(focusOnOpen);
   useEffect(() => {
     if (focusHeading.current) heading.current?.focus();
@@ -75,21 +79,20 @@ export function FactoryProjectMemory({
     );
   }, [entries.data]);
   const paths = useMemo(() => [...treeEntries.keys()], [treeEntries]);
-  // The tree keeps its initial callback while later pages can move entries into folders.
-  const selectPath = useRef(onSelectPath);
-  selectPath.current = onSelectPath;
-  const currentEntries = useRef(treeEntries);
-  currentEntries.current = treeEntries;
   const { model } = useFileTree({
     paths,
     initialExpansion: "closed",
     flattenEmptyDirectories: false,
-    onSelectionChange: (selected) => {
-      const path = selected.at(-1);
-      const entryPath = path ? currentEntries.current.get(path) : undefined;
-      if (entryPath) selectPath.current(entryPath);
-    },
   });
+  useEffect(() => {
+    if (readingEntry) entryHeading.current?.focus();
+    else if (wasReadingEntry.current) {
+      treeContainer.current
+        ?.querySelector<HTMLButtonElement>('[role="treeitem"][aria-selected="true"]')
+        ?.focus();
+    }
+    wasReadingEntry.current = readingEntry;
+  }, [readingEntry, selectedPath]);
   const openMemoryPath = useRef(selectedPath);
   openMemoryPath.current = selectedPath;
   const restoreExpansion = useRef(true);
@@ -104,7 +107,10 @@ export function FactoryProjectMemory({
         : undefined,
     });
     restoreExpansion.current = false;
-    if (selectedRow) model.selectPath(selectedRow[0]);
+    if (selectedRow) {
+      model.selectPath(selectedRow[0]);
+      model.focusPath(selectedRow[0]);
+    }
   }, [model, paths, treeEntries]);
 
   return (
@@ -118,7 +124,10 @@ export function FactoryProjectMemory({
         </Button>
       </header>
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
-        <div className="flex min-h-0 flex-1 flex-col gap-3">
+        <div
+          hidden={readingEntry}
+          className={readingEntry ? "hidden" : "flex min-h-0 flex-1 flex-col gap-3"}
+        >
           {entries.isPending && (
             <p role="status" className="text-sm text-muted-foreground">
               Loading memories…
@@ -142,8 +151,24 @@ export function FactoryProjectMemory({
             <p className="text-sm text-muted-foreground">No memories yet</p>
           )}
           {paths.length > 0 && (
-            // The tree is virtualized, so it needs a height of its own, also when stacked.
-            <div className="flex min-h-64 flex-1 flex-col">
+            // Native button clicks also reopen the already selected row from the keyboard.
+            <div
+              ref={treeContainer}
+              className="flex min-h-64 flex-1 flex-col"
+              onClick={(event) => {
+                if (
+                  !(event.target instanceof Element) ||
+                  !event.target.closest('[role="treeitem"]')
+                )
+                  return;
+                const path = model.getFocusedPath();
+                const entryPath = path ? treeEntries.get(path) : undefined;
+                if (entryPath) {
+                  onSelectPath(entryPath);
+                  setReadingEntry(true);
+                }
+              }}
+            >
               <FileTree
                 model={model}
                 aria-label="Memory entries"
@@ -164,32 +189,42 @@ export function FactoryProjectMemory({
             </Button>
           )}
         </div>
-        <div className="min-w-0 shrink-0 rounded-md border border-border p-4">
-          {selectedPath === null ? (
-            <p className="text-sm text-muted-foreground">Select a memory to read it.</p>
-          ) : (
-            <>
-              <h3 className="mb-3 text-sm font-medium break-all">{selectedPath}</h3>
-              {entry.isPending && (
-                <p role="status" className="text-sm text-muted-foreground">
-                  Loading memory…
-                </p>
-              )}
-              {entry.isError ? (
-                <div role="alert" className="text-sm text-destructive">
-                  <p>Couldn’t load this memory. Try again.</p>
-                  <Button variant="outline" size="sm" onClick={() => void entry.refetch()}>
-                    Retry memory
-                  </Button>
-                </div>
-              ) : (
-                entry.data && (
-                  <pre className="text-sm whitespace-pre-wrap wrap-anywhere">{entry.data.text}</pre>
-                )
-              )}
-            </>
-          )}
-        </div>
+        {readingEntry && selectedPath !== null && (
+          <div className="min-w-0">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mb-3"
+              onClick={() => setReadingEntry(false)}
+            >
+              ← Memory
+            </Button>
+            <h3
+              ref={entryHeading}
+              tabIndex={-1}
+              className="mb-3 text-sm font-medium break-all outline-none"
+            >
+              {selectedPath}
+            </h3>
+            {entry.isPending && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Loading memory…
+              </p>
+            )}
+            {entry.isError ? (
+              <div role="alert" className="text-sm text-destructive">
+                <p>Couldn’t load this memory. Try again.</p>
+                <Button variant="outline" size="sm" onClick={() => void entry.refetch()}>
+                  Retry memory
+                </Button>
+              </div>
+            ) : (
+              entry.data && (
+                <pre className="text-sm whitespace-pre-wrap wrap-anywhere">{entry.data.text}</pre>
+              )
+            )}
+          </div>
+        )}
       </div>
     </section>
   );
