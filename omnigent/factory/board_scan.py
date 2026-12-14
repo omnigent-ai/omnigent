@@ -267,6 +267,14 @@ class BoardScan:
                 invalid_waits += sum(
                     any(label["key"] == "waiting" for label in ticket.labels)
                     and parse_wait(ticket) is None
+                    and not stall_watched(
+                        ticket.labels,
+                        ticket.stage_id,
+                        rules.watched,
+                        roles.names,
+                        linked=False,
+                        prose_wait_ok=ticket.stage_id == board[0].id,
+                    )
                     for ticket in page.items
                 )
                 # Without an `agent` label, a person's ticket needs a linked agent session.
@@ -298,6 +306,9 @@ class BoardScan:
                                 rules.watched,
                                 roles.names,
                                 linked=ticket.id in linked,
+                                prose_wait_ok=(
+                                    ticket.stage_id == board[0].id and parse_wait(ticket) is None
+                                ),
                             )
                             or self._triage_candidate(ticket, initial.id if initial else None)
                         )
@@ -310,7 +321,9 @@ class BoardScan:
                         project_id,
                         [ticket.id for ticket in candidates],
                         payload_ticket_ids=[
-                            ticket.id for ticket in candidates if parse_wait(ticket)
+                            ticket.id
+                            for ticket in candidates
+                            if any(label["key"] == "waiting" for label in ticket.labels)
                         ],
                     )
                     if candidates
@@ -380,7 +393,27 @@ class BoardScan:
                         unwritten_waits += not saved
                         continue
                     triage = self._triage_candidate(ticket, initial.id if initial else None)
+                    prose_wait = next(
+                        (
+                            label.get("value", "")
+                            for label in ticket.labels
+                            if label["key"] == "waiting"
+                        ),
+                        None,
+                    )
                     genuine = self._triage_created(events) if triage else genuine_activity(events)
+                    generation = None
+                    if prose_wait is not None:
+                        # Empty labels and unparseable timestamps are prose waits too.
+                        genuine = wait_origin(events, prose_wait)
+                        if (
+                            genuine is None
+                            and events
+                            and not any(event.payload_unreadable for event in events)
+                        ):
+                            # Bound missing history by this window and dedupe by the label value.
+                            genuine = events[-1]
+                            generation = f"prose-wait:{prose_wait}"
                     if genuine is None:
                         if (
                             triage
@@ -401,7 +434,7 @@ class BoardScan:
                         workspace,
                         project_id,
                         ticket.id,
-                        genuine.id,
+                        generation or genuine.id,
                         kind="untriaged" if triage else "stall",
                     )
                     minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
