@@ -199,6 +199,8 @@ class HostSessionRecoverer:
         self.startup_inputs = startup_inputs
         self.app = app
         self._retirement_tasks: set[asyncio.Task[None]] = set()
+        # Queued-input deliveries, one task per session, with the session's host.
+        self._delivery_tasks: dict[str, tuple[str | None, asyncio.Task[None]]] = {}
         self._validate_prompt(recovery_prompt)
         for config in sandbox_config.configs if sandbox_config is not None else ():
             settings = (config.host_config or {}).get("host", {})
@@ -293,6 +295,7 @@ class HostSessionRecoverer:
         tasks = list(self._retirement_tasks)
         for task in tasks:
             task.cancel()
+        tasks += self._cancel_deliveries()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def retire_disabled(self, connection: HostConnection) -> None:
@@ -305,6 +308,8 @@ class HostSessionRecoverer:
             or await asyncio.to_thread(self.enabled, connection.host_id)
         ):
             return
+        # Opted out: the host's queued deliveries stop with its recovery episodes.
+        await asyncio.gather(*self._cancel_deliveries(connection.host_id), return_exceptions=True)
         after = None
         while self.hosts.get(connection.host_id) is connection:
             ids = await asyncio.to_thread(
@@ -533,16 +538,40 @@ class HostSessionRecoverer:
             if attempt.attempts >= MAX_RECOVERY_ATTEMPTS:
                 await self._fail(conv, retry, f"Automatic session recovery stopped: {exc}")
 
+    def _delivering(self, session_id: str) -> bool:
+        entry = self._delivery_tasks.get(session_id)
+        return entry is not None and not entry[1].done()
+
+    def _cancel_deliveries(self, host_id: str | None = None) -> list[asyncio.Task[None]]:
+        """Cancel the queued deliveries of one host, or of every host, and return them."""
+        tasks = [
+            task
+            for owner, task in self._delivery_tasks.values()
+            if host_id is None or owner == host_id
+        ]
+        for task in tasks:
+            task.cancel()
+        return tasks
+
+    def _delivery_done(self, session_id: str, task: asyncio.Task[None]) -> None:
+        if (entry := self._delivery_tasks.get(session_id)) is not None and entry[1] is task:
+            del self._delivery_tasks[session_id]
+        if not task.cancelled() and (error := task.exception()) is not None:
+            _logger.error("Queued input delivery failed for %s", session_id, exc_info=error)
+
     async def _deliver_queued_input(
         self, conv: Conversation, queued: list[ConversationItem], live_runners: list[str]
     ) -> None:
         """Deliver saved input through the send path once its host is back.
 
-        A refused launch fails the input there, so later passes skip it. A submitted head
-        waits for its receipt and is never sent again.
+        Each session delivers in its own task, so a slow launch neither holds the pass
+        nor the other sessions. A refused launch fails the input there, so later passes
+        skip it. A submitted head waits for its receipt and is never sent again.
         """
         startup = self.startup_inputs
         if startup is None or self.app is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
+            return
+        if self._delivering(conv.id):
             return
         head = next((item for item in queued if item.status != "failed"), None)
         if head is None:
@@ -554,7 +583,11 @@ class HostSessionRecoverer:
             return
         if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
             return
-        await startup._deliver(self.app, conv.id, head)
+        task = asyncio.create_task(
+            startup._deliver(self.app, conv.id, head), name=f"host-recovery-deliver-{conv.id}"
+        )
+        self._delivery_tasks[conv.id] = (conv.host_id, task)
+        task.add_done_callback(lambda done: self._delivery_done(conv.id, done))
 
     async def _continue(
         self, connection: HostConnection, conv: Conversation, attempt: SessionRecovery

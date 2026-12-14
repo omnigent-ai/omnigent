@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
@@ -1027,10 +1028,41 @@ class Restart:
     submitted: list[str]
 
 
-def restart_after_outage(recovery: Any, refusal: tuple[str, str] | None = None) -> Restart:
+def add_session_with_queued_input(recovery: Any) -> str:
+    """Another session on the recovered host, with one input saved while it has no runner."""
+    conv = recovery.store.create_conversation(
+        agent_id=recovery.conv.agent_id,
+        host_id=recovery.conv.host_id,
+        workspace="/workspace",
+        runner_id="old",
+    )
+    recovery.store.set_session_live_status(conv.id, "running")
+    queue_input(recovery.store, conv.id)
+    return conv.id
+
+
+async def wait_until(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+async def recover_and_settle(restarted: Restart, connection: Any) -> None:
+    """Run one pass, then wait for the deliveries it started, as the host's events would."""
+    await restarted.service.recover(connection, [])
+    await asyncio.gather(*(task for _, task in restarted.service._delivery_tasks.values()))
+
+
+def restart_after_outage(
+    recovery: Any,
+    refusal: tuple[str, str] | None = None,
+    *,
+    launch_gate: asyncio.Event | None = None,
+) -> Restart:
     """Restart on the same store, faking only the host's launch frame and the runner's arrival.
 
     The host answers each launch frame in place: it brings the runner online, or refuses.
+    With ``launch_gate``, it answers only once the gate is set, as a slow host does.
     The send route's dispatch is a stand-in: it launches through the real launch helper,
     then claims and submits the input as the send path does.
     """
@@ -1040,14 +1072,22 @@ def restart_after_outage(recovery: Any, refusal: tuple[str, str] | None = None) 
     launches: list[str] = []
     submitted: list[str] = []
 
-    def answer_launch(_host_connection: Any, text: str) -> None:
+    async def answer_launch(runner_id: str, request_id: str, result: dict[str, Any]) -> None:
+        if launch_gate is not None:
+            await launch_gate.wait()
+        future = connection.pending_launches[request_id]
+        if not future.done():
+            if refusal is None:
+                recovery.online.add(runner_id)
+            future.set_result(result)
+
+    def answer_launch_frame(_host_connection: Any, text: str) -> None:
         frame = decode_host_frame(text)
         if not isinstance(frame, HostLaunchRunnerFrame):
             return
         launches.append(frame.session_id)
         runner_id = token_bound_runner_id(frame.binding_token)
         if refusal is None:
-            recovery.online.add(runner_id)
             result = {"status": "launched", "runner_id": runner_id, "error": None}
         else:
             result = {
@@ -1056,7 +1096,7 @@ def restart_after_outage(recovery: Any, refusal: tuple[str, str] | None = None) 
                 "error": refusal[1],
                 "error_code": refusal[0],
             }
-        connection.pending_launches[frame.request_id].set_result(result)
+        asyncio.get_running_loop().create_task(answer_launch(runner_id, frame.request_id, result))
 
     async def send_path(context: Any, session_id: str, event: Any) -> dict[str, bool | str]:
         conv = await asyncio.to_thread(recovery.store.get_conversation, session_id)
@@ -1070,7 +1110,7 @@ def restart_after_outage(recovery: Any, refusal: tuple[str, str] | None = None) 
             submitted.append(event.data["content"][0]["text"])
         return {}
 
-    hosts.send_text = answer_launch
+    hosts.send_text = answer_launch_frame
     hosts.admit_launch = AsyncMock()
     hosts.mcp_disabled_servers_active_harnesses = Mock(return_value=[])
     inputs = ManagedStartupInputs(recovery.store, hosts)
@@ -1101,11 +1141,11 @@ async def test_queued_input_is_sent_once_after_host_returns(recovery: Any) -> No
     queue_input(recovery.store, session_id)
     restarted = restart_after_outage(recovery)
     try:
-        await restarted.service.recover(recovery.connection, [])
+        await recover_and_settle(restarted, recovery.connection)
         assert restarted.launches == [session_id]
         assert restarted.submitted == [QUEUED_TEXT]
         assert recovery.store.list_pending_inputs(session_id) == []
-        await restarted.service.recover(recovery.connection, [])
+        await recover_and_settle(restarted, recovery.connection)
         assert restarted.launches == [session_id]
         assert restarted.submitted == [QUEUED_TEXT]
     finally:
@@ -1125,7 +1165,7 @@ async def test_submitted_head_awaiting_its_receipt_is_not_resent(recovery: Any) 
     )
     restarted = restart_after_outage(recovery)
     try:
-        await restarted.service.recover(recovery.connection, [])
+        await recover_and_settle(restarted, recovery.connection)
         assert restarted.launches == []
         assert [saved.status for saved in recovery.store.list_pending_inputs(session_id)] == [
             "incomplete"
@@ -1141,7 +1181,7 @@ async def test_closed_session_is_not_sent(recovery: Any) -> None:
     recovery.store.set_labels(session_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
     restarted = restart_after_outage(recovery)
     try:
-        await restarted.service.recover(recovery.connection, [])
+        await recover_and_settle(restarted, recovery.connection)
         assert restarted.launches == []
     finally:
         await restarted.inputs.shutdown()
@@ -1156,10 +1196,10 @@ async def test_stopped_session_stays_stopped_until_a_new_message(recovery: Any) 
     await ManagedStartupInputs(recovery.store, recovery.service.hosts).cancel(session_id)
     restarted = restart_after_outage(recovery)
     try:
-        await restarted.service.recover(recovery.connection, [])
+        await recover_and_settle(restarted, recovery.connection)
         assert restarted.launches == []
         queue_input(recovery.store, session_id)
-        await restarted.service.recover(recovery.connection, [])
+        await recover_and_settle(restarted, recovery.connection)
         assert restarted.launches == [session_id]
         assert restarted.submitted == [QUEUED_TEXT]
     finally:
@@ -1172,7 +1212,7 @@ async def test_refused_launch_fails_the_queued_input_and_is_not_retried(recovery
     queue_input(recovery.store, session_id)
     restarted = restart_after_outage(recovery, refusal=HOST_REFUSAL)
     try:
-        await restarted.service.recover(recovery.connection, [])
+        await recover_and_settle(restarted, recovery.connection)
         assert restarted.launches == [session_id]
         assert restarted.submitted == []
         assert [saved.status for saved in recovery.store.list_pending_inputs(session_id)] == [
@@ -1183,8 +1223,57 @@ async def test_refused_launch_fails_the_queued_input_and_is_not_retried(recovery
             "The message is saved but could not be delivered. "
             "Harness is not configured on this host."
         ]
-        await restarted.service.recover(recovery.connection, [])
+        await recover_and_settle(restarted, recovery.connection)
         assert restarted.launches == [session_id]
         assert restarted.submitted == []
     finally:
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_queued_sessions_resume_in_parallel_and_are_each_sent_once(recovery: Any) -> None:
+    # Slow launches: the pass returns with every session launching, and a later pass skips them.
+    gate = asyncio.Event()
+    queue_input(recovery.store, recovery.conv.id)
+    session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(2))]
+    restarted = restart_after_outage(recovery, launch_gate=gate)
+    try:
+        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        await wait_until(lambda: sorted(restarted.launches) == sorted(session_ids))
+        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        assert len(restarted.launches) == len(session_ids)
+        gate.set()
+        await recover_and_settle(restarted, recovery.connection)
+        assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
+        assert len(restarted.launches) == len(session_ids)
+        assert all(recovery.store.list_pending_inputs(sid) == [] for sid in session_ids)
+    finally:
+        gate.set()
+        await restarted.service.shutdown()
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends_recovery", ["shutdown", "opt_out"])
+async def test_in_flight_queued_deliveries_stop_on_shutdown_or_opt_out(
+    recovery: Any, ends_recovery: str
+) -> None:
+    gate = asyncio.Event()
+    queue_input(recovery.store, recovery.conv.id)
+    add_session_with_queued_input(recovery)
+    restarted = restart_after_outage(recovery, launch_gate=gate)
+    try:
+        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        await wait_until(lambda: len(restarted.launches) == 2)
+        if ends_recovery == "shutdown":
+            await restarted.service.shutdown()
+        else:
+            recovery.connection.hello.recover_interrupted_sessions = False
+            await restarted.service.retire_disabled(recovery.connection)
+        gate.set()
+        # A surviving delivery would submit within this sleep.
+        await asyncio.sleep(0.1)
+        assert restarted.submitted == []
+    finally:
+        gate.set()
         await restarted.inputs.shutdown()
