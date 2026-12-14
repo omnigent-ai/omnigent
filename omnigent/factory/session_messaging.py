@@ -67,10 +67,6 @@ def link_context(project_id: str, binding_id: str, channel_id: str) -> str:
     )
 
 
-# How every forward begins; see :func:`came_through_link`.
-_FORWARD_PREFIX = r"\[Message from session [^\]\n]+\]\nSlack request for project "
-
-
 def came_through_link(text: str, project_id: str, binding_id: str) -> bool:
     """Whether a saved forward's text begins as one through this link does.
 
@@ -80,7 +76,7 @@ def came_through_link(text: str, project_id: str, binding_id: str) -> bool:
     """
     return (
         re.match(
-            _FORWARD_PREFIX
+            r"\[Message from session [^\]\n]+\]\nSlack request for project "
             + re.escape(project_id)
             + ", binding "
             + re.escape(binding_id)
@@ -89,11 +85,6 @@ def came_through_link(text: str, project_id: str, binding_id: str) -> bool:
         )
         is not None
     )
-
-
-def looks_forwarded(text: str) -> bool:
-    """Whether *text* begins as a Slack forward does. A person can type the same start."""
-    return re.match(_FORWARD_PREFIX, text) is not None
 
 
 def forwarded_message(context: str, message: str) -> str:

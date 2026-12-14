@@ -2249,7 +2249,7 @@ def register_events_routes(
         )
 
         async def refuse_forwarding_unavailable() -> None:
-            # A forward whose Lead couldn't be started is refused before it's saved, so the
+            # A forward the Lead can't take now is refused before it's saved, so the
             # watcher retries it on a later poll instead of losing it.
             if forwarding_source_id is not None:
                 current_source = await asyncio.to_thread(
@@ -2280,6 +2280,9 @@ def register_events_routes(
                 return None
             if not await startup.accepts(current, request.app):
                 return None
+            # The watcher's next poll delivers it once the start is done; a queued forward
+            # would be lost if the start failed, since the watcher never resends one.
+            await refuse_forwarding_unavailable()
             if peer_message:
                 current_source = await asyncio.to_thread(
                     require_orchestration_source,
