@@ -490,12 +490,11 @@ import {
   sessionNumberShortcutKeys,
 } from "@/components/KeyboardShortcut";
 
-// Positioning for a row's trailing session-state badge. Anchored at the row's
-// trailing icon edge in every viewport: on desktop it fades on hover so the pin
-// + kebab take its place; on mobile those controls are gone, so the badge holds
-// that edge. A held pinned-row shortcut hint fades it the same way.
+// Shortcut hints always replace the badge; wide inline actions also hide it.
 const SESSION_STATE_SLOT_CLASS =
-  "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center transition-opacity md:group-hover:opacity-0 md:group-has-[:focus-visible]:opacity-0 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-0 group-has-[[data-session-shortcut-hint]]:opacity-0";
+  "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center transition-opacity group-has-[[data-session-shortcut-hint]]:opacity-0";
+const SESSION_STATE_SLOT_WIDE_HIDE_CLASS =
+  "md:group-hover:opacity-0 md:group-has-[:focus-visible]:opacity-0 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-0";
 
 // Small markers (running/starting/unseen dot, or the draft pencil when there's
 // no session state) get a fixed size-6 centered box so their glyph lands 16px
@@ -7431,7 +7430,7 @@ function ConversationRowImpl({
       : "top-1/2";
   const stateSlotClass = cn(
     SESSION_STATE_SLOT_CLASS,
-    narrowActions && "md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100",
+    !narrowActions && SESSION_STATE_SLOT_WIDE_HIDE_CLASS,
   );
 
   // Owners' live rows reorder; any row in the same list is a target.
@@ -7740,7 +7739,15 @@ function ConversationRowImpl({
           }
         }}
         onKeyDown={(event) => {
-          if (narrowActions && !isProvisionalRow && event.key === "ArrowRight") {
+          if (
+            narrowActions &&
+            !isProvisionalRow &&
+            event.key === "ArrowRight" &&
+            !event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.shiftKey
+          ) {
             event.preventDefault();
             flushSync(() => setActionsPanelOpen(true));
             rowActionsRef.current?.querySelector<HTMLButtonElement>("button")?.focus();

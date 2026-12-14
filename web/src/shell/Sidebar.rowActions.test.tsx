@@ -1699,6 +1699,8 @@ describe("narrow session action panel", () => {
     renderSidebar(undefined, serverInfo({ features: { sidebar_grouping_ui: true } }));
     const link = screen.getByRole("link", { name: "My Session" });
     act(() => link.focus());
+    expect(fireEvent.keyDown(link, { key: "ArrowRight", altKey: true })).toBe(true);
+    expect(link).toHaveFocus();
     const panel = screen.getByTestId("session-actions-panel");
     const [pin, archive, more] = within(panel).getAllByRole("button");
     await user.keyboard("{ArrowRight}");
