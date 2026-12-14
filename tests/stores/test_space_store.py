@@ -1008,7 +1008,7 @@ def test_batch_reads_answer_each_path_as_reading_it_alone_does(
         files.create_json("data/bad/x.json", {"n": 2})
         files.delete_tree("data/bad")
         pointer = next(path for path in case.fake.tree() if path.endswith("/.p/data/bad/.ptr"))
-        case.fake.write_raw(pointer, b"not a number")
+        case.fake.write_raw(f"{pointer}/not-a-number", b"")
         with pytest.raises(CorruptData):
             files.read_json("data/bad/x.json")
         reads = files.read_json_batch(["data/good/x.json", "data/bad/x.json", "../escape"])

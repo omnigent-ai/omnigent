@@ -988,24 +988,26 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(
 # ── Batched reads ─────────────────────────────────────────
 
 
-def test_a_batch_reads_its_paths_together_under_one_session() -> None:
+def test_a_batch_reads_its_paths_together_under_one_session(coordination: dict) -> None:
     # A window's calls are all in flight at once — none proceeds before every
-    # other has arrived — and the whole batch holds one lock session, not one
-    # per path.
-    store, files_api, locks = make_volume_space_store(maintain=False)
+    # other has arrived — and reads are lock-free: on real advisory locks the
+    # whole batch checks out no database connection.
+    store, files_api = _store_on(coordination, maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("data/cards")
     for number in range(3):
         handle.create_json(f"data/cards/c{number}.json", {"n": number})
     arrived, resume = files_api.gate_calls("cards/c", count=3)
-    opened: list[str] = []
-    real_open = locks.open_lease
+    engine = coordination.get("engine")
+    checkouts: list[object] = []
 
-    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
-        opened.append(query_name)
-        return real_open(query_name)
+    def checkout(*_args: object) -> None:
+        checkouts.append(_args)
 
-    locks.open_lease = counting_open  # type: ignore[method-assign]
+    if engine is not None:
+        from sqlalchemy import event
+
+        event.listen(engine.pool, "checkout", checkout)
 
     results: list = []
 
@@ -1022,13 +1024,14 @@ def test_a_batch_reads_its_paths_together_under_one_session() -> None:
     assert [(result.value, result.error) for result in results[0]] == [
         ({"n": number}, None) for number in range(3)
     ]
-    # Reads are lock-free: the whole batch opened no lock session.
-    assert opened == []
     listings = handle.list_paths_batch(["data/cards", "data/missing"])
     assert [(listing.value, type(listing.error)) for listing in listings] == [
         ([f"c{number}.json" for number in range(3)], type(None)),
         (None, NotFound),
     ]
+    if engine is not None:
+        event.remove(engine.pool, "checkout", checkout)
+        assert checkouts == [], "the batch reads checked out no database connection"
 
 
 def test_a_batch_racing_a_committed_delete_answers_what_the_tree_is_now(
@@ -1291,15 +1294,15 @@ def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> Non
 
     pointer_path = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
     paused, proceed = threading.Event(), threading.Event()
-    real_download = files.download
+    real_list_page = files.list_page
 
-    def gated_download(file_path: str):  # type: ignore[no-untyped-def]
-        if file_path == pointer_path:
+    def gated_list_page(directory: str, **kwargs):  # type: ignore[no-untyped-def]
+        if directory == pointer_path:
             paused.set()  # The wave's other answers are already in.
             proceed.wait(10)
-        return real_download(file_path)
+        return real_list_page(directory, **kwargs)
 
-    files.download = gated_download
+    files.list_page = gated_list_page  # type: ignore[method-assign]
     read: list = []
 
     def reader() -> None:
@@ -1311,7 +1314,7 @@ def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> Non
     thread = threading.Thread(target=reader)
     thread.start()
     assert paused.wait(10)
-    files.download = real_download
+    files.list_page = real_list_page  # type: ignore[method-assign]
     assert store.delete(space.id) is True
     guard = 0
     while [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
@@ -1592,8 +1595,129 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data(
         assert time.monotonic() - started < 0.1
 
 
+class _PausingFiles:
+    """The fake Files API seen by one store, pausing its first pointer write."""
+
+    def __init__(self, inner: FakeDatabricksFiles) -> None:
+        self._inner = inner
+        self.paused, self.resume = threading.Event(), threading.Event()
+        self._fired = False
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+    def _pause(self, path: str) -> None:
+        if not self._fired and "/.p/" in path and ".ptr" in path:
+            self._fired = True
+            self.paused.set()
+            assert self.resume.wait(30), "the paused deletion was never resumed"
+
+    def get_metadata(self, file_path: str) -> None:
+        self._pause(file_path)
+        return self._inner.get_metadata(file_path)
+
+    def upload(self, file_path: str, contents: object, *, overwrite: bool = False) -> None:
+        self._pause(file_path)
+        return self._inner.upload(file_path, contents, overwrite=overwrite)
+
+
+@pytest.mark.parametrize("scope", ["dir", "user"])
+def test_a_deletion_whose_session_dropped_cannot_roll_a_generation_back(
+    db_uri: str, scope: str
+) -> None:
+    # Deletion A reads the generation under its lock, then pauses before it
+    # publishes; its database session is terminated, releasing its locks.
+    # Another instance deletes, re-creates and writes twice. When A resumes,
+    # its stale commit must not bring the deleted content back or hide the
+    # newer content: the live generation never decreases.
+    import sqlalchemy
+
+    engine_b = _postgres_engine(db_uri)
+    engine_a = sqlalchemy.create_engine(
+        db_uri, connect_args={"application_name": "stale-space-deleter"}
+    )
+    files = FakeDatabricksFiles()
+    pausing = _PausingFiles(files)
+    client_a = FakeWorkspaceClient(files)
+    client_a.files = pausing  # type: ignore[assignment]
+    store_a = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI, engine=engine_a, workspace_client=client_a, maintain=False
+    )
+    store_b = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI, engine=engine_b, workspace_client=FakeWorkspaceClient(files), maintain=False
+    )
+    try:
+        if scope == "dir":
+            space = store_b.create(ALICE, "Board")
+            handle_a, handle_b = store_a.space_files(space.id), store_b.space_files(space.id)
+            path = "docs"
+            pointer = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
+
+            def delete_a() -> None:
+                handle_a.delete_tree(path)
+
+            def delete_b() -> None:
+                handle_b.delete_tree(path)
+
+            def tree() -> volume_module.SpaceFiles:
+                return handle_b
+        else:
+            user_key = store_b._user_dir_name(ALICE, None)
+            path = "shelf"
+            pointer = f"{VOLUME_ROOT}/users/.p/{user_key}/.ptr"
+
+            def delete_a() -> None:
+                store_a.delete_user_files(ALICE)
+
+            def delete_b() -> None:
+                store_b.delete_user_files(ALICE)
+
+            def tree() -> volume_module.SpaceFiles:
+                return store_b.user_files(ALICE)
+
+        tree().mkdirs(path)
+        tree().create_json(f"{path}/original.json", {"n": 0})
+        outcome: list[object] = []
+
+        def stale_deletion() -> None:
+            try:
+                delete_a()
+                outcome.append("acknowledged")
+            except Exception as error:  # The stale outcome is not the claim.
+                outcome.append(error)
+
+        thread = threading.Thread(target=stale_deletion)
+        thread.start()
+        assert pausing.paused.wait(10), "deletion A never reached its pointer write"
+        with engine_b.connect() as connection:
+            terminated = connection.execute(
+                sqlalchemy.text(
+                    "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
+                    " WHERE application_name = 'stale-space-deleter'"
+                )
+            ).scalar_one()
+        assert terminated >= 1, "deletion A's session was terminated"
+        for number in (1, 2):
+            delete_b()
+            tree().mkdirs(path)
+            tree().create_json(f"{path}/written{number}.json", {"n": number})
+        pausing.resume.set()
+        thread.join(30)
+        assert outcome, "deletion A finished"
+
+        live = tree()
+        assert live.read_json(f"{path}/written2.json") == {"n": 2}, "newer content stays"
+        for gone in ("original", "written1"):
+            with pytest.raises(NotFound):
+                live.read_json(f"{path}/{gone}.json")
+        assert store_b._read_generation(pointer) == 2, "the live generation never decreased"
+    finally:
+        engine_a.dispose()
+        engine_b.dispose()
+
+
 def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
-    # A present pointer that names no generation is corruption, not
+    # A pointer marker that names no generation is corruption, not
     # absence: reads answer CorruptData instead of the retired content, the
     # live sibling still reads, and the drain keeps its note — it never
     # removes an unproven generation and never crashes the step.
@@ -1605,7 +1729,7 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
     handle.create_json("top.json", {"n": 2})
     handle.delete_tree("docs")
     pointer = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
-    files.write_raw(pointer, b"not a number")
+    files.write_raw(f"{pointer}/not-a-number", b"")
     with pytest.raises(CorruptData, match="not a positive number"):
         handle.read_json("docs/a.json")
     # A sibling outside the corrupted pointer's directory still reads.
@@ -1629,7 +1753,7 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
         handle.create_json(f"more{number}/a.json", {"n": number})
         handle.delete_tree(f"more{number}")
         more_pointer = f"{VOLUME_ROOT}/spaces/{space.id}/.p/more{number}/.ptr"
-        files.write_raw(more_pointer, value)
+        files.write_raw(f"{more_pointer}/{value.decode()}", b"")
         with pytest.raises(CorruptData, match="not a positive number"):
             handle.read_json(f"more{number}/a.json")
         kept_before = _kept_notes(files)
@@ -1647,7 +1771,7 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
     twin_files.create_json("data/notes/b.json", {"n": 2})
     twin_files.delete_tree("data/notes")
     twin_pointer = f"{VOLUME_ROOT}/spaces/{twin.id}/.p/data/notes/.ptr"
-    files.write_raw(twin_pointer, b"not a number")
+    files.write_raw(f"{twin_pointer}/not-a-number", b"")
     healthy = store.create("heidi@example.com", "Healthy")
     healthy_files = store.space_files(healthy.id)
     healthy_files.mkdirs("data/notes")
@@ -2545,9 +2669,9 @@ def test_a_backlog_of_notes_never_stalls_the_piggyback() -> None:
 
 def test_a_pointer_is_read_once_per_probe_with_read_outcomes_intact() -> None:
     # After a delete and a re-creation, a scope's operations consult the
-    # covering pointers: each present pointer is read exactly once per
-    # snapshot — its download is both its presence and its generation — and
-    # the reads answer what the tree is, not what it was.
+    # covering pointers: each pointer is read exactly once per snapshot —
+    # one listing of its marker folder is both its presence and its
+    # generation — and the reads answer what the tree is, not what it was.
     store, files, _ = make_volume_space_store(maintain=False)
     space = store.create(ALICE, "Board")
     handle = store.space_files(space.id)
@@ -2562,14 +2686,14 @@ def test_a_pointer_is_read_once_per_probe_with_read_outcomes_intact() -> None:
 
     files.reset_calls()
     assert handle.read_json("docs/a.json") == {"n": 2}
-    kinds = {"download", "get_metadata"}
+    kinds = {"download", "get_metadata", "list"}
     pointer_calls = [
         call for call in files.calls if "/.p/" in call and call.split(":", 1)[0] in kinds
     ]
     # The two covering slots — docs (present) and docs/a.json's own (absent)
-    # — are each read once, and never by a metadata probe.
+    # — are each read once, by a listing, and never by a metadata probe.
     assert len(pointer_calls) == 2
-    assert all(call.startswith("download:") for call in pointer_calls)
+    assert all(call.startswith("list:") for call in pointer_calls)
     assert handle.list_paths("docs") == ["a.json"]
 
     # A missing path after an unrelated deletion: the wave's own answer for

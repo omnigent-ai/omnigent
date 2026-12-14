@@ -289,18 +289,16 @@ Writers hold their path's locks shared and deletions hold them exclusive;
 each file or directory operation releases its locks when it ends, and a
 record write keeps only its record lock throughout. A wait past 5 s answers
 a retryable 503 with `Retry-After: 1`. Reads take no locks: a deletion
-commits by uploading a generation pointer, which every read consults first.
+commits by creating a generation marker, which every read consults first.
 Advisory locks are not a fence: if a lock session drops mid-operation (a
 database failover, say), its locks release while that operation's Files API
 calls continue, so another writer or a deletion can briefly overlap it and
-that operation's outcome is not guaranteed. It can also undo other writes:
-a deletion whose session dropped after it read a directory's generation and
-before it uploaded the next pointer can overwrite a newer pointer when it
-resumes, rolling the directory back to an older generation, so deleted files
-reappear and newer ones become unreachable. This is a known limit of the
-interim store; pointers a stale writer cannot overwrite, such as create-only
-generation markers, or the database-backed store would close it. A session
-that fails to close is logged.
+that operation's outcome is not guaranteed. Generation pointers are
+fenced against this: a deletion commits by creating the next generation's
+marker, never overwriting one, and the highest marker is live, so a deletion
+whose session dropped mid-way can collide with a newer marker or add a lower
+one, but never roll a directory back to an older generation. A session that
+fails to close is logged.
 
 ## Configuration reference
 

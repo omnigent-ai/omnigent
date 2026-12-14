@@ -11,31 +11,31 @@ sits above it. The deployment README describes its coordination and costs.
 
     spaces/<id>/space.json        # metadata; deleting it deletes the space
     spaces/<id>/files/...         # the space's SpaceFiles scope
-    spaces/<id>/.p/<path>/.ptr    # generation pointers for that scope
+    spaces/<id>/.p/<path>/.ptr/<n> # generation markers; the highest is live
     owners/<owner key>/head.json   # the owner's first and newest marker segments
     owners/<owner key>/sNNNNNNNN/<id>  # empty marker: which spaces a user owns
     users/<user key>/...          # one user's SpaceFiles scope
-    users/.p/<key>/.ptr           # that scope root's generation pointer
-    users/.p/<key>/<path>/.ptr    # generation pointers inside the scope
+    users/.p/<key>/.ptr/<n>       # that scope root's generation markers
+    users/.p/<key>/<path>/.ptr/<n> # generation markers inside the scope
     .trash/<note id>               # cleanup note of a doomed physical directory
     .trash-kept/<note id>          # a rejected note, moved aside, bytes intact
 
 ## Invariants
 
 The Files API has no rename, so a deletion hides a tree instead of moving
-it: ``delete_tree`` uploads the directory's next generation pointer, and
-the live directory is then ``<name>.g<generation>``. That upload is the
-atomic commit; every operation resolves the covering pointers first, so the
-old tree answers ``NotFound`` at once and drains later in bounded steps
-recorded in ``.trash/``. A re-created path goes to a fresh generation, so
+it: ``delete_tree`` creates the directory's next generation marker, and
+the live directory is then ``<name>.g<generation>``. That create-only
+upload is the atomic commit. Every operation resolves the covering
+pointers first, so the old tree answers ``NotFound`` at once and drains
+later in bounded steps recorded in ``.trash/``. A re-created path goes to a fresh generation, so
 cleanup never addresses a live file, and a note is validated against the
 deletion's own commit record and scope before anything it names is removed.
 
 Reads take no advisory locks; the pointer consult is their atomicity.
 Writers hold their path's locks shared and deletions exclusive, in
-Postgres transaction-scoped advisory locks. Those locks are no fence: a
-deletion whose session drops before it publishes its pointer can later
-overwrite a newer one, a known limit the deployment README describes. Pointer files and generation
+Postgres transaction-scoped advisory locks. Those locks are no fence, so
+a pointer is a folder of create-only markers whose highest is live: a
+deletion whose session dropped can never roll a generation back. Pointer files and generation
 directories are store-internal: a logical segment named ``.p`` or ``.ptr``,
 or ending ``.g<digits>``, is refused.
 
@@ -108,7 +108,7 @@ _LOG = logging.getLogger(__name__)
 _SPACE_ID = SPACE_ID_PATTERN
 _OWNER_CURSOR = re.compile(rf"(s[0-9]{{8}})/((?:{SPACE_ID_PATTERN.pattern})?)")
 _GENERATION_SUFFIX = re.compile(r"\.g(\d+)$")
-_POINTER_VALUE = re.compile(rb"[0-9]+")
+_POINTER_VALUE = re.compile(r"[0-9]+")
 
 
 def _canonical_path(path: str) -> bool:
@@ -186,16 +186,19 @@ def _assert_canonical(path: str) -> None:
         raise InvalidInput("A space path carries an empty, '.' or '..' component")
 
 
-def _decode_pointer(raw: bytes) -> int:
-    """A pointer file's generation: a positive decimal number, as the store
-    itself writes. Anything else is corruption, so every reader — and the
-    drain's own validation — fails closed on it."""
-    if not _POINTER_VALUE.fullmatch(raw or b""):
-        raise CorruptData("A generation pointer is not a positive number")
-    value = int(raw)
-    if value < 1:
-        raise CorruptData("A generation pointer is not a positive number")
-    return value
+def _marker_generation(names: Sequence[str]) -> int | None:
+    """The live generation a pointer's markers name: the highest, or ``None``.
+
+    Each marker is a positive decimal number, as the store itself writes.
+    Anything else is corruption, so every reader — and the drain's own
+    validation — fails closed on it.
+    """
+    generations = []
+    for name in names:
+        if not _POINTER_VALUE.fullmatch(name) or int(name) < 1:
+            raise CorruptData("A generation pointer is not a positive number")
+        generations.append(int(name))
+    return max(generations) if generations else None
 
 
 # How long any lock waits; past it a writer answers busy and exclusive() yields False.
@@ -953,7 +956,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
 
         Beside the content, never inside it: ``users/.p/<key>`` for a user
         scope, ``spaces/<id>/.p`` for a space. A scope's deletions never doom
-        its own pointer tree, and a directory's pointer slot (``<path>/@ptr``)
+        its own pointer tree, and a directory's pointer slot (``<path>/.ptr``)
         never collides with a child directory's slot.
         """
         if user_key is not None:
@@ -995,11 +998,10 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     ) -> tuple[dict[str, int | None], bool]:
         """Pointer files by logical key: the generation each names, absent as ``None``.
 
-        One download wave — a pointer is read once, its presence the download
-        itself (a missing file, or anything not a file at the slot, is absent)
-        and its generation the parsed bytes. The scope's liveness file rides
-        the same wave. All calls are independent, so probes for a whole path or
-        a batch window run together.
+        One listing wave — a pointer is its folder of generation markers,
+        read once, absent when the folder is — and the scope's liveness file
+        rides the same wave. All calls are independent, so probes for a whole
+        path or a batch window run together.
         """
         if not paths and liveness is None:
             return {}, True
@@ -1008,11 +1010,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         calls: list[Callable[[], None]] = []
 
         def read(logical: str) -> None:
-            raw = self._try_download(paths[logical])
-            if raw is None:
-                generations[logical] = None
-                return
-            generations[logical] = _decode_pointer(raw)
+            generations[logical] = self._read_generation(paths[logical])
 
         calls.extend(lambda logical=logical: read(logical) for logical in paths)
         if liveness is not None:
@@ -1178,7 +1176,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             if root is not None and not self._directory_exists(physical):
                 return  # Already deleted, never resurrected.
             # The note (durable intent, naming the doomed physical root and the
-            # generation it dooms) goes first; the pointer upload commits, and a
+            # generation it dooms) goes first; the marker upload commits, and a
             # mkdirs resurrects the scope by materializing the next generation.
             self._note_trash(
                 {
@@ -1188,7 +1186,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                     "doomed": physical,
                 }
             )
-            self._upload(pointer, str((root or 0) + 1).encode("utf-8"), overwrite=True)
+            self._publish_generation(pointer, root)
         self._drain_piggyback()
 
     def list_owned_page(
@@ -1409,22 +1407,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         )
 
     def _drain_piggyback(self) -> None:
-        """The request's one bounded drain step, after its committed write.
-
-        The request makes at most :data:`_DRAIN_PIGGYBACK_READS` Files
-        API invocations of every kind — the trash listing, a note's
-        download, its validation, the subtree's listings, each member of
-        its parallel delete waves, its directory removals, and the
-        frontier write or note deletion — and removes at most
-        :data:`_DRAIN_PIGGYBACK_REMOVALS` entries, so
-        a deletion's own request stays fast while pending cleanups still
-        make progress on every later committed write. Never fails the
-        operation it follows: the step's work is cleanup, and the next one
-        goes on from wherever this stopped. Read live, so turning the
-        spaces feature off stops the cleanup. Skipped inside an open
-        record-lock scope: the outermost exit runs the request's single
-        step.
-        """
+        """Run this request's one budgeted cleanup step after its outermost
+        committed write; skip while disabled and never raise."""
         state = getattr(self._cleanup_depth, "state", None)
         if state is not None and state["depth"] > 0:
             return  # A record-lock scope is still open; its exit runs it.
@@ -1770,17 +1754,39 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     def _pointer_advanced(self, pointer_path: str, doomed_generation: object) -> bool:
         """Whether the pointer moved past the generation a note dooms.
 
-        A pointer that exists but names no positive generation raises
-        ``CorruptData``: a malformed record proves nothing either way, so
-        the note it belongs to is rejected — kept and skipped, never
-        retried each step — and nothing is removed on an unproven record.
+        A marker that names no positive generation raises ``CorruptData``: a
+        malformed record proves nothing either way, so the note it belongs
+        to is kept aside, and nothing is removed on an unproven record.
         """
-        try:
-            raw = self._download(pointer_path)
-        except NotFound:
+        generation = self._read_generation(pointer_path)
+        if generation is None:
             return False  # The pointer never moved: the deletion did not commit.
-        generation = _decode_pointer(raw or b"")
         return generation > (doomed_generation if isinstance(doomed_generation, int) else 0)
+
+    def _read_generation(self, pointer: str) -> int | None:
+        """The live generation in *pointer*'s marker folder, or ``None`` without one."""
+        try:
+            entries = self._list_directory(pointer)
+        except NotFound:
+            return None
+        if any(is_dir for _, is_dir, _ in entries):
+            raise CorruptData("A generation pointer is not a positive number")
+        return _marker_generation([name for name, _, _ in entries])
+
+    def _publish_generation(self, pointer: str, current: int | None) -> None:
+        """Commit a deletion: create generation ``current + 1``'s marker, then
+        drop the one below it.
+
+        Markers are create-only and the highest is live, so a writer whose
+        lock lapsed can only collide with a newer marker or add a lower one —
+        never roll the live generation back.
+        """
+        generation = (current or 0) + 1
+        if not self._upload_create_only(f"{pointer}/{generation}", b""):
+            raise Busy("The space files changed during this deletion; try again")
+        if current:
+            with contextlib.suppress(Exception):  # A lower marker never decides.
+                self._delete_file(f"{pointer}/{current}")
 
     def _drain_subtree(self, stack: list[str], allowance: int) -> tuple[int, bool, list[str]]:
         """Remove a doomed tree's entries, bottom-up, within *allowance*.
@@ -2448,7 +2454,7 @@ class _VolumeSpaceFiles(SpaceFiles):
             return
         # A directory: shared locks on its ancestors (a scope deletion waits) and an
         # exclusive lock on it; resolve under them so a stale snapshot can't roll the
-        # pointer back. The note goes first, and the pointer upload commits.
+        # pointer back. The note goes first, and the marker upload commits.
         with self._store._hold_shared_chain(
             self._scope, parts[:-1], query_name="delete_space_tree"
         ) as chain:
@@ -2484,10 +2490,8 @@ class _VolumeSpaceFiles(SpaceFiles):
                         "doomed": directory,
                     }
                 )
-                self._store._upload(
-                    self._store._pointer_path(self._pointer_root, parts),
-                    str((current or 0) + 1).encode("utf-8"),
-                    overwrite=True,
+                self._store._publish_generation(
+                    self._store._pointer_path(self._pointer_root, parts), current
                 )
 
     def _resolve_parent(self, parts: Sequence[str], snapshot: dict[str, int | None]) -> str:
