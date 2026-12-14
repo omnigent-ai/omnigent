@@ -2,7 +2,7 @@
 
 A host-launched runner fetches its session's agent spec
 (``GET /v1/sessions/{id}/agent/contents``) for a turn when it holds no copy, as on
-the turn after the message a session was created with. When the server, or a
+the first turn after the session's agent was edited. When the server, or a
 proxy in front of it, rate limits that fetch with HTTP 429, the runner must wait
 the limit out and run the turn, rather than fail the turn and leave the message
 unanswered.
@@ -12,8 +12,8 @@ real host daemon through it, so the host and its runner reach the server only
 through the proxy. The proxy forwards every plain HTTP request with
 ``Connection: close``, so it sees each request's head, and pipes WebSocket
 upgrades (the tunnels) unchanged. While a limit lasts, it answers the spec fetch
-with 429 and ``Retry-After: 1``. A first turn shows the path works; a second
-turn is sent while the spec fetch is limited for 20 s.
+with 429 and ``Retry-After: 1``. A first turn shows the path works. The agent is
+then edited, and a second turn is sent while the spec fetch is limited for 20 s.
 
 Run with::
 
@@ -39,6 +39,7 @@ import pytest
 from tests._helpers.host import isolated_host
 from tests._helpers.polling import poll_until
 from tests.e2e.conftest import (
+    build_agent_bundle,
     configure_mock_llm,
     lookup_agent_id,
     poll_session_until_terminal,
@@ -234,7 +235,8 @@ def test_turn_with_a_rate_limited_spec_fetch_is_answered_after_the_limit(
             env={"OPENAI_BASE_URL": f"{mock_llm_server_url}/v1", "OPENAI_API_KEY": "mock-key"},
             ready=lambda host: host.wait_online(http_client, timeout=60),
         ) as host:
-            agent_name = upload_agent(http_client, _write_agent(tmp_path))
+            agent_dir = _write_agent(tmp_path)
+            agent_name = upload_agent(http_client, agent_dir)
             workspace = tmp_path / "workspace"
             workspace.mkdir()
             # The session starts with its first message, as the web composer's new chat does.
@@ -252,6 +254,16 @@ def test_turn_with_a_rate_limited_spec_fetch_is_answered_after_the_limit(
 
             # Positive control: that first turn, whose spec fetch goes through, is answered.
             poll_until(lambda: _replied(http_client, session_id, markers["WARM"]), timeout_s=120)
+
+            # Edit the agent, so the next turn's revision changes and the runner
+            # drops the spec it loaded and fetches it again.
+            spec_path = agent_dir / f"{agent_dir.name}.yaml"
+            spec_path.write_text(spec_path.read_text().replace("exactly.", "exactly, always."))
+            edited = http_client.put(
+                f"/v1/sessions/{session_id}/agent",
+                files={"bundle": ("agent.tar.gz", build_agent_bundle(agent_dir))},
+            )
+            assert edited.is_success, f"edit failed: HTTP {edited.status_code} {edited.text}"
 
             proxy.limit(_LIMIT_S)
             limited_at = time.monotonic()
