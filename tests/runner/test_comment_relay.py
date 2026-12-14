@@ -157,6 +157,9 @@ class _StubResourceRegistry:
     def note_terminal_control_request(self, session_id: str, action: str) -> None:
         """No terminal is running, so control requests have no lifecycle evidence."""
 
+    def cancel_shell_calls(self, session_id: str) -> None:
+        """No runner shell call is in flight."""
+
     def note_session_turn_started(self, session_id: str) -> None:
         """No terminal is running, so turns have no lifecycle evidence."""
 

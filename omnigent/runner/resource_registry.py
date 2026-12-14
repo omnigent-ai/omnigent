@@ -19,7 +19,7 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -664,6 +664,10 @@ class SessionResourceRegistry:
         # or stop outliving its turn. Set via
         # :meth:`set_session_background_publisher`.
         self._session_background_publisher: Callable[[str, bool], None] | None = None
+        # In-flight runner ``sys_os_shell`` calls per session; a cancelled turn stops them.
+        self._shell_calls: dict[str, set[asyncio.Task[object]]] = {}
+        # Calls already stopped once; a repeated stop must not cut their cleanup short.
+        self._stopped_shell_calls: set[asyncio.Task[object]] = set()
         # Latest PTY-derived status (running/idle) per session. Lets
         # :meth:`_handle_terminal_exit` tell a clean shutdown (idle) from a
         # mid-turn crash. Written from the watcher thread and the turn-start
@@ -1103,6 +1107,45 @@ class SessionResourceRegistry:
                 entry.instance.wake_idle_watcher(expect_output=True)
             except Exception as exc:  # noqa: BLE001 - waking is best-effort.
                 _logger.debug("Terminal watcher wake failed for %s: %s", entry.terminal_name, exc)
+
+    async def run_cancellable_shell[ResultT](
+        self,
+        session_id: str,
+        shell: Coroutine[object, object, ResultT],
+        *,
+        cancelled_result: ResultT,
+    ) -> ResultT:
+        """Run one ``sys_os_shell`` call that :meth:`cancel_shell_calls` can stop.
+
+        :param session_id: Session that owns the call, e.g. ``"conv_abc123"``.
+        :param shell: The whole shell operation, setup included; it stops its
+            command tree and releases its resources before it finishes cancelling.
+        :param cancelled_result: Returned when the session's turn was cancelled.
+        :returns: The shell result, or *cancelled_result*. A cancellation of the
+            caller propagates.
+        """
+        call = asyncio.create_task(shell)
+        calls = self._shell_calls.setdefault(session_id, set())
+        calls.add(call)
+        try:
+            return await call
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if not call.cancelled() or (caller is not None and caller.cancelling()):
+                raise
+            return cancelled_result
+        finally:
+            calls.discard(call)
+            self._stopped_shell_calls.discard(call)
+            if not calls and self._shell_calls.get(session_id) is calls:
+                del self._shell_calls[session_id]
+
+    def cancel_shell_calls(self, session_id: str) -> None:
+        """Stop the session's in-flight ``sys_os_shell`` commands and their children."""
+        for call in tuple(self._shell_calls.get(session_id, ())):
+            if call not in self._stopped_shell_calls:
+                self._stopped_shell_calls.add(call)
+                call.cancel()
 
     def note_terminal_control_request(self, session_id: str, action: str) -> None:
         """Record explicit runner requests separately from process exit and cleanup."""

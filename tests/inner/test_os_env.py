@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from omnigent.inner import os_env as os_env_module
 from omnigent.inner._proc import kill_tree, process_alive, spawn_kwargs
 from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import (
@@ -41,6 +43,7 @@ from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
 )
+from tests._helpers.polling import poll_until, poll_until_async
 
 
 def _inactive_policy() -> SandboxPolicy:
@@ -281,6 +284,307 @@ def test_shell_impl_child_lifetime(tmp_path: Path, command_kind: str, timed_out:
             if process_alive(pid):
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
+
+
+async def _wait_for_pids(*pid_files: Path) -> list[int]:
+    await poll_until_async(
+        lambda: all(path.exists() and path.read_text().strip() for path in pid_files),
+        timeout_s=20,
+    )
+    return [int(path.read_text()) for path in pid_files]
+
+
+def _kill_recorded(*pid_files: Path) -> None:
+    for path in pid_files:
+        if path.exists() and path.read_text().strip():
+            with suppress(ProcessLookupError):
+                os.kill(int(path.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
+@pytest.mark.parametrize("disposable", [False, True], ids=["helper", "standalone"])
+@pytest.mark.parametrize("ignores_term", [False, True], ids=["terminates", "ignores-sigterm"])
+def test_cancelling_shell_stops_its_process_tree(
+    tmp_path: Path, disposable: bool, ignores_term: bool
+) -> None:
+    shell_pid, child_pid = tmp_path / "shell.pid", tmp_path / "child.pid"
+    trap = "trap '' TERM; " if ignores_term else ""
+    command = (
+        f"{trap}echo $$ > {shlex.quote(str(shell_pid))}; "
+        f"sh -c {shlex.quote(trap + 'sleep 120')} & "
+        f"echo $! > {shlex.quote(str(child_pid))}; wait"
+    )
+    os_env = create_os_environment(
+        OSEnvSpec(cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none")),
+        disposable_shell=disposable,
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+
+    async def scenario() -> None:
+        call = asyncio.create_task(os_env.shell(command, timeout=300))
+        pids = await _wait_for_pids(shell_pid, child_pid)
+        helper = os_env._helper._proc
+        started = time.monotonic()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert time.monotonic() - started < 8
+        assert not any(process_alive(pid) for pid in pids)
+        assert (await os_env.shell("echo reusable", timeout=10))["stdout"] == "reusable\n"
+        if not disposable:
+            assert os_env._helper._proc is helper
+            # A cancellation frame that arrives after its reply leaves later requests in sync.
+            assert helper is not None and helper.stdin is not None
+            helper.stdin.write('{"op": "cancel_shell"}\n')
+            helper.stdin.flush()
+            assert (await os_env.shell("echo in-sync", timeout=10))["stdout"] == "in-sync\n"
+            assert os_env._helper._proc is helper
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        os_env.close()
+        _kill_recorded(shell_pid, child_pid)
+
+
+@pytest.mark.parametrize("command_state", ["running", "exited", "answered"])
+def test_helper_cancellation_reaches_only_the_running_command(
+    monkeypatch: pytest.MonkeyPatch, command_state: str
+) -> None:
+    stopped: list[object] = []
+    monkeypatch.setattr(os_env_module, "stop_tree", lambda process, grace: stopped.append(process))
+    control = os_env_module._HelperShellControl()
+    command = Mock(spec=subprocess.Popen)
+    control.received()
+    control.started(command)
+    if command_state != "running":
+        control.exited()
+    if command_state == "answered":
+        control.finished()
+
+    control.cancel_latest()
+
+    assert stopped == ([command] if command_state == "running" else [])
+    assert control.cancelled() is (command_state != "answered")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
+def test_cancelling_a_queued_helper_shell_never_runs_it(tmp_path: Path) -> None:
+    running_pid, queued_marker = tmp_path / "running.pid", tmp_path / "queued-ran"
+    os_env = create_os_environment(
+        OSEnvSpec(cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+
+    async def scenario() -> None:
+        running = asyncio.create_task(
+            os_env.shell(f"echo $$ > {shlex.quote(str(running_pid))}; sleep 120", timeout=300)
+        )
+        [pid] = await _wait_for_pids(running_pid)
+        queued = asyncio.create_task(
+            os_env.shell(f"touch {shlex.quote(str(queued_marker))}", timeout=10)
+        )
+        await asyncio.sleep(0.2)
+        started = time.monotonic()
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert time.monotonic() - started < 5
+        assert process_alive(pid)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert not process_alive(pid)
+        assert not queued_marker.exists()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        os_env.close()
+        _kill_recorded(running_pid)
+
+
+def _start_request_write(
+    cancellation: os_env_module._HelperShellCancellation,
+    helper: subprocess.Popen[str],
+    request: str,
+) -> tuple[threading.Thread, list[BaseException]]:
+    errors: list[BaseException] = []
+
+    def write() -> None:
+        try:
+            cancellation.send(helper, request, threading.Lock())
+        except (OSError, ValueError) as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    poll_until(lambda: cancellation._sending, timeout_s=5, interval_s=0.01)
+    # Far larger than a pipe buffer, so the write is now blocked on the helper.
+    time.sleep(0.1)
+    return writer, errors
+
+
+def _cancel_on_thread(cancellation: os_env_module._HelperShellCancellation) -> float:
+    started = time.monotonic()
+    canceller = threading.Thread(target=cancellation.cancel, daemon=True)
+    canceller.start()
+    canceller.join(timeout=2)
+    assert not canceller.is_alive(), "cancel() blocked behind the request write"
+    return time.monotonic() - started
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pipes and signals")
+def test_cancelling_during_a_stalled_request_write_kills_the_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os_env_module, "_HELPER_CANCEL_ESCALATION_S", 0.2)
+    helper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    cancellation = os_env_module._HelperShellCancellation()
+    request = json.dumps({"op": "shell", "command": "x" * 4_000_000}) + "\n"
+    try:
+        writer, errors = _start_request_write(cancellation, helper, request)
+
+        assert _cancel_on_thread(cancellation) < 0.5
+        assert helper.wait(timeout=5) == -signal.SIGKILL
+        writer.join(timeout=5)
+        assert not writer.is_alive()
+        assert errors, "the stalled write should fail once its helper is killed"
+    finally:
+        cancellation.answered()
+        helper.kill()
+        helper.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pipes")
+def test_cancelling_during_a_request_write_sends_the_frame_after_the_request(
+    tmp_path: Path,
+) -> None:
+    received = tmp_path / "received"
+    drain_later = (
+        f"import sys, time; time.sleep(0.5); open({str(received)!r}, 'w').write(sys.stdin.read())"
+    )
+    helper = subprocess.Popen(
+        [sys.executable, "-c", drain_later],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        text=True,
+    )
+    cancellation = os_env_module._HelperShellCancellation()
+    request = json.dumps({"op": "shell", "command": "x" * 1_000_000}) + "\n"
+    try:
+        writer, errors = _start_request_write(cancellation, helper, request)
+        assert cancellation._sending
+
+        assert _cancel_on_thread(cancellation) < 0.5
+        writer.join(timeout=10)
+        assert not writer.is_alive() and not errors
+        cancellation.answered()
+        assert helper.stdin is not None
+        helper.stdin.close()
+        assert helper.wait(timeout=10) == 0
+        assert received.read_text() == request + '{"op": "cancel_shell"}\n'
+    finally:
+        cancellation.answered()
+        helper.kill()
+        helper.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
+def test_an_unanswered_shell_cancellation_replaces_the_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The helper's own SIGTERM grace outlasts this, so only the parent's escalation answers.
+    monkeypatch.setattr(os_env_module, "_HELPER_CANCEL_ESCALATION_S", 0.2)
+    shell_pid = tmp_path / "shell.pid"
+    os_env = create_os_environment(
+        OSEnvSpec(cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+
+    async def scenario() -> None:
+        call = asyncio.create_task(
+            os_env.shell(
+                f"trap '' TERM; echo $$ > {shlex.quote(str(shell_pid))}; sleep 120", timeout=300
+            )
+        )
+        [pid] = await _wait_for_pids(shell_pid)
+        helper = os_env._helper._proc
+        assert helper is not None
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        # Killed by the parent, rather than answering after its own SIGTERM grace.
+        assert helper.poll() == -signal.SIGKILL
+        assert not process_alive(pid)
+        assert (await os_env.shell("echo recovered", timeout=10))["stdout"] == "recovered\n"
+        assert os_env._helper._proc is not helper
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        os_env.close()
+        _kill_recorded(shell_pid)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
+def test_a_cancellation_escalation_after_the_reply_retires_the_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os_env = create_os_environment(
+        OSEnvSpec(cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+    client = os_env._helper
+    cancellation = os_env_module._HelperShellCancellation()
+    answered = cancellation.answered
+    killed: list[subprocess.Popen[str]] = []
+
+    def escalate_then_answer() -> bool:
+        # The escalation timer fires after the reply is read, before answered() runs.
+        helper = cancellation._helper
+        assert helper is not None
+        killed.append(helper)
+        cancellation._kill_unanswered(helper)
+        return answered()
+
+    monkeypatch.setattr(cancellation, "answered", escalate_then_answer)
+    try:
+        request: dict[str, object] = {"op": "shell", "command": "echo first", "timeout": 10}
+        assert client.cancellable_shell(request, cancellation)["stdout"] == "first\n"
+        [helper] = killed
+        assert helper.wait(timeout=5) == -signal.SIGKILL
+        # The killed helper may not have exited yet when the next request checks it.
+        monkeypatch.setattr(helper, "poll", lambda: None)
+
+        follow_up: dict[str, object] = {"op": "shell", "command": "echo second", "timeout": 10}
+        result = client.cancellable_shell(follow_up, os_env_module._HelperShellCancellation())
+        assert result["stdout"] == "second\n"
+        assert client._proc is not None and client._proc is not helper
+    finally:
+        os_env.close()
+
+
+def test_a_cancellation_escalation_after_answered_leaves_the_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[object] = []
+    monkeypatch.setattr(os_env_module, "kill_tree", killed.append)
+    cancellation = os_env_module._HelperShellCancellation()
+    helper = Mock(spec=subprocess.Popen)
+    cancellation._helper = helper
+
+    assert cancellation.answered() is False
+    cancellation._kill_unanswered(helper)
+
+    assert killed == []
+    assert cancellation.answered() is False
 
 
 # ---------------------------------------------------------------------------
@@ -1075,7 +1379,6 @@ def test_read_is_answered_by_a_new_helper_when_the_first_dies_before_replying(
     config_file_transport: bool,
 ) -> None:
     """Read retries and helper cleanup work with either config transport."""
-    import omnigent.inner.os_env as os_env_module
 
     created_scratch_dirs: list[Path] = []
     create_tmpdir = os_env_module.create_private_tmpdir
