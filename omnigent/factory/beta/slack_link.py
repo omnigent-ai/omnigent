@@ -8,9 +8,9 @@ does another project can take the channel over, since its holder is gone. Each c
 is then added to the project's ``slack_audit`` stream, which, like every beta event
 stream, can lose an entry.
 
-Only the project's owner can see, add or remove its links, or read their audit,
-because messages in a linked channel reach agents that run with the owner's
-credentials. Once the Lead starts, linking or repairing provisions a private scheduled
+Project readers see sanitized link metadata. Only the owner can change links or read
+their audit, because linked channels reach agents using the owner's credentials.
+Once the Lead starts, linking or repairing provisions a private scheduled
 manager; delivery is validated separately.
 """
 
@@ -21,7 +21,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -30,6 +30,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
@@ -47,10 +48,13 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from omnigent.factory.mentions import person_display_name
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sharing_policy import require_factory_sharing_allowed
 from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
+from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -217,6 +221,46 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
         )
 
 
+def _claim_conflict_message(
+    factory: FactoryRuntime, holder_project_id: str | None, actor: str | None
+) -> tuple[str, dict[str, Any] | None]:
+    """Name the holding project and its owner only to a caller who can open it.
+
+    Anyone else gets the generic message, since the link route doesn't check that the
+    caller can see the channel, so naming its holder would reveal who linked it.
+    """
+    fallback = (
+        "That Slack channel is linked to another project. A channel belongs to one "
+        "project, so unlink it there first."
+    )
+    if holder_project_id is None:
+        return fallback, None
+    holder = factory.project(holder_project_id, refresh_gate=False)
+    if holder is None:
+        return fallback, None
+    # Without sign-in the owner and the caller are both unnamed, and still the same person.
+    if holder.user_id == actor:
+        return (
+            f"That Slack channel is linked to your project {holder.name}. "
+            "Open its Slack settings and unlink it there first."
+        ), None
+    if not holder.user_id:
+        return fallback, None
+    level = (
+        factory.access_provider.level(holder, actor)
+        if factory.enabled_for(holder.user_id)
+        else None
+    )
+    if level is None or level < LEVEL_READ:
+        return fallback, None
+    owner_name = person_display_name(holder.user_id)
+    # The client links the project's name from these details; the text reads fine without.
+    return (
+        f"That Slack channel is linked to {holder.name}, owned by {owner_name}. "
+        f"Ask {owner_name} to unlink it first."
+    ), {"holder_project": {"id": holder.id, "name": holder.name}}
+
+
 def _claim_link(
     store: SqlAlchemyBetaFactoryStore,
     project_id: str,
@@ -225,6 +269,7 @@ def _claim_link(
     team_id: str | None,
     channel_name: str | None,
     actor: str | None,
+    factory: FactoryRuntime,
 ) -> dict[str, Any]:
     """Link the project to *channel_id*, claiming the channel; an existing link to it is
     returned as it is.
@@ -246,16 +291,13 @@ def _claim_link(
         claimed = store.put_with_claim(
             project_id, BINDING_KIND, binding_id, payload, claim_kind=CLAIM_KIND
         )
-    except BetaClaimTakenError:
+    except BetaClaimTakenError as error:
         # The holder may be a link to the same channel that this project made just now.
         existing = _link_for(store, project_id, channel_id)
         if existing is not None:
             return existing
-        raise OmnigentError(
-            "That Slack channel is linked to another project. A channel belongs to one "
-            "project, so unlink it there first.",
-            code=ErrorCode.CONFLICT,
-        ) from None
+        message, details = _claim_conflict_message(factory, error.holder_project_id, actor)
+        raise OmnigentError(message, code=ErrorCode.CONFLICT, details=details) from None
     if claimed is None:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     record(
@@ -387,7 +429,8 @@ def _audit_json(event: Event) -> dict[str, Any]:
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
-    """The owner's link routes, under ``/v1/projects/{project_id}/slack``."""
+    """Slack link routes; writes under this path remain owner-only."""
+    reader = Depends(gate.project())
     owner = Depends(gate.project(owner_only=True))
     base = "/v1/projects/{project_id}/slack"
 
@@ -506,7 +549,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     @router.get(base + "/links")
     async def get_slack_links(
         request: Request,
-        caller: BetaCaller = owner,
+        caller: BetaCaller = reader,
         after: str | None = Query(None, max_length=64),
         limit: int = Query(50, ge=1, le=PAGE_MAX),
     ) -> dict[str, Any]:
@@ -514,34 +557,61 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         page = await asyncio.to_thread(
             list_links, beta(request), caller.project.id, after=after, limit=limit
         )
-        from omnigent.factory.beta.slack_manager import manager_state
+        from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
 
-        reason = None
-        lead_started = False
-        if page.items:
-            try:
-                placement = await check_manager_host(request, caller, None)
-                lead_started = placement is not None
-                if placement is None:
-                    reason = "Start the Lead, then use Repair to set up its Slack manager"
-            except OmnigentError as error:
-                lead_started = True
-                reason = error.message
-        for found in page.items:
-            found["manager_state"] = await asyncio.to_thread(
-                manager_state,
-                request.app.state.factory,
-                caller.project,
-                found,
-                lead_started=lead_started,
-            )
-            if found["manager_state"] in ("needs_repair", "lead_not_started"):
-                found["manager_reason"] = (
-                    found.get("manager_reason")
-                    or reason
-                    or "Use Repair to restore this Slack manager"
+        scope = (
+            await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
+            if page.items and not caller.is_owner and current_account_user() is not None
+            else nullcontext()
+        )
+        # Shared health checks use the live owner's generation, never the reader's.
+        with scope:
+            reason = None
+            lead_started: bool | None = None
+            if page.items:
+                if caller.is_owner:
+                    try:
+                        placement = await check_manager_host(request, caller, None)
+                        lead_started = placement is not None
+                        if placement is None:
+                            reason = "Start the Lead, then use Repair to set up its Slack manager"
+                    except OmnigentError as error:
+                        lead_started = True
+                        reason = error.message
+                else:
+                    lead_started = await asyncio.to_thread(
+                        manager_lead_started, request.app.state.factory, caller.project
+                    )
+            for found in page.items:
+                found["manager_state"] = await asyncio.to_thread(
+                    manager_state,
+                    request.app.state.factory,
+                    caller.project,
+                    found,
+                    lead_started=lead_started,
                 )
-        return {"object": "list", "data": page.items, "next_cursor": page.next_cursor}
+                if found["manager_state"] in ("needs_repair", "lead_not_started"):
+                    found["manager_reason"] = (
+                        found.get("manager_reason")
+                        or reason
+                        or "Use Repair to restore this Slack manager"
+                    )
+        data = page.items
+        if not caller.is_owner:
+            data = [
+                {
+                    "object": "project.slack_link",
+                    "id": found["id"],
+                    "channel_id": found["channel_id"],
+                    "team_id": found["team_id"],
+                    "channel_name": found["channel_name"],
+                    "linked_at": found["linked_at"],
+                    "desired_state": found["desired_state"],
+                    "manager_state": found["manager_state"],
+                }
+                for found in data
+            ]
+        return {"object": "list", "data": data, "next_cursor": page.next_cursor}
 
     @router.post(base + "/links")
     async def link_slack_channel(
@@ -593,6 +663,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             team_id=team_id,
             channel_name=channel_name,
             actor=caller.user_id,
+            factory=request.app.state.factory,
         )
         try:
             if placement_error is not None:

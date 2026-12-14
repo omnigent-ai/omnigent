@@ -1360,6 +1360,7 @@ class FactoryRuntime:
             managed=managed,
             identity=identity,
             check_live=check_live,
+            project_checked=True,
         )
         if agent is not None:
             require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
@@ -1376,6 +1377,7 @@ class FactoryRuntime:
         managed: bool = False,
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
+        project_checked: bool = False,
     ) -> tuple[IdentityStart, Agent | None]:
         """Return the identity's create fields and agent without loading the agent artifact.
 
@@ -1401,7 +1403,7 @@ class FactoryRuntime:
             caller may not make; :class:`IdentitySessionLive` (``CONFLICT``) when the
             identity is already working; ``NOT_FOUND`` without the identity.
         """
-        if not self.project_active(project):
+        if not project_checked and not self.project_active(project):
             raise OmnigentError(
                 "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
             )

@@ -105,6 +105,15 @@ class AgentSessionScope:
             chain.append(parent)
         return chain
 
+    def filed_project(self, session_id: str) -> tuple[bool, str | None]:
+        """Return whether *session_id*'s parents resolve, and the nearest project filing it."""
+        cache: dict[str, Any] = {}
+        session = self._get(session_id, cache)
+        lineage = self._lineage(session, cache) if session is not None else None
+        if lineage is None:
+            return False, None
+        return True, next((item.project_id for item in lineage if item.project_id), None)
+
     def _calling_sessions(self, connection: HTTPConnection, cache: dict[str, Any]) -> list[Any]:
         origin = resolve_agent_origin(
             connection,

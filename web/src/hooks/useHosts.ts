@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { authenticatedFetch } from "@/lib/identity";
-import { getOmnigentServerIdentity } from "@/lib/host";
+import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
@@ -178,6 +178,11 @@ export function useHosts(options: UseHostsOptions = {}) {
     (hosts: Host[]) => withoutSandboxHosts(hosts, sourceHostId),
     [sourceHostId],
   );
+  // Fallback poll cadence behind the WS hosts_changed push: an embedding host
+  // can tune it via OmnigentHostConfig; standalone, or the value unset, keeps
+  // the built-in default (60s).
+  const hostsPollSeconds = getOmnigentPollIntervals()?.hosts;
+  const pollMs = hostsPollSeconds && hostsPollSeconds > 0 ? hostsPollSeconds * 1000 : 60_000;
   return useQuery({
     // Every consumer shares the one unfiltered list, so a page mixing pickers
     // and badges polls /v1/hosts once; pickers filter it in `select`.
@@ -197,7 +202,7 @@ export function useHosts(options: UseHostsOptions = {}) {
     // interval remains the in-tab fallback.
     staleTime: refetchOnFocus ? 0 : 30_000,
     refetchOnWindowFocus: refetchOnFocus,
-    refetchInterval: enabled ? 60_000 : false,
+    refetchInterval: enabled ? pollMs : false,
   });
 }
 
