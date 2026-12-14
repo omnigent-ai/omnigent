@@ -1057,8 +1057,11 @@ compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 
-**Sidebar row:** hover a row and open its menu, or right-click the row. Both
-offer pin, copy link, fork, rename, mark as unread or read, create automation (when
+**Sidebar row:** hover a row and open its menu, or right-click the row. On
+hover-capable desktop clients with a sidebar narrower than 400px, actions appear
+in an adjacent panel; focus the row and press ArrowRight to enter it, and Escape to
+return to the row. The menus offer pin, copy link, fork, rename, mark as unread
+or read, create automation (when
 automations are on), Move session, archive or unarchive,
 and delete. Copy link copies the session's full link and confirms with a "Link
 copied" toast; if the clipboard refuses, an error toast shows the link to copy by

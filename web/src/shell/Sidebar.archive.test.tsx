@@ -9,7 +9,8 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // Settings unarchive: SettingsPage.test.tsx; cache overlays: useConversations.test.ts.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -147,8 +148,8 @@ describe("archive flow", () => {
     expect(screen.getByRole("button", { name: "View archived" })).toBeInTheDocument();
   });
 
-  it.each([320, 400])("archives from the quick-archive button at %spx", (width) => {
-    setSidebarWidth(width);
+  it("archives from the quick-archive button at 400px", () => {
+    setSidebarWidth(400);
     mockConversations([CONV]);
     renderSidebar();
     fireEvent.pointerEnter(screen.getByRole("link", { name: "My Session" }), {
@@ -279,20 +280,53 @@ describe("archive worktree prompt", () => {
 describe("archive running-session prompt", () => {
   const RUNNING_CONV: Conversation = { ...CONV, status: "running" };
 
-  it("asks before archiving a running session from the quick button, and Cancel keeps it", async () => {
-    mockConversations([RUNNING_CONV]);
-    renderSidebar();
-    fireEvent.click(screen.getByTestId("quick-archive-conversation"));
+  it.each([320, 400])(
+    "asks before archiving a running session at %spx, and Cancel keeps it",
+    async (width) => {
+      setSidebarWidth(width);
+      if (width === 320) vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        mockConversations([RUNNING_CONV]);
+        renderSidebar();
+        const link = screen.getByRole("link", { name: /My Session/ });
+        if (width === 320) fireEvent.pointerEnter(link, { pointerType: "mouse" });
+        const panel = width === 320 ? screen.getByTestId("session-actions-panel") : null;
+        if (panel) {
+          act(() => within(panel).getByTestId("quick-archive-conversation").focus());
+          await user.keyboard("{Enter}");
+        } else {
+          fireEvent.click(screen.getByTestId("quick-archive-conversation"));
+        }
 
-    const dialog = await screen.findByTestId("archive-running-dialog");
-    expect(dialog).toHaveTextContent("Archive running session?");
-    expect(mocks.archive.mutate).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByTestId("archive-running-cancel"));
+        const dialog = await screen.findByTestId("archive-running-dialog");
+        expect(dialog).toHaveTextContent("Archive running session?");
+        expect(mocks.archive.mutate).not.toHaveBeenCalled();
+        if (panel) {
+          fireEvent.pointerLeave(link.closest('[data-slot="hover-card-trigger"]')!, {
+            pointerType: "mouse",
+            relatedTarget: dialog,
+          });
+          await act(() => vi.advanceTimersByTimeAsync(1100));
+          expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+          expect(screen.getByTestId("archive-running-dialog")).toBe(dialog);
+          expect(dialog).toContainElement(document.activeElement as HTMLElement);
+          act(() => within(dialog).getByTestId("archive-running-cancel").focus());
+          await user.keyboard("{Enter}");
+          await act(() => vi.advanceTimersByTimeAsync(150));
+          expect(within(panel).getByTestId("conversation-actions")).toHaveFocus();
+        } else {
+          fireEvent.click(screen.getByTestId("archive-running-cancel"));
+        }
 
-    expect(screen.queryByTestId("archive-running-dialog")).not.toBeInTheDocument();
-    expect(mocks.archive.mutate).not.toHaveBeenCalled();
-    expect(screen.getByRole("link", { name: /My Session/ })).toBeInTheDocument();
-  });
+        expect(screen.queryByTestId("archive-running-dialog")).not.toBeInTheDocument();
+        expect(mocks.archive.mutate).not.toHaveBeenCalled();
+        expect(screen.getByRole("link", { name: /My Session/ })).toBeInTheDocument();
+      } finally {
+        if (width === 320) vi.useRealTimers();
+      }
+    },
+  );
 
   it("archives a running session from the row menu once confirmed", async () => {
     mockConversations([RUNNING_CONV]);
