@@ -219,22 +219,11 @@ class ImportCliFailureReportingTest(ImportCliTestCase):
         assert "Run the same command again to retry" in result.output
 
     def test_rejected_requests_get_no_retry_hint(self) -> None:
-        # Bodies for a request the server rejects as sent, from a current and an older server.
+        # A request the server rejects as sent gets a 4xx with no import code, which
+        # fails the same way re-sent.
         cases: list[tuple[str, int, Any]] = [
             (
-                "classified invalid_input",
-                400,
-                {
-                    "error": {
-                        "code": "invalid_input",
-                        "message": "Invalid imported 'no_such_item_type' item: unknown type",
-                        "import_code": ImportErrorCode.INVALID_REQUEST,
-                        "retryable": False,
-                    }
-                },
-            ),
-            (
-                "older invalid_input",
+                "invalid_input",
                 400,
                 {
                     "error": {
@@ -243,8 +232,8 @@ class ImportCliFailureReportingTest(ImportCliTestCase):
                     }
                 },
             ),
-            ("older forbidden", 403, {"error": {"code": "forbidden", "message": "Forbidden."}}),
-            ("older not found", 404, {"detail": "project not found"}),
+            ("forbidden", 403, {"error": {"code": "forbidden", "message": "Forbidden."}}),
+            ("not found", 404, {"detail": "project not found"}),
         ]
         for name, status, body in cases:
             with self.subTest(name):

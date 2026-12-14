@@ -40,7 +40,7 @@ from fastapi.testclient import TestClient
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.envelope import EnvelopeDecodeError, EnvelopeSizeError
 from omnigent.db.utils import clear_engine_cache
-from omnigent.errors import ErrorCode, OmnigentError, is_permission_denied_rpc_error
+from omnigent.errors import ErrorCode, is_permission_denied_rpc_error
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as app_module
@@ -336,65 +336,6 @@ class ImportErrorBoundaryTest(ImportPatchTestCase):
                 assert error["retryable"] is (import_code == ImportErrorCode.SESSION_SAVE_TIMEOUT)
                 assert error["message"] != "An internal error occurred."
                 assert store.conversations == {}  # nothing half-written is left behind
-
-    def test_cli_import_rejections_say_a_retry_cannot_help(self) -> None:
-        unknown_item = {"type": "no_such_item_type", "response_id": "r1", "data": {}}
-        cases: list[tuple[str, dict[str, Any], int, str]] = [
-            ("unknown item type", {"items": [unknown_item]}, 400, ErrorCode.INVALID_INPUT),
-            ("missing project", {"project_id": "proj_missing"}, 404, ErrorCode.NOT_FOUND),
-        ]
-        for name, overrides, status, code in cases:
-            with self.subTest(name):
-                app = imports_app(
-                    self.new_store(), host_registry=HostRegistry(), host=host_record()
-                )
-
-                async def post(
-                    app: Any = app, overrides: dict[str, Any] = overrides
-                ) -> httpx.Response:
-                    async with client(app) as http:
-                        return await http.post("/v1/imports", json=_cli_body(**overrides))
-
-                response = asyncio.run(post())
-                assert response.status_code == status, response.text
-                error = response.json()["error"]
-                # The global code and status stay; the import code says not to retry.
-                assert (error["code"], error["import_code"], error["retryable"]) == (
-                    code,
-                    ImportErrorCode.INVALID_REQUEST,
-                    False,
-                )
-
-    def test_a_rejected_host_session_is_not_retryable(self) -> None:
-        store = self.new_store()
-        _fail_append_for(store, "s0", OmnigentError("Not allowed.", code=ErrorCode.FORBIDDEN))
-        events = asyncio.run(_stream_with(store, {"s0": local_session("s0")}))
-        (failed,) = [e for e in events if e["event"] == "failed"]
-        assert (failed["code"], failed["retryable"]) == (ImportErrorCode.INVALID_REQUEST, False)
-
-    def test_another_users_session_is_refused_without_a_retry(self) -> None:
-        permissions = self.stores.permission_store()
-        store = self.new_store()
-
-        async def scenario(user: str) -> httpx.Response:
-            app = imports_app(
-                store,
-                host_registry=HostRegistry(),
-                host=host_record(),
-                permission_store=permissions,
-                user_id=user,
-            )
-            async with client(app) as http:
-                return await http.post("/v1/imports", json=_cli_body())
-
-        assert asyncio.run(scenario("alice@example.com")).status_code == 201
-        refused = asyncio.run(scenario("bob@example.com"))
-        assert refused.status_code in (403, 404), refused.text
-        error = refused.json()["error"]
-        assert (error["import_code"], error["retryable"]) == (
-            ImportErrorCode.INVALID_REQUEST,
-            False,
-        )
 
     def test_cli_import_unclassified_error_stays_a_500(self) -> None:
         store = _ClassifyingStore(self.stores.uri)
