@@ -55,6 +55,7 @@ from omnigent.runtime import pending_elicitations
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    runner_seen_is_fresh,
 )
 
 if TYPE_CHECKING:
@@ -68,6 +69,13 @@ _logger = logging.getLogger(__name__)
 # ``omnigent.server.routes._sessions.common``, too heavy to import here).
 _LAST_TASK_ERROR_CODE_LABEL_KEY = "omnigent.last_task_error_code"
 _LAST_TASK_ERROR_MESSAGE_LABEL_KEY = "omnigent.last_task_error_message"
+# The only labels the post-start re-check reads.
+_RUN_SETTLE_LABEL_KEYS = (
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+    _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+)
 
 # Statuses the live-status codec can encode. Derived from the codec's own
 # map so the two never drift. ``SessionStatusEvent.status`` additionally
@@ -423,7 +431,9 @@ def settle_scheduled_run_if_turn_ended(conversation_id: str) -> Future[Any] | No
     still ``starting``, where it matches no ``running`` run and is dropped. The fire
     calls this once its ``running`` write has committed: it reads the session's
     persisted live status and, if the turn has already ended, settles the run by
-    the same rule the hook applies.
+    the same rule the hook applies. An ``idle`` whose bound runner has gone stale
+    is left alone: the orphan reconciler writes that ``idle`` while failing the
+    run, and the row alone cannot tell it from a turn that succeeded.
 
     Either the hook sees the ``running`` run or this sees the terminal status.
     The hook's lookup runs after its ``live_status`` write (same ordered worker),
@@ -442,20 +452,31 @@ def settle_scheduled_run_if_turn_ended(conversation_id: str) -> Future[Any] | No
         return None
 
     def _settle() -> None:
-        conversation = conversations.get_conversation(conversation_id)
+        conversation = conversations.get_conversation(
+            conversation_id, label_keys=_RUN_SETTLE_LABEL_KEYS
+        )
         if conversation is None:
             return
+        labels = conversation.labels or {}
         if conversation.live_status == "failed":
-            labels = conversation.labels or {}
+            # The relay clears these labels to "" rather than deleting them.
             _complete_running_run(
                 store,
                 conversation_id,
                 "failed",
-                error_code=labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY),
-                error=labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY),
+                error_code=labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY) or None,
+                error=labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY) or None,
             )
-        elif conversation.live_status == "idle" and _labels_allow_run_activity(
-            conversation.labels or {}
+        elif (
+            conversation.live_status == "idle"
+            # A bound runner gone stale may mean the orphan reconciler wrote this
+            # idle while failing the run; that is not a success, so leave the run
+            # to the stale-run backstop rather than guess its outcome.
+            and (
+                conversation.runner_id is None
+                or runner_seen_is_fresh(conversation.runner_last_seen)
+            )
+            and _labels_allow_run_activity(labels)
         ):
             _complete_running_run(store, conversation_id, "succeeded", conversation=conversation)
 

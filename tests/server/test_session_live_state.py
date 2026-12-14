@@ -1081,17 +1081,38 @@ async def test_liveness_pass_zeroes_pending_count_for_offline_runner() -> None:
 class _SessionRowStore(_RecordingStore):
     """A conversation store whose session rows carry a persisted live status."""
 
-    def __init__(self, live_status: str | None, labels: dict[str, str]) -> None:
+    def __init__(
+        self,
+        live_status: str | None,
+        labels: dict[str, str],
+        *,
+        runner_id: str | None = "runner_1",
+        runner_last_seen: int | None = None,
+    ) -> None:
         super().__init__()
         self.live_status = live_status
         self.labels["conv_1"] = labels
+        self.runner_id = runner_id
+        self.runner_last_seen = int(time.time()) if runner_last_seen is None else runner_last_seen
         self.reads = 0
+        self.label_keys: list[tuple[str, ...] | None] = []
 
-    def get_conversation(self, conversation_id: str) -> SimpleNamespace | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> SimpleNamespace | None:
         self.reads += 1
+        self.label_keys.append(label_keys)
         if conversation_id not in self.labels:
             return None
-        return SimpleNamespace(live_status=self.live_status, labels=self.labels[conversation_id])
+        labels = self.labels[conversation_id]
+        if label_keys is not None:
+            labels = {k: v for k, v in labels.items() if k in label_keys}
+        return SimpleNamespace(
+            live_status=self.live_status,
+            labels=labels,
+            runner_id=self.runner_id,
+            runner_last_seen=self.runner_last_seen,
+        )
 
 
 _RUN_WORKED = {SCHEDULED_TASK_RUN_LABEL_KEY: "run_1", SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "run_1"}
@@ -1136,6 +1157,46 @@ def test_a_turn_that_failed_before_its_run_was_recorded_running_fails_it() -> No
     )
     _settle(conversations, sched)
     assert sched.update_calls == [("run_1", "failed", "dropped", "runner_disconnected")]
+
+
+def test_a_failure_without_an_error_records_none_not_the_cleared_labels() -> None:
+    """The relay clears the error labels to ``""``; the run records no error, as the hook does."""
+    sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
+    conversations = _SessionRowStore(
+        "failed",
+        {
+            **_RUN_WORKED,
+            "omnigent.last_task_error_code": "",
+            "omnigent.last_task_error_message": "",
+        },
+    )
+    _settle(conversations, sched)
+    assert sched.update_calls == [("run_1", "failed", None, None)]
+
+
+def test_the_re_check_reads_only_the_labels_it_needs() -> None:
+    """The session read is bounded to the run, activity and error labels."""
+    sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
+    conversations = _SessionRowStore("idle", {**_RUN_WORKED, "user.tag": "x"})
+    _settle(conversations, sched)
+    assert conversations.label_keys == [
+        (
+            SCHEDULED_TASK_RUN_LABEL_KEY,
+            SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+            "omnigent.last_task_error_code",
+            "omnigent.last_task_error_message",
+        )
+    ]
+
+
+def test_an_idle_left_by_the_orphan_reconciler_is_not_recorded_as_success() -> None:
+    """A stale bound runner's idle may be the reconciler failing the run, so it is left alone."""
+    sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
+    stale = int(time.time()) - 10 * 60
+    conversations = _SessionRowStore("idle", _RUN_WORKED, runner_last_seen=stale)
+    _settle(conversations, sched)
+    assert sched.lookup_calls == []
+    assert sched.update_calls == []
 
 
 @pytest.mark.parametrize(
