@@ -3440,3 +3440,598 @@ async def test_a_factory_manager_records_no_runs_while_factory_is_off(
     await _drain(scheduler)
     fire.assert_awaited_once()
     assert len(store.list_runs(task.id)[0]) == 1
+
+
+def _continuing_event_task(store):
+    from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
+
+    return store.create(
+        uuid.uuid4().hex,
+        "main",
+        "prompt",
+        EVENT_TRIGGER_RULE,
+        None,
+        uuid.uuid4().hex,
+        "UTC",
+        host_id=uuid.uuid4().hex,
+        session_mode="continue",
+        session_id=uuid.uuid4().hex,
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+
+
+def _record_events(store, task, occurrences, at):
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    outcomes = store.record_event_runs(
+        task,
+        events=[(event_trigger_key("omnigent", o), at) for o in occurrences],
+        now=at,
+        max_runs_per_minute=60,
+    )
+    assert set(outcomes.values()) == {"recorded"}
+
+
+async def test_events_wait_while_the_continued_session_is_busy_then_go_out_together(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.dispatch_scheduler import EVENT_HOLD_MAX_SECONDS
+
+    monkeypatch.setattr(session_triggers, "enabled", lambda: True)
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    busy = True
+    session_busy = AsyncMock(side_effect=lambda _task: busy)
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), session_busy=session_busy, groups_events=True, now=clock.now
+    )
+    _record_events(store, task, ["s1", "s2", "s3"], int(clock.now()))
+    claim = store.claim_pending_event_runs
+    claims: list[str] = []
+
+    def counting_claim(run, **kwargs):
+        claims.append(run.id)
+        return claim(run, **kwargs)
+
+    store.claim_pending_event_runs = counting_claim
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    # The session is read once a poll for the task, not once per event.
+    assert session_busy.await_count == 1
+    assert len(store.list_pending_runs()) == 3
+
+    # Once the session is free, one startup delivers all three.
+    busy = False
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    [(_, lease)] = [call.args for call in fire.await_args_list]
+    assert len([lease.run, *lease.followers]) == 3
+    assert store.list_pending_runs() == []
+    # The runs that joined it in this poll were not claimed again on their own.
+    assert len(claims) == 1
+
+    # Held no longer than the limit, even while the session stays busy.
+    busy = True
+    fire.reset_mock()
+    _record_events(store, task, ["s4"], int(clock.now()))
+    clock.advance(EVENT_HOLD_MAX_SECONDS - 1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    clock.advance(1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_awaited_once()
+
+
+def _delivering_scheduler(store, clock, monkeypatch, busy, fire):
+    from omnigent.server.scheduled import session_triggers
+
+    monkeypatch.setattr(session_triggers, "enabled", lambda: True)
+    return PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(),
+        session_busy=AsyncMock(side_effect=lambda _task: busy()),
+        groups_events=True,
+        now=clock.now,
+    )
+
+
+async def test_a_second_group_waits_for_the_first_to_show_in_its_session(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.dispatch_scheduler import (
+        EVENT_GROUP_LIMIT,
+        EVENT_HANDOFF_SECONDS,
+        EVENT_HOLD_MAX_SECONDS,
+    )
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    busy = False
+    sent: list[int] = []
+
+    async def deliver(_task, lease) -> None:
+        sent.append(len([lease.run, *lease.followers]))
+        await lease.finish("succeeded", conversation_id=task.session_id)
+
+    scheduler = _delivering_scheduler(store, clock, monkeypatch, lambda: busy, deliver)
+    _record_events(store, task, [f"s{i}" for i in range(EVENT_GROUP_LIMIT + 1)], int(clock.now()))
+
+    # Idle: the first 50 go out in one prompt, and the last waits for that turn.
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT]
+    assert len(store.list_pending_runs()) == 1
+    # The session doesn't show the turn yet: the prompt may still be on its way in.
+    clock.advance(EVENT_HANDOFF_SECONDS - 1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT]
+    # Then it does, and the last waits as for any busy session.
+    busy = True
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT]
+    # The turn ends: it goes out.
+    busy = False
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT, 1]
+
+    # A session that never shows the turn holds the next event no longer than the
+    # handoff, and a busy one no longer than the limit.
+    _record_events(store, task, ["t1"], int(clock.now()))
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT, 1, 1]
+    busy = True
+    _record_events(store, task, ["t2"], int(clock.now()))
+    clock.advance(EVENT_HOLD_MAX_SECONDS)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT, 1, 1, 1]
+
+    # The prompt goes in, but recording that is slow. The next event's wait runs from
+    # when the prompt went in, not from the write, and ends once the session shows
+    # the turn.
+    busy = False
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    written = threading.Event()
+    transition = store.transition_starting_run
+
+    def slow_write(run, **kwargs):
+        if kwargs.get("status") == "succeeded":
+            written.wait(10)
+        return transition(run, **kwargs)
+
+    store.transition_starting_run = slow_write
+    try:
+        _record_events(store, task, ["u1"], int(clock.now()))
+        await scheduler.poll_once()
+        await poll_until_async(lambda: len(sent) == 5)
+        _record_events(store, task, ["u2"], int(clock.now()))
+        clock.advance(EVENT_HANDOFF_SECONDS - 1)
+        await scheduler.poll_once()
+        assert len(sent) == 5
+        clock.advance(1)
+        await scheduler.poll_once()
+        await poll_until_async(lambda: len(sent) == 6)
+        # u1's write is still under way; u2's prompt is in, and the session shows it.
+        _record_events(store, task, ["u3"], int(clock.now()))
+        busy = True
+        await scheduler.poll_once()
+        assert len(sent) == 6
+        busy = False
+        await scheduler.poll_once()
+        await poll_until_async(lambda: len(sent) == 7)
+        assert not written.is_set()
+        delivered_at = clock.now()
+        # The writes finish later; they don't start the handoff over.
+        clock.advance(10)
+    finally:
+        written.set()
+        store.transition_starting_run = transition
+    await _drain(scheduler)
+    assert scheduler._delivering[(task.workspace_id, task.id)].handoff_ends == (
+        delivered_at + EVENT_HANDOFF_SECONDS
+    )
+
+
+async def test_no_second_prompt_while_a_group_is_starting(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.dispatch_scheduler import EVENT_HANDOFF_SECONDS
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    outcome = "succeeded"
+    released = asyncio.Event()
+    sent: list[int] = []
+
+    async def slow_deliver(_task, lease) -> None:
+        sent.append(len([lease.run, *lease.followers]))
+        await released.wait()
+        if outcome == "failed before sending":
+            await lease.finish("failed", error="host offline", error_code="host_offline")
+            return
+        await lease.begin_dispatch()
+        if outcome == "timed out after sending":
+            # The session may have taken the prompt before the send timed out.
+            raise TimeoutError("the runner didn't answer")
+        await lease.finish("succeeded", conversation_id=task.session_id)
+
+    scheduler = _delivering_scheduler(store, clock, monkeypatch, lambda: False, slow_deliver)
+    _record_events(store, task, ["s1"], int(clock.now()))
+    await scheduler.poll_once()
+    await poll_until_async(lambda: sent == [1])
+    # More events arrive while the first is still starting: neither a wake's pass nor a
+    # poll sends them.
+    _record_events(store, task, ["s2"], int(clock.now()))
+    await scheduler._claim_pending_once()
+    await scheduler.poll_once()
+    assert sent == [1]
+    # Delivered, but the session doesn't show the turn yet: still not.
+    released.set()
+    await _drain(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [1]
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [1, 1]
+
+    # A startup that failed before its dispatch began sent nothing: the next goes at once.
+    outcome = "failed before sending"
+    released = asyncio.Event()
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    _record_events(store, task, ["s3"], int(clock.now()))
+    await scheduler.poll_once()
+    await poll_until_async(lambda: sent == [1, 1, 1])
+    released.set()
+    await _drain(scheduler)
+    # One whose dispatch began may have delivered, whatever it recorded after: here the
+    # send timed out with no outcome. The next waits through the handoff.
+    outcome = "timed out after sending"
+    released = asyncio.Event()
+    _record_events(store, task, ["s4"], int(clock.now()))
+    await scheduler.poll_once()
+    await poll_until_async(lambda: sent == [1, 1, 1, 1])
+    released.set()
+    await _drain(scheduler)
+    outcome = "succeeded"
+    _record_events(store, task, ["s5"], int(clock.now()))
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [1, 1, 1, 1]
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [1, 1, 1, 1, 1]
+    # Stopping forgets a handoff still under way.
+    assert scheduler._delivering
+    await scheduler.stop()
+    assert scheduler._delivering == {}
+
+
+async def test_a_task_starts_one_group_at_a_time_whatever_its_events_age(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.dispatch_scheduler import (
+        EVENT_GROUP_LIMIT,
+        EVENT_HOLD_MAX_SECONDS,
+    )
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    busy = True
+    prepared = asyncio.Event()
+    sent: list[int] = []
+
+    async def deliver(_task, lease) -> None:
+        sent.append(len([lease.run, *lease.followers]))
+        if len(sent) == 1:
+            # The first group is still preparing; then it fails before dispatch.
+            await prepared.wait()
+            await lease.finish("failed", error="host offline", error_code="host_offline")
+            return
+        await lease.begin_dispatch()
+        await lease.finish("succeeded", conversation_id=task.session_id)
+
+    scheduler = _delivering_scheduler(store, clock, monkeypatch, lambda: busy, deliver)
+    # Events past the 5-minute limit, while the session is busy: they go anyway, but
+    # as one group, and the one left over waits for that group's startup.
+    _record_events(
+        store,
+        task,
+        [f"old{i}" for i in range(EVENT_GROUP_LIMIT + 1)],
+        int(clock.now()) - EVENT_HOLD_MAX_SECONDS - 1,
+    )
+    await scheduler.poll_once()
+    await poll_until_async(lambda: sent == [EVENT_GROUP_LIMIT])
+    assert len(store.list_pending_runs()) == 1
+    # The session is free and a fresh event arrives: it waits for that startup too.
+    busy = False
+    _record_events(store, task, ["fresh"], int(clock.now()))
+    await scheduler.poll_once()
+    await scheduler._claim_pending_once()
+    assert sent == [EVENT_GROUP_LIMIT]
+    assert len(store.list_pending_runs()) == 2
+    # The startup fails before its dispatch: the next group starts with both.
+    prepared.set()
+    await _drain(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [EVENT_GROUP_LIMIT, 2]
+
+
+async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unread(
+    store, db_uri
+) -> None:
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    # The server's own switch, turned off after the events were recorded.
+    session_triggers.configure(
+        store, SqlAlchemyConversationStore(db_uri), None, is_enabled=lambda: False
+    )
+    try:
+        clock = FakeClock(1_800_000_000)
+        task = _continuing_event_task(store)
+        session_busy = AsyncMock(return_value=True)
+        fire = AsyncMock()
+        scheduler = PersistentTaskScheduler(
+            store,
+            fire,
+            AsyncMock(),
+            session_busy=session_busy,
+            groups_events=True,
+            now=clock.now,
+        )
+        _record_events(store, task, ["s1", "s2"], int(clock.now()))
+
+        with recorded_statements(db_uri) as statements:
+            await scheduler.poll_once()
+            await _drain(scheduler)
+        # Each is claimed alone, at once, for its fire to skip, without reading the session.
+        session_busy.assert_not_awaited()
+        leases = [call.args[1] for call in fire.await_args_list]
+        assert [lease.followers for lease in leases] == [[], []]
+        assert sorted(run.status for run in store.list_runs(task.id)[0]) == ["starting"] * 2
+        # Nothing looked for runs to claim together: no read of the task's waiting retries
+        # or of its other pending runs.
+        assert not [sql for sql in statements if "trigger_kind" in sql.split("WHERE", 1)[-1]]
+    finally:
+        session_triggers.configure(None)
+
+
+async def test_a_wake_claims_pending_runs_without_a_full_poll(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled import session_triggers
+
+    monkeypatch.setattr(session_triggers, "enabled", lambda: True)
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    # Due tasks on a host another server owns: only a full poll reads them.
+    foreign = uuid.uuid4().hex
+    for index in range(3):
+        due = _task(store, f"foreign-{index}", host_id=foreign)
+        assert due.next_run_at is not None and due.next_run_at <= clock.now()
+
+    async def owned_hosts(keys):
+        return [key for key in keys if key != foreign]
+
+    due_reads: list[None] = []
+    list_due = store.list_due_tasks
+
+    def counting_list_due(*args, **kwargs):
+        due_reads.append(None)
+        return list_due(*args, **kwargs)
+
+    store.list_due_tasks = counting_list_due
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), owned_hosts=owned_hosts, now=clock.now, poll_seconds=3_600
+    )
+    await scheduler.start()
+    try:
+        # The first poll runs at start and reads the due tasks; the next is an hour away.
+        await poll_until_async(lambda: due_reads, timeout_s=10)
+        await asyncio.sleep(0.2)
+        polled = len(due_reads)
+        _record_events(store, task, ["s1"], int(clock.now()))
+        # Woken from another thread, as the trigger worker does.
+        await asyncio.to_thread(scheduler.wake)
+        await poll_until_async(lambda: fire.await_count == 1, timeout_s=10)
+        # The wake claimed the event, and read no due tasks.
+        assert len(due_reads) == polled
+    finally:
+        await scheduler.stop()
+    [run] = store.list_runs(task.id)[0]
+    assert run.status == "starting"
+
+
+async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(store) -> None:
+    from omnigent.server.scheduled import session_triggers
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    enabled = True
+    session_triggers.configure(store, None, None, is_enabled=lambda: enabled)
+    pending_reads: list[None] = []
+    list_pending = store.list_pending_runs
+
+    def counting_list_pending(*args, **kwargs):
+        pending_reads.append(None)
+        return list_pending(*args, **kwargs)
+
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), now=clock.now, poll_seconds=3_600
+    )
+    try:
+        await scheduler.start()
+        # The first poll runs at start; the next is an hour away.
+        await poll_until_async(lambda: scheduler._wake_loop is not None)
+        await asyncio.sleep(0.2)
+        _record_events(store, task, ["s1"], int(clock.now()))
+        store.list_pending_runs = counting_list_pending
+        # A poll holds the lock while an event wakes the scheduler, and triggers are
+        # turned off before the wake's pass gets it.
+        async with scheduler._poll_lock:
+            await asyncio.to_thread(scheduler.wake)
+            await asyncio.sleep(0.2)
+            enabled = False
+        await asyncio.sleep(0.5)
+        assert pending_reads == []
+        fire.assert_not_awaited()
+    finally:
+        await scheduler.stop()
+        session_triggers.configure(None)
+    [run] = store.list_runs(task.id)[0]
+    assert run.status == "scheduled"
+
+
+def _claimed_group(store, clock, occurrences):
+    task = _continuing_event_task(store)
+    _record_events(store, task, occurrences, int(clock.now()))
+    first = sorted(store.list_pending_runs(), key=lambda run: (run.scheduled_at, run.id))[0]
+    claimed = store.claim_pending_event_runs(
+        first, now=int(clock.now()), lease_seconds=120, limit=50
+    )
+    assert claimed is not None
+    return claimed
+
+
+async def test_leaving_the_leading_run_out_waits_for_a_renewal_under_way(store) -> None:
+    clock = FakeClock(1_800_000_000)
+    task, leader, followers = _claimed_group(store, clock, ["s1", "s2", "s3"])
+    lease = StartupLease(store, leader, now=clock.now, lease_seconds=120, followers=followers)
+    renew = store.renew_starting_run
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_renew(*args, **kwargs):
+        entered.set()
+        release.wait(10)
+        return renew(*args, **kwargs)
+
+    store.renew_starting_run = slow_renew
+    clock.advance(30)
+    renewal = asyncio.create_task(lease.check())
+    await asyncio.to_thread(entered.wait, 10)
+    left_out = asyncio.create_task(
+        lease.leave_out([leader], error="moved", error_code="event_out_of_scope")
+    )
+    await asyncio.sleep(0.05)
+    assert not left_out.done()
+    release.set()
+    await asyncio.gather(renewal, left_out)
+
+    # The run that took over is the one the lease now renews, with the renewed lease.
+    assert lease.run.id == followers[0].id
+    assert [run.id for run in lease.followers] == [followers[1].id]
+    runs = {run.id: run for run in store.list_runs(task.id)[0]}
+    assert (runs[leader.id].status, runs[leader.id].error_code) == (
+        "skipped",
+        "event_out_of_scope",
+    )
+    assert lease.run.lease_expires_at == runs[followers[0].id].lease_expires_at
+    await lease.check()
+
+
+async def test_a_lost_lease_stops_leaving_the_leading_run_out(store) -> None:
+    clock = FakeClock(1_800_000_000)
+    _, leader, followers = _claimed_group(store, clock, ["s1", "s2"])
+    lease = StartupLease(store, leader, now=clock.now, lease_seconds=120, followers=followers)
+    # Recovery took the run after its lease expired.
+    clock.advance(200)
+    store.transition_starting_run(leader, now=clock.now, status="failed", expired=True)
+    with pytest.raises(StartupLeaseLost):
+        await lease.leave_out([leader], error="moved", error_code="event_out_of_scope")
+
+
+async def test_a_fire_that_sends_one_event_gets_each_event_run_alone(store, db_uri) -> None:
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.dispatch_scheduler import ScheduledTaskDispatchHooks
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    delivered: list[str] = []
+
+    first_finished = asyncio.Event()
+
+    async def send_one(_task, lease) -> None:
+        # A custom executor from before groups: it sends the run it was given. The two
+        # startups run side by side; the second delivery waits for the first to finish,
+        # the order a slow run can take, so only this run's own state is checked.
+        assert lease.followers == []
+        if delivered:
+            await first_finished.wait()
+        [own] = [r for r in store.list_runs(task.id)[0] if r.id == lease.run.id]
+        # Nothing finished it before its own delivery, as a group's outcome would.
+        assert own.status == "starting"
+        delivered.append(lease.run.trigger_key)
+        await lease.finish("succeeded", conversation_id=task.session_id)
+        first_finished.set()
+
+    hooks = ScheduledTaskDispatchHooks(send_one, AsyncMock())
+    session_triggers.configure(
+        store, SqlAlchemyConversationStore(db_uri), None, is_enabled=lambda: True
+    )
+    try:
+        scheduler = PersistentTaskScheduler(
+            store,
+            hooks.on_fire,
+            hooks.on_expired,
+            session_busy=AsyncMock(return_value=False),
+            groups_events=hooks.groups_events,
+            now=clock.now,
+        )
+        _record_events(store, task, ["s1", "s2"], int(clock.now()))
+        await scheduler.poll_once()
+        await _drain(scheduler)
+    finally:
+        session_triggers.configure(None)
+    runs = store.list_runs(task.id)[0]
+    assert sorted(delivered) == sorted(r.trigger_key for r in runs)
+    assert [r.status for r in runs] == ["succeeded", "succeeded"]
+    assert ScheduledTaskDispatchHooks().groups_events
+    assert ScheduledTaskDispatchHooks(
+        send_one, AsyncMock(), delivers_event_groups=True
+    ).groups_events
+
+
+async def test_wakes_do_not_put_off_the_periodic_poll(store) -> None:
+    clock = FakeClock(1_800_000_000)
+    due_reads: list[float] = []
+    list_due = store.list_due_tasks
+
+    def counting_list_due(*args, **kwargs):
+        due_reads.append(time.monotonic())
+        return list_due(*args, **kwargs)
+
+    store.list_due_tasks = counting_list_due
+    scheduler = PersistentTaskScheduler(
+        store, AsyncMock(), AsyncMock(), now=clock.now, poll_seconds=0.5
+    )
+    await scheduler.start()
+    try:
+        await poll_until_async(lambda: due_reads, timeout_s=10)
+        started = time.monotonic()
+        # Woken more often than it polls, it still polls on its interval.
+        while time.monotonic() - started < 1.6:
+            scheduler.wake()
+            await asyncio.sleep(0.05)
+    finally:
+        await scheduler.stop()
+    assert len([at for at in due_reads if at >= started]) >= 2

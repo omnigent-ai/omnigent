@@ -1396,16 +1396,22 @@ async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_k
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("projects", "query", "outage", "batch_sizes"),
+    ("projects", "disabled", "query", "outage", "batch_sizes"),
     # A cold page is one key call; the unpaged list opens in page-sized chunks; an outage
-    # stops after its first failed call.
-    [(3, "?limit=50", False, [3]), (201, "", False, [200, 1]), (201, "", True, [200])],
+    # stops after its first failed call; a project with its own Factory off is not opened.
+    [
+        (3, 0, "?limit=50", False, [3]),
+        (201, 0, "", False, [200, 1]),
+        (201, 0, "", True, [200]),
+        (3, 2, "?limit=50", False, [3]),
+    ],
 )
 async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls(
     server: Any,
     db_uri: str,
     key_service: _CountingKeyService,
     projects: int,
+    disabled: int,
     query: str,
     outage: bool,
     batch_sizes: list[int],
@@ -1414,6 +1420,12 @@ async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls
     mandates = {await _project(client, db_uri): f"Mandate {number}." for number in range(projects)}
     for project_id, mandate in mandates.items():
         await _set_mandate(client, project_id, mandate)
+    turned_off = [await _project(client, db_uri) for _ in range(disabled)]
+    for project_id in turned_off:
+        await _set_mandate(client, project_id, "Kept while off.")
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": False}
+        )
     clear_opened_settings_cache()
     key_service.reset()
     key_service.fail_decrypt = outage
@@ -1426,6 +1438,7 @@ async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls
         for project_id, mandate in mandates.items()
     }
     assert {project_id: factory[project_id] for project_id in mandates} == expected
+    assert [factory[project_id] for project_id in turned_off] == [{"enabled": False}] * disabled
     if not outage:
         # The opened page is cached, so listing it again makes no key call.
         assert (await client.get(f"/v1/projects{query}", headers=AS_ALICE)).json() == listed.json()

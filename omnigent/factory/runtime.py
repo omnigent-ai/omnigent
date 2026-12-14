@@ -103,7 +103,6 @@ if TYPE_CHECKING:
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
-    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -324,6 +323,8 @@ class FactoryRuntime:
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
+        # Whether a running persistent scheduler purges deleted tasks' history.
+        self.slack_manager_history_purged: Callable[[], bool] = lambda: False
         self.slack_manager_permissions: Any = None
         self.slack_manager_executor = DedicatedExecutor(
             max_workers=4, thread_name_prefix="factory-slack-manager"
@@ -335,15 +336,19 @@ class FactoryRuntime:
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
         ) = None
+        # Terminates the sandbox under a watcher's own automation host; refuses any other host.
+        self.slack_manager_teardown: Callable[[ScheduledTask], None] | None = None
         self.slack_manager_session_problem: (
             Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
         ) = None
         self.slack_manager_mutation_problem: (
             Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
         ) = None
-        self.slack_manager_preflight: (
-            Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
-        ) = None
+        self.slack_manager_preflight: Callable[..., str | None] | None = None
+        # Reads a watcher's first-start marker on its link, or updates it while it holds.
+        self.slack_manager_first_start: Callable[..., bool] | None = None
+        # Stops naming a replaced manager's checkpoint once its replacement's prompt went in.
+        self.slack_manager_clear_checkpoint: Callable[[tuple[str, str], str], None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -1355,6 +1360,7 @@ class FactoryRuntime:
             managed=managed,
             identity=identity,
             check_live=check_live,
+            project_checked=True,
         )
         if agent is not None:
             require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
@@ -1371,6 +1377,7 @@ class FactoryRuntime:
         managed: bool = False,
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
+        project_checked: bool = False,
     ) -> tuple[IdentityStart, Agent | None]:
         """Return the identity's create fields and agent without loading the agent artifact.
 
@@ -1396,7 +1403,7 @@ class FactoryRuntime:
             caller may not make; :class:`IdentitySessionLive` (``CONFLICT``) when the
             identity is already working; ``NOT_FOUND`` without the identity.
         """
-        if not self.project_active(project):
+        if not project_checked and not self.project_active(project):
             raise OmnigentError(
                 "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
             )

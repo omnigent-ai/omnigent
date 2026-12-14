@@ -135,6 +135,20 @@ the route and again in a helper it calls. Pass the loaded object down, or
 reuse a request-scoped cache. A second read for a fresh value, such as one
 taken under a lock, is not a duplicate when the reason is stated.
 
+## Server background jobs (Required)
+
+Do not add server-side periodic tasks, sweeps, backfills, polling loops or
+repeated timer work, including new work on an existing scheduler poll. They add
+steady load on every replica and complicate mixed-fleet behavior and races,
+even when they run off the event loop. Prefer work inline on an existing request,
+fire or event path with an indexed or LIMIT-capped read, lazy work on access,
+or reuse of an existing mechanism. Otherwise, the PR description must include an
+explicit maintainer-approved justification; a default-off flag alone is not enough.
+
+This rule does not flag correctness-only modifications to existing jobs,
+bounded one-shot per-request tasks tied to and joined with the request or its
+teardown, or client-side and CI jobs. Other safety rules still apply.
+
 ## Remedies
 
 Prefer, in this order:

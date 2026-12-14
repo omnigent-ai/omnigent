@@ -1,4 +1,8 @@
-import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import {
+  useProjectFileScope,
+  ProjectFileScopeContext,
+  isViewerLinkActivation,
+} from "@/projectHome/projectFileViewerScope";
 // Syntax-highlighted file body with find-in-file, text-selection comments,
 // and interleaved comment indicators.
 //
@@ -65,6 +69,7 @@ import {
 } from "@/hooks/useFileContent";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
+import { WorkspaceFileLink } from "@/components/blocks/ChatMarkdown";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
 import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
 import {
@@ -91,6 +96,11 @@ import { PreviewSearchBar } from "./PreviewSearchBar";
 import { renderLineTokens } from "./codeViewerRendering";
 import { HtmlCommentViewer } from "./HtmlCommentViewer";
 import { PreviewCommentBanner } from "./PreviewCommentBanner";
+import {
+  MarkdownPreviewComments,
+  type MarkdownPreviewCommentsProps,
+} from "./MarkdownPreviewComments";
+import { rehypeSourceOffsets } from "./markdownPreviewSource";
 import { TruncatedBanner } from "./TruncatedBanner";
 import { useLightbox } from "@/components/ImageLightbox";
 import { getEmbedRoot } from "@/lib/host";
@@ -179,14 +189,25 @@ function rehypeRawWhenPresent() {
 // iframe. Order matters: alerts transform before sanitize, slug adds IDs to
 // headings, and sanitize runs after raw parsing and GFM — only KaTeX comes
 // later, rendering math from the already-sanitized tree.
-const MARKDOWN_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
+const MARKDOWN_SANITIZED_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
   rehypeRawWhenPresent,
   rehypeSlug,
   rehypeGithubAlerts,
   [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
-  // After sanitize: sanitize neutralises the untrusted markdown/HTML, leaving the
-  // `language-math` code nodes as plain text; KaTeX then renders that trusted
-  // output. Running KaTeX before sanitize would strip its MathML/spans as unknown.
+];
+// After sanitize: sanitize neutralises the untrusted markdown/HTML, leaving the
+// `language-math` code nodes as plain text; KaTeX then renders that trusted
+// output. Running KaTeX before sanitize would strip its MathML/spans as unknown.
+const MARKDOWN_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
+  ...MARKDOWN_SANITIZED_REHYPE_PLUGINS,
+  MATH_PLUGIN.rehypePlugin,
+];
+
+// Commentable previews also record each text node's raw-source range, after
+// sanitize (so only this plugin sets the attributes) and before KaTeX.
+const MARKDOWN_COMMENTABLE_REHYPE_PLUGINS: Options["rehypePlugins"] = [
+  ...MARKDOWN_SANITIZED_REHYPE_PLUGINS,
+  rehypeSourceOffsets,
   MATH_PLUGIN.rehypePlugin,
 ];
 // Deferred previews also chunk their blocks (last, so sanitize can't strip the wrappers).
@@ -295,18 +316,29 @@ const cachedMarkdown = createLruCache<ReactElement>(
   MARKDOWN_CACHE_MAX_CHARS,
 );
 
-function renderMarkdown(content: string, chunked: boolean): ReactElement {
+type MarkdownRenderMode = "plain" | "chunked" | "commentable";
+
+const MARKDOWN_REHYPE_PLUGINS_BY_MODE: Record<
+  MarkdownRenderMode,
+  NonNullable<Options["rehypePlugins"]>
+> = {
+  plain: MARKDOWN_REHYPE_PLUGINS,
+  chunked: MARKDOWN_CHUNKED_REHYPE_PLUGINS,
+  commentable: MARKDOWN_COMMENTABLE_REHYPE_PLUGINS,
+};
+
+function renderMarkdown(content: string, mode: MarkdownRenderMode): ReactElement {
   const render = () =>
     // ReactMarkdown is hook-free, so its element tree can outlive this mount.
     ReactMarkdown({
       remarkPlugins: MARKDOWN_REMARK_PLUGINS,
-      rehypePlugins: chunked ? MARKDOWN_CHUNKED_REHYPE_PLUGINS : MARKDOWN_REHYPE_PLUGINS,
+      rehypePlugins: MARKDOWN_REHYPE_PLUGINS_BY_MODE[mode],
       components: MARKDOWN_COMPONENTS,
       children: normalizeExplicitMathDelimiters(content),
     });
   return content.length < MARKDOWN_CACHE_MIN_CHARS
     ? render()
-    : cachedMarkdown(`${chunked ? "chunked" : "plain"}:${content}`, render);
+    : cachedMarkdown(`${mode}:${content}`, render);
 }
 
 function MarkdownPreview({
@@ -317,10 +349,13 @@ function MarkdownPreview({
   tocOpen,
   onTocOpenChange,
   deferOffscreen = false,
+  sourceOffsets = false,
 }: {
   content: string;
   /** Skip layout of off-screen blocks; large documents otherwise lay out in full on open. */
   deferOffscreen?: boolean;
+  /** Tag rendered text with its raw-source range so selections can be commented on. */
+  sourceOffsets?: boolean;
   /** Workspace path of the previewed file, e.g. ``"docs/README.md"``. */
   path: string | null;
   rootRef?: RefObject<HTMLDivElement | null>;
@@ -331,8 +366,9 @@ function MarkdownPreview({
   // Rewrite `\(…\)`/`\[…\]` to `$$…$$` as chat does; remark-math only honours `$`.
   // Memoized so resizes and toolbar re-renders skip re-parsing the document.
   const markdown = useMemo(
-    () => renderMarkdown(content, deferOffscreen),
-    [content, deferOffscreen],
+    () =>
+      renderMarkdown(content, deferOffscreen ? "chunked" : sourceOffsets ? "commentable" : "plain"),
+    [content, deferOffscreen, sourceOffsets],
   );
   return (
     <div className="flex h-full">
@@ -384,6 +420,7 @@ function PreviewWithSearch({
   tocOpen,
   onTocOpenChange,
   commentHint,
+  commentLayer,
   deferOffscreen,
   renderedContent,
 }: {
@@ -406,11 +443,12 @@ function PreviewWithSearch({
   tocOpen: boolean;
   onTocOpenChange: (open: boolean) => void;
   /**
-   * When present, shows a banner pointing users at the editor for commenting
-   * (the rendered preview can't anchor text-selection comments). Omitted for
-   * notebooks, which have no comment surface.
+   * When present, shows a banner pointing users at the editor for commenting.
+   * Used for large Markdown, whose preview is not commentable.
    */
   commentHint?: { conversationId: string; onSwitchToEdit: () => void };
+  /** When present, Markdown text selections in the preview can be commented on. */
+  commentLayer?: Omit<MarkdownPreviewCommentsProps, "rootRef" | "content">;
 }) {
   const previewRef = useRef<HTMLDivElement>(null);
   // A spreadsheet reads its file before its table (the scroller) mounts.
@@ -476,6 +514,7 @@ function PreviewWithSearch({
         tocOpen={tocOpen}
         onTocOpenChange={onTocOpenChange}
         deferOffscreen={deferOffscreen}
+        sourceOffsets={!!commentLayer && !truncated}
       />
     );
   // The find bar sits above the preview; a truncated preview also shows the
@@ -502,6 +541,9 @@ function PreviewWithSearch({
           preview
         )}
       </div>
+      {kind === "markdown" && commentLayer && !truncated && !renderedContent && (
+        <MarkdownPreviewComments {...commentLayer} rootRef={previewRef} content={content} />
+      )}
     </div>
   );
 }
@@ -581,6 +623,34 @@ function ImageViewer({ data, path }: { data: FileContentResponse; path: string }
 // CodeViewer — syntax-highlighted file body with interleaved comment threads
 // ---------------------------------------------------------------------------
 
+function ProjectMarkdownLink({
+  href,
+  children,
+  node: _node,
+  ...props
+}: ComponentPropsWithoutRef<"a"> & { node?: unknown; "data-omnigent-file"?: string }) {
+  const project = useContext(ProjectFileScopeContext);
+  const target = props["data-omnigent-file"] ?? href;
+  if (!target || (props["data-omnigent-file"] && !/^\/[^?#]*v1\/projects\//i.test(target)))
+    return <span>{children}</span>;
+  return (
+    <WorkspaceFileLink
+      {...props}
+      data-omnigent-file={undefined}
+      href={target}
+      onClick={(event) => {
+        if (!isViewerLinkActivation(event, event.currentTarget)) return;
+        if (project?.onOpenLink?.(target)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+    >
+      {children}
+    </WorkspaceFileLink>
+  );
+}
+
 const ProjectMarkdown = lazy(() =>
   import("@/projectHome/FactoryTicketMarkdown").then((module) => ({
     default: module.TicketMarkdown,
@@ -641,9 +711,8 @@ export interface CodeViewerProps {
   /** Callback to toggle TOC panel. */
   onTocToggle?: () => void;
   /**
-   * Switches a markdown file to the rich-text editor. When set, the rendered
-   * preview shows a banner pointing users there for commenting (the preview
-   * itself can't anchor text-selection comments).
+   * Switches a large markdown file to Source. When set, the large-file preview
+   * (which skips Preview commenting) shows a banner pointing users there.
    */
   onRequestEditMode?: () => void;
   /** Whether the session's agent opens an attached workspace path. */
@@ -1296,13 +1365,29 @@ function CodeViewerBody({
         renderedContent={
           projectFile ? (
             <Suspense fallback={<p>Loading Markdown…</p>}>
-              <ProjectMarkdown>{content}</ProjectMarkdown>
+              <div
+                data-project-document={projectFile.projectId}
+                data-project-file={projectFile.file.id}
+              >
+                <ProjectMarkdown linkComponent={ProjectMarkdownLink}>{content}</ProjectMarkdown>
+              </div>
             </Suspense>
           ) : undefined
         }
         commentHint={
-          !projectFile && !isNotebook && onRequestEditMode
+          !projectFile && !isNotebook && markdownSourceFallback && onRequestEditMode
             ? { conversationId, onSwitchToEdit: onRequestEditMode }
+            : undefined
+        }
+        commentLayer={
+          !projectFile && !isNotebook && !markdownSourceFallback
+            ? {
+                conversationId,
+                comments: previewComments,
+                activeSelection,
+                onSetActiveSelection,
+                pendingBodyRef,
+              }
             : undefined
         }
       />
