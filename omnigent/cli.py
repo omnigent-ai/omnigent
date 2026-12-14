@@ -172,6 +172,7 @@ def _resolve_server_configuration(
     from omnigent.server.server_config import (
         SESSION_TITLE_INSTRUCTIONS_KEY,
         load_server_config,
+        max_session_family_members,
     )
 
     cfg = _load_config(config_path)
@@ -199,6 +200,10 @@ def _resolve_server_configuration(
             resolved_server_config.setdefault(SESSION_TITLE_INSTRUCTIONS_KEY, title_instructions)
         # Pass the dict even when empty so create_app doesn't re-read the file.
         server_config = resolved_server_config
+    try:
+        max_session_family_members(server_config or {})
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
 
     # Let the server-config reader (branding) see the same ``-c`` file.
     if config_path:

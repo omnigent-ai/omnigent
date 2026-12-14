@@ -797,6 +797,35 @@ packaged built-in agents](docker/README.md#trimming-the-packaged-built-in-agents
 an agent it removes stays hidden even when `restrict_to_agent_names` lists it.
 Both keys are served on the unauthenticated `GET /v1/info`.
 
+## Session family size
+
+The sessions an agent starts join its sidebar family. A family admits 100
+sessions by default; once it is full, the oldest archived workers leave to make
+room, and a family with no archived member to drop refuses new workers with
+"Session family full: 100 sessions". Automations that start many workers can
+raise the cap in the same server config (`omnigent server -c config.yaml`,
+`OMNIGENT_CONFIG`, or `<data_dir>/config.yaml`). The new value takes effect on
+the next server start.
+
+```yaml
+max_session_family_members: 300  # integer from 2 to 1000; default 100
+```
+
+The server refuses to start with any other value. A larger family makes each
+sidebar listing that expands it read more sessions. Lowering the cap keeps
+larger existing families readable: they admit new members again only once enough
+archived members have left or the family is below the cap.
+
+Set the same value on every server replica, and raise it above 100 only after
+every replica runs a version that reads this key. Older servers fail to list a
+family with more than 100 members, so shrink such families below 101 before
+rolling back to one.
+
+An agent can also start workers outside its family. With
+`OMNIGENT_FEATURES=-sibling_sessions`, every worker an agent starts is a
+standalone session. A worker filed in a different project from its creator is
+standalone too.
+
 ## Adding a new deploy target
 
 Drop a new subdirectory under `deploy/<target>/` with a `README.md`
