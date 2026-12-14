@@ -327,6 +327,49 @@ def test_build_usage_report_batched_trees_match_one_tree_at_a_time(
         assert with_tree.other_harnesses == ["codex-native"]
 
 
+def test_build_usage_report_json_matches_one_tree_at_a_time_byte_for_byte(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The report's JSON, not just its values, matches reading each tree on its own.
+
+    Sums of float costs depend on the order the tree's members are added, and the
+    per-model map keeps the order models first appear in, so a batched read that
+    returned a tree's members in another order would change the bytes the client
+    gets. The sub-agents here share a creation time, so their order comes from the
+    store's tiebreaker, and their costs round differently in different orders.
+    """
+    monkeypatch.setattr(
+        "omnigent.server.routes.usage._resolve_session_harness",
+        lambda conv: conv.labels.get("harness", "claude-native"),
+    )
+    monkeypatch.setattr("omnigent.server.routes.usage._resolve_llm_model", lambda _conv: "m")
+    store = SqlAlchemyConversationStore(db_uri)
+    for index in range(3):
+        root = store.create_conversation(title=f"tree {index}", agent_id=_AGENT_ID)
+        store.set_session_usage(
+            root.id, {"total_cost_usd": 0.1, "by_model": {"model-root": {"total_cost_usd": 0.1}}}
+        )
+        for child_index, cost in enumerate((0.2, 0.3, 0.7, 0.1, 0.4)):
+            child = store.create_conversation(
+                kind="sub_agent", parent_conversation_id=root.id, agent_id=_AGENT_ID
+            )
+            store.set_session_usage(
+                child.id,
+                {
+                    "total_cost_usd": cost,
+                    "by_model": {f"model-{(child_index + index) % 4}": {"total_cost_usd": cost}},
+                },
+            )
+
+    batched = _build_usage_report(store, None, include_page_details=False)
+    one_by_one = _build_usage_report(
+        _OneTreeAtATimeStore(db_uri), None, include_page_details=False
+    )
+
+    assert len(batched.sessions) == 3
+    assert batched.model_dump_json() == one_by_one.model_dump_json()
+
+
 def test_build_usage_report_reads_trees_in_a_fixed_number_of_statements(db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     _seed_spawn_trees(store, 2)
