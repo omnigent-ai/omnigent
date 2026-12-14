@@ -1121,13 +1121,18 @@ class ManagedSandboxDeployment:
                 ),
             )
         move_refused = False
+        last_refusal: HTTPException | OmnigentError | None = None
         for candidate in allowed:
             entry = self.for_provider(candidate)
             if entry is None or not entry.managed_launch_supported:
                 continue
+            last_refusal = None
             try:
                 launcher = build_owner_launcher(entry, self, owner)
-            except (HTTPException, OmnigentError, SandboxRegistryError):
+            except SandboxRegistryError:
+                continue
+            except (HTTPException, OmnigentError) as exc:
+                last_refusal = exc
                 continue
             if moving and entry.manages_profiles:
                 move_refused = True
@@ -1148,9 +1153,12 @@ class ManagedSandboxDeployment:
                     snapshot = catalog.default_selection(candidate, user_id=owner)
                     if snapshot is None:
                         catalog.require_selection(candidate, user_id=owner)
-            except (HTTPException, OmnigentError):
+            except (HTTPException, OmnigentError) as exc:
+                last_refusal = exc
                 continue
             return candidate, snapshot
+        if last_refusal is not None:
+            raise last_refusal
         if move_refused:
             raise OmnigentError(
                 "This sandbox provider uses sandbox profiles, so a session can't be "

@@ -129,12 +129,14 @@ def _build_app(
     automations: bool | Callable[[], bool] | None = None,
     automations_feature: bool = True,
     workflows: bool = False,
+    sandbox_config: ManagedSandboxDeployment | None = None,
 ) -> FastAPI:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.stores.host_store import HostStore
 
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
+        sandbox_config=sandbox_config,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -187,6 +189,9 @@ def auth_app(
     app = _build_app(
         db_uri,
         tmp_path,
+        sandbox_config=dataclasses.replace(_sandbox_deployment(), factory_allowed_providers=())
+        if param == "factory-provider"
+        else None,
         persistent=param
         in (
             True,
@@ -1288,6 +1293,60 @@ async def test_profile_schedules_are_rejected_before_persistence(
             assert tasks == []
         else:
             assert tasks[0]["execution_target"] == "connected_host"
+
+
+@pytest.mark.parametrize("auth_app", ["factory-provider"], indirect=True)
+@pytest.mark.parametrize("operation", ["create", "patch"])
+async def test_factory_schedule_project_authorization(auth_app, auth_client, db_uri, operation):
+    # Guards project privacy; missed because policy ran before ownership authorization.
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    _make_user(db_uri, "other@example.test")
+    projects = SqlAlchemyProjectStore(db_uri)
+    foreign = projects.create(uuid.uuid4().hex, "Private project", "other@example.test")
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        foreign.id, actor_user_id="other@example.test", changes={"enabled": True}
+    )
+    assert auth_app.state.sandbox_config.factory_project_enabled is not None
+    body = _create_body(execution_target="managed_sandbox")
+    del body["host_id"], body["workspace"]
+    if operation == "patch":
+        created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+        assert created.status_code == 200, created.text
+        task_id = created.json()["id"]
+    before = auth_app.state.scheduled_task_store.list(owner_user_id="alice@example.com")
+    responses = []
+    for project_id in (uuid.uuid4().hex, foreign.id):
+        if operation == "create":
+            response = await auth_client.post(
+                "/v1/scheduled-tasks", json={**body, "project_id": project_id}, headers=_headers()
+            )
+        else:
+            response = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"project_id": project_id},
+                headers=_headers(),
+            )
+        responses.append((response.status_code, response.json()))
+        assert response.status_code == 404, response.text
+        assert (
+            auth_app.state.scheduled_task_store.list(owner_user_id="alice@example.com") == before
+        )
+    assert responses[0] == responses[1]
+    owned = projects.create(uuid.uuid4().hex, "Owned project", "alice@example.com")
+    with recorded_statements(db_uri) as statements:
+        if operation == "create":
+            response = await auth_client.post(
+                "/v1/scheduled-tasks", json={**body, "project_id": owned.id}, headers=_headers()
+            )
+        else:
+            response = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}", json={"project_id": owned.id}, headers=_headers()
+            )
+    assert response.status_code == 200, response.text
+    project_reads = [sql for sql in statements if "from projects" in sql.lower()]
+    assert len(project_reads) == 2, project_reads
 
 
 async def test_profile_schedules_with_a_default_profile_are_saved(auth_app, auth_client, db_uri):

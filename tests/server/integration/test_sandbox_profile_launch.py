@@ -2684,6 +2684,12 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         ("profile-next-default", True, ("provider-b", "provider-a"), False, None, "provider-a"),
         # Guards fresh-fire binding; missed because the first candidate always worked.
         ("profile-scheduled-next", True, ("provider-b", "provider-a"), False, None, "provider-a"),
+        # Guards profile refusals; missed because exhausted candidates lost their errors.
+        ("profile-denied", True, ("provider-a",), False, None, None),
+        # Guards profile revisions; missed because only successful revisions were selected.
+        ("profile-revision", True, ("provider-a",), False, None, None),
+        # Guards explicit provider loading; missed because fallback only covered implicit choices.
+        ("registry-explicit", True, ("provider-a",), False, "provider-a", None),
     ],
     ids=[
         "closed-refused",
@@ -2717,6 +2723,9 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         "role-start-read",
         "profile-next-default",
         "profile-scheduled-next",
+        "profile-denied",
+        "profile-revision",
+        "registry-explicit",
     ],
 )
 async def test_factory_provider_launch_policy(
@@ -2744,6 +2753,8 @@ async def test_factory_provider_launch_policy(
 
         def list_profiles(self, context):
             profile_reads.append(self.provider)
+            if source == "profile-denied":
+                return []
             if (
                 source in ("profile-omitted", "profile-next-default", "profile-scheduled-next")
                 and self.provider == "provider-b"
@@ -2758,7 +2769,8 @@ async def test_factory_provider_launch_policy(
 
     def launcher(name):
         if source == "registry-all" or (
-            source in ("registry-next", "registry-multi") and name == "provider-a"
+            source in ("registry-next", "registry-multi", "registry-explicit")
+            and name == "provider-a"
         ):
             from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 
@@ -2855,10 +2867,13 @@ async def test_factory_provider_launch_policy(
         "registry-multi",
         "role-start-read",
         "profile-next-default",
+        "profile-denied",
+        "profile-revision",
+        "registry-explicit",
     ):
         before = env.persisted()
         metadata = {"project_id": project_id, "sandbox_provider": provider}
-        if source in ("multi-repo", "multi-repo-next", "registry-multi"):
+        if source in ("multi-repo", "multi-repo-next", "registry-multi", "registry-explicit"):
             # Guards provider propagation; missed because profile-free selection returned None.
             metadata["workspaces"] = [
                 "https://example.test/repository-a.git",
@@ -2867,8 +2882,16 @@ async def test_factory_provider_launch_policy(
         if source == "identity-lead":
             # Guards one Lead lookup; missed because identity admission repeated the project gate.
             metadata["project_identity_id"] = identity.id
-        if source in ("profile-explicit", "profile-fork", "profile-omitted"):
+        if source in (
+            "profile-explicit",
+            "profile-fork",
+            "profile-omitted",
+            "profile-denied",
+            "profile-revision",
+        ):
             metadata["sandbox_profile_id"] = "build"
+            if source == "profile-revision":
+                metadata["sandbox_profile_revision"] = "outdated"
         if source == "profile-inherited":
             metadata["parent_session_id"] = parent_id
         if source == "profile-fork":
@@ -2897,8 +2920,14 @@ async def test_factory_provider_launch_policy(
                         "multipart" if source == "multipart" else "json", **metadata
                     )
         if expected is None:
-            assert response.status_code == 400, response.text
-            assert env.persisted() == before
+            refusal = {
+                "profile-denied": (403, "Sandbox profile access denied"),
+                "profile-revision": (409, "Sandbox profile changed. Choose a profile again."),
+                "registry-explicit": (400, "Sandbox provider is unavailable"),
+            }.get(source, (403, "Provider closed for owner") if closed else (400, None))
+            assert response.status_code == refusal[0], response.text
+            if source != "registry-explicit":
+                assert env.persisted() == before
             assert env.recording.allocations == []
             if source == "identity-lead":
                 lead_reads = [
@@ -2916,8 +2945,8 @@ async def test_factory_provider_launch_policy(
                     "in this deployment"
                 )
             )
-            assert reason in response.text
-            if source == "registry-all":
+            assert (refusal[1] or reason) in response.text
+            if source in ("registry-all", "registry-explicit"):
                 assert "Provider construction failed" not in response.text
             return
         assert response.status_code == 201, response.text
@@ -2978,6 +3007,8 @@ async def test_factory_provider_launch_policy(
         )
         if source == "policy-error":
             reason = "failed to resolve Factory sandbox provider"
+        elif closed:
+            reason = "Provider closed for owner"
         elif provider is None and source != "relaunch":
             reason = "No sandbox provider allowed for Factory projects could start for this owner"
         assert launch.error == reason

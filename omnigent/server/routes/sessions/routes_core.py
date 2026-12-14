@@ -80,6 +80,7 @@ from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -1351,9 +1352,14 @@ def register_core_routes(
             else:
                 # Build only the resolved launcher; another allowed provider may fail to load.
                 target = sandbox_config.for_provider(resolved)
-                multi_repo = (
-                    target is not None and target.launcher_factory().capabilities.multi_repo
-                )
+                try:
+                    multi_repo = (
+                        target is not None and target.launcher_factory().capabilities.multi_repo
+                    )
+                except SandboxRegistryError:
+                    raise OmnigentError(
+                        "Sandbox provider is unavailable", code=ErrorCode.INVALID_INPUT
+                    ) from None
             if not multi_repo:
                 raise OmnigentError(
                     f"sandbox provider '{resolved}' clones only one repository; "

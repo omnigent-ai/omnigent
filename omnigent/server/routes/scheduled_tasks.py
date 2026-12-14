@@ -1081,6 +1081,7 @@ def create_scheduled_tasks_router(
         permission_mode: str | None,
         execution_target: str = "connected_host",
         project_id: str | None = None,
+        authorized_projects: set[str],
         continues_session: bool = False,
         joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
@@ -1134,6 +1135,9 @@ def create_scheduled_tasks_router(
                 )
             target = sandbox_config.default
             if sandbox_config.factory_allowed_providers is not None:
+                if project_id is not None:
+                    project_id = await _owned_project_id(_project_owner(owner), project_id)
+                    authorized_projects.add(project_id)
                 provider, _ = await asyncio.to_thread(
                     sandbox_config.factory_provider,
                     None,
@@ -1961,6 +1965,7 @@ def create_scheduled_tasks_router(
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
         execution_target = "managed_sandbox" if joined_sandbox else body.execution_target
+        authorized_projects: set[str] = set()
         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
             request,
             owner=owner,
@@ -1972,6 +1977,7 @@ def create_scheduled_tasks_router(
             permission_mode=permission_mode,
             execution_target=execution_target,
             project_id=body.project_id,
+            authorized_projects=authorized_projects,
             continues_session=body.session_id is not None,
             joins_session_sandbox=joined_sandbox is not None,
         )
@@ -2055,7 +2061,11 @@ def create_scheduled_tasks_router(
                 registration = lock
                 try:
                     if body.project_id is not None:
-                        project_id = await _owned_project_id(project_owner, body.project_id)
+                        project_id = (
+                            body.project_id
+                            if body.project_id in authorized_projects
+                            else await _owned_project_id(project_owner, body.project_id)
+                        )
                     if source is not None:
                         source_copy = await _copy_source_session(
                             source,
@@ -3008,6 +3018,7 @@ def create_scheduled_tasks_router(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        authorized_projects: set[str] = set()
         if (
             agent_changed
             or {"workspace", "host_id", "execution_target"}.intersection(fields)
@@ -3032,6 +3043,7 @@ def create_scheduled_tasks_router(
                 permission_mode=None,
                 execution_target=target_execution,
                 project_id=fields.get("project_id", existing.project_id),
+                authorized_projects=authorized_projects,
                 continues_session=continues_session,
                 joins_session_sandbox=keeps_session_sandbox,
             )
@@ -3153,7 +3165,10 @@ def create_scheduled_tasks_router(
                 await require_agent_keeps_shared_target(
                     request, fields, existing, permission_store
                 )
-                if fields.get("project_id") is not None:
+                if (
+                    fields.get("project_id") is not None
+                    and fields["project_id"] not in authorized_projects
+                ):
                     fields["project_id"] = await _owned_project_id(
                         project_owner, fields["project_id"]
                     )
