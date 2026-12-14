@@ -2900,7 +2900,7 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     [
         ("same_host", "own"),
         ("own-host", "own"),
-        # Guards a creator filed only through its parent; missed because creators were filed.
+        # A creator can be filed only through its parent.
         ("same_host", "parent"),
     ],
 )

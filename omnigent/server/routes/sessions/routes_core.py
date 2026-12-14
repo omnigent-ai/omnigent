@@ -445,6 +445,7 @@ def _validate_factory_role_edit(
     body: UpdateSessionRequest,
     *,
     harness: str | None,
+    skips_approval: bool,
 ) -> None:
     """Validate a Factory role's permission or launch-argument edit.
 
@@ -460,7 +461,7 @@ def _validate_factory_role_edit(
     if session is not None and role_requires_approval(session.labels or {}):
         from omnigent.factory.role_launch import role_permission_args
 
-        if _update_skips_approval(body, harness=harness):
+        if skips_approval:
             raise OmnigentError(
                 "A Factory role's session can't use a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
@@ -472,6 +473,42 @@ def _validate_factory_role_edit(
             role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
+
+
+def _validate_session_approval_edit(
+    session: Conversation | None,
+    body: UpdateSessionRequest,
+    *,
+    agent_scoped: bool,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+) -> bool:
+    """Validate role edits and interpret launch settings once, in a worker thread."""
+    from omnigent.factory.role_launch import require_role_launch_flags, role_requires_approval
+    from omnigent.harness_aliases import canonicalize_harness
+
+    role_edit = session is not None and role_requires_approval(session.labels or {})
+    if not agent_scoped and not role_edit:
+        return False
+    if role_edit:
+        require_role_launch_flags(body.terminal_launch_args)
+    # Explicit skip flags apply to every harness; only Codex interprets config policy.
+    skips_approval = _update_skips_approval(body, harness="claude-native")
+    codex_might_skip = (
+        not skips_approval and bool(body.terminal_launch_args) and _update_skips_approval(body)
+    )
+    role_needs_harness = role_edit and (
+        body.permission_mode is not None
+        or body.approval_mode is not None
+        or body.terminal_launch_args is not None
+    )
+    harness = None
+    if (agent_scoped and (skips_approval or codex_might_skip)) or role_needs_harness:
+        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
+    if codex_might_skip:
+        skips_approval = canonicalize_harness(harness) in (None, "codex-native")
+    _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
+    return skips_approval
 
 
 async def _require_role_sessions_stay(
@@ -4786,45 +4823,25 @@ def register_core_routes(
             ) from exc
         # An agent in a Factory project never switches any session to a mode that skips
         # approval. Its project is read only for an edit that asks for one.
-        from omnigent.factory.role_launch import require_role_launch_flags, role_requires_approval
-
-        might_skip_approval = (
-            set_launch_args and agent_scope_enabled(request) and _update_skips_approval(body)
-        )
-        edit_harness = None
-        role_edit = pre_write_conv is not None and role_requires_approval(
-            pre_write_conv.labels or {}
-        )
-        if set_launch_args and role_edit:
-            require_role_launch_flags(body.terminal_launch_args)
-        # Safe role modes still need the harness to validate and generate their flags.
-        role_needs_harness = role_edit and (
-            body.permission_mode is not None
-            or body.approval_mode is not None
-            or body.terminal_launch_args is not None
-        )
-        if might_skip_approval or role_needs_harness:
-            edit_harness = await asyncio.to_thread(
-                _resolve_harness,
+        if set_launch_args:
+            agent_scoped = agent_scope_enabled(request)
+            skips_approval = await asyncio.to_thread(
+                _validate_session_approval_edit,
                 pre_write_conv,
+                body,
+                agent_scoped=agent_scoped,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
             )
-        if (
-            might_skip_approval
-            and _update_skips_approval(body, harness=edit_harness)
-            and await asyncio.to_thread(agent_home_factory_active, request)
-        ):
-            raise OmnigentError(
-                "An agent can't switch a session to a mode that skips approval",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        if set_launch_args:
-            _validate_factory_role_edit(
-                pre_write_conv,
-                body,
-                harness=edit_harness,
-            )
+            if (
+                agent_scoped
+                and skips_approval
+                and await asyncio.to_thread(agent_home_factory_active, request)
+            ):
+                raise OmnigentError(
+                    "An agent can't switch a session to a mode that skips approval",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         # A session shared with edit access must not let collaborators refile,
         # rename, pin or archive the owner's other sessions through agent tools.
         # Only those tools name a calling session, so other PATCHes are unaffected.

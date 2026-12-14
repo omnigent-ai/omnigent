@@ -4225,7 +4225,7 @@ CODEX_NEVER_ASK_EDITS: list[dict[str, Any]] = [
 ]
 
 
-# Guards an agent's skip-mode edit outside roles; missed because only roles were refused.
+# An agent's skip-mode edits are refused outside role sessions too.
 @pytest.mark.parametrize("actor", ["agent", "agent-child", "person", "agent-factory-off"])
 async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips_approval(
     client_for: Any, db_uri: str, actor: str
@@ -4285,13 +4285,33 @@ async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips
         assert saved is not None and saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
 
 
+@pytest.mark.parametrize(
+    "launch_args",
+    [["-p", "hi"], ["-c", "network.enabled=true", "-a", "never"]],
+    ids=["profile", "config"],
+)
 async def test_factory_agent_interprets_profile_arguments_for_the_targets_harness(
-    client_for: Any, db_uri: str
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, launch_args: list[str]
 ) -> None:
+    import tomlkit
+
     client = client_for("factory")
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     headers = _agent_in(db_uri, project_id)
     conversations = SqlAlchemyConversationStore(db_uri)
+    parse_loops = []
+    parse = tomlkit.parse
+
+    def record_parse(*args: Any, **kwargs: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            parse_loops.append(False)
+        else:
+            parse_loops.append(True)
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(tomlkit, "parse", record_parse)
     for harness, expected_status in ((None, 200), ("claude-native", 200), ("codex-native", 400)):
         target = conversations.create_conversation(
             agent_id=NATIVE_AGENT_ID, project_id=project_id, harness_override=harness
@@ -4299,13 +4319,15 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
         SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
         response = await client.patch(
             f"/v1/sessions/{target.id}",
-            json={"terminal_launch_args": ["-p", "hi"]},
+            json={"terminal_launch_args": launch_args},
             headers=headers,
         )
         assert response.status_code == expected_status, response.text
         saved = conversations.get_conversation(target.id)
         assert saved is not None
-        assert saved.terminal_launch_args == (["-p", "hi"] if expected_status == 200 else None)
+        assert saved.terminal_launch_args == (launch_args if expected_status == 200 else None)
+    if launch_args[0] == "-c":
+        assert parse_loops == [False, False, False]
 
 
 async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(

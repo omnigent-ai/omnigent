@@ -554,7 +554,7 @@ def test_side_chat_ancestry_preserves_project_scope(policy, source_kind, legacy)
 
 
 def test_a_websocket_resolves_its_agent_source_on_every_check(policy):
-    """Guards long-lived connections; missed because one HTTP request never sees a refiling."""
+    """A long-lived connection sees its agent source's current project."""
     scope, sessions, _, connection, _ = policy
     http = connection("named_unfiled")
     websocket = HTTPConnection({**http.scope, "type": "websocket"})
