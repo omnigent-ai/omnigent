@@ -3444,3 +3444,187 @@ async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
             handle.task.cancel()
             await asyncio.gather(handle.task, return_exceptions=True)
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_session_status_cache")
+@pytest.mark.parametrize("tunnel_three_layer_stack", ["hosts", "recovery"], indirect=True)
+async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
+    tunnel_three_layer_stack: _TunnelStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relays of one dropped runner share the probe's reads and decide as before.
+
+    At grace expiry each relay asks whether the runner's disconnect task holds its
+    turn for an offline host. The probe must answer from the session's current
+    binding as each full row read did: a sub-agent routes through its parent, a
+    session moved to another host follows it, an archived session still counts,
+    a deleted one never does, and a runner's sessions can sit on two hosts. They
+    share one batched binding read, one row read per sub-agent parent and one host
+    lookup per host, instead of each reading its own full row and host. A host
+    that recovers interrupted sessions keeps the per-session row and recovery
+    reads its decision needs.
+    """
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import _RelayHandle, _RelayStatusSnapshot
+    from omnigent.session_recovery import SessionRecovery
+
+    stack = tunnel_three_layer_stack
+    ap_app = stack.ap_app
+    recovery_host = ap_app.state.host_session_recoverer is not None
+    # The disconnect task stays in its grace while the probe runs.
+    monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", 60.0)
+    runner_id = f"runner-probe-share-{recovery_host}"
+    offline_host, online_host, moved_to = "a" * 32, "b" * 32, "c" * 32
+    host_rows: list[str] = []
+
+    async def offline_row(host_store: object, host_id: str) -> bool | None:
+        host_rows.append(host_id)
+        await asyncio.sleep(0.05)  # an in-flight read later relays join
+        return host_id == offline_host
+
+    monkeypatch.setattr(sessions_module, "_host_row_offline", offline_row)
+    hello = HostHelloFrame(
+        version="test",
+        frame_protocol_version=1,
+        name="online-host",
+        recover_interrupted_sessions=recovery_host,
+    )
+    ap_app.state.host_registry.register(
+        online_host, AsyncMock(), hello, owner=None, registered_with_managed_token=False
+    )
+    if recovery_host:
+        service = ap_app.state.host_session_recoverer
+        service.deployment_gate = True
+        monkeypatch.setattr(
+            service.host_store,
+            "get_host",
+            lambda _: SimpleNamespace(sandbox_provider=None, deleted_at=None, user_id=None),
+        )
+
+    store = get_conversation_store()
+    full_reads: list[str] = []
+    binding_reads: list[list[str]] = []
+    recovery_reads: list[str] = []
+    real_get_conversation = store.get_conversation
+    real_bindings = store.get_session_connectivity
+    real_recovery = store.get_session_recovery
+
+    def counted_get_conversation(conversation_id: str, **kwargs: Any) -> Any:
+        full_reads.append(conversation_id)
+        return real_get_conversation(conversation_id, **kwargs)
+
+    def counted_bindings(conversation_ids: list[str]) -> Any:
+        binding_reads.append(list(conversation_ids))
+        return real_bindings(conversation_ids)
+
+    def counted_recovery(conversation_id: str) -> Any:
+        recovery_reads.append(conversation_id)
+        return real_recovery(conversation_id)
+
+    def session(**fields: Any) -> str:
+        conv = store.create_conversation(runner_id=runner_id, **fields)
+        if fields.get("host_id") is not None:
+            store.set_host_id(conv.id, fields["host_id"], workspace="/w")
+        return conv.id
+
+    offline_root = session(host_id=offline_host, workspace="/w")
+    online_root = session(host_id=online_host, workspace="/w")
+    offline_children = [
+        session(kind="sub_agent", parent_conversation_id=offline_root) for _ in range(12)
+    ]
+    online_children = [
+        session(kind="sub_agent", parent_conversation_id=online_root) for _ in range(6)
+    ]
+    archived = session(kind="sub_agent", parent_conversation_id=offline_root)
+    store.update_conversation(archived, archived=True)
+    deleted = session(kind="sub_agent", parent_conversation_id=offline_root)
+    moved = session()
+    rehosted = session(host_id=offline_host, workspace="/w")
+    hostless = session()
+    expected = {
+        offline_root: True,
+        online_root: False,
+        **dict.fromkeys(offline_children, True),
+        **dict.fromkeys(online_children, False),
+        archived: True,
+        deleted: False,
+        moved: True,
+        rehosted: False,
+        hostless: False,
+    }
+    if recovery_host:
+        # The online host now owns its root's turn through recovery. Its sub-agents
+        # have no host of their own, so recovery never decides theirs.
+        for session_id in (online_root, *online_children[:3]):
+            store.replace_session_recovery(
+                session_id,
+                None,
+                SessionRecovery(online_host, runner_id, 100, phase="launching"),
+            )
+        expected[online_root] = True
+    relays: list[asyncio.Task[None]] = []
+    for session_id in expected:
+        conv = real_get_conversation(session_id)
+        assert conv is not None
+        task = asyncio.create_task(asyncio.Event().wait())
+        relays.append(task)
+        sessions_module._runner_relay_tasks[session_id] = _RelayHandle(
+            runner_id,
+            task,
+            asyncio.Event(),
+            status_snapshot=_RelayStatusSnapshot(
+                live_status="idle",
+                kind=conv.kind,
+                parent_conversation_id=conv.parent_conversation_id,
+                runner_id=runner_id,
+                host_id=conv.host_id,
+                updated_at=conv.updated_at,
+            ),
+        )
+    # After the relays bound: a hostless session moves onto the offline host, another
+    # session onto a third host, and one is deleted.
+    store.set_host_id(moved, offline_host, workspace="/w", expected_runner_id=runner_id)
+    store.set_host_id(rehosted, moved_to, workspace="/w")
+    assert await store.delete_conversation(deleted)
+
+    communicator = await _connect_runner_tunnel(ap_app, runner_id)
+    await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
+    reconnect: ApplicationCommunicator | None = None
+    try:
+        await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await communicator.wait(timeout=budget(2.0))
+        probe = orchestration._relay_turn_held_for_host
+        assert probe is not None
+        monkeypatch.setattr(store, "get_conversation", counted_get_conversation)
+        monkeypatch.setattr(store, "get_session_connectivity", counted_bindings)
+        monkeypatch.setattr(store, "get_session_recovery", counted_recovery)
+        held = await asyncio.gather(*(probe(runner_id, sid) for sid in expected))
+        assert dict(zip(expected, held, strict=True)) == expected
+        # Every session's binding came from shared batches, each id read once.
+        assert sorted(sid for batch in binding_reads for sid in batch) == sorted(expected)
+        assert len(binding_reads) <= 3
+        # One host lookup per host left the registry; the online host needs none.
+        assert sorted(host_rows) == sorted({offline_host, moved_to})
+        recovery_sessions = [online_root] if recovery_host else []
+        # Full rows: each sub-agent parent once for its children, the deleted session
+        # (no binding), the hostless one (not a sub-agent, so its labels decide its
+        # route) and each session whose host recovers interrupted sessions.
+        assert sorted(full_reads) == sorted(
+            [offline_root, online_root, deleted, hostless, *recovery_sessions]
+        )
+        assert sorted(recovery_reads) == sorted(recovery_sessions)
+        reconnect = await _connect_runner_tunnel(ap_app, runner_id)
+        await _send_hello_and_wait(reconnect, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
+    finally:
+        for task in relays:
+            task.cancel()
+        for session_id in expected:
+            sessions_module._runner_relay_tasks.pop(session_id, None)
+        if reconnect is not None:
+            with contextlib.suppress(Exception):
+                await reconnect.send_input({"type": "websocket.disconnect", "code": 1000})
+                await reconnect.wait(timeout=budget(2.0))
