@@ -717,6 +717,8 @@ export interface CodeViewerProps {
   onRequestEditMode?: () => void;
   /** Whether the session's agent opens an attached workspace path. */
   attachToAgent?: boolean;
+  /** Bumped by a manual refresh to reload the HTML preview even when its source is unchanged. */
+  previewReloadToken?: number;
 }
 
 /** Download name for a chart file, e.g. ``"sales"`` for ``"charts/sales.vl.json"``. */
@@ -767,6 +769,7 @@ function CodeViewerBody({
   onTocToggle,
   onRequestEditMode,
   attachToAgent = false,
+  previewReloadToken = 0,
 }: CodeViewerProps & { canEdit: boolean }) {
   const projectFile = useProjectFileScope(conversationId);
   const projectPdf = useMemo(
@@ -1324,6 +1327,7 @@ function CodeViewerBody({
         conversationId={conversationId}
         scrollKey={conversationId && path ? `html-preview:${conversationId}:${path}` : null}
         content={content}
+        reloadToken={previewReloadToken}
         truncated={truncated}
         comments={previewComments}
         activeSelection={activeSelection}

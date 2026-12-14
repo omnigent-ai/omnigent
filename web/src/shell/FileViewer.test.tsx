@@ -58,6 +58,7 @@ vi.mock("./CodeViewer", () => ({
     searchOpen,
     wrapLines,
     onDirtyChange,
+    previewReloadToken,
   }: {
     path: string;
     position?: { line: number };
@@ -66,6 +67,7 @@ vi.mock("./CodeViewer", () => ({
     searchOpen?: boolean;
     wrapLines?: boolean;
     onDirtyChange?: (dirty: boolean) => void;
+    previewReloadToken?: number;
   }) => {
     codeViewerRenders({ path, position, viewMode });
     return (
@@ -75,6 +77,7 @@ vi.mock("./CodeViewer", () => ({
         data-markdown-source={String(!!markdownSourceFallback)}
         data-search-open={String(!!searchOpen)}
         data-wrap-lines={String(!!wrapLines)}
+        data-preview-reload-token={String(previewReloadToken ?? 0)}
       >
         <button type="button" aria-label="make dirty" onClick={() => onDirtyChange?.(true)} />
         {viewMode === "editor" && (
@@ -3611,6 +3614,75 @@ describe("FileViewer content refresh", () => {
     } as ReturnType<typeof useFileContent>);
     rerender(viewerTree({ open: true, path: "notes.md" }));
     expect(screen.queryByText(/Couldn't refresh this file/)).toBeNull();
+  });
+  /** Serve `content` for `path`, with a refetch that resolves to `next` when released. */
+  function fileWithRefetch(path: string, content: string, next: string) {
+    let release = () => {};
+    const refetch = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ isError: false, data: { content: next, path } });
+        }),
+    );
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content, path, encoding: "utf-8" },
+      refetch,
+    } as unknown as ReturnType<typeof useFileContent>);
+    return { refetch, release: () => act(async () => release()) };
+  }
+  const reloadTokenOf = () =>
+    screen.getByTestId("code-viewer").getAttribute("data-preview-reload-token");
+
+  it.each(["page.html", "notes.md"])(
+    "re-reads %s from the workspace when Refresh file is clicked",
+    async (path) => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+      const file = fileWithRefetch(path, "v1", "v2");
+      renderViewer({ open: true, path });
+
+      fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+      expect(file.refetch).toHaveBeenCalledTimes(1);
+      // A second click while the read is in flight starts no other read.
+      const pending = screen.getByRole("button", { name: "Refreshing file" });
+      expect(pending).toBeDisabled();
+      fireEvent.click(pending);
+      expect(file.refetch).toHaveBeenCalledTimes(1);
+
+      await file.release();
+      expect(screen.getByRole("button", { name: "Refresh file" })).toBeEnabled();
+      // New content re-renders the preview by itself; no extra frame reload is asked for.
+      expect(reloadTokenOf()).toBe("0");
+    },
+  );
+
+  it("reloads the HTML preview when a refresh finds the file unchanged", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const file = fileWithRefetch("page.html", "<p>same</p>", "<p>same</p>");
+    renderViewer({ open: true, path: "page.html" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await file.release();
+    expect(reloadTokenOf()).toBe("1");
+  });
+
+  it("offers no Refresh file in the diff view", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    fileWithRefetch("file1.py", "v1", "v2");
+    await vi.mocked(useWorkspaceChangedFiles).withImplementation(
+      () =>
+        ({
+          data: {
+            available: true,
+            data: [{ path: "file1.py", name: "file1.py", status: "modified", bytes: 10 }],
+          },
+        }) as ReturnType<typeof useWorkspaceChangedFiles>,
+      async () => {
+        renderViewer({ open: true, path: "file1.py" });
+        expect(screen.getByRole("button", { name: "Refresh file" })).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
+        expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Refresh file" })).toBeNull();
+      },
+    );
   });
 });
 

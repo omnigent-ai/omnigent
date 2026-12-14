@@ -49,6 +49,8 @@ interface HtmlCommentViewerProps {
   scrollKey: string | null;
   /** Raw HTML source — rendered in the iframe and searched for comment anchors. */
   content: string;
+  /** A change reloads the frame with the same content, as a browser's Reload does. */
+  reloadToken?: number;
   truncated: boolean;
   comments: Comment[];
   activeSelection: ActiveSelection | null;
@@ -96,6 +98,7 @@ export function HtmlCommentViewer({
   conversationId,
   scrollKey,
   content,
+  reloadToken = 0,
   truncated,
   comments,
   activeSelection,
@@ -108,7 +111,7 @@ export function HtmlCommentViewer({
   // use the inline bridge to avoid cross-origin requests back to the host.
   const loadBridgeExternally = isEmbedded && !HtmlPreviewFrame;
 
-  // A fresh nonce + srcDoc per content load. The nonce key remounts either frame,
+  // A fresh nonce + srcDoc per content load or reload. The nonce key remounts either frame,
   // re-running the bridge and clearing stale highlights; the frame reopens at the
   // reader's saved offset for this file.
   const { nonce, srcDoc } = useMemo(() => {
@@ -122,7 +125,9 @@ export function HtmlCommentViewer({
         scrollKey ? (getSavedScrollTop(scrollKey) ?? 0) : 0,
       ),
     };
-  }, [content, loadBridgeExternally, scrollKey]);
+    // reloadToken only forces a new nonce; the srcDoc is built from content alone.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [content, reloadToken, loadBridgeExternally, scrollKey]);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const portRef = useRef<MessagePort | null>(null);
