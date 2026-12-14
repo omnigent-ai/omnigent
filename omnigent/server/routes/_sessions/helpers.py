@@ -7376,6 +7376,40 @@ def _move_in_progress_attempt(claim: str) -> _HostLaunchAttempt:
     )
 
 
+# The user fixes these on their own host (set up the harness, restore the
+# workspace) and the launch path already tells them how, so they are not server
+# errors.
+_USER_FIXABLE_REFUSAL_CATEGORIES = frozenset({ErrorCategory.USER, ErrorCategory.CONFIG})
+
+
+def _log_host_launch_refusal(refusal_code: object) -> None:
+    """
+    Log a host's refusal to launch a runner.
+
+    :param refusal_code: The ``error_code`` from the host's failed launch result.
+    """
+    # Unmapped codes (spawn failures) are attributed on the host's own row.
+    refusal_category: ErrorCategory | None = None
+    if isinstance(refusal_code, str):
+        mapped = category_for_code(refusal_code)
+        if mapped is not ErrorCategory.UNKNOWN:
+            refusal_category = mapped
+    log = (
+        _logger.warning if refusal_category in _USER_FIXABLE_REFUSAL_CATEGORIES else _logger.error
+    )
+    log(
+        "Host refused runner launch",
+        extra=debug_event(
+            "runner_launch_failed",
+            stage="runner_launch",
+            error_code=refusal_code,
+            error_category=refusal_category.value if refusal_category else None,
+            error_impact=ErrorImpact.BLOCKING.value,
+            error_phase=ErrorPhase.RUNNER_LAUNCH.value,
+        ),
+    )
+
+
 async def _launch_runner_on_host_locked(
     conv: Conversation,
     conversation_store: ConversationStore,
@@ -7593,24 +7627,7 @@ async def _launch_runner_on_host_locked(
             if not launch_future.done():
                 launch_future.cancel()
         if result.get("status") == "failed":
-            refusal_code = result.get("error_code")
-            # Unmapped codes (spawn failures) are attributed on the host's own row.
-            refusal_category: str | None = None
-            if isinstance(refusal_code, str):
-                mapped = category_for_code(refusal_code)
-                if mapped is not ErrorCategory.UNKNOWN:
-                    refusal_category = mapped.value
-            _logger.error(
-                "Host refused runner launch",
-                extra=debug_event(
-                    "runner_launch_failed",
-                    stage="runner_launch",
-                    error_code=refusal_code,
-                    error_category=refusal_category,
-                    error_impact=ErrorImpact.BLOCKING.value,
-                    error_phase=ErrorPhase.RUNNER_LAUNCH.value,
-                ),
-            )
+            _log_host_launch_refusal(result.get("error_code"))
             return _HostLaunchAttempt(
                 runner_id=new_runner_id,
                 error_code=result.get("error_code"),
