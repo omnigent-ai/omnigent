@@ -9527,12 +9527,17 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
-    from omnigent.native.permission_modes import acp_permission_turn_flag
+    from omnigent.native.permission_modes import (
+        ACP_PERMISSION_MODE_TURN_KEY,
+        acp_permission_turn_flag,
+    )
     from omnigent.tools.browser_agent_tools import (
         browser_agent_tools_turn_flag,
         host_chrome_turn_flag,
     )
 
+    # The ACP mode is server-owned: only the session's label sets it.
+    forwarded_data.pop(ACP_PERMISSION_MODE_TURN_KEY, None)
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
     # POST handler expects the harness event shape, not the
@@ -15225,9 +15230,20 @@ async def _create_session_from_existing_agent(
                 selected_harness, body.permission_mode
             )
         else:
+            # A person's own New Chat, not an agent, automation, child, continuation or role.
+            person_top_level = (
+                not request_from_agent(request)
+                and body.parent_session_id is None
+                and created_by is None
+                and created_by_scheduled_task_id is None
+                and identity_source_session_id is None
+                and continuation is None
+                and role_session is None
+                and not approval_required
+            )
             try:
                 permission_launch_args = created_session_launch_args(
-                    selected_harness, body.permission_mode
+                    selected_harness, body.permission_mode, person_top_level=person_top_level
                 )
             except ValueError as exc:
                 raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc

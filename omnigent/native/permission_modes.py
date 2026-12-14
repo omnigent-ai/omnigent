@@ -82,7 +82,9 @@ APPROVAL_SKIPPING_PERMISSION_MODES: frozenset[str] = frozenset(
 )
 
 
-def created_session_launch_args(harness: str | None, mode: str) -> list[str] | None:
+def created_session_launch_args(
+    harness: str | None, mode: str, *, person_top_level: bool = False
+) -> list[str] | None:
     """
     Launch args for a session created with ``permission_mode``, e.g. by ``sys_session_create``.
 
@@ -92,10 +94,14 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
 
     :param harness: The new session's canonical harness, e.g. ``"codex-native"``.
     :param mode: A mode in that harness's vocabulary, e.g. ``"approve-for-me"``.
+    :param person_top_level: A person creates this top-level session in person, e.g. from
+        New Chat. An ACP harness may then skip approval, as a native CLI may through its
+        ``terminal_launch_args``.
     :returns: The CLI args, or ``None`` when the mode is the harness's own default.
     :raises ValueError: The mode skips approval, or the harness doesn't offer it.
     """
-    if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+    person_acp_create = person_top_level and harness in ACP_PERMISSION_MODES
+    if mode in APPROVAL_SKIPPING_PERMISSION_MODES and not person_acp_create:
         raise ValueError(
             f"permission_mode {mode!r} skips approval, which a created session can't use; "
             "choose a mode that asks for approval or uses the harness's reviewer"
@@ -117,15 +123,17 @@ def _permission_mode_args(harness: str | None) -> dict[str, list[str]]:
     return PERMISSION_LAUNCH_ARGS.get(harness or "", {})
 
 
-def acp_permission_turn_flag(labels: Mapping[str, str] | None) -> dict[str, str]:
+def acp_permission_turn_flag(labels: Mapping[str, str] | None) -> dict[str, str | None]:
     """
     The session's ACP permission mode, to spread into its per-turn runner message.
 
+    The key is always present, so it overrides any client event data spread before it.
+
     :param labels: The session's labels.
-    :returns: ``{"acp_permission_mode": <mode>}`` for an ACP session that has one, else ``{}``.
+    :returns: ``{"acp_permission_mode": <mode>}``, with ``None`` when the session has none.
     """
     mode = (labels or {}).get(ACP_PERMISSION_MODE_LABEL_KEY)
-    return {ACP_PERMISSION_MODE_TURN_KEY: mode} if mode else {}
+    return {ACP_PERMISSION_MODE_TURN_KEY: mode or None}
 
 
 def without_codex_permission_args(
