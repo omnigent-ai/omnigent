@@ -467,6 +467,12 @@ def test_issue_events_never_use_the_pull_request_tool() -> None:
         ("created", "ES", None, 'project = "ES" AND created >= -12m'),
         ("created", "ES", "is", 'project = "ES" AND created >= -12m'),
         ("created", "ES", "in", 'project in ("ES") AND created >= -12m'),
+        (
+            "created",
+            r'Team "A"\B',
+            None,
+            r'project = "Team \"A\"\\B" AND created >= -12m',
+        ),
     ],
 )
 def test_jira_plans_a_project_and_relative_time_clause(event, scope, operator, jql) -> None:

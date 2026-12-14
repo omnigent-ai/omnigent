@@ -425,9 +425,8 @@ class FireDeps:
     single_user_owner: str | None = RESERVED_USER_LOCAL
     # Embedders may retain immediate failure; the app supplies the configured grace.
     host_reconnect_grace_s: float = 0.0
-    # The resolver the trigger check reads, so the fire path's one flag-dependent
-    # behavior (recording a refused prompt as a failed run) matches the checks it
-    # guards. ``None`` (tests, embedders, the legacy scheduler) keeps origin behavior.
+    # The resolver the trigger check reads; ``None`` (tests, embedders, the
+    # legacy scheduler) keeps origin behavior.
     trigger_poll_resolver: TriggerPollResolver | None = None
 
 

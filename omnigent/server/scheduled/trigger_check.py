@@ -493,24 +493,11 @@ def query_since(
     fingerprint: str,
     last_poll_at: int | None,
 ) -> datetime | None:
-    """The window start: the latest of the anchors, less the overlap.
+    """The window a search starts at.
 
-    Labels written under another configuration are ignored, and so are anchors in
-    the future: malformed or edited state must not narrow a window to one that has
-    not happened yet. The seen anchor applies only once its accepted polls are
-    counted — a burst larger than one poll's handling keeps polling until the
-    manager has actually been polled enough times to cover it, and only then does
-    the window move past that check's time. An accepted poll on its own is not an
-    anchor: it proves delivery, not that the backlog was handled.
-
-    With no valid anchor, the window reaches back to the task's last actual poll,
-    so a complete empty answer never certifies a gap that went unsearched — a
-    longer safety net must not let a short default window skip items newer than
-    the last poll. Without a last-poll time either, there is no trustworthy
-    window: the answer is ``None`` and the caller polls instead. A seen state
-    whose accepted polls are still owed clamps the start to the lower bound its
-    finding search covered — without a recorded bound there is no trustworthy
-    window, and the caller polls instead.
+    Anchored at the since time, a valid seen time or the accepted poll's
+    start, less the overlap; an uncovered pending debt clamps the start to
+    its searched-from bound.
     """
     limit = datetime.fromtimestamp(now, tz=UTC)
     starts: list[datetime] = []

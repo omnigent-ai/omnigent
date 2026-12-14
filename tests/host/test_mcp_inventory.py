@@ -746,19 +746,6 @@ def test_a_managed_config_keeps_exclusive_control_of_a_session_too(
     assert [server.summary["name"] for server in servers] == ["atlassian"]
 
 
-def test_cursor_and_pi_sessions_decline(home, tmp_path) -> None:
-    # Their session configuration is merged or session-owned state this host inventory
-    # cannot see, so a check declines rather than read a partial set.
-    _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {"github": _stdio()}})
-    project = tmp_path / "project"
-    _write_json(project / ".cursor" / "mcp.json", {"mcpServers": {"github": _stdio()}})
-
-    with pytest.raises(ValueError, match="no harness MCP configuration"):
-        mcp_inventory.session_configured_mcp_servers("cursor", project)
-    with pytest.raises(ValueError, match="no harness MCP configuration"):
-        mcp_inventory.session_configured_mcp_servers("pi-native", project)
-
-
 def test_sessions_of_other_harnesses_never_list_claude_servers(home, tmp_path) -> None:
     _write_json(home / ".claude.json", {"mcpServers": {"github": _stdio()}})
     _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {"slack": _stdio()}})

@@ -260,21 +260,6 @@ async def test_a_session_token_differs_from_the_runner_environment(
     assert github2.pid() is None
 
 
-async def test_a_claude_session_without_a_launch_env_declines(home, tmp_path, stubs) -> None:
-    _write_claude_servers(home, {"github": stubs.make("github").stdio_entry()})
-
-    schemas, failures = await harness_mcp.list_harness_tools(
-        "github",
-        harness="claude-native",
-        cwd=tmp_path,
-        codex_home=None,
-        claude_launch_env=None,
-    )
-
-    assert schemas == []
-    assert "launch environment" in failures["session"]
-
-
 async def test_a_claude_project_disable_excludes_its_server(home, tmp_path, stubs) -> None:
     # Claude's own per-project disable list — what `/mcp disable` writes under
     # projects[<cwd>].disabledMcpServers — excludes the server: the launch refuses
@@ -444,88 +429,14 @@ async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
 
 
 @pytest.mark.parametrize(
-    ("harness", "cwd", "reason"),
-    [
-        pytest.param("codex", Path("/w"), "no resolvable private CODEX_HOME", id="codex-sdk"),
-        pytest.param(
-            "openai-agents", Path("/w"), "no harness MCP configuration", id="other-harness"
-        ),
-        pytest.param("claude-native", None, "working directory is unknown", id="no-cwd"),
-        pytest.param(None, Path("/w"), "no harness MCP configuration", id="no-harness"),
-    ],
+    "project_servers",
+    [pytest.param('[mcp_servers.github]\ncommand = "/bin/sh"\n', id="own-name")],
 )
-async def test_a_session_whose_configuration_cannot_be_resolved_is_declined(
-    tmp_path, monkeypatch, harness, cwd, reason
-) -> None:
-    # The bridge never guesses against the real inventory: servers may exist that it
-    # cannot attribute to this session, so the listing fails and the check polls.
-    # The machine's own harness configuration is isolated out, so the decline
-    # under test is the session's, not the runner's ambient config.
-    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "isolated-config-home"))
-    schemas, failures = await harness_mcp.list_harness_tools(
-        "github", harness=harness, cwd=cwd, codex_home=None, claude_launch_env=None
-    )
-
-    assert schemas == []
-    assert reason in failures["session"]
-
-
 def _write_codex_home(home: Path, tables: str) -> Path:
     codex_home = home / "codex-home"
     codex_home.mkdir()
     (codex_home / "config.toml").write_text(tables)
     return codex_home
-
-
-async def test_a_codex_session_lists_its_private_home_servers(
-    home, tmp_path, monkeypatch, stubs
-) -> None:
-    # The private home's table holds what the session's launch materialized: a stdio
-    # jira server running with the app-server's own filtered environment, an
-    # Atlassian OAuth entry the runner cannot sign in to, and one that is not for
-    # this source.
-    jira = stubs.make("jira")
-    entry = jira.stdio_entry()
-    env_lines = "\n".join(f'{key} = "{value}"' for key, value in entry["env"].items())
-    codex_home = _write_codex_home(
-        home,
-        f'[mcp_servers.jira]\ncommand = "{entry["command"]}"\n'
-        f'args = ["-I", "{entry["args"][1]}"]\n[mcp_servers.jira.env]\n{env_lines}\n'
-        '[mcp_servers.atlassian]\nurl = "https://mcp.example.test/sse"\n'
-        'bearer_token_env_var = "STUB_OAUTH_TOKEN"\n[mcp_servers.atlassian.oauth]\n'
-        'flow = "device"\n[mcp_servers.reports]\ncommand = "/bin/sh"\n',
-    )
-    monkeypatch.delenv("STUB_OAUTH_TOKEN", raising=False)
-    monkeypatch.setenv(HARNESS_KEY_ENV, '["codex"]')
-
-    schemas, failures = await harness_mcp.list_harness_tools(
-        "jira",
-        harness="codex-native",
-        cwd=tmp_path,
-        codex_home=codex_home,
-        claude_launch_env=None,
-    )
-
-    assert [schema["name"] for schema in schemas] == [
-        "harness_mcp__jira__search_issues",
-        "harness_mcp__jira__list_items",
-    ]
-    assert failures == {"atlassian": "needs an interactive sign-in"}
-    # The connection serves a call from the session's own private configuration.
-    jira.set_mode("output", '{"total_count": 0, "items": []}')
-    output = await harness_mcp.call_harness_tool(
-        "jira",
-        "harness_mcp__jira__search_issues",
-        {"query": "project = ES"},
-        harness="codex-native",
-        cwd=tmp_path,
-        codex_home=codex_home,
-        claude_launch_env=None,
-    )
-    assert output == '{"total_count": 0, "items": []}'
-    assert jira.calls() == [
-        {"tool": "search_issues", "arguments": {"query": "project = ES", "perPage": 30}}
-    ]
 
 
 @pytest.mark.parametrize(

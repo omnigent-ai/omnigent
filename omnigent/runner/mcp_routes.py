@@ -204,10 +204,7 @@ def _claude_cli_pid(
             continue
         seen.add(pid)
         tokens = cmdline(pid)
-        # The terminal owns exactly one Claude CLI: the process whose executable
-        # is ``claude`` or the session's configured command's basename. Wrapper
-        # launchers have their own executable names, and no session argument is
-        # required — a fresh launch carries none.
+        # No unique live Claude CLI belongs to this pane.
         is_claude_cli = bool(tokens) and (
             os.path.basename(tokens[0].decode("utf-8", "replace")) in executables
         )
