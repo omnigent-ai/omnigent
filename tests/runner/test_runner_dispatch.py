@@ -8617,6 +8617,60 @@ async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None
 
 
 @pytest.mark.asyncio
+async def test_session_peek_rest_keeps_error_code_and_truncated_message() -> None:
+    """REST history shows why a session failed, windowing the error message."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "i2",
+                            "type": "error",
+                            "source": "execution",
+                            "code": "native_prompt_not_recorded",
+                            "message": "0123456789abcdef",
+                        },
+                        {"id": "i1", "type": "error", "source": "execution"},
+                    ],
+                },
+            )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "worker"})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 2,
+                        "content_max_chars": 5,
+                        "content_offset_chars": 3,
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+
+    assert out["items"] == [
+        {"type": "error", "code": None, "message": None},
+        {
+            "type": "error",
+            "code": "native_prompt_not_recorded",
+            "message": "34567 [truncated]",
+        },
+    ]
+
+
+@pytest.mark.asyncio
 async def test_session_peek_rest_handles_empty_and_mixed_message_content() -> None:
     """REST history ignores non-text blocks and renders empty content safely."""
     from omnigent.runner.tool_dispatch import _execute_session_query_tool
