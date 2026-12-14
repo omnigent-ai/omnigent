@@ -686,8 +686,12 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   per task per poll. A group on its way into the session counts as busy too: from
   its claim until the session shows the turn, or for at most
   `EVENT_HANDOFF_SECONDS` (30 s) after the prompt reached it, the task's other
-  events wait, under the same 5-minute limit. A startup that fails or stops without
-  an outcome ends that wait at once. The scheduler keeps this in memory
+  events wait, under the same 5-minute limit. The handoff follows any startup whose
+  dispatch began, even one that then failed, lost its lease or couldn't record its
+  outcome, since the session may have taken the prompt; only one that failed before
+  its dispatch began ends the wait at once. The hold and this reservation apply to
+  grouped claims only: an executor that sends one event per run gets each event run
+  claimed alone, as before. The scheduler keeps this in memory
   (`_delivering`): the replica that owns the session's host (`owned_hosts`) makes
   every claim of the task's events, so no other replica can start a second group,
   and stopping forgets it. When a session goes idle or fails, a replica whose cached

@@ -1635,7 +1635,7 @@ class PersistentTaskScheduler:
                 heartbeat.cancel()
                 await asyncio.gather(fire, heartbeat, return_exceptions=True)
                 if reservation is not None:
-                    self._end_delivery(reservation, lease.run.status)
+                    self._end_delivery(reservation, lease.run)
 
                 def log_unfinished() -> None:
                     if lease.run.status == "starting":
@@ -1655,15 +1655,17 @@ class PersistentTaskScheduler:
                 # A cancelled finish can still commit; log only if it did not.
                 lease._when_writes_settle(log_unfinished)
 
-    def _end_delivery(self, reservation: tuple[int, str], status: str) -> None:
-        """End a group's startup: a delivered prompt starts the handoff; otherwise release.
+    def _end_delivery(self, reservation: tuple[int, str], run: ScheduledTaskRun) -> None:
+        """End a group's startup: a prompt that may have gone in starts the handoff.
 
-        A prompt that reached the session (``succeeded``, or ``running`` in a new one)
-        keeps the task's other events waiting for up to :data:`EVENT_HANDOFF_SECONDS`, until
-        the session shows the turn. A startup that failed, was skipped, or stopped without
-        an outcome sent nothing this replica knows of, so they may go at once.
+        The task's other events then wait for up to :data:`EVENT_HANDOFF_SECONDS`, until
+        the session shows the turn. That holds for a delivered prompt, and for any startup
+        whose dispatch began, whatever it recorded after: the session may have taken the
+        prompt before an outcome write failed, the lease was lost, or the send timed out.
+        Only a startup that never began dispatch is known to have sent nothing, and
+        releases at once.
         """
-        if status in ("succeeded", "running"):
+        if run.status in ("succeeded", "running") or run.prompt_dispatch != "not_started":
             self._delivering[reservation] = self._now() + EVENT_HANDOFF_SECONDS
         else:
             self._delivering.pop(reservation, None)

@@ -3613,10 +3613,25 @@ async def test_no_second_prompt_while_a_group_is_starting(
     async def slow_deliver(_task, lease) -> None:
         sent.append(len([lease.run, *lease.followers]))
         await released.wait()
-        if outcome == "succeeded":
-            await lease.finish("succeeded", conversation_id=task.session_id)
-        else:
+        if outcome == "failed before sending":
             await lease.finish("failed", error="host offline", error_code="host_offline")
+            return
+        await lease.begin_dispatch()
+        if outcome == "lost after sending":
+            # The session took the prompt; then, in the database, the run's lease moved
+            # on, so recording the outcome finds it changed.
+            from sqlalchemy import update
+
+            from omnigent.db.db_models import SqlScheduledTaskRun
+
+            with store._session_immediate("move_lease") as session:
+                session.execute(
+                    update(SqlScheduledTaskRun)
+                    .where(SqlScheduledTaskRun.id == lease.run.id)
+                    .values(lease_expires_at=SqlScheduledTaskRun.lease_expires_at + 1)
+                )
+                session.commit()
+        await lease.finish("succeeded", conversation_id=task.session_id)
 
     scheduler = _delivering_scheduler(store, clock, monkeypatch, lambda: False, slow_deliver)
     _record_events(store, task, ["s1"], int(clock.now()))
@@ -3639,8 +3654,8 @@ async def test_no_second_prompt_while_a_group_is_starting(
     await _drain(scheduler)
     assert sent == [1, 1]
 
-    # A startup that fails sent nothing: the next event goes at once.
-    outcome = "failed"
+    # A startup that failed before its dispatch began sent nothing: the next goes at once.
+    outcome = "failed before sending"
     released = asyncio.Event()
     clock.advance(EVENT_HANDOFF_SECONDS)
     _record_events(store, task, ["s3"], int(clock.now()))
@@ -3648,11 +3663,24 @@ async def test_no_second_prompt_while_a_group_is_starting(
     await poll_until_async(lambda: sent == [1, 1, 1])
     released.set()
     await _drain(scheduler)
-    outcome = "succeeded"
+    # One whose dispatch began may have delivered, whatever it recorded after: here its
+    # outcome write found the lease moved. The next waits through the handoff.
+    outcome = "lost after sending"
+    released = asyncio.Event()
     _record_events(store, task, ["s4"], int(clock.now()))
+    await scheduler.poll_once()
+    await poll_until_async(lambda: sent == [1, 1, 1, 1])
+    released.set()
+    await _drain(scheduler)
+    outcome = "succeeded"
+    _record_events(store, task, ["s5"], int(clock.now()))
     await scheduler.poll_once()
     await _drain(scheduler)
     assert sent == [1, 1, 1, 1]
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert sent == [1, 1, 1, 1, 1]
     # Stopping forgets a handoff still under way.
     assert scheduler._delivering
     await scheduler.stop()
@@ -3855,14 +3883,21 @@ async def test_a_fire_that_sends_one_event_gets_each_event_run_alone(store, db_u
     task = _continuing_event_task(store)
     delivered: list[str] = []
 
+    first_finished = asyncio.Event()
+
     async def send_one(_task, lease) -> None:
-        # A custom executor from before groups: it sends the run it was given.
+        # A custom executor from before groups: it sends the run it was given. The two
+        # startups run side by side; the second delivery waits for the first to finish,
+        # the order a slow run can take, so only this run's own state is checked.
         assert lease.followers == []
-        others = [r for r in store.list_runs(task.id)[0] if r.id != lease.run.id]
-        # The other event isn't finished before its own delivery.
-        assert all(r.status in ("scheduled", "starting") for r in others)
+        if delivered:
+            await first_finished.wait()
+        [own] = [r for r in store.list_runs(task.id)[0] if r.id == lease.run.id]
+        # Nothing finished it before its own delivery, as a group's outcome would.
+        assert own.status == "starting"
         delivered.append(lease.run.trigger_key)
         await lease.finish("succeeded", conversation_id=task.session_id)
+        first_finished.set()
 
     hooks = ScheduledTaskDispatchHooks(send_one, AsyncMock())
     session_triggers.configure(
