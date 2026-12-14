@@ -5548,7 +5548,6 @@ async def _wait_for_host_bound_runner_client(
     host_registry: HostRegistry,
     conversation_store: ConversationStore | None = None,
     alive_timeout_s: float | None = None,
-    while_starting: Callable[[], Awaitable[None]] | None = None,
 ) -> httpx.AsyncClient | None:
     """Wait for this runner, extending startup for a pending sign-in or a live process.
 
@@ -5565,8 +5564,6 @@ async def _wait_for_host_bound_runner_client(
     :param conversation_store: Optional binding check while sign-in is pending.
     :param alive_timeout_s: Total wait for a runner reported alive, e.g. ``60.0``;
         ``None`` keeps *timeout_s*.
-    :param while_starting: Awaited before either extended wait, for a sender that
-        retries later instead; it raises to end the wait without a relaunch.
     """
     from omnigent.runner.identity import RUNNER_SIGN_IN_PENDING_WAIT_S
 
@@ -5632,8 +5629,6 @@ async def _wait_for_host_bound_runner_client(
                     await asyncio.gather(status_task, return_exceptions=True)
                     status_task = asyncio.create_task(query_status())
                     await status_task
-                if status_task.result() == "alive" and while_starting is not None:
-                    await while_starting()
                 if (
                     status_task.result() == "alive"
                     and alive_deadline is not None
@@ -5666,8 +5661,6 @@ async def _wait_for_host_bound_runner_client(
             if sign_in_deadline is None and status not in {"alive", "sign_in_pending"}:
                 return await connect_task
             if status == "sign_in_pending" and not waiting_for_sign_in:
-                if while_starting is not None:
-                    await while_starting()
                 if sign_in_deadline is None:
                     sign_in_deadline = time.monotonic() + RUNNER_SIGN_IN_PENDING_WAIT_S
                 await check_pending_owner()
@@ -6270,7 +6263,6 @@ async def _maybe_relaunch_managed_sandbox(
     request: Any = None,
     keyed_wake: bool | None = None,
     unattended: bool = False,
-    wait_for_launch: bool = True,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -6305,8 +6297,6 @@ async def _maybe_relaunch_managed_sandbox(
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
-    :param wait_for_launch: ``False`` raises ``runner_unavailable`` instead of waiting
-        for a launch still running, for a sender that retries later.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
@@ -6385,11 +6375,6 @@ async def _maybe_relaunch_managed_sandbox(
             )
         launch = tracker.get(session_id)
     if launch is not None:
-        if not wait_for_launch and not launch.settled.is_set():
-            raise OmnigentError(
-                "The session's sandbox is still starting; retry shortly.",
-                code=ErrorCode.RUNNER_UNAVAILABLE,
-            )
         await _await_settled_managed_launch(launch)
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
@@ -6586,7 +6571,6 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     unattended: bool = False,
-    wait_for_launch: bool = True,
 ) -> bool:
     """
     Wake a resumable managed host whose persisted liveness has gone stale.
@@ -6604,7 +6588,6 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param unattended: Whether no user is waiting on the wake; see
         :func:`_maybe_relaunch_managed_sandbox`.
-    :param wait_for_launch: See :func:`_maybe_relaunch_managed_sandbox`.
     :returns: ``True`` when a managed wake ran and settled.
     """
     host_store = getattr(app_state, "host_store", None)
@@ -6675,7 +6658,6 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         conversation_store=conversation_store,
         keyed_wake=_managed_wake_is_keyed(conv, request),
         unattended=unattended,
-        wait_for_launch=wait_for_launch,
     )
 
 
