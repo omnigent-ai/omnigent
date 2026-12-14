@@ -187,10 +187,16 @@ export function stalledFor(
 /**
  * Whether a router name can be @-mentioned: the ticket notification resolver blanks inline
  * code, so a name with a backtick (or a line break) never resolves to its role, and it
- * case-folds names, so one whose letters change when folded (such as "ß") never matches.
+ * case-folds names, so one whose letters change or grow when folded (such as "ß" or "İ")
+ * never matches.
  */
 export function routerMentionable(name: string): boolean {
-  return !/[`\r\n]/.test(name) && name.toUpperCase().toLowerCase() === name.toLowerCase();
+  // A case round trip that keeps every letter and the length stands in for Python's casefold.
+  const lower = name.toLowerCase();
+  const roundTrips = (text: string) => text.toUpperCase().toLowerCase() === lower;
+  return (
+    !/[`\r\n]/.test(name) && lower.length === name.length && roundTrips(name) && roundTrips(lower)
+  );
 }
 
 /** The card's stall note and Wake the Lead; shown only while the card reads as stalled. */

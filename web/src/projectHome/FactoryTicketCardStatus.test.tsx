@@ -231,15 +231,18 @@ describe("ticket card stall note", () => {
   });
 
   // The server blanks inline code and case-folds names, so neither of these resolves.
-  it.each(["Ops `Lead`", "Straße"])("disables Wake, with a reason, for router %s", async (name) => {
-    const comments = stubNetwork({ router: { id: "ops-role", name } });
-    renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
-    expect(await screen.findByText(/can't @-mention this router's name/)).toBeInTheDocument();
-    const wake = screen.getByRole("button", { name: "Wake" });
-    expect(wake).toBeDisabled();
-    fireEvent.click(wake);
-    expect(comments).toHaveLength(0);
-  });
+  it.each(["Ops `Lead`", "Straße", "İpek"])(
+    "disables Wake, with a reason, for router %s",
+    async (name) => {
+      const comments = stubNetwork({ router: { id: "ops-role", name } });
+      renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
+      expect(await screen.findByText(/can't @-mention this router's name/)).toBeInTheDocument();
+      const wake = screen.getByRole("button", { name: "Wake" });
+      expect(wake).toBeDisabled();
+      fireEvent.click(wake);
+      expect(comments).toHaveLength(0);
+    },
+  );
 
   it("shows the stall note to a read-only viewer, with Wake disabled and nothing sent", async () => {
     const comments = stubNetwork();
