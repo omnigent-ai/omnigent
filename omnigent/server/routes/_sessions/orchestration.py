@@ -5788,6 +5788,7 @@ async def _run_managed_launch(
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     """
     from omnigent.server.managed_hosts import (
+        build_owner_launcher,
         deployment_with_inference_snapshot,
         deployment_with_sandbox_profile,
         host_slice_key_enabled,
@@ -5847,6 +5848,37 @@ async def _run_managed_launch(
         return
 
     saved_conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    allowed = sandbox_config.factory_allowed_providers
+    if (
+        allowed is not None
+        and saved_conversation is not None
+        and sandbox_config.factory_project_enabled is not None
+        and await asyncio.to_thread(
+            sandbox_config.factory_project_enabled, saved_conversation.project_id
+        )
+    ):
+        selected = relaunch_host.sandbox_provider if relaunch_host is not None else provider
+        if selected is None:
+            for candidate in allowed:
+                entry = sandbox_config.for_provider(candidate)
+                if entry is None or not entry.managed_launch_supported:
+                    continue
+                try:
+                    await asyncio.to_thread(build_owner_launcher, entry, sandbox_config, owner)
+                except (HTTPException, OmnigentError):
+                    continue
+                selected = candidate
+                break
+        if selected is None or selected not in allowed:
+            refused = selected or sandbox_config.default.provider
+            reason = (
+                f"Sandbox provider '{refused}' isn't allowed for Factory projects "
+                "in this deployment"
+            )
+            tracker.fail(session_id, reason)
+            _publish_sandbox_status(session_id, "failed", reason)
+            return
+        provider = selected
     if saved_conversation is not None:
         sandbox_config = deployment_with_inference_snapshot(
             sandbox_config,

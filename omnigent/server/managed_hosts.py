@@ -1061,6 +1061,9 @@ class ManagedSandboxDeployment:
         SandboxHostLauncher.owner_credential_provider` names one of them is
         bound to the host owner's resolver (:func:`build_owner_launcher`).
         Resolvers block and are only called from worker threads.
+    :param factory_allowed_providers: Ordered provider allowlist for Factory projects.
+        ``None`` preserves deployment defaults without checking the project.
+    :param factory_project_enabled: Project Factory check attached by ``create_app``.
     :param shutdown_drain_s: Seconds a shutting-down server waits for
         in-flight launches to bind their session to a host before
         cancelling them. A launch can only bind through another replica
@@ -1078,6 +1081,8 @@ class ManagedSandboxDeployment:
     )
     shutdown_drain_s: float = 0.0
     daytona_snapshot_reactivation: Callable[[], bool] | None = None
+    factory_allowed_providers: tuple[str, ...] | None = None
+    factory_project_enabled: Callable[[str | None], bool] | None = None
 
     def __post_init__(self) -> None:
         # Enforce the "never empty" invariant the accessors rely on

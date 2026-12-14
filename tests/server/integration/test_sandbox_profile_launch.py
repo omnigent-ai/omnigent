@@ -2548,3 +2548,124 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
     assert saved.host_id is None and saved.workspace is None
     assert env.catalog.get_session_snapshot(target.id) is None
     assert env.catalog._store.get_session_host_id(target.id) is None
+
+
+@pytest.mark.parametrize(
+    ("source", "factory_on", "allowed", "closed", "provider", "expected"),
+    [
+        ("create", True, ("provider-a",), True, None, None),
+        ("create", True, ("provider-a", "provider-b"), True, None, "provider-b"),
+        ("create", True, ("provider-a",), False, "provider-b", None),
+        ("create", True, ("provider-a",), False, None, "provider-a"),
+        ("create", True, ("provider-a",), False, "provider-a", "provider-a"),
+        ("create", False, ("provider-a",), True, None, "provider-b"),
+        ("scheduled", True, ("provider-a",), True, None, None),
+        ("scheduled", True, ("provider-a",), False, None, "provider-a"),
+        ("relaunch", True, ("provider-a",), False, None, None),
+        ("relaunch", True, ("provider-a", "provider-b"), False, None, "provider-b"),
+        ("create", True, None, False, None, "provider-b"),
+        ("create", True, (), False, None, None),
+    ],
+    ids=[
+        "closed-refused",
+        "next-allowed",
+        "explicit-refused",
+        "allowed-default",
+        "allowed-explicit",
+        "non-factory",
+        "scheduled-refused",
+        "scheduled-allowed",
+        "relaunch-refused",
+        "relaunch-retained",
+        "unset",
+        "empty-refused",
+    ],
+)
+async def test_factory_provider_launch_policy(
+    env, db_uri, monkeypatch, source, factory_on, allowed, closed, provider, expected
+):
+    # Guards Factory provider admission; missed because launches used deployment defaults.
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    class ProviderLauncher(_Launcher):
+        def bind_owner(self, owner):
+            assert owner == _OWNER
+            if self.provider == "provider-a" and closed:
+                raise HTTPException(status_code=403, detail="Provider closed for owner")
+
+    def launcher(name):
+        instance = ProviderLauncher(env.recording, env.hosts, owner=_OWNER)
+        instance.provider = name
+        return instance
+
+    deployment = dataclasses.replace(
+        env.app.state.sandbox_config,
+        configs=tuple(
+            dataclasses.replace(
+                env.app.state.sandbox_config.default,
+                provider=name,
+                manages_profiles=False,
+                launcher_factory=lambda name=name: launcher(name),
+            )
+            for name in ("provider-b", "provider-a")
+        ),
+    )
+    monkeypatch.setattr(deployment, "factory_allowed_providers", allowed, raising=False)
+    gate = Mock(wraps=getattr(deployment, "factory_project_enabled", None))
+    monkeypatch.setattr(deployment, "factory_project_enabled", gate, raising=False)
+    env.app.state.sandbox_config = deployment
+    env.app.state.sandbox_profiles = None
+    env.app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Provider project", _OWNER)
+    if factory_on:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=_OWNER, changes={"enabled": True}
+        )
+    if source == "create":
+        response = await env.create("json", project_id=project_id, sandbox_provider=provider)
+        assert response.status_code == 201, response.text
+        session_id = response.json()["id"]
+        launch = env.app.state.managed_launches.get(session_id)
+        assert launch is not None
+        await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    else:
+        deps, task, session_id, host_id = await _new_continue_automation(env, db_uri)
+        env.conversations.set_conversation_project(session_id, project_id)
+        if source == "scheduled":
+            launch = await _fire_session(env, deps, task, session_id, host_id)
+        else:
+            # The recorded host wins over a different requested provider.
+            host = env.hosts.upsert_on_connect(host_id, "Recorded host", _OWNER)
+            host = env.hosts.bind_sandbox(
+                host.host_id, provider="provider-b", sandbox_id="recorded-sandbox"
+            )
+            env.app.state.managed_launches.begin(session_id)
+            launch = env.app.state.managed_launches.get(session_id)
+            await _run_managed_launch(
+                session_id=session_id,
+                owner=_OWNER,
+                sandbox_config=deployment,
+                repos=(),
+                tracker=env.app.state.managed_launches,
+                conversation_store=env.conversations,
+                host_store=env.hosts,
+                host_registry=None,
+                tunnel_registry=None,
+                relaunch_host=host,
+                provider="provider-a",
+            )
+    if allowed is None:
+        gate.assert_not_called()
+    conversation = env.conversations.get_conversation(session_id)
+    if expected is None:
+        assert launch.error == (
+            "Sandbox provider 'provider-b' isn't allowed for Factory projects in this deployment"
+        )
+        assert env.recording.allocations == []
+    else:
+        assert launch.error is None, launch.error
+        assert env.hosts.get_host(conversation.host_id).sandbox_provider == expected
+        assert env.recording.allocations == [None]
