@@ -436,8 +436,16 @@ class StartupInputContext:
         )
 
     async def release(self, store: ConversationStore, session_id: str) -> None:
-        """Release a claim whose input was never sent, so it returns to the queue."""
-        await self._unclaim(store, session_id)
+        """Release a claim whose input was never sent, so it fails as if never claimed.
+
+        A stop that already settled the input wins: a stopped input is never requeued,
+        and its submitted state is left as the claim set it.
+        """
+        try:
+            await self._requeue_unless_stopped(store, session_id)
+        except _StartupStopped:
+            return
+        self.submitted = False
 
 
 StartupDispatch = Callable[

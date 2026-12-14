@@ -3482,7 +3482,11 @@ async def test_routing_waits_for_the_startup_claim_and_releases_it_on_refusal(
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.routes._sessions.orchestration import _dispatch_session_event_to_runner
     from omnigent.server.schemas import SessionEventInput
-    from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+    from omnigent.server.startup_inputs import (
+        STARTUP_LABEL,
+        ManagedStartupInputs,
+        StartupInputContext,
+    )
 
     db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
     agent_store = SqlAlchemyAgentStore(db_uri)
@@ -3531,7 +3535,9 @@ async def test_routing_waits_for_the_startup_claim_and_releases_it_on_refusal(
             input_created_at=item.created_at,
         )
 
-    async def _dispatch(item: Any, allowed: frozenset[str], session: Any = conv) -> Any:
+    async def _dispatch(
+        item: Any, allowed: frozenset[str], session: Any = conv, context: Any = None
+    ) -> Any:
         return await _dispatch_session_event_to_runner(
             session.id,
             conversation_store.get_conversation(session.id),
@@ -3541,7 +3547,7 @@ async def test_routing_waits_for_the_startup_claim_and_releases_it_on_refusal(
             agent_name=polly.name,
             file_store=file_store,
             artifact_store=artifact_store,
-            startup_input=_context(item),
+            startup_input=context if context is not None else _context(item),
             allowed_harnesses=allowed,
         )
 
@@ -3579,10 +3585,35 @@ async def test_routing_waits_for_the_startup_claim_and_releases_it_on_refusal(
             refused_conv.id, event, user_id=None, headers=Headers(), first=False
         )
         routed_harness["value"] = "codex"
+        refused_context = _context(refused_item)
         with pytest.raises(OmnigentError, match="not allowed"):
-            await _dispatch(refused_item, frozenset({"claude-sdk"}), session=refused_conv)
+            await _dispatch(
+                refused_item,
+                frozenset({"claude-sdk"}),
+                session=refused_conv,
+                context=refused_context,
+            )
         released = conversation_store.get_item(refused_conv.id, refused_item.id)
         assert released is not None and released.status == "in_progress"
+        # Unsent, so the delivery failure handler fails it instead of reporting uncertainty.
+        assert refused_context.submitted is False
         assert len(routed) == 2 and len(forwarded) == 1
+
+        # A stop that settled the startup while routing was refused must not requeue the input.
+        stopped_conv = conversation_store.create_conversation(
+            title="claim-routing-stopped", agent_id=polly.id, harness_override="auto"
+        )
+        stopped_item = await ManagedStartupInputs(conversation_store, HostRegistry()).enqueue(
+            stopped_conv.id, event, user_id=None, headers=Headers(), first=False
+        )
+        conversation_store.set_labels(stopped_conv.id, {STARTUP_LABEL: "cancelled"})
+        with pytest.raises(OmnigentError, match="not allowed"):
+            await _dispatch(
+                stopped_item,
+                frozenset({"claude-sdk"}),
+                session=stopped_conv,
+            )
+        stopped_after = conversation_store.get_item(stopped_conv.id, stopped_item.id)
+        assert stopped_after is not None and stopped_after.status == "incomplete"
     finally:
         await runner_client.aclose()
