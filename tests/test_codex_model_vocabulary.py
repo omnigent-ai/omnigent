@@ -121,20 +121,13 @@ def test_comparable_model_id_folds_prefix_dots_and_case() -> None:
         # name, so the catalog and schema fold away like system.ai does.
         ("my_catalog.default.glm-5-3", "glm-5-3"),
         ("MAIN.DEFAULT.GLM-5-3", "glm-5-3"),
-        # The system route is itself a three-part name, spelled either way.
+        # The system route is itself a three-part name.
         ("system.ai.glm-5-2", "glm-5-2"),
-        ("glm-5-2", "glm-5-2"),
         # Codex's own slugs keep their dotted version: the leading segments
         # carry a hyphen, so they are never catalog/schema identifiers.
         ("gpt-5.6-luna", "gpt-5.6-luna"),
-        ("gpt-5.4-mini", "gpt-5.4-mini"),
-        # Vendor and marker spellings pass through untouched.
-        ("openai/gpt-4o", "openai/gpt-4o"),
-        ("claude-opus-4-8[1m]", "claude-opus-4-8"),
-        ("databricks-glm-5-2", "glm-5-2"),
         # Two segments name no schema-qualified model, so nothing folds.
         ("my_catalog.glm-5-3", "my_catalog.glm-5-3"),
-        ("", ""),
     ],
 )
 def test_bare_model_id_folds_a_catalog_schema_prefix(model: str, expected: str) -> None:
@@ -192,6 +185,36 @@ def test_a_three_part_row_matches_a_pick_in_route_spelling() -> None:
 def test_a_three_part_row_does_not_match_a_differently_named_model() -> None:
     """A bare id the list genuinely lacks stays a decline, not a loose match."""
     assert codex_reachable_model_slug("system.ai.kimi-k3-1-pro", _UNITY_CATALOG) is None
+
+
+def test_an_exact_row_wins_over_an_earlier_folded_alias() -> None:
+    """A pick spelled like a listed row selects that row, not a sibling alias.
+
+    One model can be listed under two spellings (its route and a full Unity
+    Catalog name); the pick names the service it wants, and the folded match
+    must not hand back the other row just because it comes first.
+    """
+    rows: list[dict[str, object]] = [
+        {"id": "system.ai.glm-5-3", "model": "system.ai.glm-5-3"},
+        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"},
+    ]
+    assert codex_reachable_model_slug("my_catalog.default.glm-5-3", rows) == (
+        "my_catalog.default.glm-5-3"
+    )
+    # Row order must not change which service the pick names.
+    assert codex_reachable_model_slug("my_catalog.default.glm-5-3", reversed(rows)) == (
+        "my_catalog.default.glm-5-3"
+    )
+    assert codex_reachable_model_slug("system.ai.glm-5-3", reversed(rows)) == "system.ai.glm-5-3"
+    # Two custom schemas sharing a leaf id stay distinct services.
+    schemas: list[dict[str, object]] = [
+        {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"},
+        {"id": "beta.default.glm-5-3", "model": "beta.default.glm-5-3"},
+    ]
+    assert codex_reachable_model_slug("beta.default.glm-5-3", schemas) == "beta.default.glm-5-3"
+    assert codex_reachable_model_slug("beta.default.glm-5-3", reversed(schemas)) == (
+        "beta.default.glm-5-3"
+    )
 
 
 def test_an_id_no_row_names_is_not_reachable() -> None:

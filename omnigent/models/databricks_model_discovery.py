@@ -556,12 +556,18 @@ def select_servable_model(requested: str, servable: Iterable[str]) -> str | None
     :param servable: Ids the workspace serves, e.g. the result of
         :func:`discover_databricks_codex_models`.
     :returns: The servable id for *requested*, or ``None`` when the workspace
-        serves no such model.
+        serves no such model. A served id spelled exactly like *requested*
+        (case-insensitively) wins over a folded alias, so an explicitly
+        selected service is never swapped for a differently-spelled sibling.
     """
     from omnigent.models.codex_model_vocabulary import comparable_model_id
 
     wanted = comparable_model_id(requested)
+    exact = requested.strip().lower()
+    folded: str | None = None
     for model_id in servable:
-        if comparable_model_id(model_id) == wanted:
+        if model_id.strip().lower() == exact:
             return model_id
-    return None
+        if folded is None and comparable_model_id(model_id) == wanted:
+            folded = model_id
+    return folded

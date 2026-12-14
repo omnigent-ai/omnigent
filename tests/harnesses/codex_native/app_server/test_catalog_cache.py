@@ -379,6 +379,30 @@ def test_mark_launch_default_keeps_codex_default_without_a_pin() -> None:
     ]
 
 
+def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
+    """One model listed under two spellings marks the row the pin names.
+
+    The marked default feeds the launch's model argument, so a folded alias
+    listed first must not take the pin over from the exact row.
+    """
+    from omnigent.harnesses.codex_native.app_server import mark_launch_default
+
+    rows: list[dict[str, object]] = [
+        {"id": "system.ai.glm-5-3", "model": "system.ai.glm-5-3"},
+        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"},
+    ]
+    assert [
+        row.get("isDefault") for row in mark_launch_default(rows, "my_catalog.default.glm-5-3")
+    ] == [
+        None,
+        True,
+    ]
+    assert [
+        row.get("isDefault")
+        for row in mark_launch_default(list(reversed(rows)), "my_catalog.default.glm-5-3")
+    ] == [True, None]
+
+
 @pytest.mark.parametrize("reprobe", [False, True])
 async def test_codex_launch_catalog_unresolvable_launch_returns_none(
     monkeypatch: pytest.MonkeyPatch, reprobe: bool

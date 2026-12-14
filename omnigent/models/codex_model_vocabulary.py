@@ -209,11 +209,17 @@ def codex_reachable_model_slug(
     :param options: Raw ``model/list`` rows, e.g.
         ``[{"id": "gpt-5.6-luna", "model": "gpt-5.6-luna"}]``.
     :returns: The matching row's ``id``, or ``None`` when no row names the
-        same model (an empty catalog included).
+        same model (an empty catalog included). A row spelled exactly like
+        *model* (case-insensitively) wins over a folded alias, so a pick
+        naming one of two listed spellings of the same model launches on
+        the row it named, whichever order the list carries.
     """
     if not isinstance(model, str) or not model.strip():
         return None
-    target = comparable_model_id(model)
+    pick = model.strip()
+    exact = pick.lower()
+    target = comparable_model_id(pick)
+    folded: str | None = None
     for option in options:
         if not isinstance(option, Mapping):
             continue
@@ -224,6 +230,10 @@ def codex_reachable_model_slug(
         # separately from its own slug; matching either side keeps the
         # translation working whichever spelling the deployment lists.
         for spelling in (slug, option.get("model")):
-            if isinstance(spelling, str) and comparable_model_id(spelling) == target:
+            if not isinstance(spelling, str):
+                continue
+            if spelling.strip().lower() == exact:
                 return slug.strip()
-    return None
+            if folded is None and comparable_model_id(spelling) == target:
+                folded = slug.strip()
+    return folded

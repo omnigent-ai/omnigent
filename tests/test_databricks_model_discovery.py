@@ -476,6 +476,29 @@ def test_select_servable_model_matches_legacy_spelling() -> None:
     assert select_servable_model("databricks-gpt-9-9", servable) is None
 
 
+def test_select_servable_model_prefers_the_exact_spelling() -> None:
+    """An explicitly selected service stays itself, whichever order lists it.
+
+    The launch's model argument comes from this selection, so a folded alias
+    listed first must not silently replace a three-part id the caller named.
+    """
+    from omnigent.models.databricks_model_discovery import select_servable_model
+
+    servable = ["system.ai.glm-5-3", "my_catalog.default.glm-5-3"]
+    assert select_servable_model("my_catalog.default.glm-5-3", servable) == (
+        "my_catalog.default.glm-5-3"
+    )
+    assert select_servable_model("my_catalog.default.glm-5-3", list(reversed(servable))) == (
+        "my_catalog.default.glm-5-3"
+    )
+    # Two custom schemas sharing a leaf id stay distinct services.
+    schemas = ["alpha.models.glm-5-3", "beta.default.glm-5-3"]
+    assert select_servable_model("beta.default.glm-5-3", schemas) == "beta.default.glm-5-3"
+    assert select_servable_model("beta.default.glm-5-3", list(reversed(schemas))) == (
+        "beta.default.glm-5-3"
+    )
+
+
 def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback() -> None:
     """Gemini discovery honors declared Gemini wire types and falls back on legacy listings."""
     from omnigent.models.databricks_model_discovery import discover_databricks_gemini_models

@@ -840,7 +840,12 @@ def _materialize_codex_profile_for_start(
 
 
 def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object] | None:
-    """Return the catalog entry naming *model*, across both Codex schemas."""
+    """Return the catalog entry naming *model*, across both Codex schemas.
+
+    An entry spelled exactly like *model* (case-insensitively) wins over a
+    folded alias, so a catalog listing one model under two spellings lends
+    the entry the running spelling declares — its own ladder or upgrade.
+    """
     if isinstance(catalog, dict):
         models = catalog.get("models")
     else:
@@ -850,16 +855,20 @@ def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object]
     from omnigent.models.codex_model_vocabulary import comparable_model_id
 
     model_key = comparable_model_id(model)
+    exact = model.strip().lower()
+    folded: dict[str, object] | None = None
     for entry in models:
         if not isinstance(entry, dict):
             continue
         names = (entry.get("slug"), entry.get("id"), entry.get("model"))
-        if not any(
-            isinstance(name, str) and comparable_model_id(name) == model_key for name in names
-        ):
-            continue
-        return entry
-    return None
+        for name in names:
+            if not isinstance(name, str):
+                continue
+            if name.strip().lower() == exact:
+                return entry
+            if folded is None and comparable_model_id(name) == model_key:
+                folded = entry
+    return folded
 
 
 def _codex_model_upgrade_target(catalog: object, model: str) -> str | None:
@@ -2050,7 +2059,9 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     """
     Reduce ``model/list`` rows to exactly one ``isDefault`` marker.
 
-    The launch-pinned model wins when a row names it (either spelling).
+    The launch-pinned model wins when a row names it (either spelling), and
+    a row spelled exactly like the pin wins over a folded alias — one model
+    listed under two spellings must mark the row the configuration selected.
     A pinned model no visible row names (a hidden configured default is
     explicitly supported) marks NO default: crowning a different visible
     model would let the launch path pin a model the configuration never
@@ -2065,22 +2076,32 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
 
     codex_default_index: int | None = None
     pinned_index: int | None = None
+    pinned_exact_index: int | None = None
     pinned_key = comparable_model_id(pinned_model) if pinned_model else None
+    pinned_exact = pinned_model.strip().lower() if pinned_model else None
     marked: list[_JsonObject] = []
     for index, row in enumerate(rows):
         cleaned = {key: value for key, value in row.items() if key != "isDefault"}
         marked.append(cleaned)
         if codex_default_index is None and row.get("isDefault") is True:
             codex_default_index = index
-        if pinned_index is None and pinned_key is not None:
-            for spelling in (row.get("id"), row.get("model")):
-                if isinstance(spelling, str) and comparable_model_id(spelling) == pinned_key:
+        for spelling in (row.get("id"), row.get("model")):
+            if not isinstance(spelling, str):
+                continue
+            if (
+                pinned_exact_index is None
+                and pinned_exact is not None
+                and spelling.strip().lower() == pinned_exact
+            ):
+                pinned_exact_index = index
+            if pinned_index is None and pinned_key is not None:
+                if comparable_model_id(spelling) == pinned_key:
                     pinned_index = index
-                    break
     if pinned_key is not None:
         # The effective model is authoritative even when hidden from the
         # visible rows; never substitute a model the config did not select.
-        default_index = pinned_index
+        # An exactly-spelled row outranks the first folded alias.
+        default_index = pinned_exact_index if pinned_exact_index is not None else pinned_index
     else:
         default_index = codex_default_index
     if default_index is not None:

@@ -103,6 +103,32 @@ def test_effort_uses_the_matching_models_advertised_levels(
     )
 
 
+def test_effort_uses_the_entry_spelled_like_the_running_model() -> None:
+    """One model listed under two spellings lends its own entry's ladder.
+
+    The folded alias listed first carries a different ladder than the row the
+    session actually runs on, so the exact spelling must pick the entry whose
+    capabilities apply.
+    """
+    catalog = [
+        {
+            "id": "system.ai.glm-5-3",
+            "supportedReasoningEfforts": [{"reasoningEffort": value} for value in ("low",)],
+        },
+        {
+            "id": "my_catalog.default.glm-5-3",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": value} for value in ("low", "medium", "high")
+            ],
+        },
+    ]
+    assert (
+        app_server.clamp_codex_effort_for_model("xhigh", "my_catalog.default.glm-5-3", catalog)
+        == "high"
+    )
+    assert app_server.clamp_codex_effort_for_model("xhigh", "system.ai.glm-5-3", catalog) == "low"
+
+
 @pytest.mark.parametrize(
     "catalog",
     [
