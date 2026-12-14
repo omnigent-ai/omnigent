@@ -4078,6 +4078,7 @@ class ClaudeSDKExecutor(Executor):
                 message=payload["message"],
                 requestedSchema=payload.get("requested_schema"),
                 url=payload.get("url"),
+                policy_name="claude_sdk_mcp_elicitation" if payload.get("mode") == "url" else None,
             )
             async with asyncio.timeout(self._ASK_QUESTION_HOOK_TIMEOUT_S):
                 result = await handler(f"elicit_{uuid.uuid4().hex}", params)
@@ -5185,7 +5186,27 @@ class ClaudeSDKExecutor(Executor):
                         if getattr(result_msg, "is_error", None):
                             # Harness-level failure (e.g. expired login). Surface
                             # as an executor error rather than assistant content.
-                            failure_text = result_msg.result or "claude-sdk harness error"
+                            errors = getattr(result_msg, "errors", None)
+                            error_messages = (
+                                [
+                                    error.strip()
+                                    for error in errors
+                                    if isinstance(error, str) and error.strip()
+                                ]
+                                if isinstance(errors, list)
+                                else []
+                            )
+                            subtype = getattr(result_msg, "subtype", None)
+                            failure_text = (
+                                "; ".join(error_messages)
+                                or result_msg.result
+                                or (
+                                    subtype
+                                    if isinstance(subtype, str) and subtype != "success"
+                                    else None
+                                )
+                                or "claude-sdk harness error"
+                            )
                             logger.error(
                                 "claude-sdk ResultMessage is_error=True for agent %r: %s",
                                 self._agent_name,

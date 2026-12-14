@@ -18,13 +18,23 @@ from tests.e2e.test_mcp_elicitation_user_answer import _ELICITATION_MCP_SERVER
 
 
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize("schema_kind", ["enum", "titled"])
 async def test_external_mcp_elicitation_reaches_the_user(
-    isolated_mock_llm_server_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_mock_llm_server_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    schema_kind: str,
 ) -> None:
     token = uuid.uuid4().hex[:8]
     home, workspace = tmp_path / "home", tmp_path / "workspace"
     home.mkdir()
     workspace.mkdir()
+    fixture = (
+        _ELICITATION_MCP_SERVER
+        if schema_kind == "enum"
+        else Path(__file__).resolve().parents[1]
+        / "tools/fixtures/elicitation_titled_mcp_server.py"
+    )
     (home / ".claude.json").write_text(
         json.dumps(
             {
@@ -32,7 +42,7 @@ async def test_external_mcp_elicitation_reaches_the_user(
                     "fixture": {
                         "type": "stdio",
                         "command": sys.executable,
-                        "args": [str(_ELICITATION_MCP_SERVER)],
+                        "args": [str(fixture)],
                     }
                 }
             }
@@ -51,7 +61,18 @@ async def test_external_mcp_elicitation_reaches_the_user(
     async def answer(elicitation_id: str, params: ElicitationRequestParams) -> ElicitationResult:
         assert elicitation_id.startswith("elicit_")
         questions.append(params)
-        return ElicitationResult(action="accept", content={"answer": "prod"})
+        content = (
+            {"answer": "prod"}
+            if schema_kind == "enum"
+            else {
+                "channels": ["alpha", "gamma"],
+                "tier": "pro",
+                "enabled": False,
+                "count": 0,
+                "note": "",
+            }
+        )
+        return ElicitationResult(action="accept", content=content)
 
     executor = ClaudeSDKExecutor(
         cwd=str(workspace),
@@ -79,7 +100,9 @@ async def test_external_mcp_elicitation_reaches_the_user(
                 {
                     "tool_calls": [
                         {
-                            "name": "mcp__fixture__deploy",
+                            "name": "mcp__fixture__deploy"
+                            if schema_kind == "enum"
+                            else "mcp__fixture__select",
                             "arguments": "{}",
                             "call_id": f"call_{token}",
                         }
@@ -106,11 +129,17 @@ async def test_external_mcp_elicitation_reaches_the_user(
         assert any(isinstance(event, TurnComplete) for event in events)
         [question] = questions
         assert question.requestedSchema is not None
-        assert question.requestedSchema["properties"]["answer"]["enum"] == [
-            "dev",
-            "staging",
-            "prod",
-        ]
+        if schema_kind == "enum":
+            assert question.requestedSchema["properties"]["answer"]["enum"] == [
+                "dev",
+                "staging",
+                "prod",
+            ]
+        else:
+            assert (
+                question.requestedSchema["properties"]["channels"]["items"]["anyOf"][2]["const"]
+                == "gamma"
+            )
         outputs = [
             block
             for request in get_mock_message_requests(isolated_mock_llm_server_url)
@@ -118,6 +147,11 @@ async def test_external_mcp_elicitation_reaches_the_user(
             for block in message.get("content", [])
             if isinstance(block, dict) and block.get("type") == "tool_result"
         ]
-        assert "elicit_answer:prod" in str(outputs), outputs
+        expected = (
+            "elicit_answer:prod"
+            if schema_kind == "enum"
+            else "titled_answer:accept:['alpha', 'gamma']:pro:False:0:''"
+        )
+        assert any(expected in str(block.get("content", "")) for block in outputs), outputs
     finally:
         await executor.close()

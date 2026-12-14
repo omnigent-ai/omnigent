@@ -116,6 +116,20 @@ export const AUTO_PERMISSION_MODE = {
 } as const;
 export const AUTO_PERMISSION_MODE_OPTIONS = [AUTO_PERMISSION_MODE] as const;
 
+// Smart Routing's approval choice on servers that start it in the routed
+// harness's automatic-review mode. Manual opts the create out, and the server
+// starts the routed CLI in its explicit manual mode instead of the CLI's default.
+export const SMART_ROUTING_AUTO_REVIEW = "auto-review";
+export const SMART_ROUTING_MANUAL = "manual";
+export type SmartRoutingApproval = typeof SMART_ROUTING_AUTO_REVIEW | typeof SMART_ROUTING_MANUAL;
+export const SMART_ROUTING_APPROVAL_OPTIONS: readonly {
+  value: SmartRoutingApproval;
+  label: string;
+}[] = [
+  { value: SMART_ROUTING_AUTO_REVIEW, label: "Auto review" },
+  { value: SMART_ROUTING_MANUAL, label: "Manual" },
+];
+
 // Cursor execution modes. "default" sends no flags; other values map to CLI
 // args passed via terminal_launch_args. Keep in sync with `cursor-agent --help`.
 export const CURSOR_NATIVE_DEFAULT_EXEC_MODE = "default";

@@ -17,6 +17,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
     reminder_rrule,
+    reminder_title,
     resolve_reminder_time,
 )
 
@@ -149,10 +150,41 @@ def test_prompt_and_name() -> None:
     assert long_name.endswith("...")
 
 
+def test_titled_prompt_and_name() -> None:
+    when = datetime(2026, 11, 12, 23, 0, tzinfo=UTC)
+    assert reminder_prompt("Check whether CI passed and report back.", when, "Check CI") == (
+        "[Reminder: Check CI — set for 2026-11-12 23:00 UTC]\n"
+        "Check whether CI passed and report back."
+    )
+    # The title names the automation instead of the message.
+    assert reminder_name("a long message the name would otherwise quote", "Check CI") == (
+        "Reminder: Check CI"
+    )
+    # Without a title nothing changes.
+    assert reminder_name("Check CI", None) == "Reminder: Check CI"
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (None, None),
+        ("", None),
+        (5, None),
+        # Whitespace collapses, so the title stays on one line.
+        ("  Check   CI\non\tPR #12 ", "Check CI on PR #12"),
+        # A closing bracket would end the header line early, so it is dropped.
+        ("Check [CI] now", "Check [CI now"),
+        ("x" * 200, "x" * 57 + "..."),
+    ],
+)
+def test_reminder_title_is_sanitized(raw: object, expected: str | None) -> None:
+    assert reminder_title(raw) == expected
+
+
 def test_schema_requires_only_the_message() -> None:
     schema = SysReminderSetTool().get_schema()["function"]
     assert schema["name"] == "sys_reminder_set"
     params = schema["parameters"]
     assert params["required"] == ["message"]
-    assert set(params["properties"]) == {"message", "at", "delay_seconds"}
+    assert set(params["properties"]) == {"message", "at", "delay_seconds", "title"}
     assert params["additionalProperties"] is False

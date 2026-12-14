@@ -6555,6 +6555,38 @@ async def _only_executor_error(executor, fake_sdk):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    ("result", "errors", "subtype", "expected"),
+    [
+        (
+            None,
+            ["Reached maximum number of turns (1)"],
+            "error_max_turns",
+            "Reached maximum number of turns (1)",
+        ),
+        (
+            "fallback",
+            ["First error", "Second error"],
+            "error_during_execution",
+            "First error; Second error",
+        ),
+        ("failure details", [], "error_during_execution", "failure details"),
+        (None, ["", "  "], "error_max_turns", "error_max_turns"),
+        (None, None, "success", "claude-sdk harness error"),
+    ],
+)
+async def test_result_error_preserves_cli_diagnostics(result, errors, subtype, expected):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    fake_sdk = _failed_result_sdk(result)
+    fake_sdk.messages[0].errors = errors
+    fake_sdk.messages[0].subtype = subtype
+    error = await _only_executor_error(ClaudeSDKExecutor(), fake_sdk)
+    assert error.message == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
     [
@@ -8727,6 +8759,7 @@ async def test_inherited_mcp_elicitation_preserves_the_user_verdict(mode, action
         message=payload["message"],
         requestedSchema=schema if mode == "form" else None,
         url=payload.get("url"),
+        policy_name="claude_sdk_mcp_elicitation" if mode == "url" else None,
     )
     assert result == {"action": action, **({"content": content} if content is not None else {})}
 
@@ -9494,3 +9527,31 @@ async def test_safety_check_retry_hook_is_only_installed_in_auto_mode() -> None:
         options = sdk.ClaudeAgentOptions()
         ClaudeSDKExecutor(permission_mode=mode)._install_safety_check_retry_hook(sdk, options, "s")
         assert bool((options.hooks or {}).get("PermissionDenied")) is installed
+
+
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_inherited_mcp_url_consent_reaches_turn_event_and_returns(action):
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import ElicitationResult
+
+    executor = _default_executor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    queue = asyncio.Queue()
+    ctx = TurnContext("resp_url", queue, asyncio.Event())
+    adapter._current_ctx = ctx
+    executor._form_elicitation_handler = adapter._stable_form_elicitation_handler
+    task = asyncio.create_task(
+        executor._handle_mcp_elicitation(
+            {"mode": "url", "message": "Authorize", "url": "https://example.com/authorize"}
+        )
+    )
+    event = await asyncio.wait_for(queue.get(), 5)
+    assert event.params.policy_name == "claude_sdk_mcp_elicitation"
+    assert event.params.mode == "url"
+    assert event.params.url == "https://example.com/authorize"
+    ctx._pending_elicitations[event.elicitation_id].set_result(ElicitationResult(action=action))
+    assert await asyncio.wait_for(task, 5) == {"action": action}
+    resolved = await asyncio.wait_for(queue.get(), 5)
+    assert resolved.elicitation_id == event.elicitation_id
+    assert resolved.action == action

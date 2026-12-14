@@ -197,7 +197,11 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. **Edit title**, **Edit description** and **Add description** enter the
+  tickets. Both question cards render Markdown with clickable links. A bare `#N`
+  or `owner/repo#N` links to the ticket's own linked pull request when it matches
+  unambiguously, ignoring repository case. Azure DevOps PRs match bare numbers
+  only. Unknown numbers and non-matching repositories stay plain text.
+  **Edit title**, **Edit description** and **Add description** enter the
   chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
   **Cancel** to discard inline edits and keep the comment draft. Inline edits
   resume after closing/reopening the ticket,
@@ -211,8 +215,10 @@ the header menu), and each place is a separate entry point.
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. A long
   question on the ask card folds behind **Show more** and **Show less**, and
-  expands to the whole comment that raised it once that has loaded; **See the
-  full ask** links to, scrolls to and highlights that comment. The comment
+  expands to the whole comment that raised it once that has loaded. Markdown
+  formatting and links work both folded and expanded; following a question link
+  leaves its choices and folding alone. **See the full ask** links to, scrolls
+  to and highlights the comment. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
@@ -349,7 +355,7 @@ the header menu), and each place is a separate entry point.
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
-  stays text. **Show source** exposes literal Markdown for text selection and
+  stays text. **View mode → Source** exposes literal Markdown for text selection and
   comments. Ticket → Attachments → **Upload file** accepts the server-supported
   image, PDF, text and code extensions. Large files stay download-only instead
   of allocating a browser preview.

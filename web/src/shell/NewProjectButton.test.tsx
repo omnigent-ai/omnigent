@@ -534,6 +534,31 @@ describe("NewProjectButton project repositories", () => {
     expect(mocks.createProject).not.toHaveBeenCalled();
   });
 
+  it("stops a Factory folder's name retries once Run on changes", async () => {
+    // Guards against a taken-name retry creating a folder on the host the user left.
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+    };
+    let rejectDirectory: ((error: Error) => void) | undefined;
+    mocks.createDirectory.mockReturnValueOnce(
+      new Promise<string>((_resolve, reject) => {
+        rejectDirectory = reject;
+      }),
+    );
+    renderButton([laptop, desktop]);
+
+    nameProject("Garden");
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.createDirectory).toHaveBeenCalledTimes(1));
+
+    selectRunOn("Desktop");
+    await act(async () => rejectDirectory?.(new Error("The folder already exists.")));
+
+    expect(mocks.createDirectory).toHaveBeenCalledTimes(1);
+    expect(mocks.createProject).not.toHaveBeenCalled();
+  });
+
   it("reuses a successful checkout when only the name changes after a failed save", async () => {
     mocks.serverInfo = projectServerInfo;
     mocks.createProject.mockImplementationOnce(
@@ -864,6 +889,10 @@ describe("Factory during project creation", () => {
     if (screen.queryByTestId("new-project-workspace") === null) {
       fireEvent.click(screen.getByRole("button", { name: /Working directory/ }));
     }
+    const fromName = screen.getByRole("checkbox", {
+      name: "Create a folder using the project name",
+    });
+    if (fromName.getAttribute("aria-checked") === "true") fireEvent.click(fromName);
     fireEvent.click(screen.getByRole("button", { name: "Working directory: Not selected" }));
     fireEvent.click(screen.getByRole("button", { name: "Select test folder" }));
   }
@@ -895,7 +924,7 @@ describe("Factory during project creation", () => {
     expect(workingDirectory).toHaveTextContent("Working directory (required)");
     expect(
       screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
-    ).toBeVisible();
+    ).toBeChecked();
 
     fireEvent.click(workingDirectory);
     expect(
@@ -904,9 +933,15 @@ describe("Factory during project creation", () => {
 
     fireEvent.click(factory);
     expect(workingDirectory).toHaveTextContent("Working directory (optional)");
+    chooseWorkspace();
 
     fireEvent.click(factory);
     expect(workingDirectory).toHaveTextContent("Working directory (required)");
+    // A folder picked with Factory off is kept when Factory turns on.
+    expect(
+      screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Working directory: /work/repo" })).toBeVisible();
     expect(
       screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
     ).toBeVisible();
@@ -1232,28 +1267,40 @@ describe("Factory during project creation", () => {
   it.each([
     ["an explicitly selected host", [laptop, desktop], true],
     ["the visible default host", [laptop], false],
-  ] as const)("blocks a host-only Factory project with %s", (_case, hosts, selectDesktop) => {
-    mocks.serverInfo = {
-      ...projectServerInfo,
-      features: { ...projectServerInfo.features, factory: true },
-    };
-    renderButton([...hosts]);
-    chooseName();
-    if (selectDesktop) {
-      fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
-        button: 0,
-        pointerType: "mouse",
-      });
-      fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
-    }
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
+  ] as const)(
+    "gives a host-only Factory project a new folder with %s",
+    async (_case, hosts, selectDesktop) => {
+      mocks.serverInfo = {
+        ...projectServerInfo,
+        features: { ...projectServerInfo.features, factory: true },
+      };
+      renderButton([...hosts]);
+      chooseName();
+      if (selectDesktop) {
+        fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
+          button: 0,
+          pointerType: "mouse",
+        });
+        fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+      }
+      expect(screen.getByTestId("new-project-workspace")).toHaveTextContent(
+        "~/omnigent-projects/garden",
+      );
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
 
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Choose a working directory on the selected host.",
-    );
-    expect(mocks.createProject).not.toHaveBeenCalled();
-    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
-  });
+      const host = selectDesktop ? desktop.host_id : laptop.host_id;
+      await waitFor(() =>
+        expect(mocks.createProject).toHaveBeenCalledWith(
+          expect.objectContaining({ config: { host_id: host, workspace: "/Users/me/Garden" } }),
+          expect.anything(),
+        ),
+      );
+      expect(mocks.createDirectory).toHaveBeenCalledWith({
+        hostId: host,
+        path: "~/omnigent-projects/garden",
+      });
+    },
+  );
 
   it("does not expose an unrelated project error that mentions a host path", () => {
     mocks.projectError = new Error("Internal host path /private/service-state");

@@ -29,7 +29,7 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.spec import AgentSpec
 
@@ -48,6 +48,8 @@ class ProjectCreateResolution:
     project_id: str | None = None
     project_identity_id: str | None = None
     project_identity_active_session_id: str | None = None
+    project: Project | None = None
+    factory_active: bool | None = None
 
 
 class IdentitySessionTaken(OmnigentError):
@@ -118,7 +120,7 @@ async def resolve_project_session_create(
         # Scope-derived filing must not opt into saved launch defaults.
         if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
-        return ProjectCreateResolution(body=body, project_id=project_id)
+        return ProjectCreateResolution(body=body, project_id=project_id, project=project)
 
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
     config = {} if getattr(body, "sibling_source_id", None) else project.config
@@ -131,6 +133,7 @@ async def resolve_project_session_create(
     identity_id = getattr(body, "project_identity_id", None)
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
+    factory_active = None
     if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
         if getattr(body, "parent_session_id", None) is not None:
             raise OmnigentError(
@@ -145,6 +148,7 @@ async def resolve_project_session_create(
             from_agent=from_agent,
             managed=managed,
         )
+        factory_active = True
         identity_id, identity_updates = start.identity_id, start.fields
         identity_active = start.active_session_id
         from omnigent.factory.role_launch import require_role_launch_flags
@@ -205,6 +209,8 @@ async def resolve_project_session_create(
         project_id=project_id,
         project_identity_id=identity_id,
         project_identity_active_session_id=identity_active,
+        project=project,
+        factory_active=factory_active,
     )
 
 

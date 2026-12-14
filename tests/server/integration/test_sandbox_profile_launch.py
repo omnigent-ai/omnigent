@@ -267,12 +267,84 @@ async def test_hostless_session_attaches_a_profile_provider_with_its_default_pro
     assert not is_move_claim(conversation.runner_id)
 
 
-async def test_retried_attach_reuses_the_saved_profile(env):
-    _with_default_profile(env, "build")
-    session_id = await _hostless_session(env)
-    env.recording.selection_error = SandboxProfileAccessDenied("membership revoked")
-    first = await _attach(env, session_id)
-    assert first.status_code == 202, first.text
+@pytest.mark.parametrize(
+    "factory_providers",
+    [False, True, "fresh-forbidden", "saved-forbidden", "inactive-project"],
+    ids=[
+        "single-provider",
+        "factory-saved-provider",
+        "fresh-forbidden",
+        "saved-forbidden",
+        "inactive-project",
+    ],
+)
+async def test_retried_attach_reuses_the_saved_profile(
+    env, db_uri, monkeypatch, factory_providers
+):
+    # Guards saved-provider retries; missed because an omitted retry used the deployment default.
+    if factory_providers:
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.server.feature_flags import Feature, FeatureFlags
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        def launcher(provider):
+            instance = _ProviderLauncher(env.recording, env.hosts, owner=_OWNER)
+            instance.provider = provider
+            return instance
+
+        deployment = dataclasses.replace(
+            env.app.state.sandbox_config,
+            factory_allowed_providers=("provider-a",),
+            configs=tuple(
+                dataclasses.replace(
+                    env.app.state.sandbox_config.default,
+                    provider=provider,
+                    default_profile_id="build",
+                    launcher_factory=lambda provider=provider: launcher(provider),
+                )
+                for provider in ("provider-b", "provider-a")
+            ),
+        )
+        env.app.state.sandbox_config = deployment
+        env.app.state.sandbox_profiles = SandboxProfileCatalog(
+            env.conversations, deployment, env.hosts
+        )
+        env.app.state.feature_flags = FeatureFlags(
+            frozenset({Feature.FACTORY, Feature.SANDBOX_PROFILES})
+        )
+        project_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Retry project", _OWNER)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=_OWNER, changes={"enabled": True}
+        )
+        if factory_providers == "fresh-forbidden":
+            # Guards attach admission; missed because only create had a policy preflight.
+            session_id = await _hostless_session(env)
+            env.conversations.set_conversation_project(session_id, project_id)
+            before = env.persisted()
+            before_session = env.conversations.get_conversation(session_id)
+            response = await _attach(env, session_id, sandbox_provider="provider-b")
+            assert response.status_code == 400, response.text
+            assert "isn't allowed for Factory projects" in response.text
+            assert env.conversations.get_conversation(session_id) == before_session
+            assert env.persisted() == before
+            assert env.recording.allocations == []
+            return
+        provision = _ProviderLauncher.provision
+
+        def fail_provision(self, name):
+            raise RuntimeError("Sandbox provision failed")
+
+        monkeypatch.setattr(_ProviderLauncher, "provision", fail_provision)
+        first = await env.create("json", project_id=project_id, sandbox_provider=None)
+        assert first.status_code == 201, first.text
+        session_id = first.json()["id"]
+    else:
+        _with_default_profile(env, "build")
+        session_id = await _hostless_session(env)
+        env.recording.selection_error = SandboxProfileAccessDenied("membership revoked")
+        first = await _attach(env, session_id)
+        assert first.status_code == 202, first.text
     launch = env.app.state.managed_launches.get(session_id)
     assert launch is not None
     await asyncio.wait_for(launch.settled.wait(), timeout=10)
@@ -282,12 +354,52 @@ async def test_retried_attach_reuses_the_saved_profile(env):
         lambda: (
             (failed := env.conversations.get_conversation(session_id)) is not None
             and (failed.host_id, failed.runner_id) == (None, None)
+            and (
+                factory_providers not in ("saved-forbidden", "inactive-project")
+                or failed.labels.get(STARTUP_LABEL) == "failed"
+            )
         )
     )
     assert env.recording.allocations == []
 
     env.recording.selection_error = None
-    retry = await _attach(env, session_id)
+    if factory_providers == "saved-forbidden":
+        # Guards saved-provider admission; missed because the allowlist stayed fixed on retry.
+        env.app.state.sandbox_config = dataclasses.replace(
+            deployment, factory_allowed_providers=("provider-b",)
+        )
+        before = env.persisted()
+        before_session = env.conversations.get_conversation(session_id)
+        response = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+        assert response.status_code == 400, response.text
+        assert "isn't allowed for Factory projects" in response.text
+        assert env.conversations.get_conversation(session_id) == before_session
+        assert env.persisted() == before
+        assert env.recording.allocations == []
+        return
+    if factory_providers == "inactive-project":
+        # A session outside an active Factory project keeps the default-provider mismatch.
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=_OWNER, changes={"enabled": False}
+        )
+        before = env.persisted()
+        before_session = env.conversations.get_conversation(session_id)
+        response = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+        assert response.status_code == 400, response.text
+        assert "already has a sandbox profile" in response.text
+        assert env.conversations.get_conversation(session_id) == before_session
+        assert env.persisted() == before
+        assert env.recording.allocations == []
+        return
+    if factory_providers:
+        assert env.catalog.get_session_snapshot(session_id)["provider"] == "provider-a"
+        conflict = await _attach(env, session_id, sandbox_provider="provider-b")
+        assert conflict.status_code == 400, conflict.text
+        assert "already has a sandbox profile" in conflict.text
+        monkeypatch.setattr(_ProviderLauncher, "provision", provision)
+        retry = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+    else:
+        retry = await _attach(env, session_id)
 
     assert retry.status_code == 202, retry.text
     launch = env.app.state.managed_launches.get(session_id)
@@ -856,16 +968,120 @@ async def test_missing_sandbox_uses_bound_reference_with_large_host_history(env,
     assert len(env.recording.allocations) == 2
 
 
-@pytest.mark.parametrize("transport", ["json", "multipart"])
+@pytest.mark.parametrize(
+    ("factory_restricted", "transport"),
+    [
+        (False, "json"),
+        (False, "multipart"),
+        (True, "json"),
+        (True, "multipart"),
+        ("fresh", "json"),
+    ],
+    ids=["unset-json", "unset-multipart", "tightened-json", "tightened-multipart", "fresh-json"],
+)
 async def test_explicit_managed_child_inherits_profile_and_parent_binding(
-    env, monkeypatch, transport
+    env, db_uri, monkeypatch, transport, factory_restricted
 ):
-    parent_id = await env.settled(await env.create("json", sandbox_profile_id="build"))
+    project_fields = {}
+    if factory_restricted:
+        # Guards shared-runner children; missed because provider policy stayed unchanged.
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.server.feature_flags import Feature, FeatureFlags
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Child project", _OWNER)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=_OWNER, changes={"enabled": True}
+        )
+        env.app.state.feature_flags = FeatureFlags(
+            frozenset({Feature.FACTORY, Feature.SANDBOX_PROFILES})
+        )
+        env.app.state.sandbox_config = dataclasses.replace(
+            env.app.state.sandbox_config, factory_allowed_providers=(env.provider,)
+        )
+        project_fields = {"project_id": project_id}
+    if factory_restricted == "fresh":
+        # Guards fresh-child admission; missed because implicit parenting also skipped selection.
+        base = env.app.state.sandbox_config.default
+
+        def launcher(provider):
+            instance = base.launcher_factory()
+            instance.provider = provider
+            return instance
+
+        deployment = dataclasses.replace(
+            env.app.state.sandbox_config,
+            configs=tuple(
+                dataclasses.replace(
+                    base,
+                    provider=provider,
+                    default_profile_id="build",
+                    launcher_factory=lambda provider=provider: launcher(provider),
+                )
+                for provider in ("provider-b", "provider-a")
+            ),
+            factory_allowed_providers=("provider-a",),
+        )
+        env.app.state.sandbox_config = deployment
+        env.app.state.sandbox_profiles = SandboxProfileCatalog(
+            env.conversations, deployment, env.hosts
+        )
+        parent = await env.client.post(
+            "/v1/sessions", json={"agent_id": env.agent_id, **project_fields}
+        )
+        assert parent.status_code == 201, parent.text
+        parent_id = parent.json()["id"]
+        assert env.conversations.get_conversation(parent_id).runner_id is None
+        assert env.catalog.get_session_snapshot(parent_id) is None
+        response = await env.client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": env.agent_id,
+                "parent_session_id": parent_id,
+                "host_type": "managed",
+                **project_fields,
+            },
+        )
+        child_id = await env.settled(response)
+        child = env.conversations.get_conversation(child_id)
+        assert env.hosts.get_host(child.host_id).sandbox_provider == "provider-a"
+        assert env.catalog.get_session_snapshot(child_id)["provider"] == "provider-a"
+        assert env.recording.allocations == [_PROVIDER_CONFIG]
+        return
+    parent_id = await env.settled(
+        await env.create("json", sandbox_profile_id="build", **project_fields)
+    )
     env.app.state.tunnel_registry = env.app.state.profile_test_tunnels
     register_test_runner(env.app, "parent-runner", harnesses=["codex"], owner=_OWNER)
     env.conversations.replace_runner_id(parent_id, "parent-runner")
     monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=None))
-    response = await env.create(transport, parent_session_id=parent_id, host_type="managed")
+    if factory_restricted:
+        env.app.state.sandbox_config = dataclasses.replace(
+            env.app.state.sandbox_config, factory_allowed_providers=()
+        )
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    metadata = {
+        "agent_id": env.agent_id,
+        "parent_session_id": parent_id,
+        "host_type": "managed",
+        **project_fields,
+    }
+    if transport == "json":
+        response = await env.client.post("/v1/sessions", json=metadata)
+    else:
+        response = await post_session_bundle(
+            env.client.post,
+            "/v1/sessions",
+            build_agent_bundle(
+                "profile-agent",
+                executor={"type": "omnigent", "config": {"harness": "codex"}},
+                include_llm=False,
+            ),
+            metadata={key: value for key, value in metadata.items() if key != "agent_id"},
+        )
     assert response.status_code == 201, response.text
     child = env.conversations.get_conversation(
         response.json().get("id", response.json().get("session_id"))
@@ -878,6 +1094,16 @@ async def test_explicit_managed_child_inherits_profile_and_parent_binding(
     assert routing_host_id(child, env.conversations) == parent.host_id
     assert env.catalog.get_session_snapshot(child.id) == env.profile
     assert len(env.recording.allocations) == 1
+
+    if factory_restricted:
+        before = env.conversations.get_conversation(child.id)
+        response = await env.client.post(
+            "/v1/sessions", json={**metadata, "sandbox_provider": env.provider}
+        )
+        assert response.status_code == 400, response.text
+        assert "isn't allowed for Factory projects" in response.text
+        assert env.conversations.get_conversation(child.id) == before
+        assert len(env.recording.allocations) == 1
 
 
 @pytest.mark.parametrize("transport", ["json", "multipart"])
@@ -2548,3 +2774,404 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
     assert saved.host_id is None and saved.workspace is None
     assert env.catalog.get_session_snapshot(target.id) is None
     assert env.catalog._store.get_session_host_id(target.id) is None
+
+
+@pytest.mark.parametrize(
+    ("source", "factory_on", "allowed", "closed", "provider", "expected"),
+    [
+        ("create", True, ("provider-a",), True, None, None),
+        ("create", True, ("provider-a", "provider-b"), True, None, "provider-b"),
+        ("create", True, ("provider-a",), False, "provider-b", None),
+        ("create", True, ("provider-a",), False, None, "provider-a"),
+        ("create", True, ("provider-a",), False, "provider-a", "provider-a"),
+        ("create", False, ("provider-a",), True, None, "provider-b"),
+        ("scheduled", True, ("provider-a",), True, None, None),
+        ("scheduled", True, ("provider-a",), False, None, "provider-a"),
+        ("relaunch", True, ("provider-a",), False, None, None),
+        ("relaunch", True, ("provider-a", "provider-b"), False, None, "provider-b"),
+        ("create", True, None, False, None, "provider-b"),
+        ("create", True, (), False, None, None),
+        ("profile-create", True, ("provider-a",), False, None, "provider-a"),
+        ("profile-scheduled", True, ("provider-a",), False, None, "provider-a"),
+        ("policy-error", True, ("provider-a",), False, None, None),
+        ("gate-once", True, ("provider-a",), False, None, "provider-a"),
+        ("profile-explicit", True, ("provider-a",), False, "provider-b", None),
+        ("profile-inherited", True, ("provider-a",), False, None, None),
+        ("multipart", True, ("provider-a",), False, "provider-b", None),
+        ("profile-project-read", True, ("provider-a",), False, None, "provider-a"),
+        ("profile-fork", True, ("provider-a",), False, "provider-b", None),
+        # Guards fork fallback; missed because inherited repositories were selected too late.
+        ("fork-multi-repo", True, ("provider-b", "provider-a"), False, None, "provider-a"),
+        ("multi-repo", True, ("provider-a",), False, None, "provider-a"),
+        ("identity-lead", True, ("provider-a",), False, "provider-b", None),
+        # Guards capability fallback; missed because only one allowed provider was tested.
+        ("multi-repo-next", True, ("provider-b", "provider-a"), False, None, "provider-a"),
+        # Guards profile inference; missed because profile requests always named a provider.
+        ("profile-omitted", True, ("provider-b", "provider-a"), False, None, "provider-a"),
+        # Guards construction fallback; missed because owner gates were the only failures.
+        ("registry-next", True, ("provider-a", "provider-b"), False, None, "provider-b"),
+        # Guards exhausted construction; missed because factories always constructed.
+        ("registry-all", True, ("provider-a", "provider-b"), False, None, None),
+        # Guards selected-provider checks; missed because capability checks built every provider.
+        ("registry-multi", True, ("provider-a", "provider-b"), False, None, "provider-b"),
+        # Guards role project reuse; missed because direct identity create bypassed the plane.
+        ("role-start-read", True, ("provider-a",), False, "provider-b", None),
+        # Guards default-profile fallback; missed because the first candidate had a usable profile.
+        ("profile-next-default", True, ("provider-b", "provider-a"), False, None, "provider-a"),
+        # Guards fresh-fire binding; missed because the first candidate always worked.
+        ("profile-scheduled-next", True, ("provider-b", "provider-a"), False, None, "provider-a"),
+        # Guards profile refusals; missed because exhausted candidates lost their errors.
+        ("profile-denied", True, ("provider-a",), False, None, None),
+        # Guards profile revisions; missed because only successful revisions were selected.
+        ("profile-revision", True, ("provider-a",), False, None, None),
+        # Guards explicit provider loading; missed because fallback only covered implicit choices.
+        ("registry-explicit", True, ("provider-a",), False, "provider-a", None),
+    ],
+    ids=[
+        "closed-refused",
+        "next-allowed",
+        "explicit-refused",
+        "allowed-default",
+        "allowed-explicit",
+        "non-factory",
+        "scheduled-refused",
+        "scheduled-allowed",
+        "relaunch-refused",
+        "relaunch-retained",
+        "unset",
+        "empty-refused",
+        "profile-create",
+        "profile-scheduled",
+        "policy-error",
+        "gate-once",
+        "profile-explicit",
+        "profile-inherited",
+        "multipart",
+        "profile-project-read",
+        "profile-fork",
+        "fork-multi-repo",
+        "multi-repo",
+        "identity-lead",
+        "multi-repo-next",
+        "profile-omitted",
+        "registry-next",
+        "registry-all",
+        "registry-multi",
+        "role-start-read",
+        "profile-next-default",
+        "profile-scheduled-next",
+        "profile-denied",
+        "profile-revision",
+        "registry-explicit",
+    ],
+)
+async def test_factory_provider_launch_policy(
+    env, db_uri, monkeypatch, source, factory_on, allowed, closed, provider, expected
+):
+    # Guards Factory provider admission; missed because launches used deployment defaults.
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests._helpers.statements import recorded_statements
+
+    profiles_on = source.startswith("profile-")
+    profile_reads = []
+    launchers = []
+
+    class ProviderLauncher(_ProviderLauncher):
+        provision = _Launcher.provision
+        resume = _Launcher.resume
+
+        @property
+        def capabilities(self):
+            return dataclasses.replace(
+                super().capabilities,
+                multi_repo=source == "registry-multi" or self.provider == "provider-a",
+            )
+
+        def list_profiles(self, context):
+            profile_reads.append(self.provider)
+            if source == "profile-denied":
+                return []
+            if (
+                source in ("profile-omitted", "profile-next-default", "profile-scheduled-next")
+                and self.provider == "provider-b"
+            ):
+                return []
+            return super().list_profiles(context)
+
+        def bind_owner(self, owner):
+            assert owner == _OWNER
+            if self.provider == "provider-a" and closed:
+                raise HTTPException(status_code=403, detail="Provider closed for owner")
+
+    def launcher(name):
+        if source == "registry-all" or (
+            source in ("registry-next", "registry-multi", "registry-explicit")
+            and name == "provider-a"
+        ):
+            from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
+
+            raise SandboxRegistryError("Provider construction failed")
+        instance = ProviderLauncher(env.recording, env.hosts, owner=_OWNER)
+        instance.provider = name
+        instance.manages_profiles = profiles_on
+        launchers.append(instance)
+        return instance
+
+    deployment = dataclasses.replace(
+        env.app.state.sandbox_config,
+        configs=tuple(
+            dataclasses.replace(
+                env.app.state.sandbox_config.default,
+                provider=name,
+                manages_profiles=profiles_on,
+                default_profile_id="build" if profiles_on else None,
+                launcher_factory=lambda name=name: launcher(name),
+            )
+            for name in ("provider-b", "provider-a")
+        ),
+    )
+    monkeypatch.setattr(deployment, "factory_allowed_providers", allowed, raising=False)
+    gate = Mock(wraps=getattr(deployment, "factory_project_enabled", None))
+    monkeypatch.setattr(deployment, "factory_project_enabled", gate, raising=False)
+    env.app.state.sandbox_config = deployment
+    env.app.state.sandbox_profiles = (
+        SandboxProfileCatalog(env.conversations, deployment, env.hosts) if profiles_on else None
+    )
+    if profiles_on:
+        bindings = Mock(wraps=env.catalog.bind_session)
+        monkeypatch.setattr(env.catalog, "bind_session", bindings)
+    env.app.state.feature_flags = FeatureFlags(
+        frozenset(
+            {Feature.FACTORY, Feature.SANDBOX_PROFILES} if profiles_on else {Feature.FACTORY}
+        )
+    )
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Provider project", _OWNER)
+    if factory_on:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=_OWNER, changes={"enabled": True}
+        )
+    role_agent_id = env.agent_id
+    if source == "role-start-read":
+        from tests.server.helpers import create_test_agent
+
+        role_agent = await create_test_agent(
+            env.client,
+            executor={
+                "type": "omnigent",
+                "config": {"harness": "claude-sdk", "permission_mode": "default"},
+            },
+            include_llm=False,
+        )
+        role_agent_id = role_agent["id"]
+        project_store = SqlAlchemyProjectStore(db_uri)
+        project = project_store.get(project_id, user_id=_OWNER)
+        project_store.update(
+            project_id,
+            user_id=_OWNER,
+            config={**project.config, "host_type": "managed", "sandbox_provider": provider},
+        )
+    if source in ("identity-lead", "role-start-read"):
+        identity = env.app.state.factory.identities.create_identity(
+            project_id, actor_user_id=_OWNER, name="Developer", agent_id=role_agent_id
+        )
+    if source in ("profile-inherited", "profile-fork", "fork-multi-repo"):
+        parent = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
+        assert parent.status_code == 201, parent.text
+        parent_id = parent.json()["id"]
+        if source == "fork-multi-repo":
+            from omnigent.server.managed_hosts import managed_repo_labels
+
+            repositories = [
+                "https://example.test/repository-a.git",
+                "https://example.test/repository-b.git",
+            ]
+            env.conversations.set_labels(parent_id, managed_repo_labels(repositories))
+        else:
+            env.catalog.bind_session(
+                parent_id, env.catalog.resolve("build", provider="provider-b", user_id=_OWNER)
+            )
+        if source in ("profile-fork", "fork-multi-repo"):
+            env.conversations.set_conversation_project(parent_id, project_id)
+    if source == "profile-project-read":
+        project_reads = Mock(wraps=env.app.state.factory.project)
+        monkeypatch.setattr(env.app.state.factory, "project", project_reads)
+    if source in (
+        "create",
+        "profile-create",
+        "profile-explicit",
+        "profile-inherited",
+        "multipart",
+        "profile-project-read",
+        "profile-fork",
+        "fork-multi-repo",
+        "multi-repo",
+        "identity-lead",
+        "multi-repo-next",
+        "profile-omitted",
+        "registry-next",
+        "registry-all",
+        "registry-multi",
+        "role-start-read",
+        "profile-next-default",
+        "profile-denied",
+        "profile-revision",
+        "registry-explicit",
+    ):
+        before = env.persisted()
+        metadata = {"project_id": project_id, "sandbox_provider": provider}
+        if source in ("multi-repo", "multi-repo-next", "registry-multi", "registry-explicit"):
+            # Guards provider propagation; missed because profile-free selection returned None.
+            metadata["workspaces"] = [
+                "https://example.test/repository-a.git",
+                "https://example.test/repository-b.git",
+            ]
+        if source == "identity-lead":
+            # Guards one Lead lookup; missed because identity admission repeated the project gate.
+            metadata["project_identity_id"] = identity.id
+        if source in (
+            "profile-explicit",
+            "profile-fork",
+            "profile-omitted",
+            "profile-denied",
+            "profile-revision",
+        ):
+            metadata["sandbox_profile_id"] = "build"
+            if source == "profile-revision":
+                metadata["sandbox_profile_revision"] = "outdated"
+        if source == "profile-inherited":
+            metadata["parent_session_id"] = parent_id
+        if source in ("profile-fork", "fork-multi-repo"):
+            response = await env.client.post(
+                f"/v1/sessions/{parent_id}/fork",
+                json={
+                    "host_type": "managed",
+                    "sandbox_provider": provider,
+                    **({"sandbox_profile_id": "build"} if source == "profile-fork" else {}),
+                },
+            )
+        else:
+            with recorded_statements(db_uri) as statements:
+                if source == "role-start-read":
+                    response = await env.client.post(
+                        f"/v1/projects/{project_id}/identities/{identity.id}/session", json={}
+                    )
+                    project_reads = [sql for sql in statements if "from projects" in sql.lower()]
+                    assert len(project_reads) == 3, (
+                        project_reads,
+                        response.status_code,
+                        response.text,
+                    )
+                else:
+                    response = await env.create(
+                        "multipart" if source == "multipart" else "json", **metadata
+                    )
+        if expected is None:
+            refusal = {
+                "profile-denied": (403, "Sandbox profile access denied"),
+                "profile-revision": (409, "Sandbox profile changed. Choose a profile again."),
+                "registry-explicit": (400, "Sandbox provider is unavailable"),
+            }.get(source, (403, "Provider closed for owner") if closed else (400, None))
+            assert response.status_code == refusal[0], response.text
+            if source != "registry-explicit":
+                assert env.persisted() == before
+            assert env.recording.allocations == []
+            if source == "identity-lead":
+                lead_reads = [
+                    sql
+                    for sql in statements
+                    if "select project_identities.id from project_identities"
+                    in " ".join(sql.lower().split())
+                ]
+                assert len(lead_reads) == 1, lead_reads
+            reason = (
+                "No sandbox provider allowed for Factory projects could start for this owner"
+                if provider is None and source != "profile-inherited"
+                else (
+                    "Sandbox provider 'provider-b' isn't allowed for Factory projects "
+                    "in this deployment"
+                )
+            )
+            assert (refusal[1] or reason) in response.text
+            if source in ("registry-all", "registry-explicit"):
+                assert "Provider construction failed" not in response.text
+            return
+        assert response.status_code == 201, response.text
+        session_id = response.json()["id"]
+        launch = env.app.state.managed_launches.get(session_id)
+        assert launch is not None
+        await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    else:
+        deps, task, session_id, host_id = await _new_continue_automation(env, db_uri)
+        env.conversations.set_conversation_project(session_id, project_id)
+        if source in ("scheduled", "profile-scheduled", "profile-scheduled-next"):
+            launch = await _fire_session(env, deps, task, session_id, host_id)
+        else:
+            host = None
+            if source == "relaunch":
+                # The recorded host wins over a different requested provider.
+                host = env.hosts.upsert_on_connect(host_id, "Recorded host", _OWNER)
+                host = env.hosts.bind_sandbox(
+                    host.host_id, provider="provider-b", sandbox_id="recorded-sandbox"
+                )
+            if source == "policy-error":
+                gate.side_effect = RuntimeError("Policy store unavailable")
+            if source == "gate-once":
+                lead_reads = Mock(wraps=env.app.state.factory.settings.lead_exists)
+                monkeypatch.setattr(env.app.state.factory.settings, "lead_exists", lead_reads)
+            env.app.state.managed_launches.begin(session_id)
+            launch = env.app.state.managed_launches.get(session_id)
+            await _run_managed_launch(
+                session_id=session_id,
+                owner=_OWNER,
+                sandbox_config=deployment,
+                repos=(),
+                tracker=env.app.state.managed_launches,
+                conversation_store=env.conversations,
+                host_store=env.hosts,
+                host_registry=None,
+                tunnel_registry=None,
+                relaunch_host=host,
+                provider="provider-a" if host is not None else provider,
+            )
+    assert launch.settled.is_set()
+    if source == "gate-once":
+        assert lead_reads.call_count == 1
+    if source == "profile-project-read":
+        assert project_reads.call_count == 1
+    if source in ("profile-omitted", "profile-next-default", "profile-scheduled-next"):
+        assert profile_reads == ["provider-b", "provider-a"]
+    if profiles_on:
+        assert env.catalog.get_session_snapshot(session_id)["provider"] == "provider-a"
+        assert bindings.call_args_list
+        assert all(call.args[1]["provider"] == "provider-a" for call in bindings.call_args_list)
+    if allowed is None:
+        gate.assert_not_called()
+    conversation = env.conversations.get_conversation(session_id)
+    if expected is None:
+        reason = (
+            "Sandbox provider 'provider-b' isn't allowed for Factory projects in this deployment"
+        )
+        if source == "policy-error":
+            reason = "failed to resolve Factory sandbox provider"
+        elif closed:
+            reason = "Provider closed for owner"
+        elif provider is None and source != "relaunch":
+            reason = "No sandbox provider allowed for Factory projects could start for this owner"
+        assert launch.error == reason
+        assert env.recording.allocations == []
+    else:
+        assert launch.error is None, launch.error
+        assert env.hosts.get_host(conversation.host_id).sandbox_provider == expected
+        assert env.recording.allocations == [_PROVIDER_CONFIG if profiles_on else None]
+        if source == "fork-multi-repo":
+            from omnigent.server.managed_hosts import read_managed_repo_workspaces
+
+            assert read_managed_repo_workspaces(conversation.labels) == repositories
+            running = next(instance for instance in launchers if instance.host_starts)
+            assert running.provider == "provider-a"
+            assert all(
+                any(repo in command for command in running.commands) for repo in repositories
+            )

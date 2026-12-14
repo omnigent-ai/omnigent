@@ -37,6 +37,13 @@ _ROUTED_TOOL_APPROVALS = {
     "sys_agent_list": {"approval_mode": "approve"},
     "sys_session_send": {"approval_mode": "approve"},
     "sys_read_inbox": {"approval_mode": "approve"},
+    "sys_journal_read": {"approval_mode": "approve"},
+    "sys_journal_write_plan": {"approval_mode": "approve"},
+    "sys_journal_write_status": {"approval_mode": "approve"},
+    "sys_journal_write_note": {"approval_mode": "approve"},
+    "sys_timer_set": {"approval_mode": "approve"},
+    "sys_timer_cancel": {"approval_mode": "approve"},
+    "sys_reminder_set": {"approval_mode": "approve"},
 }
 
 

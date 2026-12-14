@@ -103,6 +103,7 @@ from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -120,7 +121,7 @@ from omnigent.inner.terminal_lifecycle import (
     TERMINAL_LAUNCH_ID_ENV,
     TERMINAL_LAUNCH_SESSION_ID_ENV,
 )
-from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native import bridge_labels, native_bridge_common, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
@@ -140,7 +141,7 @@ _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
 BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
 REQUEST_SESSION_ID_ENV_VAR = "HARNESS_CLAUDE_NATIVE_REQUEST_SESSION_ID"
-BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
+BRIDGE_ID_LABEL_KEY = bridge_labels.CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
 
 
@@ -1837,9 +1838,9 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
     """
     Name each permission hook parked on this session's verdict right now.
 
-    Scans every hook's marker for the session; a stale one (a hook killed
-    mid-wait) is removed on the way so they never accumulate. Each hook
-    process owns one marker, so a name identifies one wait.
+    Scans every hook's marker for the session. Proven-dead owners do not
+    hold input; stale markers are removed. Each hook process owns one marker,
+    so a name identifies one wait.
 
     :param session_id: Omnigent session id to check, e.g.
         ``"conv_abc123"``.
@@ -1848,6 +1849,9 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
         :data:`APPROVAL_WAIT_MARKER_TTL_S`, e.g. ``["<digest>.4242.wait"]``;
         empty when none exists, all are stale, or the root is unreadable.
     """
+    from omnigent.inner._proc import process_alive
+    from omnigent.native.owner_claim import owner_is_gone, read_owner_claim
+
     root = bridge_dir.parent / _APPROVAL_WAIT_DIR_NAME if bridge_dir else _APPROVAL_WAIT_ROOT
     try:
         markers = list(root.glob(f"{_approval_wait_digest(session_id)}.*.wait"))
@@ -1861,6 +1865,14 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
         except OSError:
             continue
         if now - touched_at < APPROVAL_WAIT_MARKER_TTL_S:
+            claim = read_owner_claim(root, filename=marker.name)
+            if (
+                claim is not None
+                and marker.name == f"{_approval_wait_digest(session_id)}.{claim.pid}.wait"
+                and owner_is_gone(claim, process_alive=process_alive)
+            ):
+                # Do not unlink: a new owner could reuse this path during the check.
+                continue
             fresh.append(marker.name)
         else:
             clear_approval_wait_marker(marker)
@@ -1883,12 +1895,16 @@ def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
     :param marker: Marker path from :func:`approval_wait_marker_path`.
     :returns: ``None`` for the duration of the block.
     """
+    from omnigent.native.owner_claim import write_owner_claim
+
     stop = threading.Event()
 
     def _refresh() -> None:
         while not stop.wait(APPROVAL_WAIT_MARKER_REFRESH_S):
             touch_approval_wait_marker(marker)
 
+    with contextlib.suppress(OSError):
+        write_owner_claim(marker.parent, filename=marker.name)
     touch_approval_wait_marker(marker)
     refresher = threading.Thread(
         target=_refresh, name="omnigent-approval-wait-marker", daemon=True
@@ -2893,6 +2909,21 @@ def build_hook_settings(
         }
         hooks["PermissionRequest"] = [{"hooks": [permission_hook]}]
 
+        elicitation_command = _python_hook_command(
+            [
+                python,
+                "-I",
+                "-m",
+                "omnigent.harnesses.claude_native.hook",
+                "elicitation",
+                "--bridge-dir",
+                str(bridge_dir),
+            ]
+        )
+        hooks["Elicitation"] = [
+            {"hooks": [{"type": "command", "command": elicitation_command, "timeout": 86400}]}
+        ]
+
         # Policy-gate native Claude Code tools, not just relay/MCP tools.
         # The hook is a bare curl against the relay's evaluate-policy
         # endpoint (which owns all transformation and verdict logic), so
@@ -3023,19 +3054,9 @@ def build_hook_settings(
             "mcp__omnigent__sys_scheduled_task_update",
         )
     )
-    # A workflow run's timer wakes it with no one watching, so its own journal and
-    # timer calls must not wait on a prompt or classifier; Omnigent policies still apply.
-    allow_rules.extend(
-        f"mcp__omnigent__{name}"
-        for name in (
-            "sys_timer_set",
-            "sys_timer_cancel",
-            "sys_journal_read",
-            "sys_journal_write_plan",
-            "sys_journal_write_status",
-            "sys_journal_write_note",
-        )
-    )
+    # Unattended wakes call these; explicit ask/deny rules and Omnigent policies still apply.
+    # Plan mode still asks: its prompt reaches hooks looking just like an explicit ask.
+    allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
     if permissions:
         settings["permissions"] = permissions
