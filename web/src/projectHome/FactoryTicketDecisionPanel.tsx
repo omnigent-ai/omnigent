@@ -43,24 +43,29 @@ function FoldedQuestion({
   stored,
   whole,
   cut,
+  reachesStoredEnd = true,
   render,
 }: {
   stored: string;
   whole: string | null;
   /** Whether the server's copy reached its limit, so the question may continue. */
   cut: boolean;
-  render: (text: string) => ReactNode;
+  /** Whether the shown stem kept the stored copy's final line. */
+  reachesStoredEnd?: boolean;
+  render: (text: string, incompleteAt: number | undefined) => ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
   const more = whole !== null ? whole !== stored : cut;
   const shown =
     expanded && whole !== null ? whole : more && !expanded && stored ? `${stored}…` : stored;
+  const incompleteAt =
+    cut && reachesStoredEnd && !(expanded && whole !== null) ? stored.length : undefined;
   return (
     <div className="flex flex-col items-start gap-1">
       {/* Remounts on each toggle, so the longer text doesn't linger after Show less. */}
       <div id={contentId} key={expanded ? "whole" : "stored"} className="w-full min-w-0">
-        {render(shown)}
+        {render(shown, incompleteAt)}
         {expanded && whole === null && (
           <p className="mt-1 text-xs text-muted-foreground">
             The rest of this question hasn’t loaded here. See the full ask below.
@@ -173,8 +178,10 @@ export function FactoryTicketDecision({
             stored={question}
             whole={askText}
             cut={cut}
-            render={(text) => (
-              <TicketMarkdown linkedPullRequests={linkedPullRequests}>{text}</TicketMarkdown>
+            render={(text, incompleteAt) => (
+              <TicketMarkdown linkedPullRequests={linkedPullRequests} incompleteAt={incompleteAt}>
+                {text}
+              </TicketMarkdown>
             )}
           />
         )}
@@ -232,10 +239,12 @@ export function FactoryTicketDecision({
         stored={stem}
         whole={wholeStem}
         cut={cut}
-        render={(text) =>
+        reachesStoredEnd={stem.split("\n").at(-1)?.trim() === question.split("\n").at(-1)?.trim()}
+        render={(text, incompleteAt) =>
           text ? (
             <TicketMarkdown
               linkedPullRequests={linkedPullRequests}
+              incompleteAt={incompleteAt}
               className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium"
             >
               {text}

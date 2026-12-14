@@ -150,6 +150,7 @@ export function TicketMarkdown({
   roleMentions,
   linkComponent,
   linkedPullRequests,
+  incompleteAt,
 }: {
   children: string;
   sessionId?: string | null;
@@ -159,19 +160,20 @@ export function TicketMarkdown({
   roleMentions?: readonly RoleMentionForm[];
   linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
   linkedPullRequests?: LoadedTicketPullRequests;
+  incompleteAt?: number;
 }) {
   const pullRequests = useMemo(() => {
     if (!linkedPullRequests) return undefined;
     const byReference = new Map<string, string | null>();
+    if (!linkedPullRequests.complete) return byReference;
     for (const url of linkedPullRequests.urls) {
       const parsed = parseHttpUrl(url);
       const parts = parsed && ticketPullRequestParts(parsed);
       if (!parts) continue;
-      const keys: string[] = [];
-      if (linkedPullRequests.complete) keys.push(parts.number);
+      const keys = [parts.number];
       if (parts.repository) {
         keys.push(`${parts.repository.toLowerCase()}#${parts.number}`);
-        if (linkedPullRequests.complete) keys.push(`pr-${parts.number}`);
+        keys.push(`pr-${parts.number}`);
       }
       for (const key of keys) {
         const previous = byReference.get(key);
@@ -187,7 +189,7 @@ export function TicketMarkdown({
           {(projectId ? ticketMediaDocuments(children, projectId) : [children]).map(
             (document, index) => (
               <ProseMarkdown
-                key={index === 0 ? "prose" : "attachments"}
+                key={`${index === 0 ? "prose" : "attachments"}:${incompleteAt ?? "complete"}`}
                 className={cn("text-sm wrap-anywhere", className)}
                 components={
                   projectId
@@ -202,6 +204,8 @@ export function TicketMarkdown({
                 // link component gets them as plain text.
                 linkPullRequestRefs={
                   linkedPullRequests !== undefined && (Boolean(projectId) || !linkComponent)
+                    ? { allowRepositoryPaths: true, incompleteAt }
+                    : false
                 }
                 allowWorkspaceImages={Boolean(projectId)}
                 personMentions={personMentions}

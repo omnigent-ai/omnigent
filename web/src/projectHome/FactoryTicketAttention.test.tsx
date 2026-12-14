@@ -3,9 +3,9 @@ import type { ComponentProps } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
-import { expect, it, vi } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import { factoryKeys, type Ticket, type TicketAsk } from "@/lib/factoryApi";
-import type * as IdentityModule from "@/lib/identity";
+import { resolveIdentity } from "@/lib/identity";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
@@ -16,11 +16,13 @@ import { askAttentionText } from "./factoryTicketDecision";
 const VIEWER = "viewer@example.test";
 const OTHER = "pat@example.test";
 const THIRD = "sam.lee@example.test";
-vi.mock("@/lib/identity", async (original) => ({
-  ...(await original<typeof IdentityModule>()),
-  getCurrentUserId: () => VIEWER,
-  subscribeIdentity: () => () => {},
-}));
+beforeAll(async () => {
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(new Response(JSON.stringify({ user_id: VIEWER }), { status: 200 }));
+  await resolveIdentity();
+  fetch.mockRestore();
+});
 
 const question: TicketAsk = {
   reason: "question",
@@ -151,10 +153,7 @@ it.each([
   });
   expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(1);
   expect(within(detail).queryByRole("link", { name: "42" })).toBeNull();
-  const qualified = within(detail).getByRole("link", { name: "example/repo-a#42" });
-  expect(qualified).toHaveAttribute("href", linkedUrl);
-  expect(qualified).toHaveAttribute("target", "_blank");
-  expect(qualified).toHaveAttribute("rel", "noopener noreferrer");
+  expect.soft(within(detail).queryByRole("link", { name: "example/repo-a#42" })).toBeNull();
   await act(async () => {
     client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
       pages: [
@@ -183,6 +182,10 @@ it.each([
     });
   });
   await waitFor(() => expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(2));
+  const qualified = within(detail).getByRole("link", { name: "example/repo-a#42" });
+  expect(qualified).toHaveAttribute("href", linkedUrl);
+  expect(qualified).toHaveAttribute("target", "_blank");
+  expect(qualified).toHaveAttribute("rel", "noopener noreferrer");
   for (const expanded of [false, true]) {
     if (expanded) fireEvent.click(within(detail).getByRole("button", { name: "Show more" }));
     const guide = within(detail).getByRole("link", { name: "the guide" });
@@ -213,6 +216,23 @@ it.each([
   }
   await act(async () => {
     client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
+      pages: [{ data: [{ url: linkedUrl }], next_cursor: "older" }],
+      pageParams: [null],
+    });
+  });
+  expect
+    .soft(
+      within(detail)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href")),
+    )
+    .toEqual([
+      "https://example.test/guide",
+      "https://example.test/check",
+      "https://example.test/existing",
+    ]);
+  await act(async () => {
+    client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
       pages: [
         {
           data: [{ url: linkedUrl }, { url: "https://github.com/example/repo-b/pull/42" }],
@@ -235,21 +255,29 @@ it.each([
     plain: ["someorg/somerepo#42", "team/somerepo#42", "PR 42", "#99"],
   },
   {
-    scenario: "a differently cased owner and repository",
-    url: "https://github.com/example/project/pull/42",
-    responders: [VIEWER],
-    text: "Review Example/Project#42 before other/project#42?",
-    links: ["Example/Project#42"],
-    plain: ["other/project#42"],
-  },
-  {
     scenario: "repo-qualified and word references",
-    url: "https://github.com/Example/Project/pull/73",
+    url: "https://github.com/example/project/pull/73",
     responders: [OTHER],
-    text: "Review example/PROJECT#73, other/project#73, PR 73 and PR #73 before PR 99?",
-    links: ["example/PROJECT#73", "73", "#73"],
+    text: "Review Example/Project#73, example/PROJECT#73, other/project#73, PR 73 and PR #73 before PR 99?",
+    links: ["Example/Project#73", "example/PROJECT#73", "73", "#73"],
     plain: ["other/project#73", "PR 99"],
   },
+  {
+    scenario: "a stem before cut choices",
+    url: "https://github.com/example/project/pull/42",
+    responders: [VIEWER],
+    text: ("Which layout? See #42\nA. Compact\nB. " + "Spacious ".repeat(60)).slice(0, 500),
+    links: ["#42"],
+    plain: [],
+  },
+  ...["example/repo.test", "docs/project"].map((repository) => ({
+    scenario: repository,
+    url: `https://github.com/${repository}/pull/42`,
+    responders: [VIEWER],
+    text: `${repository}#42`,
+    links: [`${repository}#42`],
+    plain: [],
+  })),
 ])(
   "links only the ticket's cached pull requests from $scenario",
   async ({ url, responders, text, links, plain }) => {
@@ -406,6 +434,10 @@ it.each([
   ["waiting on someone else", [OTHER], "factory-ticket-waiting"],
 ])("starts a replacing ask folded %s", (_case, responders, testId) => {
   const client = new QueryClient();
+  client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
+    pages: [{ data: [{ url: "https://github.com/example/project/pull/42" }], next_cursor: null }],
+    pageParams: [null],
+  });
   const view = (ask: TicketAsk) => (
     <MemoryRouter>
       <QueryClientProvider client={client}>
@@ -416,10 +448,12 @@ it.each([
   const long = {
     ...question,
     responders,
-    question: "Pick a window. ".repeat(40).slice(0, 500),
+    question: ("Context. ".repeat(55) + "x #4242").slice(0, 500),
   };
   const rendered = render(view(long));
+  expect.soft(within(screen.getByTestId(testId)).queryByRole("link", { name: "#42" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+  expect.soft(within(screen.getByTestId(testId)).queryByRole("link", { name: "#42" })).toBeNull();
   expect(screen.getByText(/The rest of this question hasn’t loaded here/)).toBeInTheDocument();
   rendered.rerender(view({ ...question, responders, question: "Ship it?", position: 7 }));
   const detail = screen.getByTestId(testId);
