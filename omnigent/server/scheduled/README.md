@@ -173,7 +173,10 @@ is saved.
   created is deleted first when a later create step (such as a source copy's
   host binding or file rows), its owner grant, or the record of a continue
   task's first session was throttled, as for any failure there; the run is
-  deferred only once that delete succeeds, and otherwise fails as before. A throttle that escapes after the run kept a new session isn't
+  deferred only once that delete succeeds, and otherwise fails as before. The
+  same holds inside the create: a store whose create fails after committing
+  the conversation undoes it, and raises `ConversationCreateIncompleteError`
+  when it can't, which fails the try as before. A throttle that escapes after the run kept a new session isn't
   deferred: recovery settles that run, so a retry never adds a second. A new
   session's runner that already started is stopped, since the deferred try
   launches its own. Off, these fail as before (`session_create_failed`,

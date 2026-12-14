@@ -1296,6 +1296,53 @@ async def test_a_throttled_source_copy_is_deferred_only_once_the_copy_is_deleted
         assert runs == [("scheduled", None), ("failed", "rate_limited")] and copies == []
 
 
+def _unpublished_conversations(conversations: SqlAlchemyConversationStore) -> int:
+    """How many conversation rows the store holds, published or not."""
+    from sqlalchemy import func, select
+
+    from omnigent.db.db_models import SqlConversation
+
+    with conversations._conv_session("count_conversations") as session:
+        return session.scalar(select(func.count()).select_from(SqlConversation)) or 0
+
+
+@pytest.mark.parametrize("delete_fails", [False, True])
+async def test_a_create_throttled_after_its_conversation_committed_defers_only_once_undone(
+    store, db_uri, monkeypatch, delete_fails
+) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    claimed = _claim(store)
+    real = sqlalchemy_store.run_write_transaction
+    pending = {"insert_conversation_metadata"} | (
+        {"discard_unbound_conversation"} if delete_fails else set()
+    )
+
+    def faulty(session_maker: Any, label: str, work: Any) -> Any:
+        # The conversation row is already committed when its metadata write is throttled.
+        if label in pending:
+            pending.discard(label)
+            raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+        return real(session_maker, label, work)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", faulty)
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = [(run.status, run.error_code) for run in _runs(store, claimed.task)]
+    if delete_fails:
+        # The unpublished conversation stayed, so a deferred try would leave another.
+        assert runs == [("failed", "session_create_failed")]
+        assert _unpublished_conversations(conversations) == 1
+    else:
+        assert runs == [("scheduled", None), ("failed", "rate_limited")]
+        assert _unpublished_conversations(conversations) == 0
+
+
 async def test_a_throttle_after_a_new_session_was_kept_is_not_deferred(store) -> None:
     claimed = _claim(store)
     conversations = _ConversationStore()

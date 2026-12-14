@@ -1578,3 +1578,40 @@ def test_project_text_refresh_page_bounds_rows_examined_when_matches_are_sparse(
     assert found == matches
     assert max(examined_per_page) <= 20
     assert sum(examined_per_page) == 63
+
+
+@pytest.mark.parametrize("discard_fails", [False, True])
+def test_a_create_whose_metadata_write_fails_does_not_leave_its_conversation(
+    conv_db: Path,
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    discard_fails,
+) -> None:
+    from omnigent.stores.conversation_store import (
+        ConversationCreateIncompleteError,
+        sqlalchemy_store,
+    )
+
+    real = sqlalchemy_store.run_write_transaction
+    failing = {"insert_conversation_metadata"} | (
+        {"discard_unbound_conversation"} if discard_fails else set()
+    )
+
+    def faulty(session_maker: Any, label: str, work: Any) -> Any:
+        if label in failing:
+            raise ConnectionError(f"backend refused {label}")
+        return real(session_maker, label, work)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", faulty)
+    if discard_fails:
+        with pytest.raises(ConversationCreateIncompleteError) as caught:
+            store.create_conversation(title="t", labels={"k": "v"})
+        # The cleanup's failure, raised while handling the create's, is on the chain.
+        assert isinstance(caught.value.__cause__, ConnectionError)
+        assert "insert_conversation_metadata" in str(caught.value.__cause__.__context__)
+        assert _count(conv_db, "conversations") == 1
+    else:
+        with pytest.raises(ConnectionError, match="insert_conversation_metadata"):
+            store.create_conversation(title="t", labels={"k": "v"})
+        assert _count(conv_db, "conversations") == 0
+        assert _count(conv_db, "conversation_labels") == 0

@@ -162,6 +162,7 @@ from omnigent.stores.conversation_store import (
     BoundedSessionOwner,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
+    ConversationCreateIncompleteError,
     ConversationNotFoundError,
     ConversationStore,
     ConversationUpdateResult,
@@ -1948,6 +1949,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             except OmnigentError:
                 self._discard_unbound_conversation(new_id)
+                raise
+            except Exception:
+                if conversation_id is not None:
+                    raise
+                # Any other failure, such as a driver or backend error, also leaves the
+                # committed conversation unpublished; undo it rather than leave it behind.
+                try:
+                    self._discard_unbound_conversation(new_id)
+                except Exception as cleanup_exc:
+                    raise ConversationCreateIncompleteError(new_id) from cleanup_exc
                 raise
             return _to_conversation(row, meta, creation_labels)
         except IntegrityError as exc:
