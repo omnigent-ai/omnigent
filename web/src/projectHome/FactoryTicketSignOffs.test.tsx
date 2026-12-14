@@ -162,3 +162,25 @@ it("hides cached action controls after a failed read and never equates a stored 
   expect(await screen.findByRole("alert")).toHaveTextContent("Sign-offs unavailable");
   expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull();
 });
+
+it("renders and gives a custom sign-off using the server's display name", async () => {
+  let signed = false;
+  setup((method, body) => {
+    if (method === "POST") {
+      expect(body).toEqual({ key: "privacy-ok", snapshot: initial.snapshot });
+      signed = true;
+    }
+    return [
+      200,
+      {
+        ...initial,
+        pending: signed ? [] : [{ ...requirement, key: "privacy-ok", name: "Privacy accepted" }],
+      },
+    ];
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Give Privacy accepted" }));
+  expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Give Privacy accepted" })).toBeNull(),
+  );
+});

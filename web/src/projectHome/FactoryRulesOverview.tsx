@@ -19,6 +19,7 @@ import { isEndStage } from "@/lib/factoryStages";
 import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
+import { FactorySignOffEditor } from "./FactorySignOffEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
@@ -190,6 +191,12 @@ export function FactoryRulesOverview({
   const reviewers =
     head?.reviewer_identity_ids ??
     (head?.reviewer_identity_id ? [head.reviewer_identity_id] : undefined);
+  const configuredSignOffs = settings.sign_offs
+    ? [
+        { name: "Review", label: "approved" },
+        ...settings.sign_offs.map((entry) => ({ name: entry.name, label: entry.id })),
+      ]
+    : signOffs;
   const work = settings.work_rules?.format === 1 ? settings.work_rules : undefined;
   function copyProjectUrl() {
     const url = getShareableAppLink(
@@ -278,7 +285,7 @@ export function FactoryRulesOverview({
           resolve the policy for an individual ticket.
         </p>
         <dl className="grid gap-4 @min-[36rem]/rules:grid-cols-2">
-          {signOffs.map(({ name: title, label }) => (
+          {configuredSignOffs.map(({ name: title, label }) => (
             <div
               key={label}
               className="space-y-4 rounded-2xl border border-border/60 bg-background p-4 shadow-sm"
@@ -300,9 +307,16 @@ export function FactoryRulesOverview({
           <summary className="cursor-pointer text-muted-foreground">Ticket labels</summary>
           <p className="mt-2">Each sign-off is recorded as a label on its ticket.</p>
         </details>
-        <Section title="Product approvers">
-          <p>Product-approver configuration is not available yet in these settings.</p>
-        </Section>
+        {manage && settings.sign_offs && (
+          <Section title="Configure sign-offs">
+            <FactorySignOffEditor
+              key={projectId}
+              projectId={projectId}
+              settings={settings}
+              owner={owner}
+            />
+          </Section>
+        )}
         <Section title="Ticket kinds and configured work rules">
           <p className="text-muted-foreground">
             Configured values only. This view does not calculate filing permissions, landing

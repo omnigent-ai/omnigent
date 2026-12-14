@@ -57,6 +57,15 @@ export interface FactoryLandingProfile {
   requires: string[];
 }
 
+export interface FactorySignOff {
+  id: string;
+  name: string;
+  givers: { managers: boolean; people?: string[] };
+  required_when_label?: string | null;
+  required_for_outside_requesters: boolean;
+  commit_bound: boolean;
+}
+
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
   /** Completion identity from the same normalized stage settings as the final-result read. */
@@ -72,6 +81,8 @@ export interface FactorySettings {
   review_stage?: string | null;
   permission_level: number;
   work_rules?: FactoryWorkRules | null;
+  sign_offs?: FactorySignOff[];
+  sign_offs_fingerprint?: string;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -1284,6 +1295,7 @@ export interface TicketSignOffs {
   last_position: number;
   pending: {
     key: string;
+    name?: string;
     scope: "ticket" | "commit";
     eligible: boolean;
     action: "approve" | null;
@@ -1293,7 +1305,7 @@ export interface TicketSignOffs {
 }
 
 export interface TicketSignOffSubmission {
-  key: "product-ok" | "risk-ok";
+  key: string;
   snapshot: string;
 }
 
@@ -1950,4 +1962,18 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   const response = await authenticatedFetch(url, { signal });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
+}
+
+/** Change human gates and, for the owner, the kinds that require them. */
+export function updateSignOffs(
+  projectId: string,
+  signOffs: FactorySignOff[],
+  workRules?: FactoryWorkRules | null,
+  expectedFingerprint?: string,
+): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    sign_offs: signOffs,
+    ...(expectedFingerprint ? { expected_sign_offs_fingerprint: expectedFingerprint } : {}),
+    ...(workRules ? { work_rules: workRules } : {}),
+  });
 }

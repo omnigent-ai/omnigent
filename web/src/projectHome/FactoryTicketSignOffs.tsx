@@ -87,7 +87,7 @@ export function FactoryTicketSignOffs({
               className="flex flex-wrap items-center justify-between gap-2"
             >
               <div>
-                <p>{requirement.key} · pending</p>
+                <p>{requirement.name ?? requirement.key} · pending</p>
                 <p className="text-xs text-muted-foreground">
                   {requirement.scope === "ticket"
                     ? "Applies to this ticket, without accepting a pull request commit."
@@ -95,32 +95,30 @@ export function FactoryTicketSignOffs({
                   {requirement.unavailable_reason && ` ${requirement.unavailable_reason}`}
                 </p>
               </div>
-              {requirement.action === "approve" &&
-                requirement.eligible &&
-                (requirement.key === "product-ok" || requirement.key === "risk-ok") && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={!ready || approve.isPending}
-                    onClick={() =>
-                      approve.mutate(
-                        {
-                          key: requirement.key as "product-ok" | "risk-ok",
-                          snapshot: data.snapshot,
+              {requirement.action === "approve" && requirement.eligible && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!ready || approve.isPending}
+                  onClick={() =>
+                    approve.mutate(
+                      {
+                        key: requirement.key,
+                        snapshot: data.snapshot,
+                      },
+                      {
+                        onSuccess: () => setSignedSnapshot(data.snapshot),
+                        onError: () => {
+                          void client.invalidateQueries({ queryKey: prefix });
                         },
-                        {
-                          onSuccess: () => setSignedSnapshot(data.snapshot),
-                          onError: () => {
-                            void client.invalidateQueries({ queryKey: prefix });
-                          },
-                        },
-                      )
-                    }
-                  >
-                    Give {requirement.key}
-                  </Button>
-                )}
+                      },
+                    )
+                  }
+                >
+                  Give {requirement.name ?? requirement.key}
+                </Button>
+              )}
             </div>
           ))}
           {data?.stored_commits.map((stored) => (
