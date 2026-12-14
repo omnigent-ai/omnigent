@@ -1312,16 +1312,15 @@ describe("Factory files", () => {
         );
       };
       paths.length = 0;
-      mount(
+      const viewerTree = (
         <RoutingProvider value={basenamedRouting(prefix)}>
           <FileViewerContext.Provider value={navigation}>
             <URLState />
             <ProjectFileViewerHost projectId="project" level={2} />
           </FileViewerContext.Provider>
-        </RoutingProvider>,
-        undefined,
-        [`${prefix}/?artifact=file&comment=linked`],
+        </RoutingProvider>
       );
+      const client = mount(viewerTree, undefined, [`${prefix}/?artifact=file&comment=linked`]);
       await screen.findByTestId("file-viewer");
       const unresolved = "Linked comment could not be resolved.";
       if (bounded) {
@@ -1467,6 +1466,14 @@ describe("Factory files", () => {
       fireEvent.change(comments().getByLabelText("Edit file comment"), {
         target: { value: "Keep this unsaved review edit" },
       });
+      // A restored edit draft still keeps a different-file link from replacing it.
+      cleanup();
+      mount(viewerTree, client, [`${prefix}/?artifact=file`]);
+      await waitFor(() =>
+        expect(comments().getByLabelText("Edit file comment")).toHaveValue(
+          "Keep this unsaved review edit",
+        ),
+      );
       fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
       await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("other")));
       opened.pop();
