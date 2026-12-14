@@ -739,3 +739,70 @@ async def test_external_conversation_item_direct_terminal_attributes_request_act
     # If this is None, _persist_external_conversation_item stopped reading
     # created_by from the request and direct terminal typing has no author label.
     assert persisted.created_by == "alice@example.com"
+
+
+class _RecordingRunnerClient:
+    """Stub runner client that keeps the body of every forwarded event."""
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def post(self, path: str, *, json: dict[str, Any], **_: Any) -> Any:
+        """Record the forwarded body and return a fake 202."""
+        self.forwarded.append(json)
+
+        class _Resp:
+            status_code = 202
+            headers: dict[str, str] = {}
+            text = ""
+
+        return _Resp()
+
+
+@pytest.mark.asyncio
+async def test_factory_off_mid_turn_forward_records_its_sender_as_main_does(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With Factory off, a mid-turn forward still records its sender, with no queued-input id.
+
+    A runner pins only what the body names, so with no id there is no pin PATCH and no
+    stored-input read on the queued turn's start.
+    """
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests._helpers.statements import recorded_statements
+
+    runner = _RecordingRunnerClient()
+    runner.forwarded = []
+
+    async def _stub(*_: Any, **__: Any) -> _RecordingRunnerClient:
+        return runner
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _stub)
+    monkeypatch.setattr(sessions_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+    session_id = _seed_shared_session(
+        db_uri,
+        {"alice@example.com": LEVEL_EDIT, "bob@example.com": LEVEL_EDIT},
+    )
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv_store.set_labels(session_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    conv_store.set_session_live_status(session_id, "running")
+
+    with recorded_statements(db_uri) as statements:
+        resp = await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            },
+            headers={"X-Forwarded-Email": "bob@example.com"},
+        )
+    assert resp.status_code == 202, resp.text
+    assert conv_store.get_conversation(session_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+    [forwarded] = runner.forwarded
+    assert "turn_input_id" not in forwarded
+    assert "turn_input_unattributed_id" not in forwarded
+    assert not any("conversation_items" in s and " id = " in s for s in statements)
+    # Main's one forward-time label write, and no pin: no stored-input read either.
+    assert sum("INSERT INTO conversation_labels" in str(s) for s in statements) == 1

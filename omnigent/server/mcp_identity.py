@@ -9,16 +9,26 @@ from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _TURN_LEV
 from omnigent.server.routes._sessions.helpers import _build_actor
 
 
+def runner_authorized_for_runner(
+    request: Request, runner_id: str | None, *, bound_only: bool = False
+) -> bool:
+    """Check a runner tunnel token against a session's bound runner id.
+
+    Server allow-listed tokens also pass unless *bound_only* is set.
+    """
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    allowed = getattr(request.app.state, "runner_tunnel_tokens", None)
+    return bool(token) and (
+        token_bound_runner_id(token) == runner_id
+        or (not bound_only and allowed is not None and token in allowed)
+    )
+
+
 def runner_authorized(
     request: Request, conversation: Conversation, *, bound_only: bool = False
 ) -> bool:
     """Check the session's runner binding, allowing server tokens unless bound_only is set."""
-    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-    allowed = getattr(request.app.state, "runner_tunnel_tokens", None)
-    return bool(token) and (
-        token_bound_runner_id(token) == conversation.runner_id
-        or (not bound_only and allowed is not None and token in allowed)
-    )
+    return runner_authorized_for_runner(request, conversation.runner_id, bound_only=bound_only)
 
 
 def mcp_policy_actor(
