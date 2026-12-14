@@ -703,6 +703,27 @@ def _resolve_error_phase(exc: BaseException | None) -> ErrorPhase | None:
     return coded
 
 
+def exception_attributes(exc: BaseException) -> dict[str, str]:
+    """
+    The error attributes a record logged with *exc* as its ``exc_info`` is stamped with.
+
+    For a record that reports an exception without carrying its traceback, so its row
+    groups with the traced ones: ``exception_type``, ``exception_cause_type`` when the
+    exception has an explicit cause, and the ``error_category`` / ``error_impact`` that
+    :func:`omnigent.errors.classify_exception` derives.
+
+    :param exc: The exception the record reports.
+    :returns: Attribute names mapped to their string values.
+    """
+    attrs = {"exception_type": type(exc).__name__}
+    if exc.__cause__ is not None:
+        attrs["exception_cause_type"] = type(exc.__cause__).__name__
+    category, impact = classify_exception(exc)
+    attrs["error_category"] = category.value
+    attrs["error_impact"] = impact.value
+    return attrs
+
+
 def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
     """Serialize a log record into one debug-logs table row.
 

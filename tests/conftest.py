@@ -489,6 +489,23 @@ def _reset_runner_catalog_cache() -> Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
+def _forget_runner_outage_tracebacks() -> Generator[None, None, None]:
+    """
+    Clear the relay's record of when each runner's last outage traceback was logged.
+
+    It is process-global and keyed by runner id, which tests reuse (``runner`` and
+    friends), so one test's outage could otherwise keep another test's first outage
+    report from carrying its traceback.
+
+    :returns: None.
+    """
+    yield
+    module = sys.modules.get("omnigent.server.routes._sessions.orchestration")
+    if module is not None:
+        module._runner_outage_traceback_at.clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset_databricks_auth_memory() -> None:
     """
     Start every test without shared Databricks token sources or remembered profiles.

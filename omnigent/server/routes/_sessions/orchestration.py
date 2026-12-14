@@ -37,7 +37,7 @@ from omnigent.db.utils import (
     shared_read_scope,
 )
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
-from omnigent.debug_logging import debug_event, runner_log_scope
+from omnigent.debug_logging import debug_event, exception_attributes, runner_log_scope
 from omnigent.entities import (
     Agent,
     CommentsFingerprint,
@@ -10650,6 +10650,40 @@ class _RelayTransportLost(Exception):
         self.stream_ready = stream_ready
 
 
+# When each runner's last outage traceback was logged (loop time). A runner that drops
+# wakes every session it relays at once, after the same grace; formatting a traceback
+# for each of them would block the loop for N times the cost of one.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
+_runner_outage_traceback_at: dict[str, float] = {}
+
+
+def _outage_traceback_due(runner_id: str | None, outage_started: float | None, now: float) -> bool:
+    """
+    Whether a session's outage outcome should carry the outage's traceback.
+
+    The first session to report an outage of its runner logs the traceback, and the
+    rest of that outage's sessions log their outcome without it. A session's outage
+    began before the first report, so a report since then means the traceback is
+    already logged; a later outage of the same runner begins after it and logs anew.
+
+    :param runner_id: The runner whose outage the session reports; ``None`` always logs.
+    :param outage_started: Loop time this session's outage began; ``None`` always logs.
+    :param now: The current loop time.
+    :returns: ``True`` when this report should log the traceback.
+    """
+    if runner_id is None or outage_started is None:
+        return True
+    logged_at = _runner_outage_traceback_at.get(runner_id)
+    if logged_at is not None and logged_at >= outage_started:
+        return False
+    # Forget runners whose last outage ended well past any session's grace.
+    stale_before = now - 2 * RUNNER_DISCONNECT_GRACE_S
+    for stale in [rid for rid, at in _runner_outage_traceback_at.items() if at < stale_before]:
+        del _runner_outage_traceback_at[stale]
+    _runner_outage_traceback_at[runner_id] = now
+    return True
+
+
 def _relinquish_session_live_state(session_id: str) -> None:
     """Drop local live state for a session now owned by another replica."""
     _session_status_cache.pop(session_id, None)
@@ -11143,12 +11177,14 @@ async def _relay_runner_stream(
             else:
                 decision = "idle_no_failure"
             # One row per outage outcome: which branch below fired, how long the
-            # runner was gone against the grace, and how many retries it got.
+            # runner was gone against the grace, and how many retries it got. Only the
+            # outage's first row carries the traceback; the rest name the same error.
+            traceback_due = _outage_traceback_due(outage_runner_id, outage_started, loop.time())
             _logger.warning(
                 "Relay: runner transport lost for session=%s (%s)",
                 session_id,
                 decision,
-                exc_info=True,
+                exc_info=traceback_due,
                 extra=debug_event(
                     "runner_stream_disconnected",
                     session_id=session_id,
@@ -11165,6 +11201,7 @@ async def _relay_runner_stream(
                     retries=retries,
                     telemetry_schema=_RELAY_TELEMETRY_SCHEMA,
                     **shutdown_state.disconnect_attributes(outage_runner_id),
+                    **({} if traceback_due else exception_attributes(lost)),
                 ),
             )
             if decision == "intentional_stop":
