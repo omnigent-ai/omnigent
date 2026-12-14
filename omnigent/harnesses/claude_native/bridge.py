@@ -2767,6 +2767,9 @@ def build_hook_settings(
         "--bridge-dir",
         str(bridge_dir),
     ]
+    sandboxed = sandboxed_transcript_root(bridge_dir) is not None
+    if sandboxed:
+        command_parts.append("--sandboxed-transcripts")
     # Claude owns command-hook stderr, so it does not reach the runner logs.
     # Persist it for the forwarder to relay with the Omnigent session id.
     observer_stderr = shlex.quote(str(bridge_dir / OBSERVER_HOOK_STDERR_FILE))
@@ -3029,7 +3032,7 @@ def build_hook_settings(
         hooks.setdefault("PreToolUse", []).append(
             {"matcher": CLAUDE_SUBAGENT_TOOL_MATCHER, "hooks": [router_hook]}
         )
-    if sandboxed_transcript_root(bridge_dir) is not None:
+    if sandboxed:
         # A worktree move relocates the transcript outside the sandbox's pinned folder,
         # so a sandboxed session refuses it before the tool runs.
         hooks.setdefault("PreToolUse", []).append(
@@ -4138,7 +4141,9 @@ def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
     return os.fdopen(descriptor, "rb")
 
 
-def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
+def record_hook_event(
+    bridge_dir: Path, payload: _JsonObject, *, check_transcript_root: bool = True
+) -> None:
     """
     Record one Claude Code hook payload in the bridge directory.
 
@@ -4146,6 +4151,8 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
     :param payload: Hook JSON object read from Claude Code stdin,
         e.g. ``{"hook_event_name": "Stop", "transcript_path":
         "/home/user/.claude/projects/x/session.jsonl"}``.
+    :param check_transcript_root: False for an unsandboxed hook subprocess only;
+        host readers independently enforce their recorded root.
     :returns: None.
     """
     _ensure_secure_dir(bridge_dir)
@@ -4165,7 +4172,7 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
             state["last_hook_event_name"] = event_name
         claude_session_id = payload.get("session_id")
         transcript_path = payload.get("transcript_path")
-        transcript_root = sandboxed_transcript_root(bridge_dir)
+        transcript_root = sandboxed_transcript_root(bridge_dir) if check_transcript_root else None
         if (
             transcript_root is not None
             and isinstance(transcript_path, str)

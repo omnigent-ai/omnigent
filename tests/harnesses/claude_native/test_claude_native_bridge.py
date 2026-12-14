@@ -19693,6 +19693,65 @@ def test_unsandboxed_bridge_reads_reported_transcripts_as_before(
     assert [item.item_type for item in result.items] == ["message"]
 
 
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["unsandboxed", "sandboxed"])
+def test_hook_transcript_root_lookup_requires_sandboxed_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandboxed: bool
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=sandboxed)
+    settings = claude_native_bridge.build_hook_settings(bridge_dir)
+    command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert ("--sandboxed-transcripts" in command) is sandboxed
+    _forget_transcript_roots(monkeypatch)
+    record = claude_native_bridge._transcript_root_record(bridge_dir)
+    root_record_calls: list[Path] = []
+    original_lstat = os.lstat
+
+    def counted_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if path == record or path == record.parent:
+            root_record_calls.append(path)
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", counted_lstat)
+    argv = ["--bridge-dir", str(bridge_dir)]
+    if sandboxed:
+        argv.append("--sandboxed-transcripts")
+    for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+        monkeypatch.setattr(
+            sys,
+            "stdin",
+            io.StringIO(
+                json.dumps(
+                    {
+                        "hook_event_name": event,
+                        "session_id": "session-1",
+                        "transcript_path": str(outside),
+                    }
+                )
+            ),
+        )
+        assert claude_native_hook.main(argv) == 0
+    if sandboxed:
+        assert root_record_calls
+        assert read_transcript_path(bridge_dir) is None
+        # Omitting the child-side signal cannot bypass the host's own record.
+        claude_native_hook.record_hook_payload(
+            bridge_dir,
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": "session-1",
+                "transcript_path": str(outside),
+            },
+            check_transcript_root=False,
+        )
+        assert read_transcript_path(bridge_dir) is None
+        assert all(
+            record.transcript_path is None
+            for record in read_hook_events_from_offset(bridge_dir, 0, start_event_count=0).records
+        )
+    else:
+        assert root_record_calls == []
+
+
 def test_sandboxed_root_holds_in_a_process_without_runner_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

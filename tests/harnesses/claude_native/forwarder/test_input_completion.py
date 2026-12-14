@@ -179,7 +179,9 @@ def test_only_an_armed_stop_adds_an_anchor_and_removal_restores_the_envelope(
     payload = {"hook_event_name": "Stop", "transcript_path": str(path)}
     recorded = []
     monkeypatch.setattr(
-        hook, "record_hook_event", lambda _directory, event: recorded.append(dict(event))
+        hook,
+        "record_hook_event",
+        lambda _directory, event, *, check_transcript_root=True: recorded.append(dict(event)),
     )
     monkeypatch.setattr(hook, "_conversation_url_for_active_session", lambda *args: None)
     monkeypatch.setattr(

@@ -203,7 +203,10 @@ def main(argv: list[str] | None = None) -> int:
         print("omnigent claude hook: expected JSON object", file=sys.stderr)
         return 0
     output = record_hook_payload(
-        Path(args.bridge_dir), payload, conversation_url=args.conversation_url
+        Path(args.bridge_dir),
+        payload,
+        conversation_url=args.conversation_url,
+        check_transcript_root=args.sandboxed_transcripts,
     )
     if output is not None:
         print(json.dumps(output))
@@ -217,6 +220,7 @@ def record_hook_payload(
     conversation_url: str | None = None,
     env: Mapping[str, str] | None = None,
     diagnostics: TextIO | None = None,
+    check_transcript_root: bool = True,
 ) -> dict[str, object] | None:
     """
     Record one Claude hook event for the forwarder.
@@ -232,6 +236,8 @@ def record_hook_payload(
         active session URL can be built.
     :param env: The hook terminal's environment; ``None`` reads this process's.
     :param diagnostics: Where failure messages go; ``None`` is stderr.
+    :param check_transcript_root: Whether to look up the root. Host relay calls
+        always check; subprocesses check only for a sandboxed launch.
     :returns: The hook's output for Claude (the SessionStart banner), or ``None``.
     """
     from omnigent.harnesses.claude_native.lifecycle import record_hook_lifecycle
@@ -242,7 +248,8 @@ def record_hook_payload(
         try:
             (bridge_dir / ARMED_MARKER).stat()
             anchor = _offset_after_last_main_reply(
-                transcript_path, sandboxed_transcript_root(bridge_dir)
+                transcript_path,
+                sandboxed_transcript_root(bridge_dir) if check_transcript_root else None,
             )
         except Exception:  # noqa: BLE001 - instrumentation must not affect Claude.
             anchor = None
@@ -257,13 +264,15 @@ def record_hook_payload(
         rotated_session_id = _rotate_session_on_clear(bridge_dir)
         if rotated_session_id:
             payload["omnigent_clear_rotated_to"] = rotated_session_id
-    elif _is_claude_branch_session_start(payload, sandboxed_transcript_root(bridge_dir)):
+    elif _is_claude_branch_session_start(
+        payload, sandboxed_transcript_root(bridge_dir) if check_transcript_root else None
+    ):
         payload["omnigent_fork_detected"] = True
         rotated_session_id = _rotate_session_on_fork(bridge_dir)
         if rotated_session_id:
             payload["omnigent_fork_rotated_to"] = rotated_session_id
     try:
-        record_hook_event(bridge_dir, payload)
+        record_hook_event(bridge_dir, payload, check_transcript_root=check_transcript_root)
     except Exception as exc:  # noqa: BLE001 - hook must not break Claude Code.
         print(
             f"omnigent claude hook: failed to record hook: {exc}",
@@ -1319,6 +1328,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m omnigent.harnesses.claude_native.hook")
     parser.add_argument("--bridge-dir", required=True)
     parser.add_argument("--conversation-url")
+    parser.add_argument("--sandboxed-transcripts", action="store_true")
     return parser.parse_args(argv)
 
 
