@@ -65,6 +65,7 @@ from pathlib import Path
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+    AgyMessageNotSentError,
     inject_user_message_via_tui,
     is_placeholder_conversation_id,
     read_bridge_state,
@@ -140,8 +141,8 @@ class AntigravityNativeExecutor(Executor):
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
-        outcome = await self._deliver(text)
-        return outcome is None
+        failure = await self._deliver(text)
+        return failure is None
 
     async def interrupt_session(self, session_key: str) -> bool:
         """
@@ -238,13 +239,10 @@ class AntigravityNativeExecutor(Executor):
         if not text:
             yield ExecutorError(message="Antigravity native turn had no user text to send")
             return
-        outcome = await self._deliver(text)
-        if outcome is not None:
-            yield ExecutorError(message=outcome)
-        else:
-            yield TurnComplete(response=None)
+        failure = await self._deliver(text)
+        yield failure if failure is not None else TurnComplete(response=None)
 
-    async def _deliver(self, text: str) -> str | None:
+    async def _deliver(self, text: str) -> ExecutorError | None:
         """
         Deliver one message to agy by typing it into the agy TUI.
 
@@ -274,8 +272,9 @@ class AntigravityNativeExecutor(Executor):
         discovers/binds — see :mod:`omnigent.harnesses.antigravity_native.reader`).
 
         :param text: User message text to deliver.
-        :returns: ``None`` on success, or a human-readable error string when the
-            turn could not be delivered to the TUI (e.g. the agy pane exited).
+        :returns: ``None`` on success, or the error when the turn could not be
+            delivered to the TUI (e.g. the agy pane exited). It is ``undelivered``
+            when nothing was submitted, so the server settles the message now.
         """
         async with self._send_lock:
             # The runner seeds bridge state before launching the terminal, so a
@@ -283,9 +282,13 @@ class AntigravityNativeExecutor(Executor):
             # as such.
             state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
             if state is None:
-                return "Antigravity native bridge state is missing"
+                return ExecutorError(
+                    message="Antigravity native bridge state is missing", undelivered=True
+                )
             if not _session_is_active(state.session_id, self._request_session_id):
-                return "Antigravity native session is no longer active"
+                return ExecutorError(
+                    message="Antigravity native session is no longer active", undelivered=True
+                )
             try:
                 await asyncio.to_thread(
                     inject_user_message_via_tui,
@@ -296,7 +299,10 @@ class AntigravityNativeExecutor(Executor):
                 # The TUI pane is gone / never advertised / the submit never
                 # started a turn. Surface it so the UI can prompt a restart
                 # rather than reporting a fake success the mirror never fills.
-                return f"Could not deliver the turn to the agy TUI: {exc}"
+                return ExecutorError(
+                    message=f"Could not deliver the turn to the agy TUI: {exc}",
+                    undelivered=isinstance(exc, AgyMessageNotSentError),
+                )
             _logger.info(
                 "antigravity native delivered turn via TUI injection (session=%s)",
                 state.session_id,

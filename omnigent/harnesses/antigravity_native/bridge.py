@@ -27,6 +27,8 @@ from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from omnigent.inner.terminal import TerminalInstance
 
 _logger = logging.getLogger(__name__)
@@ -1978,6 +1980,21 @@ def _capture_pane(socket_path: str, tmux_target: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+class AgyMessageNotSentError(RuntimeError):
+    """Delivery stopped before any submit key reached agy, so agy cannot have recorded it."""
+
+
+@contextlib.contextmanager
+def _before_submit() -> Iterator[None]:
+    """Report a delivery failure raised before the submit key as a message agy never got."""
+    try:
+        yield
+    except AgyMessageNotSentError:
+        raise
+    except RuntimeError as exc:
+        raise AgyMessageNotSentError(str(exc)) from exc
+
+
 # Why typing stopped on an unreadable pane, by what Omnigent had typed so far.
 _UNREADABLE_BEFORE_TYPING = (
     "could not read the agy terminal, so Omnigent typed nothing into it; try again"
@@ -2568,14 +2585,16 @@ def _submit_and_verify(
         a key, the agy TUI exits mid-submit, or the visible draft remains in the
         composer after :data:`_MAX_SUBMIT_ATTEMPTS` attempts.
     """
-    if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
-            "the agy terminal exited before the message could be submitted; restart the session"
+    with _before_submit():
+        if not _session_alive(socket_path, tmux_target):
+            raise RuntimeError(
+                "the agy terminal exited before the message could be submitted; "
+                "restart the session"
+            )
+        # A submit key on agy's trust menu would answer its highlighted "Yes".
+        pane = _pane_before_typing(
+            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
         )
-    # A submit key on agy's trust menu would answer its highlighted "Yes".
-    pane = _pane_before_typing(
-        bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
-    )
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if _agy_turn_running(pane):
         _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
@@ -2665,6 +2684,16 @@ def _account_verification_rejected(socket_path: str, tmux_target: str) -> bool:
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
+@dataclass(frozen=True)
+class _PastedDraft:
+    """A draft pasted into agy's composer, with what :func:`_submit_and_verify` checks."""
+
+    needle: str
+    baseline_region: str
+    draft_seen: bool
+    extra_needles: tuple[str, ...]
+
+
 def _paste_and_submit(
     bridge_dir: Path,
     socket_path: str,
@@ -2686,9 +2715,41 @@ def _paste_and_submit(
     :param tmux_target: tmux pane target.
     :param content: User text to deliver. Must be non-empty.
     :returns: None.
+    :raises AgyMessageNotSentError: When delivery stops before the submit key.
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, the TUI has exited, a tmux command fails, the pasted
         draft never renders, or the submit never starts a turn.
+    """
+    with _before_submit():
+        draft = _paste_draft(bridge_dir, socket_path, tmux_target, content=content)
+    _submit_and_verify(
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        needle=draft.needle,
+        baseline_region=draft.baseline_region,
+        draft_seen=draft.draft_seen,
+        extra_needles=draft.extra_needles,
+    )
+
+
+def _paste_draft(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    content: str,
+) -> _PastedDraft:
+    """
+    Clear the composer and paste *content* through a tmux buffer, without submitting it.
+
+    :param bridge_dir: Native Antigravity bridge directory (holds the temp paste file).
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param content: User text to paste. Must be non-empty.
+    :returns: The pasted draft.
+    :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
+        menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
     _pane_before_typing(bridge_dir, socket_path, tmux_target)
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
@@ -2758,15 +2819,7 @@ def _paste_and_submit(
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
         )
     time.sleep(_PASTE_SETTLE_S)
-    _submit_and_verify(
-        bridge_dir,
-        socket_path,
-        tmux_target,
-        needle=needle,
-        baseline_region=baseline_region,
-        draft_seen=draft_seen,
-        extra_needles=extra_needles,
-    )
+    return _PastedDraft(needle, baseline_region, draft_seen, extra_needles)
 
 
 def inject_user_message_via_tui(
@@ -2805,6 +2858,8 @@ def inject_user_message_via_tui(
         is one ``timeout_s``, not two stacked. Does NOT cover the
         account-verification re-delivery budget.
     :returns: None.
+    :raises AgyMessageNotSentError: When delivery stops before any submit key reached
+        agy, e.g. on its workspace-trust menu, so agy cannot have recorded the message.
     :raises RuntimeError: When the tmux target is never advertised, the pane cannot be
         read or shows no composer, agy is waiting on its workspace-trust menu, the agy
         TUI has exited, a tmux command fails, the submit never starts a turn, or agy
@@ -2817,26 +2872,38 @@ def inject_user_message_via_tui(
     # readiness latency at timeout_s (the gates were previously each given a full
     # timeout_s, so a stuck launch cost 2x before delivery even began).
     deadline = time.monotonic() + timeout_s
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
-    socket_path = info["socket_path"]
-    tmux_target = info["tmux_target"]
-    # Fast-fail if the TUI already exited: otherwise the readiness gate polls a
-    # dead pane for the full timeout and the web message is silently lost. A clear
-    # error lets the executor surface an ExecutorError so the UI can say "restart".
-    if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
-            "the agy terminal is no longer running (the TUI exited); restart the session"
+    with _before_submit():
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+        socket_path = info["socket_path"]
+        tmux_target = info["tmux_target"]
+        # Fast-fail if the TUI already exited: otherwise the readiness gate polls a
+        # dead pane for the full timeout and the web message is silently lost. A clear
+        # error lets the executor surface an ExecutorError so the UI can say "restart".
+        if not _session_alive(socket_path, tmux_target):
+            raise RuntimeError(
+                "the agy terminal is no longer running (the TUI exited); restart the session"
+            )
+        _wait_for_agy_prompt_ready(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            timeout_s=max(0.0, deadline - time.monotonic()),
         )
-    _wait_for_agy_prompt_ready(
-        bridge_dir, socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
-    )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
     # happy path costs one extra pane capture: a started turn is detected on the
     # first poll and returns immediately.
     retry_deadline = time.monotonic() + _VERIFY_RETRY_TIMEOUT_S
+    submitted = False
     while True:
-        _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content)
+        try:
+            _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content)
+        except AgyMessageNotSentError as exc:
+            if not submitted:
+                raise
+            # agy took an earlier submit while verifying and may have recorded it.
+            raise RuntimeError(str(exc)) from exc
+        submitted = True
         if not _account_verification_rejected(socket_path, tmux_target):
             return
         if time.monotonic() >= retry_deadline:

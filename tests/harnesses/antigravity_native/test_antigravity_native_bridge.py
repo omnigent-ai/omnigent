@@ -21,6 +21,7 @@ import omnigent.harnesses.antigravity_native.bridge as _mod
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+    AgyMessageNotSentError,
     AntigravityNativeBridgeState,
     agy_gemini_dir,
     agy_home_dir,
@@ -1423,7 +1424,9 @@ def test_inject_user_message_via_tui_stops_at_workspace_trust_menu(
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = menu_pane
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match="agy is asking whether to trust /work/repo") as raised:
+    with pytest.raises(
+        AgyMessageNotSentError, match="agy is asking whether to trust /work/repo"
+    ) as raised:
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=timeout_s)
     assert time.monotonic() - started < 2.0
     assert "Yes, I trust this folder" in str(raised.value)
@@ -1492,11 +1495,11 @@ _AGY_RUNNING_DRAFT_PANE = f"{'─' * 60}\n> hi\n{'─' * 60}\nesc to cancel"
 
 
 @pytest.mark.parametrize(
-    ("screen", "draft", "key", "error"),
+    ("screen", "draft", "key", "error", "not_sent"),
     [
-        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "C-k", "the message was not sent"),
-        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter", "check the Terminal before"),
-        (_AGY_RUNNING_PANE, _AGY_RUNNING_DRAFT_PANE, "M-m", "check the Terminal before"),
+        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "C-k", "the message was not sent", True),
+        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter", "check the Terminal before", False),
+        (_AGY_RUNNING_PANE, _AGY_RUNNING_DRAFT_PANE, "M-m", "check the Terminal before", False),
     ],
     ids=["after-clear", "after-enter", "after-alt-m"],
 )
@@ -1509,8 +1512,12 @@ def test_unreadable_pane_after_omnigent_typed_says_what_was_sent(
     draft: str,
     key: str,
     error: str,
+    not_sent: bool,
 ) -> None:
-    """After a submit key the message may be sent, so the error must not invite a resend."""
+    """After a submit key the message may be sent, so the error must not invite a resend.
+
+    Only a failure before any submit key is reported as a message agy never got.
+    """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = screen
@@ -1528,6 +1535,7 @@ def test_unreadable_pane_after_omnigent_typed_says_what_was_sent(
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert "typed nothing" not in str(raised.value)
+    assert isinstance(raised.value, AgyMessageNotSentError) is not_sent
     assert agy_pane.typed[-1][-1] == key
 
 
@@ -1789,6 +1797,32 @@ def test_inject_user_message_via_tui_raises_when_account_verification_never_clea
     monkeypatch.setattr("subprocess.run", _fake_run)
     with pytest.raises(RuntimeError, match="still verifying the Antigravity account"):
         inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+
+def test_redelivery_stopped_before_its_submit_may_still_have_reached_agy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """agy already took the first submit while verifying, so the message is not known unsent."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    attempts: list[str] = []
+
+    def _paste_and_submit(*_args: object, **_kwargs: object) -> None:
+        attempts.append("paste")
+        if len(attempts) > 1:
+            raise AgyMessageNotSentError("agy's input box is not showing")
+
+    monkeypatch.setattr(_mod, "_paste_and_submit", _paste_and_submit)
+    monkeypatch.setattr(_mod, "_account_verification_rejected", lambda *_args: True)
+
+    with pytest.raises(RuntimeError, match="input box is not showing") as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert attempts == ["paste", "paste"]
+    assert not isinstance(raised.value, AgyMessageNotSentError)
 
 
 def test_inject_user_message_via_tui_does_not_redeliver_an_accepted_turn(
