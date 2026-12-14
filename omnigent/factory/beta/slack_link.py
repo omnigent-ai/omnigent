@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -47,10 +48,13 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from omnigent.factory.mentions import person_display_name
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sharing_policy import require_factory_sharing_allowed
 from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
+from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -217,6 +221,44 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
         )
 
 
+def _claim_conflict_message(
+    factory: FactoryRuntime, holder_project_id: str | None, actor: str | None
+) -> str:
+    """Identify the owner, revealing the project only when the caller can open it."""
+    fallback = (
+        "That Slack channel is linked to another project. A channel belongs to one "
+        "project, so unlink it there first."
+    )
+    if holder_project_id is None:
+        return fallback
+    holder = factory.project(holder_project_id, refresh_gate=False)
+    if holder is None:
+        return fallback
+    # Without sign-in the owner and the caller are both unnamed, and still the same person.
+    if holder.user_id == actor:
+        return (
+            f"That Slack channel is linked to your project {holder.name}. "
+            "Open its Slack settings and unlink it there first."
+        )
+    if not holder.user_id:
+        return fallback
+    owner_name = person_display_name(holder.user_id)
+    level = (
+        factory.access_provider.level(holder, actor)
+        if factory.enabled_for(holder.user_id)
+        else None
+    )
+    if level is not None and level >= LEVEL_READ:
+        return (
+            f"That Slack channel is linked to project {holder.name}, owned by {owner_name}. "
+            f"Open /projects/{quote(holder.name, safe='')}?projectId={holder.id} "
+            "and ask them to unlink it."
+        )
+    return (
+        f"That Slack channel is linked to a project owned by {owner_name}. Ask them to unlink it."
+    )
+
+
 def _claim_link(
     store: SqlAlchemyBetaFactoryStore,
     project_id: str,
@@ -225,6 +267,7 @@ def _claim_link(
     team_id: str | None,
     channel_name: str | None,
     actor: str | None,
+    factory: FactoryRuntime,
 ) -> dict[str, Any]:
     """Link the project to *channel_id*, claiming the channel; an existing link to it is
     returned as it is.
@@ -246,14 +289,13 @@ def _claim_link(
         claimed = store.put_with_claim(
             project_id, BINDING_KIND, binding_id, payload, claim_kind=CLAIM_KIND
         )
-    except BetaClaimTakenError:
+    except BetaClaimTakenError as error:
         # The holder may be a link to the same channel that this project made just now.
         existing = _link_for(store, project_id, channel_id)
         if existing is not None:
             return existing
         raise OmnigentError(
-            "That Slack channel is linked to another project. A channel belongs to one "
-            "project, so unlink it there first.",
+            _claim_conflict_message(factory, error.holder_project_id, actor),
             code=ErrorCode.CONFLICT,
         ) from None
     if claimed is None:
@@ -593,6 +635,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             team_id=team_id,
             channel_name=channel_name,
             actor=caller.user_id,
+            factory=request.app.state.factory,
         )
         try:
             if placement_error is not None:
