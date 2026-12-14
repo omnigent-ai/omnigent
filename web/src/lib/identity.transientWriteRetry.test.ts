@@ -143,6 +143,36 @@ describe("authenticatedFetch transient write retries", () => {
     expect(sentAt).toEqual([0]);
   });
 
+  it.each([
+    ["a 502", status(502)],
+    ["a lost connection", lost],
+  ])("doesn't send again after %s once the feature turns off during the wait", async (_, first) => {
+    answers(first, ok);
+    const { authenticatedFetch } = await import("./identity");
+    const pending = authenticatedFetch("/v1/sessions/s1", RENAME).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(500);
+    transient.on = false;
+    await vi.runAllTimersAsync();
+
+    const outcome = await pending;
+    if (first === lost) expect(outcome).toBeInstanceOf(TypeError);
+    else expect((outcome as Response).status).toBe(502);
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("keeps retrying a 429 after the feature turns off", async () => {
+    const refused = () => new Response("{}", { status: 429, headers: { "Retry-After": "1" } });
+    answers(refused, ok);
+    const { authenticatedFetch } = await import("./identity");
+    const pending = authenticatedFetch("/v1/sessions/s1", RENAME);
+    await vi.advanceTimersByTimeAsync(500);
+    transient.on = false;
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(200);
+    expect(sentAt).toHaveLength(2);
+  });
+
   it("doesn't retry a 500 or a 4xx", async () => {
     for (const code of [500, 400, 404]) {
       sentAt = [];

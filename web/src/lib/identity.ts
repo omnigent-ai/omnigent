@@ -793,6 +793,11 @@ async function sendTry(
   }
 }
 
+/** Whether a rate limiter refused the try (429), which every opted-in write retries. */
+function isRateLimited(outcome: TryOutcome): boolean {
+  return "response" in outcome && outcome.response.status === 429;
+}
+
 /**
  * Whether to send again: after a 429, which means the write wasn't taken, and, with
  * `transient_write_retries` on, after a 502, 503, 504 or a lost connection when the write
@@ -801,7 +806,7 @@ async function sendTry(
  */
 function shouldRetry(outcome: TryOutcome, write: ReplacementWrite | null): boolean {
   if (!("response" in outcome)) return true;
-  if (outcome.response.status === 429) return true;
+  if (isRateLimited(outcome)) return true;
   return (
     write !== null &&
     TRANSIENT_WRITE_STATUSES.has(outcome.response.status) &&
@@ -826,6 +831,8 @@ async function sendRetryingRateLimits(
         : null;
     // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
     if (!(await waitToRetry(write, since, retry, retryAfterMs, signal))) break;
+    // The feature may have turned off during the wait: then only a 429 is sent again.
+    if (!isRateLimited(outcome) && !transientWriteRetriesEnabled()) break;
     // eslint-disable-next-line no-await-in-loop -- the retry itself
     outcome = await sendTry(() => sendRetry(send, write), write, signal);
   }
