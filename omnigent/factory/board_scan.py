@@ -22,6 +22,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeE
 from omnigent.entities import Conversation, Project
 from omnigent.factory.assignees import Roles, project_roles
 from omnigent.factory.background import background_scope
+from omnigent.factory.identity_store import effective_router
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages, review_stage
@@ -238,6 +239,7 @@ class BoardScan:
             scan_stages = {stage.id: stage.name for stage in board if not stage.is_complete}
             finished_stages = [stage.id for stage in board if stage.is_complete]
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
+            router_id = effective_router(factory_settings(project.config), list(roles.names))
             after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
             attempts = deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
@@ -448,9 +450,15 @@ class BoardScan:
                             )
                         continue
                     reminder_key = generation or genuine.id
-                    reminder_kind = "untriaged" if triage else "stall"
-                    event_id = reminder_id(
-                        workspace, project_id, ticket.id, reminder_key, kind=reminder_kind
+                    digest_id = reminder_id(
+                        workspace,
+                        project_id,
+                        ticket.id,
+                        reminder_key,
+                        kind="untriaged" if triage else "stall",
+                    )
+                    role_id = reminder_id(
+                        workspace, project_id, ticket.id, reminder_key, kind="stall-role"
                     )
                     follow_up_id = reminder_id(
                         workspace, project_id, ticket.id, reminder_key, kind="stall-follow-up"
@@ -458,30 +466,36 @@ class BoardScan:
                     minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
                     minutes = positive_minutes(minutes, rules.default_minutes)
                     age = self._clock() - genuine.created_at
-                    reminded = any(event.id == event_id for event in events)
+                    # Which key the first reminder used says whether a live role got it.
+                    role_reminded = any(event.id == role_id for event in events)
+                    reminded = role_reminded or any(event.id == digest_id for event in events)
                     if (
                         age < minutes * 60
                         or any(event.id == follow_up_id for event in events)
                         or attempts >= 10
                     ):
                         continue
-                    # The follow-up waits one more threshold and applies only to an assigned role.
-                    if reminded and (not assignee_role(ticket.labels) or age < 2 * minutes * 60):
+                    # The router follow-up needs a live role's reminder and a silent threshold.
+                    if reminded and (not role_reminded or age < 2 * minutes * 60):
                         continue
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
                         return
                     if reminded:
-                        if not router_loaded:
-                            router_session = await asyncio.to_thread(self._router, project)
-                            router_loaded = True
-                        target = router_session
+                        target = await asyncio.to_thread(
+                            self._role_session, project, router_id, roles
+                        )
                         if target is None:
                             continue
+                        event_id = follow_up_id
                     else:
-                        # Untriaged tickets have no assignee, so this returns None without reads.
                         target = await asyncio.to_thread(
                             self._assignee_session, project, ticket, roles
                         )
+                        # The router's own reminder stays in its digest key: it heard already.
+                        reached_role = (
+                            target is not None and assignee_role(ticket.labels) != router_id
+                        )
+                        event_id = role_id if reached_role else digest_id
                     attempts += 1
                     active_attempted = True
                     resume_after = f"{ticket.created_at}:{ticket.id}"
@@ -505,7 +519,7 @@ class BoardScan:
                     await asyncio.to_thread(
                         self._runtime.tickets.append_scan_reminder,
                         ticket,
-                        event_id=follow_up_id if reminded else event_id,
+                        event_id=event_id,
                         actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
                         text=SYSTEM_MESSAGE_PREFIX + text,
                         recipient=None if target is None else target.id,
@@ -774,13 +788,15 @@ class BoardScan:
         self, project: Project, ticket: Ticket, roles: Roles
     ) -> Conversation | None:
         """The assigned role's live session, while it still works as that role here."""
-        role_id = assignee_role(ticket.labels)
-        if not role_id or role_id in roles.retired:
+        return self._role_session(project, assignee_role(ticket.labels), roles)
+
+    def _role_session(
+        self, project: Project, role_id: str | None, roles: Roles
+    ) -> Conversation | None:
+        """*role_id*'s live session, while it still works as that role here."""
+        if not role_id or role_id in roles.retired or role_id not in roles.names:
             return None
-        identity = self._runtime.identities.get_identity(project.id, role_id)
-        if identity is None:
-            return None
-        session = self._runtime.project_session(project, identity.active_session_id)
+        session = self._runtime.project_session(project, roles.sessions.get(role_id))
         if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role_id:
             return None
         return session

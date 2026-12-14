@@ -59,13 +59,19 @@ class Roles:
 
     names: Mapping[str, str] = field(default_factory=dict)
     retired: frozenset[str] = frozenset()
+    # Each identity's active session, from the same page, so a scan needs no second read.
+    sessions: Mapping[str, str | None] = field(default_factory=dict)
 
 
 def project_roles(identities: SqlAlchemyProjectIdentityStore, project: Project) -> Roles:
     """*project*'s roles, from one bounded read; retirements come from its settings."""
     page = identities.list_identities(project.id, limit=IDENTITY_MAX_COUNT + 1)
     retired = retired_identities(factory_settings(project.config))
-    return Roles({identity.id: identity.name for identity in page.items}, frozenset(retired))
+    return Roles(
+        {identity.id: identity.name for identity in page.items},
+        frozenset(retired),
+        {identity.id: identity.active_session_id for identity in page.items},
+    )
 
 
 def _assignable(identity_id: str, roles: Roles) -> str:

@@ -556,31 +556,28 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("running", [True, False], ids=["live-role", "no-live-role"])
-async def test_stall_reminder_goes_to_the_assigned_role_or_the_router(scan_board, running):
-    # A live role session gets the singleton; without one, the router keeps the digest.
+@pytest.mark.parametrize(
+    ("case", "role_acts", "role_stalls", "router_stalls", "follow_ups"),
+    [
+        ("live-role", False, 1, 1, 1),
+        ("live-role-acts", True, 2, 0, 0),
+        ("no-live-role", False, 0, 1, 0),
+        ("router-assignee", False, 1, 1, 0),
+    ],
+)
+async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
+    scan_board, case, role_acts, role_stalls, router_stalls, follow_ups
+):
+    # Stall messages to the assignee's session and to the router (follow-ups included). A
+    # router follow-up needs a live role's reminder; a router that is the assignee hears once.
     board, clock = scan_board
     project = board.project()
     lead = board.lead(project)
-    role = board.role(project, "Engineer", running=running)
-    ticket = _ticket(board, project, role)
-    clock.now += 1801
-    await board.worker._board_scan.maybe_scan(leased=False)
-    clock.now += 181
-    await board.worker.run_pass()
-    assert len(_turns_to(board, role.active_session_id, "stalled")) == (1 if running else 0)
-    assert len(_turns_to(board, lead, "stalled")) == (0 if running else 1)
-    assert len(_reminders(board, project, ticket)) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("role_acts", [False, True], ids=["quiet-role", "role-acts"])
-async def test_one_router_follow_up_when_the_assigned_role_stays_quiet(scan_board, role_acts):
-    # One threshold after the reminder, the router hears once; a role's action restarts the clock.
-    board, clock = scan_board
-    project = board.project()
-    lead = board.lead(project)
-    role = board.role(project, "Engineer")
+    if case == "router-assignee":
+        role = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    else:
+        role = board.role(project, "Engineer", running=case != "no-live-role")
+    assert role is not None
     ticket = _ticket(board, project, role)
     clock.now += 1801
     await board.worker._board_scan.maybe_scan(leased=False)
@@ -592,14 +589,14 @@ async def test_one_router_follow_up_when_the_assigned_role_stays_quiet(scan_boar
     board.worker = _worker(board, clock)
     await board.worker._board_scan.maybe_scan(leased=False)
     await board.worker.run_pass()
-    follow_ups = _turns_to(board, lead, "has not acted")
-    assert len(follow_ups) == (0 if role_acts else 1)
-    assert len(_turns_to(board, role.active_session_id, "stalled")) == (2 if role_acts else 1)
     if not role_acts:
+        # One more silent threshold must not add a second follow-up.
         clock.now += 1801
         await board.worker._board_scan.maybe_scan(leased=False)
         await board.worker.run_pass()
-        assert len(_turns_to(board, lead, "has not acted")) == 1
+    assert len(_turns_to(board, role.active_session_id, "stalled")) == role_stalls
+    assert len(_turns_to(board, lead, "stalled")) == router_stalls
+    assert len(_turns_to(board, lead, "has not acted")) == follow_ups
 
 
 @pytest.mark.asyncio
