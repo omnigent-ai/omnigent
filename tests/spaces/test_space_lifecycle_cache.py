@@ -58,6 +58,24 @@ def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
     assert owner.get(app["id"])["name"] == "Board"
 
 
+def test_a_rename_to_the_cached_name_renames_what_the_store_holds(spaces: Fixture) -> None:
+    # The owner's cache holds Alpha; a write elsewhere (a former owner's late one) stored Beta.
+    # Renaming back to Alpha must compare with the stored name, not take the cached one for a
+    # no-op, so the answer and every later read agree on Alpha.
+    other = spaces.service(1)
+    app = other.create("Alpha")
+    cache = SpaceCache(commit=GroupCommit(linger_seconds=0))
+    cached = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), None, cache=cache)
+    assert cached.get(app["id"])["name"] == "Alpha"  # now cached
+    other.rename(app["id"], {"name": "Beta"})
+
+    renamed = cached.rename(app["id"], {"name": "Alpha"})
+
+    assert renamed["name"] == "Alpha"
+    assert spaces.store.get(app["id"]).name == "Alpha"
+    assert spaces.service(1).get(app["id"])["name"] == "Alpha"  # an uncached read agrees
+
+
 @pytest.mark.parametrize("operation", ["create", "template", "copy"])
 def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch, operation: str
