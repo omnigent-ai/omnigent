@@ -688,7 +688,7 @@ def _claim_pending_in(
         and attempt == 0
         and is_event_trigger_key(row.trigger_key)
         and events_share_hosts(snapshot)
-        and _waiting_event_retry(session, task, host_id) is not None
+        and _event_retry_may_be_waiting(session, task, host_id)
     ):
         return None
     if queued:
@@ -711,14 +711,18 @@ def _claim_pending_in(
     return snapshot, _run_to_entity(row)
 
 
-def _waiting_event_retry(
+def _event_retry_may_be_waiting(
     session: Session, task: SqlScheduledTask, host_id: str | None
-) -> str | None:
-    """The id of a retry of one of the task's events still waiting for *host_id*, if any.
+) -> bool:
+    """Whether a retry of one of the task's events may still be waiting for *host_id*.
 
-    Reads at most :data:`_EVENT_RETRY_READ_LIMIT` of the task's waiting retries, by the
-    ``(workspace, task, status, trigger_kind, scheduled_at, id)`` index. The task's
-    events share one host, so the first is nearly always it.
+    Reads at most :data:`_EVENT_RETRY_READ_LIMIT` + 1 of the task's waiting retries, by
+    the ``(workspace, task, status, trigger_kind, scheduled_at, id)`` index, which holds
+    no host. The task's events share one host, so the first is nearly always it. When
+    the page holds none for *host_id* but more retries follow it, one of those may be
+    such a retry: retries due later keep the host they were recorded for until a claim
+    moves them. That answers ``True``, so the first try waits rather than going out
+    alone; only a search that saw every waiting retry answers ``False``.
     """
     rows = session.execute(
         select(
@@ -731,17 +735,15 @@ def _waiting_event_retry(
             SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
         )
         .order_by(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
-        .limit(_EVENT_RETRY_READ_LIMIT)
+        .limit(_EVENT_RETRY_READ_LIMIT + 1)
     ).all()
     # Only an event's retry can take the waiting events along; a Run now retry can't.
-    return next(
-        (
-            row.id
-            for row in rows
-            if row.host_id == host_id and is_event_trigger_key(row.trigger_key or "")
-        ),
-        None,
-    )
+    if any(
+        row.host_id == host_id and is_event_trigger_key(row.trigger_key or "")
+        for row in rows[:_EVENT_RETRY_READ_LIMIT]
+    ):
+        return True
+    return len(rows) > _EVENT_RETRY_READ_LIMIT
 
 
 def _claim_event_followers(

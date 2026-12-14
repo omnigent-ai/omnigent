@@ -619,6 +619,26 @@ def test_a_retryable_failure_returns_the_others_to_wait_for_the_retry(
     )
     assert f"retry:3:{leader.trigger_key}" in _pending_by_occurrence(store)
 
+    # A task moved to another host: retries due later still name the old one, ahead of
+    # one for the new host. A first try for the new host still waits for that one.
+    moved = store.update(_event_task(store, "moved").id, max_retries=1)
+    old_host = _uid("old host")
+    for index in range(20):
+        old_event = event_trigger_key("omnigent", f"before-move-{index}")
+        store.request_manual_run(
+            moved, now=5_000 + index, trigger_key=f"retry:1:{old_event}", host_id=old_host
+        )
+    new_event = event_trigger_key("omnigent", "after-move")
+    store.request_manual_run(
+        moved, now=5_100, trigger_key=f"retry:1:{new_event}", host_id=moved.host_id
+    )
+    _record_batch(store, moved, ["first-try"], now=2_000, cap=60)
+    first_try = _pending_by_occurrence(store)["first-try"]
+    assert (
+        store.claim_pending_event_runs(first_try, now=2_001, lease_seconds=120, limit=50) is None
+    )
+    assert "first-try" in _pending_by_occurrence(store)
+
 
 def test_pruning_reads_seek_the_index_on_a_long_history(
     store: SqlAlchemyScheduledTaskStore, db_uri: str, monkeypatch: pytest.MonkeyPatch

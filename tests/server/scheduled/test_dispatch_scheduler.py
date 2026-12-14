@@ -3598,6 +3598,51 @@ async def test_a_second_group_waits_for_the_first_to_show_in_its_session(
     await _drain(scheduler)
     assert sent == [EVENT_GROUP_LIMIT, 1, 1, 1]
 
+    # The prompt goes in, but recording that is slow. The next event's wait runs from
+    # when the prompt went in, not from the write, and ends once the session shows
+    # the turn.
+    busy = False
+    clock.advance(EVENT_HANDOFF_SECONDS)
+    written = threading.Event()
+    transition = store.transition_starting_run
+
+    def slow_write(run, **kwargs):
+        if kwargs.get("status") == "succeeded":
+            written.wait(10)
+        return transition(run, **kwargs)
+
+    store.transition_starting_run = slow_write
+    try:
+        _record_events(store, task, ["u1"], int(clock.now()))
+        await scheduler.poll_once()
+        await poll_until_async(lambda: len(sent) == 5)
+        _record_events(store, task, ["u2"], int(clock.now()))
+        clock.advance(EVENT_HANDOFF_SECONDS - 1)
+        await scheduler.poll_once()
+        assert len(sent) == 5
+        clock.advance(1)
+        await scheduler.poll_once()
+        await poll_until_async(lambda: len(sent) == 6)
+        # u1's write is still under way; u2's prompt is in, and the session shows it.
+        _record_events(store, task, ["u3"], int(clock.now()))
+        busy = True
+        await scheduler.poll_once()
+        assert len(sent) == 6
+        busy = False
+        await scheduler.poll_once()
+        await poll_until_async(lambda: len(sent) == 7)
+        assert not written.is_set()
+        delivered_at = clock.now()
+        # The writes finish later; they don't start the handoff over.
+        clock.advance(10)
+    finally:
+        written.set()
+        store.transition_starting_run = transition
+    await _drain(scheduler)
+    assert scheduler._delivering[(task.workspace_id, task.id)] == (
+        delivered_at + EVENT_HANDOFF_SECONDS
+    )
+
 
 async def test_no_second_prompt_while_a_group_is_starting(
     store, monkeypatch: pytest.MonkeyPatch
@@ -3617,20 +3662,9 @@ async def test_no_second_prompt_while_a_group_is_starting(
             await lease.finish("failed", error="host offline", error_code="host_offline")
             return
         await lease.begin_dispatch()
-        if outcome == "lost after sending":
-            # The session took the prompt; then, in the database, the run's lease moved
-            # on, so recording the outcome finds it changed.
-            from sqlalchemy import update
-
-            from omnigent.db.db_models import SqlScheduledTaskRun
-
-            with store._session_immediate("move_lease") as session:
-                session.execute(
-                    update(SqlScheduledTaskRun)
-                    .where(SqlScheduledTaskRun.id == lease.run.id)
-                    .values(lease_expires_at=SqlScheduledTaskRun.lease_expires_at + 1)
-                )
-                session.commit()
+        if outcome == "timed out after sending":
+            # The session may have taken the prompt before the send timed out.
+            raise TimeoutError("the runner didn't answer")
         await lease.finish("succeeded", conversation_id=task.session_id)
 
     scheduler = _delivering_scheduler(store, clock, monkeypatch, lambda: False, slow_deliver)
@@ -3663,9 +3697,9 @@ async def test_no_second_prompt_while_a_group_is_starting(
     await poll_until_async(lambda: sent == [1, 1, 1])
     released.set()
     await _drain(scheduler)
-    # One whose dispatch began may have delivered, whatever it recorded after: here its
-    # outcome write found the lease moved. The next waits through the handoff.
-    outcome = "lost after sending"
+    # One whose dispatch began may have delivered, whatever it recorded after: here the
+    # send timed out with no outcome. The next waits through the handoff.
+    outcome = "timed out after sending"
     released = asyncio.Event()
     _record_events(store, task, ["s4"], int(clock.now()))
     await scheduler.poll_once()

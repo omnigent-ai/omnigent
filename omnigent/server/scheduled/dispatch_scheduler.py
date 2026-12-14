@@ -173,8 +173,11 @@ class StartupLease:
         lease_seconds: int,
         target: str | None = None,
         followers: Sequence[ScheduledTaskRun] = (),
+        on_delivered: Callable[[float], None] | None = None,
     ) -> None:
         self.run = run
+        # Told when the executor reports the prompt delivered, before that is recorded.
+        self._on_delivered = on_delivered
         # Event runs claimed with *run*: they share its lease and get its outcome.
         self.followers = list(followers)
         self._store = store
@@ -309,6 +312,10 @@ class StartupLease:
             )
 
         finished_at = self._now()
+        on_delivered = self._on_delivered
+        if status in ("succeeded", "running") and on_delivered is not None:
+            # The prompt is in; recording it can take a while, or fail.
+            _log_safely(lambda: on_delivered(finished_at))
         await self._transition(
             status,
             conversation_id=conversation_id,
@@ -1587,6 +1594,15 @@ class PersistentTaskScheduler:
         *,
         reservation: tuple[int, str] | None = None,
     ) -> None:
+        delivered = False
+
+        def on_delivered(at: float) -> None:
+            nonlocal delivered
+            delivered = True
+            if reservation is not None and self._delivering.get(reservation, 0) is None:
+                # The handoff runs from when the prompt went in, not from the write.
+                self._delivering[reservation] = at + EVENT_HANDOFF_SECONDS
+
         lease = StartupLease(
             self._store,
             run,
@@ -1594,6 +1610,7 @@ class PersistentTaskScheduler:
             lease_seconds=self._lease_seconds,
             target=task.execution_target,
             followers=followers,
+            on_delivered=on_delivered if reservation is not None else None,
         )
         # Logged only if startup ends without a final status from the executor.
         outcome = "unfinished"
@@ -1635,7 +1652,7 @@ class PersistentTaskScheduler:
                 heartbeat.cancel()
                 await asyncio.gather(fire, heartbeat, return_exceptions=True)
                 if reservation is not None:
-                    self._end_delivery(reservation, lease.run)
+                    self._end_delivery(reservation, lease.run, delivered=delivered)
 
                 def log_unfinished() -> None:
                     if lease.run.status == "starting":
@@ -1655,16 +1672,21 @@ class PersistentTaskScheduler:
                 # A cancelled finish can still commit; log only if it did not.
                 lease._when_writes_settle(log_unfinished)
 
-    def _end_delivery(self, reservation: tuple[int, str], run: ScheduledTaskRun) -> None:
-        """End a group's startup: a prompt that may have gone in starts the handoff.
+    def _end_delivery(
+        self, reservation: tuple[int, str], run: ScheduledTaskRun, *, delivered: bool
+    ) -> None:
+        """End a group's startup, whose prompt may have gone in.
 
-        The task's other events then wait for up to :data:`EVENT_HANDOFF_SECONDS`, until
-        the session shows the turn. That holds for a delivered prompt, and for any startup
-        whose dispatch began, whatever it recorded after: the session may have taken the
-        prompt before an outcome write failed, the lease was lost, or the send timed out.
+        A prompt the executor reported delivered started its handoff then, which this
+        leaves as it is: running out at :data:`EVENT_HANDOFF_SECONDS` after delivery, or
+        already ended by the session showing the turn. A startup whose dispatch began
+        without that report may have delivered anyway: the session may have taken the
+        prompt before the send timed out or the lease was lost. Its handoff starts now.
         Only a startup that never began dispatch is known to have sent nothing, and
         releases at once.
         """
+        if delivered:
+            return
         if run.status in ("succeeded", "running") or run.prompt_dispatch != "not_started":
             self._delivering[reservation] = self._now() + EVENT_HANDOFF_SECONDS
         else:

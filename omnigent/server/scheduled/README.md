@@ -575,7 +575,9 @@ that starts a session keeps only the claimed run `running`, since a session has
 at most one, and finishes the others `succeeded`. After a retryable failure the
 claimed run gets its retry as usual, and if one now waits the others are pending
 again; a first try waits while a retry of another of the task's events waits for
-the same host (one read of the task's 20 oldest waiting retries), and that retry
+the same host (one read of the task's 21 oldest waiting retries; with none of the
+first 20 for that host and more after them, it waits too, since one of those may
+be), and that retry
 takes it along. With no retry left, they fail with it. If a lease expires,
 recovery checks each run on its own, by the same rules on every release: a run
 without a session is undelivered, `unsent` (a retry of its own) while its dispatch
@@ -686,10 +688,13 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   per task per poll. A group on its way into the session counts as busy too: from
   its claim until the session shows the turn, or for at most
   `EVENT_HANDOFF_SECONDS` (30 s) after the prompt reached it, the task's other
-  events wait, under the same 5-minute limit. The handoff follows any startup whose
-  dispatch began, even one that then failed, lost its lease or couldn't record its
-  outcome, since the session may have taken the prompt; only one that failed before
-  its dispatch began ends the wait at once. The hold and this reservation apply to
+  events wait, under the same 5-minute limit. The 30 s run from when the executor
+  reports the prompt delivered (`StartupLease.finish`, before the outcome is
+  written), so a slow or failed write doesn't stretch them, and once the prompt is
+  in, a session seen busy ends the handoff at once. A startup whose dispatch began
+  without that report (the send timed out, the lease was lost first) may have
+  delivered anyway, so its 30 s start when it ends; only one that failed before its
+  dispatch began ends the wait at once. The hold and this reservation apply to
   grouped claims only: an executor that sends one event per run gets each event run
   claimed alone, as before. The scheduler keeps this in memory
   (`_delivering`): the replica that owns the session's host (`owned_hosts`) makes
