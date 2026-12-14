@@ -2369,10 +2369,13 @@ def test_server_shutdown_ends_the_linger_off_the_event_loop_before_marking(
         pass
 
     async def _base_shutdown(self: uvicorn.server.Server, sockets: object = None) -> None:
-        pass
+        calls.append(("base", threading.get_ident()))
 
     monkeypatch.setattr(
         dl, "end_debug_log_linger", lambda: calls.append(("end", threading.get_ident()))
+    )
+    monkeypatch.setattr(
+        dl, "flush_debug_log_uploads", lambda: calls.append(("flush", threading.get_ident()))
     )
     monkeypatch.setattr(
         shutdown_state,
@@ -2387,8 +2390,9 @@ def test_server_shutdown_ends_the_linger_off_the_event_loop_before_marking(
         return threading.get_ident()
 
     loop_thread = asyncio.run(run())
-    assert [name for name, _ in calls] == ["end", "mark"]
+    assert [name for name, _ in calls] == ["end", "mark", "base", "flush"]
     assert calls[0][1] != loop_thread, "end_debug_log_linger ran on the event loop"
+    assert calls[3][1] != loop_thread, "flush_debug_log_uploads ran on the event loop"
 
 
 def test_a_changed_linger_takes_effect_from_the_next_batch() -> None:
@@ -2490,6 +2494,91 @@ def test_only_the_server_sink_waits_for_more_rows(source: str) -> None:
         sink.close(timeout=5.0)
 
     assert [batch for _, batch in recorder.batches] == [["row"]]
+
+
+def test_flushing_uploads_waits_for_an_upload_in_flight() -> None:
+    """flush_debug_log_uploads() returns once a row being uploaded has been sent."""
+    entered, release = threading.Event(), threading.Event()
+    recorder = _Recorder()
+
+    def send(batch: list[dl.DebugLogRow]) -> None:
+        entered.set()
+        release.wait(timeout=10.0)
+        recorder(batch)
+
+    sink = dl.DebugLogHandler("server", send)
+    logger = _sink_logger("test.debug_logging.flush_in_flight", sink)
+    result: list[bool] = []
+    try:
+        dl.end_debug_log_linger()
+        logger.info("row")
+        assert entered.wait(timeout=5.0)
+        flusher = threading.Thread(target=lambda: result.append(dl.flush_debug_log_uploads(10.0)))
+        flusher.start()
+        flusher.join(timeout=0.3)
+        assert flusher.is_alive(), "the flush returned before the upload finished"
+        release.set()
+        flusher.join(timeout=10.0)
+        assert result == [True]
+        assert recorder.messages() == ["row"]
+    finally:
+        release.set()
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+
+def test_flushing_uploads_sends_a_row_still_waiting_for_its_batch() -> None:
+    """After the linger ends, a flush covers a row that was held back for company."""
+    dl.set_debug_log_linger_provider(lambda: dl._MAX_BATCH_LINGER_S)
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.flush_lingering", sink)
+    try:
+        logger.info("row")
+        time.sleep(0.1)
+        assert recorder.messages() == []
+        dl.end_debug_log_linger()
+        assert dl.flush_debug_log_uploads(5.0) is True
+        assert recorder.messages() == ["row"]
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+
+def test_flushing_uploads_is_bounded_by_its_timeout() -> None:
+    """A stuck upload can't hold a shutdown past the flush timeout."""
+    entered, release = threading.Event(), threading.Event()
+
+    def send(batch: list[dl.DebugLogRow]) -> None:
+        entered.set()
+        release.wait(timeout=10.0)
+
+    sink = dl.DebugLogHandler("server", send)
+    logger = _sink_logger("test.debug_logging.flush_bounded", sink)
+    try:
+        dl.end_debug_log_linger()
+        logger.info("row")
+        assert entered.wait(timeout=5.0)
+        started = time.monotonic()
+        assert dl.flush_debug_log_uploads(0.3) is False
+        assert time.monotonic() - started < 1.5
+    finally:
+        release.set()
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+
+def test_flushing_uploads_with_nothing_queued_returns_at_once() -> None:
+    """An idle sink, a closed one, or none at all adds no shutdown wait."""
+    idle = dl.DebugLogHandler("server", lambda batch: None)
+    closed = dl.DebugLogHandler("server", lambda batch: None)
+    closed.close(timeout=5.0)
+    try:
+        started = time.monotonic()
+        assert dl.flush_debug_log_uploads(5.0) is True
+        assert time.monotonic() - started < 0.5
+    finally:
+        idle.close(timeout=5.0)
 
 
 class _WakeupTakesFreedSlotQueue(queue.Queue):  # type: ignore[type-arg]

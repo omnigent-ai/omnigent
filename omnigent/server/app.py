@@ -53,6 +53,7 @@ from omnigent.debug_logging import (
     debug_event,
     debug_sink_enabled,
     end_debug_log_linger,
+    flush_debug_log_uploads,
     reset_request_audit_attrs,
     runner_log_scope,
     set_current_request_id,
@@ -3394,6 +3395,10 @@ def create_app(
             # endpoint. Best-effort — individual close failures are logged
             # inside shutdown_all().
             await _mcp_pool.shutdown_all()
+            # Last: let queued debug-log rows, the teardown's included, be uploaded
+            # before a bare uvicorn.run re-raises SIGTERM, which kills the daemon
+            # uploader. Bounded, quick when nothing is queued, and off the loop.
+            await to_thread_joined(flush_debug_log_uploads)
 
     from omnigent.server.auth import AccountAuthorityMiddleware, UnifiedAuthProvider
 

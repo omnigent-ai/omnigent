@@ -120,11 +120,14 @@ _FLUSH_INTERVAL_S = 2.0
 # _LINGER_SOURCES).
 _BATCH_LINGER_S = 0.25
 # Sink sources whose uploads may wait for more rows. The server ends the wait when
-# its shutdown starts (end_debug_log_linger), so a SIGTERM that skips the atexit
-# drain loses no more rows than with no wait. Other processes (runners, harness
-# children, hosts, the CLI) have no such hook and can be killed at any time, so
-# their sinks upload each batch as soon as its first row is queued.
+# its shutdown starts (end_debug_log_linger) and, before it exits, waits a bounded
+# time for queued rows to be uploaded (flush_debug_log_uploads): a SIGTERM exit
+# skips the atexit drain and kills the daemon uploader mid-upload. Other processes
+# (runners, harness children, hosts, the CLI) have no such hook and can be killed
+# at any time, so their sinks upload each batch as soon as its first row is queued.
 _LINGER_SOURCES = frozenset({"server"})
+# How long a shutting-down server waits for queued rows to be uploaded.
+_SHUTDOWN_UPLOAD_WAIT_S = 2.0
 # The longest linger a provider may set; larger values are clamped to it.
 _MAX_BATCH_LINGER_S = 10.0
 _QUEUE_MAX_RECORDS = 10_000
@@ -972,6 +975,15 @@ DebugLogSend = Callable[[list[DebugLogRow]], None]
 # worker; never sent.
 _CLOSE_WAKEUP: DebugLogRow = {}
 
+
+class _UploadFlush(dict):  # type: ignore[type-arg]
+    """Queued by flush_debug_log_uploads(); set once every row queued before it was sent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.done = threading.Event()
+
+
 # Set once by end_debug_log_linger(); from then on workers send rows without
 # waiting for more. _live_sinks lets it wake every worker already waiting.
 _linger_ended = False
@@ -1155,6 +1167,8 @@ class DebugLogHandler(logging.Handler):
                     # self-heal only revives a *stopped* thread, so a crash would
                     # silently end delivery for the process. Drop and continue.
                     time.sleep(0.1)
+                finally:
+                    self._release_flushes()
             # Best-effort drain until close()'s deadline; an in-flight request
             # may delay drop accounting until after close() returns.
             while remaining := self._collect_batch(0.0):
@@ -1166,6 +1180,8 @@ class DebugLogHandler(logging.Handler):
                     self._send(remaining)
                 except _ShutdownDeadline as exc:
                     dropped += exc.rows
+                finally:
+                    self._release_flushes()
             if self._has_held_rows():
                 try:
                     self._send([])
@@ -1173,10 +1189,20 @@ class DebugLogHandler(logging.Handler):
                     dropped += exc.rows
         except Exception:  # noqa: BLE001 — shutdown drain is best-effort
             pass
+        self._release_flushes()
         if dropped:
             _diag("close_dropped", "shutdown deadline passed; dropped %d row(s)", dropped)
 
     _FLUSH_WAIT = _FLUSH_INTERVAL_S
+    # Flush markers the worker took with its current batch, released once it is sent.
+    # Only the worker thread reads or replaces it; a tuple, so the default is never shared.
+    _flush_waiters: tuple[_UploadFlush, ...] = ()
+
+    def _release_flushes(self) -> None:
+        waiters, self._flush_waiters = self._flush_waiters, ()
+        for waiter in waiters:
+            waiter.done.set()
+
     # Set per worker by close(); None outside the shutdown drain.
     _drain_deadline: float | None = None
 
@@ -1205,6 +1231,9 @@ class DebugLogHandler(logging.Handler):
         except queue.Empty:
             return batch
         linger_until = None
+        if isinstance(first, _UploadFlush):
+            self._flush_waiters = (*self._flush_waiters, first)
+            return batch
         if first is not _CLOSE_WAKEUP:
             batch.append(first)
             seconds = linger() if callable(linger) else linger
@@ -1217,6 +1246,10 @@ class DebugLogHandler(logging.Handler):
             try:
                 item = self._queue.get(timeout=left) if left > 0 else self._queue.get_nowait()
             except queue.Empty:
+                break
+            if isinstance(item, _UploadFlush):
+                # Rows queued after a flush marker wait for the next batch.
+                self._flush_waiters = (*self._flush_waiters, item)
                 break
             if item is _CLOSE_WAKEUP:
                 linger_until = None
@@ -1781,6 +1814,33 @@ def end_debug_log_linger() -> None:
         # A full queue already has rows to send, so a lost wakeup costs nothing.
         with contextlib.suppress(Exception):
             sink._queue.put_nowait(_CLOSE_WAKEUP)
+
+
+def flush_debug_log_uploads(timeout: float = _SHUTDOWN_UPLOAD_WAIT_S) -> bool:
+    """Wait up to *timeout* seconds until the rows queued so far have been uploaded.
+
+    For a server about to exit without the sink's ``atexit`` drain (uvicorn
+    re-raises ``SIGTERM`` once its graceful shutdown ends): the uploader is a
+    daemon thread, so an upload still waiting or in flight at exit is lost. Call
+    it after :func:`end_debug_log_linger` and after the shutdown's own logging,
+    off the event loop. Returns quickly when nothing is queued. Returns whether
+    every live sink finished in time; never raises, and is a no-op without a sink.
+    """
+    deadline = time.monotonic() + max(timeout, 0.0)
+    with _live_sinks_lock:
+        sinks = list(_live_sinks)
+    finished = True
+    for sink in sinks:
+        try:
+            if sink._closed or not sink._thread.is_alive():
+                continue
+            marker = _UploadFlush()
+            sink._queue.put(marker, timeout=max(deadline - time.monotonic(), 0.0))
+            if not marker.done.wait(max(deadline - time.monotonic(), 0.0)):
+                finished = False
+        except Exception:  # noqa: BLE001 — never break a shutdown over the sink
+            finished = False
+    return finished
 
 
 def sse_event_logger() -> logging.Logger:

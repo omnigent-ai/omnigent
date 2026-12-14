@@ -131,6 +131,10 @@ DELAY_EPSILON_S = 0.5
 # Once the server is shutting down, a row may not wait for company: each must reach
 # the endpoint within this long of its creation, well under the linger.
 SHUTDOWN_UPLOAD_BOUND_S = 0.2
+# A slow ingest endpoint's time per insert: longer than a test server's shutdown,
+# and short enough that an upload in flight plus the one the shutdown starts fit
+# well inside the server's bounded wait for them (2 s).
+SLOW_INSERT_S = 0.6
 # Inside the server, a batch's upload should start once what is left of the linger
 # after the sender takes its first row has passed (the linger counts from when that
 # row was logged). The excess over that is thread wakeup and interpreter hand-off;
@@ -268,12 +272,16 @@ _STAND_IN = r"""
 import hashlib
 import json
 import os
+import socket
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = sys.argv[2]
+# Seconds each insert takes, like a slow ingest endpoint; a row counts as received
+# only if its client is still connected once that time is up.
+INSERT_DELAY_S = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
 lock = threading.Lock()
 posts = []
 mints = [0]
@@ -309,11 +317,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(401, b"{}")
                 return
             rows = json.loads(body)
+            if INSERT_DELAY_S:
+                time.sleep(INSERT_DELAY_S)
+                if not self.client_still_connected():
+                    return  # the client died mid-upload: these rows never landed
             with lock:
                 posts.append((received, len(body), rows))
             self.reply(200, b"{}")
         else:
             self.reply(404, b"{}")
+
+    def client_still_connected(self):
+        self.connection.setblocking(False)
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK) != b""
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        finally:
+            self.connection.setblocking(True)
 
     def do_GET(self):
         if self.path != "/_dump":
@@ -360,11 +383,11 @@ class StandIn:
 
 
 @contextmanager
-def _stand_in(tmp_path: Path) -> Iterator[StandIn]:
+def _stand_in(tmp_path: Path, *, insert_delay_s: float = 0.0) -> Iterator[StandIn]:
     port_file = tmp_path / "stand-in.port"
     log = (tmp_path / "stand-in.log").open("w")
     proc = subprocess.Popen(
-        [sys.executable, "-I", "-c", _STAND_IN, str(port_file), _TOKEN],
+        [sys.executable, "-I", "-c", _STAND_IN, str(port_file), _TOKEN, str(insert_delay_s)],
         stdout=log,
         stderr=subprocess.STDOUT,
     )
@@ -871,12 +894,17 @@ class StopCase:
 
 
 def _stop_case(
-    tmp_path: Path, sig: signal.Signals, *, bare_uvicorn: bool = False, quiet_s: float = 0.0
+    tmp_path: Path,
+    sig: signal.Signals,
+    *,
+    bare_uvicorn: bool = False,
+    quiet_s: float = 0.0,
+    insert_delay_s: float = 0.0,
 ) -> StopCase:
     """Pace a few requests at a server, send a quick burst, wait *quiet_s*, then send *sig*."""
     rows_file = tmp_path / "queued-rows.txt"
     prefix = _BARE_UVICORN_PREFIX if bare_uvicorn else ""
-    with _stand_in(tmp_path) as stand_in:
+    with _stand_in(tmp_path, insert_delay_s=insert_delay_s) as stand_in:
         with (
             isolated_local_server(
                 tmp_path / "server",
@@ -942,6 +970,23 @@ def test_rows_written_after_a_quiet_sigterm_reach_the_endpoint_at_once(tmp_path:
 def test_sigterm_stop_of_a_bare_uvicorn_server_ships_every_queued_row(tmp_path: Path) -> None:
     """With no shutdown mark before the app's own shutdown, a SIGTERM still loses no row."""
     _assert_every_row_shipped(_stop_case(tmp_path, signal.SIGTERM, bare_uvicorn=True))
+
+
+@pytest.mark.parametrize("bare_uvicorn", [False, True], ids=["launcher", "bare-uvicorn"])
+def test_sigterm_stop_with_a_slow_ingest_endpoint_ships_every_queued_row(
+    tmp_path: Path, bare_uvicorn: bool
+) -> None:
+    """A shutdown waits for the uploads it starts, so a slow endpoint loses no row either.
+
+    Ending the linger at shutdown only starts the upload of rows held for company;
+    uvicorn re-raises SIGTERM once its shutdown ends, which kills the daemon uploader,
+    so a shutdown that ends before a slow upload does would lose them.
+    """
+    _assert_every_row_shipped(
+        _stop_case(
+            tmp_path, signal.SIGTERM, bare_uvicorn=bare_uvicorn, insert_delay_s=SLOW_INSERT_S
+        )
+    )
 
 
 def test_sigint_stop_ships_every_queued_row(tmp_path: Path) -> None:
