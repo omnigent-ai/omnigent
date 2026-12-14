@@ -39,6 +39,7 @@ def list_items(query: str) -> str:
 def reply(tool, arguments):
     with open(os.environ["STUB_CALL_LOG"], "a", encoding="utf-8") as log:
         log.write(json.dumps({"tool": tool, "arguments": arguments}) + chr(10))
+        log.flush()
     state = control()
     if state.get("mode") == "error":
         raise RuntimeError(state.get("message", "stub error"))

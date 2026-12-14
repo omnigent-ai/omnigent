@@ -18,7 +18,7 @@ import pytest
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
 from omnigent.server.routes import sessions
 from omnigent.server.routes._host_worktree import (
@@ -4766,33 +4766,25 @@ async def test_acceptance_bookkeeping_failure_never_fails_the_delivered_prompt(
     assert task.id in warning.getMessage()
 
 
-@pytest.mark.parametrize(
-    ("grant_level", "trusted"),
-    [(LEVEL_EDIT, False), (LEVEL_READ, True)],
-    ids=["editor-forges", "reader-cannot"],
-)
-async def test_a_forged_since_label_never_suppresses_the_owners_poll(
-    store, monkeypatch, github_builtin, db_uri: str, grant_level, trusted
+async def test_a_shared_session_with_an_editor_still_checks(
+    store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    # The mixed-fleet forgery: an old replica still lets an EDIT collaborator
-    # PATCH the reserved prefixes, and the editor can read the labels and copy
-    # the trigger fingerprint. A forged ``since`` at the current time would
-    # narrow the next check to the five-minute overlap and a complete empty
-    # answer would suppress the owner's poll. Labels a non-owner editor could
-    # have written are never trusted: the session's checks poll, before any
-    # runner or source contact. A read-only grant cannot write labels, so the
-    # owner's evidence stands.
+    # Server-first rollout owns the label provenance: once every server
+    # replica rejects client writes to the three reserved prefixes — which it
+    # does from this version — no client can forge coverage labels, so a
+    # shared session keeps its checks: the editor's presence costs nothing,
+    # and no per-check permission read happens at all. The editor's write
+    # itself is refused by the labels route, not by the check.
     conversation_store, conversation_id = _real_conversation(db_uri)
     runner = _github_runner('{"total_count": 0, "items": []}', conversation_id)
     _connect(monkeypatch, runner)
     task = _task(store, prompt=GITHUB_PROMPT, user_id="owner-1", session_id=conversation_id)
-    (since_key,) = trigger_check_label_keys(task.id)[:1]
-    # The forged label: the correct fingerprint — the editor read it — anchored
-    # now, while an unhandled item was created ten minutes ago.
-    conversation_store.set_labels(conversation_id, {since_key: format_since(NOW, GITHUB_FP)})
+    since_key, _seen_key = trigger_check_label_keys(task.id)
+    # The owner's since anchor: quiet source, nothing new.
+    conversation_store.set_labels(conversation_id, {since_key: format_since(NOW - 180, GITHUB_FP)})
     permissions = _Permissions(
         grants=[
-            SimpleNamespace(user_id="editor-1", conversation_id=conversation_id, level=grant_level)
+            SimpleNamespace(user_id="editor-1", conversation_id=conversation_id, level=LEVEL_EDIT)
         ]
     )
 
@@ -4801,13 +4793,9 @@ async def test_a_forged_since_label_never_suppresses_the_owners_poll(
         _resolver(True),
     )(task, NOW)
 
-    if trusted:
-        # The reader cannot have written the label: the owner's since anchor
-        # stands and the quiet answer skips.
-        assert outcome is True
-    else:
-        # The editor could have: the check declines before any source call,
-        # and the owner's poll is sent whatever the forged label says.
-        assert outcome is False
-        assert [call["method"] for call in runner.calls] == []
-        assert permissions.grant_lookups == [conversation_id]
+    assert outcome is True, "the shared session's check skipped on the owner's anchor"
+    # The check never consulted the grants: the reserved namespaces, not a
+    # permission read, carry the provenance.
+    assert permissions.grant_lookups == []
+
+

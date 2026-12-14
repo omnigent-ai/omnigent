@@ -38,32 +38,6 @@ def _reap_spawned_stubs():
     reap_spawned_stubs()
 
 
-@pytest.fixture(autouse=True)
-async def _finalize_warm_pools(monkeypatch: pytest.MonkeyPatch):
-    """Shut every warm pool a test built, even when its assertions fail.
-
-    The per-test pools and the module-level pool are finalized after the test
-    whatever happened inside it, so a failing assertion cannot leak a stub
-    process into the next one.
-    """
-    import contextlib
-
-    made: list = []
-    real_pool = harness_mcp.HarnessMcpPool
-
-    def recorded(*args, **kwargs):
-        pool = real_pool(*args, **kwargs)
-        made.append(pool)
-        return pool
-
-    monkeypatch.setattr(harness_mcp, "HarnessMcpPool", recorded)
-    yield
-    for pool in made:
-        with contextlib.suppress(Exception):
-            await pool.shutdown()
-    await harness_mcp.shutdown_harness_mcp()
-
-
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An isolated home, config root and admission state the test writes."""
@@ -158,8 +132,7 @@ async def test_a_session_sees_only_its_own_harness_servers_for_the_source(
     project = tmp_path / "project"
     project.mkdir()
 
-    pool = harness_mcp.HarnessMcpPool()
-    schemas, failures = await pool.list_tools(
+    schemas, failures = await harness_mcp.list_harness_tools(
         "github",
         harness="claude-native",
         cwd=project,
@@ -179,8 +152,7 @@ async def test_a_session_sees_only_its_own_harness_servers_for_the_source(
     # Process evidence, not just the log: excluded servers never started.
     assert slack.startups() == [] and slack.pid() is None
     assert codex_github.startups() == [] and codex_github.pid() is None
-    await pool.shutdown()
-    assert not github.alive()
+    await poll_until_async(lambda: not github.alive(), timeout_s=15)
 
 
 async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs) -> None:
@@ -224,7 +196,6 @@ async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs
     assert [call["arguments"]["query"] for call in session.calls()] == ["is:issue"]
     assert ambient.pid() is None
     assert not ambient.log.exists()
-    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_session_token_differs_from_the_runner_environment(
@@ -287,7 +258,6 @@ async def test_a_session_token_differs_from_the_runner_environment(
     assert schemas == []
     assert failures == {"github": "has an unsupported configuration"}
     assert github2.pid() is None
-    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_claude_session_without_a_launch_env_declines(home, tmp_path, stubs) -> None:
@@ -397,7 +367,6 @@ async def test_an_unapproved_project_file_server_is_not_started(
     assert failures == {}
     assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
     assert github.pid() is not None
-    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_duplicate_server_name_declines_the_listing(home, tmp_path, stubs) -> None:
@@ -557,7 +526,6 @@ async def test_a_codex_session_lists_its_private_home_servers(
     assert jira.calls() == [
         {"tool": "search_issues", "arguments": {"query": "project = ES", "perPage": 30}}
     ]
-    await harness_mcp.shutdown_harness_mcp()
 
 
 @pytest.mark.parametrize(
@@ -713,7 +681,6 @@ async def test_an_inheritance_allowlist_admits_only_named_identities(
     assert not plugin.log.exists()
     # Process evidence, not just the log: the excluded plugin server never started.
     assert plugin.startups() == [] and plugin.pid() is None
-    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_saved_disable_excludes_the_server_without_a_failure(
@@ -756,8 +723,7 @@ async def test_one_servers_failure_does_not_hide_another_servers_tools(
         },
     )
 
-    pool = harness_mcp.HarnessMcpPool()
-    schemas, failures = await pool.list_tools(
+    schemas, failures = await harness_mcp.list_harness_tools(
         "github",
         harness="claude-native",
         cwd=tmp_path,
@@ -770,7 +736,7 @@ async def test_one_servers_failure_does_not_hide_another_servers_tools(
     assert failures == {"team-github": "could not be reached"}
     assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
     github.set_mode("output", "stub-output")
-    output = await pool.call(
+    output = await harness_mcp.call_harness_tool(
         "github",
         "harness_mcp__github__search_issues",
         {"query": "is:issue"},
@@ -780,45 +746,56 @@ async def test_one_servers_failure_does_not_hide_another_servers_tools(
         claude_launch_env=_launch_env(home),
     )
     assert output == "stub-output"
-    await pool.shutdown()
 
 
-async def test_a_warm_connection_is_reused_and_a_changed_configuration_reconnects(
+async def test_each_check_opens_and_closes_its_own_connection(
     home, tmp_path, stubs
 ) -> None:
+    # Request-scoped connections: each check opens its matching server, lists
+    # or calls, and closes it before the route returns — so no child process
+    # and no background task remain after a check, on every path. A later
+    # check opens a fresh process, and a changed configuration is simply the
+    # next fresh open.
     github = stubs.make("github")
     entry = github.stdio_entry()
     _write_claude_servers(home, {"github": entry})
 
-    pool = harness_mcp.HarnessMcpPool()
-    first, first_failures = await pool.list_tools(
+    tasks_before = len(asyncio.all_tasks())
+    first, first_failures = await harness_mcp.list_harness_tools(
         "github",
         harness="claude-native",
         cwd=tmp_path,
         codex_home=None,
         claude_launch_env=_launch_env(home),
     )
+    assert first_failures == {}
     assert [schema["name"] for schema in first] == GITHUB_SCHEMA_NAMES
     first_pid = github.pid()
+    assert first_pid is not None
+    # The connection is closed with the request: the child is reaped and no
+    # background task remains.
+    await poll_until_async(lambda: not github.alive(pid=first_pid), timeout_s=15)
+    assert github.startups() == [first_pid], "one process per check, already gone"
+    assert len(asyncio.all_tasks()) == tasks_before, "no task outlives the check"
 
-    second, second_failures = await pool.list_tools(
+    # A second check opens its own process and closes it again.
+    second, second_failures = await harness_mcp.list_harness_tools(
         "github",
         harness="claude-native",
         cwd=tmp_path,
         codex_home=None,
         claude_launch_env=_launch_env(home),
     )
-
-    # The same stub process serves both listings: the schemas survive the reuse.
-    assert first_failures == second_failures == {}
+    assert second_failures == {}
     assert [schema["name"] for schema in second] == GITHUB_SCHEMA_NAMES
-    assert github.pid() == first_pid is not None
-    assert github.alive()
+    second_pid = github.pid()
+    assert second_pid not in (None, first_pid)
+    await poll_until_async(lambda: not github.alive(pid=second_pid), timeout_s=15)
 
-    # A configuration change reconnects: the old process is closed, a new one serves.
+    # A changed configuration is the next fresh open, nothing to reconnect.
     changed = {**github.stdio_entry(), "args": [*github.stdio_entry()["args"], "--changed"]}
     _write_claude_servers(home, {"github": changed})
-    third, third_failures = await pool.list_tools(
+    third, third_failures = await harness_mcp.list_harness_tools(
         "github",
         harness="claude-native",
         cwd=tmp_path,
@@ -827,15 +804,8 @@ async def test_a_warm_connection_is_reused_and_a_changed_configuration_reconnect
     )
     assert third_failures == {}
     assert [schema["name"] for schema in third] == GITHUB_SCHEMA_NAMES
-    assert github.pid() not in (None, first_pid)
-    # The replaced connection's process was reaped, not left behind.
-    assert github.startups() == [first_pid, github.pid()]
-    await pool.shutdown()
-    # Every process this stub ever started is retired at shutdown — the old
-    # connection's pid too, not just the latest one.
-    await poll_until_async(
-        lambda: not any(github.alive(pid) for pid in github.startups()), timeout_s=15
-    )
+    assert github.pid() not in (None, first_pid, second_pid)
+    await poll_until_async(lambda: not github.alive(), timeout_s=15)
 
 
 async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs) -> None:
@@ -848,8 +818,7 @@ async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs)
     _write_claude_servers(home, {"github": entry})
     server = spawn_http_stub(github, stub_port)
     try:
-        pool = harness_mcp.HarnessMcpPool()
-        first, first_failures = await pool.list_tools(
+        first, first_failures = await harness_mcp.list_harness_tools(
             "github",
             harness="claude-native",
             cwd=tmp_path,
@@ -863,7 +832,7 @@ async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs)
             home,
             {"github": {**entry, "type": "sse"}},
         )
-        second, second_failures = await pool.list_tools(
+        second, second_failures = await harness_mcp.list_harness_tools(
             "github",
             harness="claude-native",
             cwd=tmp_path,
@@ -871,63 +840,13 @@ async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs)
             claude_launch_env=_launch_env(home),
         )
 
-        # The reconnected SSE transport cannot talk to the streamable server, and the
-        # failure proves the previous connection was not reused.
+        # The SSE transport cannot talk to the streamable server: the entry's
+        # own transport decides the connection, whatever the earlier one used.
         assert second == []
         assert second_failures == {"github": "could not be reached"}
-        await pool.shutdown()
     finally:
         server.terminate()
         server.wait(timeout=10)
-
-
-async def test_an_idle_connection_retires_without_any_further_request(
-    home, tmp_path, monkeypatch, stubs
-) -> None:
-    monkeypatch.setattr(harness_mcp, "CONNECTION_IDLE_SECONDS", 0.05)
-    monkeypatch.setattr(harness_mcp, "RETIREMENT_INTERVAL_SECONDS", 0.05)
-    github = stubs.make("github")
-    _write_claude_servers(home, {"github": github.stdio_entry()})
-    pool = harness_mcp.HarnessMcpPool()
-
-    schemas, _ = await pool.list_tools(
-        "github",
-        harness="claude-native",
-        cwd=tmp_path,
-        codex_home=None,
-        claude_launch_env=_launch_env(home),
-    )
-    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
-    pid = github.pid()
-    assert pid is not None and github.alive()
-
-    # No second request: the pool's own retirement loop ends the stub process.
-    await poll_until_async(lambda: not github.alive(), timeout_s=15)
-    await poll_until_async(lambda: pool._retire_loop is not None and pool._retire_loop.done())
-    assert pool._entries == {}
-
-
-async def test_shutdown_closes_the_warm_connections_and_retirement(home, tmp_path, stubs) -> None:
-    github = stubs.make("github")
-    _write_claude_servers(home, {"github": github.stdio_entry()})
-    pool = harness_mcp.HarnessMcpPool()
-
-    schemas, _ = await pool.list_tools(
-        "github",
-        harness="claude-native",
-        cwd=tmp_path,
-        codex_home=None,
-        claude_launch_env=_launch_env(home),
-    )
-    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
-    pid = github.pid()
-    assert pid is not None and github.alive()
-
-    await pool.shutdown()
-
-    assert pool._entries == {}
-    poll_until(lambda: not github.alive(), timeout_s=15, interval_s=0.1)
-    assert pool._retire_loop is None or pool._retire_loop.done()
 
 
 async def test_a_call_refuses_names_the_session_does_not_serve(home, tmp_path, stubs) -> None:
@@ -1002,8 +921,7 @@ async def test_a_hanging_call_is_bounded_by_the_call_timeout(
         {"tool": "search_issues", "arguments": {"query": "is:issue", "perPage": 30}}
     ]
 
-    # The failed connection was evicted, so the next check reconnects: the stub
-    # starts again and a fresh connection answers a successful retry.
+    # The next check opens its own fresh connection and answers.
     github.set_mode("output", "after-timeout-answer")
     monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 15)
     answered = await harness_mcp.call_harness_tool(
@@ -1016,8 +934,8 @@ async def test_a_hanging_call_is_bounded_by_the_call_timeout(
         claude_launch_env=_launch_env(home),
     )
     assert answered == "after-timeout-answer"
-    assert len(github.startups()) == 2, "the timed-out entry was evicted, not reused"
-    await harness_mcp.shutdown_harness_mcp()
+    # One process per request: the prewarm, the timed-out call, the retry.
+    assert len(github.startups()) == 3
 
 
 async def test_a_real_server_that_never_initializes_is_abandoned_and_reaped(
@@ -1047,9 +965,7 @@ async def test_a_real_server_that_never_initializes_is_abandoned_and_reaped(
             }
         },
     )
-    pool = harness_mcp.HarnessMcpPool()
-
-    schemas, failures = await pool.list_tools(
+    schemas, failures = await harness_mcp.list_harness_tools(
         "github",
         harness="claude-native",
         cwd=tmp_path,
@@ -1059,28 +975,30 @@ async def test_a_real_server_that_never_initializes_is_abandoned_and_reaped(
 
     assert schemas == []
     assert failures == {"github": "could not be reached"}
-    # The server process started (its pid file exists) before it was reaped.
+    # The server process started (its pid file exists) and is reaped with the
+    # request: nothing remains to shut down.
     assert github.pid() is not None
     poll_until(lambda: not github.alive(), timeout_s=15, interval_s=0.1)
-    assert pool._entries == {}
-    await pool.shutdown()
 
 
-async def test_concurrent_listings_start_one_server_process(home, tmp_path, stubs) -> None:
-    # The per-key gate: two concurrent listings of one server start one process.
+async def test_concurrent_listings_each_open_their_own_connection(
+    home, tmp_path, stubs
+) -> None:
+    # Request-scoped: two concurrent listings each open their own connection
+    # to the same server, both answer, and both are closed with their
+    # requests — no shared process, nothing left behind.
     github = stubs.make("github")
     _write_claude_servers(home, {"github": github.stdio_entry()})
-    pool = harness_mcp.HarnessMcpPool()
 
     first, second = await asyncio.gather(
-        pool.list_tools(
+        harness_mcp.list_harness_tools(
             "github",
             harness="claude-native",
             cwd=tmp_path,
             codex_home=None,
             claude_launch_env=_launch_env(home),
         ),
-        pool.list_tools(
+        harness_mcp.list_harness_tools(
             "github",
             harness="claude-native",
             cwd=tmp_path,
@@ -1092,11 +1010,8 @@ async def test_concurrent_listings_start_one_server_process(home, tmp_path, stub
     assert first[1] == second[1] == {}
     assert first[0] == second[0]
     assert [schema["name"] for schema in first[0]] == GITHUB_SCHEMA_NAMES
-    # Every startup the stub recorded — one process, started once.
-    assert github.startups() == [github.pid()]
-    pid = github.pid()
-    assert pid is not None
-    await pool.shutdown()
+    # Two concurrent requests, two processes started.
+    assert len(github.startups()) == 2
     await poll_until_async(lambda: not github.alive(), timeout_s=15)
 
 
@@ -1126,7 +1041,6 @@ async def test_a_tool_beyond_the_discovery_limit_refuses_the_server(
 
     assert schemas == []
     assert failures == {"github": "lists more tools than a check can read"}
-    await harness_mcp.shutdown_harness_mcp()
 
     # With the limit above both pages, the same server's second page is read and
     # the search tool is discovered: pagination is followed, not truncated.
@@ -1144,7 +1058,6 @@ async def test_a_tool_beyond_the_discovery_limit_refuses_the_server(
         harness_mcp.harness_tool_name("github", "search_issues"),
     ]
     assert failures == {}
-    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_more_matching_servers_than_one_check_may_open_declines(
@@ -1348,7 +1261,6 @@ async def test_a_strict_launch_excludes_user_project_and_plugin_servers(
         assert excluded.startups() == [], f"{excluded.name} never started"
         assert excluded.pid() is None
     assert named.pid() is not None
-    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_codex_server_sees_the_private_home_not_the_runners(
@@ -1389,5 +1301,4 @@ async def test_a_codex_server_sees_the_private_home_not_the_runners(
     assert failures == {}, failures
     assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
     assert github.pid() is not None
-    await harness_mcp.shutdown_harness_mcp()
     assert observed.read_text() == str(codex_home), "the server saw the private home"

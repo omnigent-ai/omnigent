@@ -10,10 +10,8 @@ import asyncio
 import json
 import logging
 import os
-import time
 from collections.abc import Mapping
-from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -39,11 +37,9 @@ HARNESS_MCP_TOOL_PREFIX = "harness_mcp__"
 # One runner call of a trigger check is bounded by the same timeout on the server, so a
 # stuck harness server never outlives the check that asked for it.
 CALL_TIMEOUT_SECONDS = 20.0
-# A warm connection is closed after this much idle time, so a server the last check
-# started does not sit idle for the runner's whole life.
-CONNECTION_IDLE_SECONDS = 600.0
-# How often the retirement loop looks for idle connections while any remain.
-RETIREMENT_INTERVAL_SECONDS = 60.0
+# Opening a server — spawn, initialize and the tools listing — is bounded on
+# its own, so a check's shortened call deadline never falls on its startup.
+CONNECT_TIMEOUT_SECONDS = 20.0
 # A server that lists more tools than this is reported instead of listed, so one listing
 # stays bounded.
 MAX_TOOLS_PER_SERVER = 500
@@ -151,14 +147,8 @@ def _resolve_source(
     """
     effective_launch_env = claude_launch_env
     if SESSION_MCP_HARNESSES.get(harness or "", "") == "codex" and (effective_launch_env is None):
-        # The native app-server's environment is the filtered copy of this runner's
-        # own environment, so its stdio MCP children run with exactly this — but
-        # only when the session's app-server is the plain Codex binary. A
-        # configured command or wrapper (an ``env`` wrapper that swaps a
-        # credential variable, for example) runs the session with an
-        # environment this resolution cannot reproduce, and a search with the
-        # wrong credentials could return a complete empty answer for the wrong
-        # account, so the discovery declines instead of contacting the source.
+        # Custom app-server wrappers may change credentials; decline when their
+        # launch environment cannot be reproduced.
         from omnigent.config import load_effective_config
         from omnigent.harness_startup_config import resolve_codex_app_server_command
 
@@ -536,216 +526,29 @@ async def _close_quietly(connection: McpServerConnection) -> None:
         _logger.exception("Closing a harness MCP connection failed")
 
 
-@dataclass
-class _PoolEntry:
-    """A warm connection and the tools its listing found."""
+async def _open_harness_connection(
+    resolved: _ResolvedServer,
+) -> tuple[McpServerConnection, list[McpToolDef]]:
+    """Open one harness server's connection and list its tools, for one request.
 
-    connection: McpServerConnection
-    tools: list[McpToolDef]
-    last_used: float
-
-
-@dataclass
-class _KeyGate:
-    """The per-key serialization point, with the waiters currently holding a path to it.
-
-    A gate with no waiters and no entry is dead: reclaiming it then cannot race a waiter,
-    because a waiter counts itself before it looks the gate up, with no await between.
+    A server that never finishes initializing is abandoned within the call
+    timeout: its lifecycle task is cancelled, which terminates its subprocess,
+    before the failure reaches the caller.
     """
-
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    waiters: int = 0
-
-
-class HarnessMcpPool:
-    """Warm connections to harness MCP servers, keyed by effective configuration.
-
-    A retirement loop exists only while a connection is warm: it closes connections idle
-    past ``CONNECTION_IDLE_SECONDS`` and ends when the pool is empty, so an unused pool
-    runs no timers at all. Shutdown cancels the loop and closes what remains.
-    """
-
-    def __init__(self) -> None:
-        self._entries: dict[str, _PoolEntry] = {}
-        self._gates: dict[str, _KeyGate] = {}
-        self._retire_loop: asyncio.Task[None] | None = None
-
-    def _reclaim_gate(self, key: str, gate: _KeyGate) -> None:
-        """Drop a dead key's gate: no waiter, no entry, so nothing can still need it.
-
-        A waiter counts itself before it looks the gate up, with no ``await`` between,
-        so ``waiters == 0`` on this loop means no coroutine holds a path to it.
-        """
-        if gate.waiters == 0 and key not in self._entries and self._gates.get(key) is gate:
-            del self._gates[key]
-
-    async def _connection(self, resolved: _ResolvedServer) -> _PoolEntry:
-        """The warm entry for ``resolved``, connecting once under a per-server lock.
-
-        A server that never finishes initializing is abandoned within the call timeout:
-        its lifecycle task is cancelled, which terminates its subprocess, and the lock
-        is released rather than held by cleanup that never completes.
-        """
-        key = resolved.cache_key
-        gate = self._gates.setdefault(key, _KeyGate())
-        gate.waiters += 1
-        try:
-            async with gate.lock:
-                entry = self._entries.get(key)
-                task = getattr(entry.connection, "_lifecycle_task", None) if entry else None
-                if task is not None and task.done():
-                    # A connection whose lifecycle ended cannot serve: evict it
-                    # instead of refreshing its idle clock, and connect afresh.
-                    del self._entries[key]
-                    entry = None
-                if entry is None:
-                    connection = McpServerConnection(
-                        resolved.config,
-                        cwd=resolved.cwd,
-                        http_transport=resolved.transport,
-                        exact_env=resolved.exact_env,
-                        discovery_limit=MAX_TOOLS_PER_SERVER,
-                    )
-                    try:
-                        async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
-                            tools = await connection.connect()
-                    except BaseException:
-                        # Abandoning, not closing: a transport stuck in initialize never
-                        # observes close's event, and waiting for it would hold this lock.
-                        await _close_quietly(connection)
-                        raise
-                    entry = _PoolEntry(connection, tools, time.monotonic())
-                    self._entries[key] = entry
-                    self._ensure_retire_loop()
-                entry.last_used = time.monotonic()
-                return entry
-        finally:
-            gate.waiters -= 1
-            self._reclaim_gate(key, gate)
-
-    def _ensure_retire_loop(self) -> None:
-        """Start the idle-retirement loop when the first connection becomes warm."""
-        if self._retire_loop is None or self._retire_loop.done():
-            self._retire_loop = asyncio.create_task(self._retire_idle())
-
-    async def _retire_idle(self) -> None:
-        """Close idle connections periodically; end once the pool holds none."""
-        while self._entries:
-            await asyncio.sleep(RETIREMENT_INTERVAL_SECONDS)
-            now = time.monotonic()
-            for key, entry in list(self._entries.items()):
-                if now - entry.last_used > CONNECTION_IDLE_SECONDS:
-                    del self._entries[key]
-                    await _close_quietly(entry.connection)
-                    gate = self._gates.get(key)
-                    if gate is not None:
-                        self._reclaim_gate(key, gate)
-
-    async def list_tools(
-        self,
-        source: str,
-        *,
-        harness: str | None,
-        cwd: Path | None,
-        codex_home: Path | None,
-        claude_launch_env: Mapping[str, str] | None,
-        claude_selection: ClaudeLaunchSelection | None = None,
-    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-        """The harness tool schemas the session can serve ``source`` with, and failures."""
-        resolved, skipped = await asyncio.to_thread(
-            _resolve_source,
-            source,
-            harness,
-            cwd,
-            codex_home,
-            claude_launch_env,
-            claude_selection,
-        )
-        if len(resolved) > MAX_SERVERS_PER_SOURCE:
-            # More matching servers than one check may open: opening each
-            # would grow subprocesses with the configuration, so the whole
-            # listing is declined and the check stays inconclusive.
-            skipped[source] = "more matching servers than a check may open"
-            return [], skipped
-        schemas: list[dict[str, Any]] = []
-        for server in resolved:
-            try:
-                entry = await self._connection(server)
-            except Exception:
-                _logger.exception("Harness MCP server %r could not be listed", server.name)
-                skipped[server.name] = "could not be reached"
-                continue
-            if len(entry.tools) > MAX_TOOLS_PER_SERVER or entry.connection._discovery_overflowed:
-                # More tools exist than the listing read, so the source's search tool
-                # may be beyond it: the server is refused rather than certified absent.
-                skipped[server.name] = "lists more tools than a check can read"
-                continue
-            schemas.extend(_tool_schema(server.name, tool) for tool in entry.tools)
-        return schemas, skipped
-
-    async def call(
-        self,
-        source: str,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-        *,
-        harness: str | None,
-        cwd: Path | None,
-        codex_home: Path | None,
-        claude_launch_env: Mapping[str, str] | None,
-        claude_selection: ClaudeLaunchSelection | None = None,
-    ) -> str:
-        """Call one harness tool, routed only to a server the session resolves."""
-        if not tool_name.startswith(HARNESS_MCP_TOOL_PREFIX):
-            raise LookupError(f"not a harness MCP tool name: {tool_name!r}")
-        server_name, separator, bare_name = tool_name[len(HARNESS_MCP_TOOL_PREFIX) :].partition(
-            "__"
-        )
-        if not separator or not bare_name:
-            raise LookupError(f"not a harness MCP tool name: {tool_name!r}")
-        resolved, _ = await asyncio.to_thread(
-            _resolve_source,
-            source,
-            harness,
-            cwd,
-            codex_home,
-            claude_launch_env,
-            claude_selection,
-        )
-        matches = [candidate for candidate in resolved if candidate.name == server_name]
-        if len(matches) != 1:
-            # Never first-match: one server is the listing's answer, and anything else
-            # is a refusal the check reads as inconclusive.
-            raise LookupError(f"no single harness MCP server serving tool {tool_name!r}")
-        server = matches[0]
-        entry = await self._connection(server)
-        try:
-            async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
-                return await entry.connection.call_tool(bare_name, dict(arguments))
-        except BaseException:
-            # A failed or timed-out call leaves the connection unusable: evict it
-            # so the next check reconnects instead of reusing it forever.
-            key = server.cache_key
-            if self._entries.get(key) is entry:
-                del self._entries[key]
-            await _close_quietly(entry.connection)
-            raise
-
-    async def shutdown(self) -> None:
-        """Cancel retirement and close every warm connection, on runner shutdown."""
-        loop, self._retire_loop = self._retire_loop, None
-        if loop is not None:
-            loop.cancel()
-            with suppress(asyncio.CancelledError):
-                await loop
-        entries = list(self._entries.values())
-        self._entries.clear()
-        self._gates.clear()
-        for entry in entries:
-            await _close_quietly(entry.connection)
-
-
-_pool = HarnessMcpPool()
+    connection = McpServerConnection(
+        resolved.config,
+        cwd=resolved.cwd,
+        http_transport=resolved.transport,
+        exact_env=resolved.exact_env,
+        discovery_limit=MAX_TOOLS_PER_SERVER,
+    )
+    try:
+        async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+            tools = await connection.connect()
+    except BaseException:
+        await _close_quietly(connection)
+        raise
+    return connection, tools
 
 
 async def list_harness_tools(
@@ -757,15 +560,45 @@ async def list_harness_tools(
     claude_launch_env: Mapping[str, str] | None,
     claude_selection: ClaudeLaunchSelection | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """The session's harness tool schemas for ``source``, and the servers not listed."""
-    return await _pool.list_tools(
+    """The session's harness tool schemas for ``source``, and the servers not listed.
+
+    The connections live for this call: each server is opened, listed and
+    closed before returning, on every path — errors, timeouts and cancellation
+    included — so nothing persists between checks and no idle lifetime exists.
+    """
+    resolved, skipped = await asyncio.to_thread(
+        _resolve_source,
         source,
-        harness=harness,
-        cwd=cwd,
-        codex_home=codex_home,
-        claude_launch_env=claude_launch_env,
-        claude_selection=claude_selection,
+        harness,
+        cwd,
+        codex_home,
+        claude_launch_env,
+        claude_selection,
     )
+    if len(resolved) > MAX_SERVERS_PER_SOURCE:
+        # More matching servers than one check may open: opening each
+        # would grow subprocesses with the configuration, so the whole
+        # listing is declined and the check stays inconclusive.
+        skipped[source] = "more matching servers than a check may open"
+        return [], skipped
+    schemas: list[dict[str, Any]] = []
+    for server in resolved:
+        try:
+            connection, tools = await _open_harness_connection(server)
+        except Exception:
+            _logger.exception("Harness MCP server %r could not be listed", server.name)
+            skipped[server.name] = "could not be reached"
+            continue
+        try:
+            if len(tools) > MAX_TOOLS_PER_SERVER or connection._discovery_overflowed:
+                # More tools exist than the listing read, so the source's search tool
+                # may be beyond it: the server is refused rather than certified absent.
+                skipped[server.name] = "lists more tools than a check can read"
+                continue
+            schemas.extend(_tool_schema(server.name, tool) for tool in tools)
+        finally:
+            await _close_quietly(connection)
+    return schemas, skipped
 
 
 async def call_harness_tool(
@@ -779,19 +612,33 @@ async def call_harness_tool(
     claude_launch_env: Mapping[str, str] | None,
     claude_selection: ClaudeLaunchSelection | None = None,
 ) -> str:
-    """Call one harness tool of ``source`` by its ``harness_mcp__`` name."""
-    return await _pool.call(
+    """Call one harness tool of ``source`` by its ``harness_mcp__`` name.
+
+    The connection lives for this call: the server is opened, called and
+    closed before returning, on every path, so nothing persists between checks.
+    """
+    if not tool_name.startswith(HARNESS_MCP_TOOL_PREFIX):
+        raise LookupError(f"not a harness MCP tool name: {tool_name!r}")
+    server_name, separator, bare_name = tool_name[len(HARNESS_MCP_TOOL_PREFIX) :].partition("__")
+    if not separator or not bare_name:
+        raise LookupError(f"not a harness MCP tool name: {tool_name!r}")
+    resolved, _ = await asyncio.to_thread(
+        _resolve_source,
         source,
-        tool_name,
-        arguments,
-        harness=harness,
-        cwd=cwd,
-        codex_home=codex_home,
-        claude_launch_env=claude_launch_env,
-        claude_selection=claude_selection,
+        harness,
+        cwd,
+        codex_home,
+        claude_launch_env,
+        claude_selection,
     )
-
-
-async def shutdown_harness_mcp() -> None:
-    """Close the warm harness MCP connections, on runner shutdown."""
-    await _pool.shutdown()
+    matches = [candidate for candidate in resolved if candidate.name == server_name]
+    if len(matches) != 1:
+        # Never first-match: one server is the listing's answer, and anything else
+        # is a refusal the check reads as inconclusive.
+        raise LookupError(f"no single harness MCP server serving tool {tool_name!r}")
+    connection, _tools = await _open_harness_connection(matches[0])
+    try:
+        async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
+            return await connection.call_tool(bare_name, dict(arguments))
+    finally:
+        await _close_quietly(connection)

@@ -462,13 +462,12 @@ write per check. The runner is read, never woken, and every reply is size-bounde
 `TRIGGER_CHECK_MAX_TOOLS` tools or a reply over `TRIGGER_CHECK_RESPONSE_MAX_BYTES` is
 treated as no answer and the poll is sent. On the runner, a harness-side check opens at
 most eight matching source servers for one source — a larger resolution is declined whole,
-so subprocess growth cannot be proportional to configuration size — and holds one
-warm MCP connection per matching source server it has listed — one process for a stdio
-server, one HTTP connection for a remote one — under the bridge's own idle retirement,
-so a session's steady state is one live connection per source server its checks reach.
-After a session's checks stop reaching them, warm connections can linger up to about
-eleven minutes: the ten-minute idle lifetime (600 s) plus the minute-long retirement
-sweep.
+so subprocess growth cannot be proportional to configuration size. Every harness
+connection is request-scoped: the check's listing opens the matching servers, and its
+calls open them again, and each closes — its stdio child reaped — before the route
+returns, on errors, timeouts and cancellation too. Nothing persists between checks:
+turning the feature off leaves no connection, subprocess or background task behind,
+and each check pays for the starts it uses.
 A check runs in the background and defers its
 poll, so a slow runner holds up no other task; at most 8 checks are awaited at once per
 server process, and a poll beyond that is sent without a check. A check that times out is
@@ -619,11 +618,13 @@ genuinely holds more than a page keeps polling at one search per window instead 
 for discovery and a search on every interval. An incomplete retry refreshes the marker's
 clock, so the next window — not the next interval — holds the next retry.
 
-A session whose labels anyone but the owner could have written — one carrying any
-non-owner grant at edit level or higher, which a mixed fleet's older replicas still
-let PATCH these prefixes — never has its coverage labels trusted at all: its checks
-poll, after one bounded permission read. Owner-only sessions (and read-only grants,
-which cannot write labels) keep the optimization.
+The coverage labels' provenance is the server-first rollout: every server replica
+must run a version that rejects client writes to these three namespaces — labels
+patches and create-time stripping both do — before the feature is enabled, because
+only servers write them. Hosts and runners may lag; that is already handled. A label
+written by an older server before the rollout is the one residual risk: it is
+client-reachable, unauthenticated, and bounded by the safety-net poll. Enable
+`trigger_mcp_check` only after every server replica runs this version.
 
 The check loads the manager with the labels the continued-session rules read (a fixed set, listed
 beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),

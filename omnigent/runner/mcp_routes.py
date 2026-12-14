@@ -149,10 +149,8 @@ def _claude_cli_pid(
     if sys.platform != "linux" or pane_pid <= 0:
         return None
 
-    # The whole walk is bounded: an aggregate budget on nodes visited and
-    # threads read, so a pathological tree — a wrapper spawning hundreds of
-    # children, a process with thousands of threads — cannot hold the runner
-    # in procfs. Over the budget the walk declines conservatively.
+    # The walk is bounded by an aggregate node and thread-read budget; an
+    # exhausted traversal cannot establish uniqueness, so it declines.
     nodes_left = _PROCFS_WALK_MAX_NODES
     reads_budget = [_PROCFS_WALK_MAX_READS]
 
@@ -170,12 +168,9 @@ def _claude_cli_pid(
         return parts
 
     def children_of(pid: int, budget: list[int]) -> list[int] | None:
-        # A wrapper may be multithreaded and fork the CLI from a non-leader
-        # thread, so every task of the process contributes its children. Each
-        # thread's children file read spends the aggregate read budget; past
-        # it the children beyond the budget are unknown, so the walk is
-        # incomplete and None is returned — a partial list could certify one
-        # visible candidate while another sits behind an unread thread.
+        # Every task of the process contributes its children: a wrapper may
+        # fork the CLI from a non-leader thread. A budgeted-out read returns
+        # None — an exhausted traversal cannot establish uniqueness.
         result: list[int] = []
         try:
             tasks = os.listdir(f"/proc/{pid}/task")

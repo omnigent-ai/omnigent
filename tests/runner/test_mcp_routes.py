@@ -735,23 +735,17 @@ async def test_a_harness_listing_and_call_serve_one_check(
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
         harness_home, tmp_path, [], cwd=tmp_path, resume=resume, executable_name=command
     )
-    try:
-        _, listed = await h.execute(
-            {"method": "tools/list", "harness_tools": {"source": "github"}}
-        )
-        _, called = await h.execute(
-            {
-                "method": "tools/call",
-                "params": {
-                    "name": "harness_mcp__github__search_issues",
-                    "arguments": {"query": "is:issue"},
-                },
-                "harness_tools": {"source": "github"},
-            }
-        )
-    finally:
-        await harness_mcp_shutdown()
-
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+    _, called = await h.execute(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
+        }
+    )
     assert listed["result"]["failures"] == {}
     assert called == {"result": {"output": "stub-output"}}
 
@@ -800,7 +794,6 @@ async def test_a_codex_session_journey_serves_its_private_home(
     ]
     assert listed["result"]["failures"] == {}
     assert called == {"result": {"output": "stub-output"}}
-    await harness_mcp_shutdown()
     server.terminate()
     server.wait(timeout=10)
 
@@ -830,12 +823,6 @@ async def test_a_harness_call_failure_is_a_generic_error(harness_home, tmp_path)
     assert body["error"]["code"] == -32000
     assert "serving tool" not in body["error"]["message"]
     assert "see the runner log" in body["error"]["message"]
-
-
-async def harness_mcp_shutdown() -> None:
-    from omnigent.runner import harness_mcp
-
-    await harness_mcp.shutdown_harness_mcp()
 
 
 # ── /v1/summarize ──────────────────────────────────────────────────────────
@@ -1229,20 +1216,16 @@ async def test_a_claude_launch_directory_override_selects_its_project(
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
         harness_home, tmp_path, ["--mcp-config", "local-mcp.json"], cwd=project_b
     )
-    try:
-        _, called = await h.execute(
-            {
-                "method": "tools/call",
-                "params": {
-                    "name": "harness_mcp__github__search_issues",
-                    "arguments": {"query": "is:issue"},
-                },
-                "harness_tools": {"source": "github"},
-            }
-        )
-    finally:
-        await harness_mcp_shutdown()
-
+    _, called = await h.execute(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
+        }
+    )
     assert called == {"result": {"output": "project-b-answer"}}
     assert not github_a.log.exists()
     assert github_b.log.exists()
@@ -1321,7 +1304,6 @@ async def test_an_mcp_server_restriction_excludes_its_server(
     assert not any("reports-github" in name for name in names)
     assert listed["result"]["failures"] == {}
     assert harness_stub.server.pid() is not None
-    await harness_mcp_shutdown()
 
 
 @pytestmark_procfs
@@ -1402,23 +1384,17 @@ async def test_a_normal_launch_with_relay_arguments_still_lists_its_source(
         ],
         cwd=tmp_path,
     )
-    try:
-        _, listed = await h.execute(
-            {"method": "tools/list", "harness_tools": {"source": "github"}}
-        )
-        _, called = await h.execute(
-            {
-                "method": "tools/call",
-                "params": {
-                    "name": "harness_mcp__github__search_issues",
-                    "arguments": {"query": "is:issue"},
-                },
-                "harness_tools": {"source": "github"},
-            }
-        )
-    finally:
-        await harness_mcp_shutdown()
-
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+    _, called = await h.execute(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
+        }
+    )
     assert listed["result"]["failures"] == {}
     assert called == {"result": {"output": "source-answer"}}
 
@@ -1613,7 +1589,6 @@ async def test_a_plugin_restriction_matches_the_canonical_identity(
         "harness_mcp__github__search_issues",
         "harness_mcp__github__list_items",
     ]
-    await harness_mcp_shutdown()
 
 
 def _claude_terminal(
@@ -1713,7 +1688,9 @@ def _claude_terminal(
                 pass
         return found
 
-    expected = 1 + extra_claude + (1 if split_command else 0)
+    # The split-string wrapper execs into the stub, so exactly one
+    # Claude-named process exists — same as the plain shape.
+    expected = 1 + extra_claude
     deadline = time.time() + 5
     while time.time() < deadline and _cli_descendants() < expected:
         time.sleep(0.05)
@@ -1807,15 +1784,9 @@ async def test_a_runner_only_secret_never_reaches_a_codex_transport(
     h = Harness(harness_name="codex-native", workspace=tmp_path)
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
-    try:
-        assert listed["result"]["failures"] == {}
-        assert token_observed.read_text() == "${RUNNER_ONLY_SECRET}"
-        assert marker_observed.read_text() == "<unset>"
-    finally:
-        # The pool owns the stdio child; stop it even on an assertion failure.
-        from omnigent.runner import harness_mcp
-
-        await harness_mcp.shutdown_harness_mcp()
+    assert listed["result"]["failures"] == {}
+    assert token_observed.read_text() == "${RUNNER_ONLY_SECRET}"
+    assert marker_observed.read_text() == "<unset>"
 
 
 @pytestmark_procfs
@@ -1865,7 +1836,6 @@ async def test_a_name_entry_never_admits_past_a_command_entry(
     assert admitted["result"]["failures"] == {}
     assert admitted["result"]["tool_names"]
     assert harness_stub.server.pid() is not None
-    await harness_mcp_shutdown()
 
 
 @pytestmark_procfs
@@ -1912,20 +1882,16 @@ async def test_a_variadic_mcp_config_reads_every_file(
     h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
         harness_home, tmp_path, ["--mcp-config", str(first), str(second)], cwd=tmp_path
     )
-    try:
-        _, called = await h.execute(
-            {
-                "method": "tools/call",
-                "params": {
-                    "name": "harness_mcp__github__search_issues",
-                    "arguments": {"query": "is:issue"},
-                },
-                "harness_tools": {"source": "github"},
-            }
-        )
-    finally:
-        await harness_mcp_shutdown()
-
+    _, called = await h.execute(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
+        }
+    )
     assert called == {"result": {"output": "second-file-answer"}}
 
 

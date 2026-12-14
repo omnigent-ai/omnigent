@@ -309,7 +309,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "Before a trigger automation's poll, ask its session's runner for one cheap MCP "
             "check of its source, and skip the poll when nothing is new. The built-in GitHub, "
             "Jira, Slack and Linear adapters, and any the deployment registers, take part; a "
-            "source without an adapter, or a check that declines, polls as before"
+            "source without an adapter, or a check that declines, polls as before. Enable "
+            "only after every server replica runs this version: the coverage labels are "
+            "trusted because every replica rejects client writes to their namespaces"
         ),
         owner="server",
         review_by_release="0.27.0",
