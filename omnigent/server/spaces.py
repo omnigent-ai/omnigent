@@ -2151,11 +2151,9 @@ def create_spaces_router(
                 await websocket.close(code=CLOSE_MOVED, reason=_routing_key(app_id))
                 return
 
-            # Authorized before the socket is registered: a watcher and its logs pin
-            # capacity, and a viewer that cannot read the space must not pin any. An
-            # agent's connection must come from the caller's own private session, as every
-            # agent HTTP read must. Off the loop, as every account and store read here is, and
-            # in one hop: the identity check and the access check share one registration read.
+            # Authorize off the loop before registering, so an unreadable viewer pins no
+            # capacity. An agent connects only from the caller's own private session, and the
+            # identity and access checks share one registration read.
             def admit() -> tuple[SpaceViewer | None, bool]:
                 with one_registration_read():
                     try:
@@ -2291,14 +2289,13 @@ def create_spaces_router(
         collections: list[tuple[str, int]],
         cache: SpaceCache | None,
         *,
-        shared: bool,
         feature_on: Callable[[], bool],
     ) -> tuple[dict[str, Any], Cursor]:
         """The first records of each collection as ``{id, version}``, and the cursor they reflect.
 
         The cursor is taken before the records are read, so every change at or below it is in
-        them. With *shared*, concurrent subscribes with the same set share one read and its
-        cursor, so a joiner sees the same frontier its data reflects; each subscriber still
+        them. Concurrent subscribes with the same set share one read and its cursor, so a
+        joiner sees the same frontier its data reflects; each subscriber still
         establishes its own permission, before it joins the shared read and again before the
         snapshot is delivered, so a revoke cannot be bypassed by joining another subscriber's
         load. A page can stop before its limit (a byte or scan budget, deleted entries), so
@@ -2362,8 +2359,6 @@ def create_spaces_router(
                 # Missing and unreadable answer a new subscriber alike, so a subscribe cannot
                 # probe whether a space exists; 4403 ends an established subscription.
                 raise _Close(4404)
-            if not shared:
-                return await asyncio.to_thread(read_collections, authorized), take_cursor()
 
             async def shared_load() -> tuple[dict[str, Any], Cursor]:
                 # The leader's cursor is taken with its data: every joiner advances to the
@@ -2494,7 +2489,6 @@ def create_spaces_router(
                     revision_id,
                     collections,
                     cache,
-                    shared=True,
                     feature_on=feature_on,
                 )
 
@@ -2641,11 +2635,8 @@ def create_spaces_router(
                 wanted = dict(state["collections"])
                 reconciled_through = head
                 for name in sorted(overflowed):
-                    # A collection with too many changes for one frame is sent as the
-                    # snapshot every client already reconciles with; its resync flag alone
-                    # is ignored by the ones in the field. Sockets of one viewer watching
-                    # the collection with the same limit share one re-read and its frontier,
-                    # as snapshots share one load and its cursor.
+                    # Too many changes for one frame: resend the collection as a snapshot;
+                    # one viewer's sockets share the re-read.
                     limit = wanted[name]
 
                     def reload(

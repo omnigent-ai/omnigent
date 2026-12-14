@@ -4430,15 +4430,16 @@ def test_the_per_space_socket_bound_is_configurable_and_closes_with_4429(
                 assert refused.value.code == 4429
 
 
-@pytest.mark.parametrize("ending", ["refused-by-its-fence", "fails-before-the-move"])
-def test_a_delete_that_leaves_the_space_keeps_its_owner_and_revokes_its_former_readers(
+@pytest.mark.parametrize("ending", ["completes", "refused-by-its-fence", "fails-before-the-move"])
+def test_a_delete_closes_its_sockets_only_once_the_space_is_gone(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
-    # The delete removes the space's grants, then stops before the directory moves: refused as
-    # its write deadline passes while it reads the metadata, or failing at the filesystem as it
-    # moves the directory to the trash. The space is intact, so it is not reported gone: the
-    # owner's socket keeps receiving changes. The grants are gone, so the former reader's socket
-    # is revoked and receives no change metadata.
+    # A delete that completes closes every socket on the space with 4404. One that removes the
+    # space's grants and then stops before the directory moves (refused as its write deadline
+    # passes while it reads the metadata, or failing at the filesystem as it moves the directory
+    # to the trash) leaves the space intact, so it is not reported gone: the owner's socket keeps
+    # receiving changes. The grants are gone, so the former reader's socket is revoked and
+    # receives no change metadata.
     from omnigent.stores.space_store import deadline as deadline_module
 
     late = {"armed": False, "offset": 0.0}
@@ -4479,6 +4480,21 @@ def test_a_delete_that_leaves_the_space_keeps_its_owner_and_revokes_its_former_r
                 socket.send_json(_subscribe(space))
                 assert socket.receive_json()["type"] == "snapshot"
             late["armed"] = True
+            deadline = time.monotonic() + 10
+            if ending == "completes":
+                deleted = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+                assert deleted.status_code in (200, 204), deleted.text
+                closes = []
+                for socket in (owner, reader):
+                    with pytest.raises(WebSocketDisconnect) as gone:
+                        while True:
+                            receive_json_before(socket, deadline)
+                    closes.append(gone.value.code)
+                assert closes == [4404, 4404]
+                assert (
+                    client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).status_code == 404
+                )
+                return
             if ending == "refused-by-its-fence":
                 refused = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
                 assert refused.status_code == 503, refused.text
@@ -4487,7 +4503,6 @@ def test_a_delete_that_leaves_the_space_keeps_its_owner_and_revokes_its_former_r
                 with pytest.raises(OSError):
                     client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
             late["offset"] = 0.0
-            deadline = time.monotonic() + 10
             frame = receive_json_before(reader, deadline)
             while frame["type"] == "heartbeat":
                 frame = receive_json_before(reader, deadline)
@@ -4506,19 +4521,3 @@ def test_a_delete_that_leaves_the_space_keeps_its_owner_and_revokes_its_former_r
     assert frame["changed"]["cards"] == [
         {"id": created["id"], "version": created["version"], "deleted": False}
     ]
-
-
-def test_deleting_a_space_closes_its_open_push_sockets_with_4404(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
-        space = _published_sync(client)
-        with pytest.raises(WebSocketDisconnect) as closed:
-            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-                socket.send_json(_subscribe(space))
-                assert socket.receive_json()["type"] == "snapshot"
-                deleted = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-                assert deleted.status_code in (200, 204), deleted.text
-                socket.receive_json()
-
-    assert closed.value.code == 4404

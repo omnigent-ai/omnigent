@@ -88,7 +88,7 @@ async def test_a_commit_wakes_a_popular_space_in_chunks_not_in_one_callback() ->
     assert cursors[0].space.wake_pending is False
 
 
-async def test_a_watched_log_is_never_evicted_and_a_new_space_is_refused_at_capacity() -> None:
+async def test_a_watched_log_is_never_evicted_and_an_unwatched_one_gives_way() -> None:
     hub = SpaceUpdateHub(max_spaces=1)
     watched = hub.subscribe(SPACE, "alice")
     assert watched is not None
@@ -105,18 +105,13 @@ async def test_a_watched_log_is_never_evicted_and_a_new_space_is_refused_at_capa
     await _settle()
     assert OTHER_SPACE not in hub._logs
 
-
-async def test_an_unwatched_log_is_evicted_for_capacity_and_its_cursor_resyncs() -> None:
-    hub = SpaceUpdateHub(max_spaces=1)
-    first_socket = hub.subscribe(SPACE, "alice")
-    assert first_socket is not None
-    first = hub.cursor(SPACE, "alice")
-    hub.unsubscribe(first_socket)
+    # Once its socket leaves, the log gives way to another space's: its cursor is evicted, so
+    # a reader of it resyncs.
+    hub.unsubscribe(watched)
     other_socket = hub.subscribe(OTHER_SPACE, "alice")
     assert other_socket is not None
     hub.cursor(OTHER_SPACE, "alice")
     await _settle()
-
     assert first.space.evicted
 
 
@@ -251,24 +246,19 @@ async def test_a_departed_viewers_log_does_not_hold_capacity_for_the_space() -> 
 
     assert bob_cursor.viewer.evicted
     # Alice's socket keeps the space watched; a newcomer still gets a log, here and elsewhere.
-    assert hub.subscribe(SPACE, "carol", "carol-key") is not None
-    hub.cursor(SPACE, "carol-key")  # must not raise HubBusy: bob's log is gone
+    carol = hub.subscribe(SPACE, "carol", "carol-key")
+    assert carol is not None
+    carol_cursor = hub.cursor(SPACE, "carol-key")  # must not raise HubBusy: bob's log is gone
 
-
-async def test_a_viewer_log_stays_while_another_socket_of_that_viewer_remains() -> None:
-    hub = SpaceUpdateHub(max_spaces=4)
-    first = hub.subscribe(SPACE, "bob", "bob-key")
-    second = hub.subscribe(SPACE, "bob", "bob-key")
-    assert first is not None and second is not None
-    cursor = hub.cursor(SPACE, "bob-key")
-
-    hub.unsubscribe(first)
+    # A viewer's log stays while another of that viewer's sockets remains, as a second tab.
+    second_tab = hub.subscribe(SPACE, "carol", "carol-key")
+    assert second_tab is not None
+    hub.unsubscribe(carol)
     await _settle()
-    assert not cursor.viewer.evicted  # the second socket still reads it
-
-    hub.unsubscribe(second)
+    assert not carol_cursor.viewer.evicted  # the second tab still reads it
+    hub.unsubscribe(second_tab)
     await _settle()
-    assert cursor.viewer.evicted
+    assert carol_cursor.viewer.evicted
 
 
 async def test_closing_a_popular_space_closes_its_sockets_in_chunks() -> None:
