@@ -709,7 +709,7 @@ class PersistentTaskScheduler:
         # Each trigger's certification, kept with its prompt's length and hash so
         # an edited prompt is certified again; the cadence lookup never
         # certifies on the loop.
-        self._certifiable_cache: LRUCache[tuple[int, str], tuple[int, int, bool]] = LRUCache(
+        self._certifiable_cache: LRUCache[tuple[int, str], tuple[int, int, str | None]] = LRUCache(
             maxsize=4096
         )
         self._renewal_seconds = config.renewal_seconds
@@ -1117,21 +1117,29 @@ class PersistentTaskScheduler:
         resolved = self._trigger_poll.resolve(task, now)
         if not resolved.check_enabled or not resolved.check_seconds:
             return 0
+        return resolved.check_seconds if await self._certification(task) is None else 0
+
+    async def _certification(self, task: ScheduledTask) -> str | None:
+        """Why ``task``'s prompt cannot be certified, or ``None``; cached per trigger.
+
+        A prompt longer than any certifiable one is ruled out by its length alone;
+        any other is hashed and certified off the loop once until it changes.
+        """
         prompt = task.prompt
         # Characters never outnumber UTF-8 bytes, so this bound is exact enough.
         if len(prompt) > TRIGGER_HEADER_MAX_BYTES + 1 + TRIGGER_CERTIFIABLE_BODY_MAX_BYTES:
-            return 0
+            return "prompt_oversized"
         key = (task.workspace_id, task.id)
 
-        def certify(entry: tuple[int, int, bool] | None) -> tuple[int, int, bool]:
+        def certify(entry: tuple[int, int, str | None] | None) -> tuple[int, int, str | None]:
             identity = (len(prompt), hash(prompt))
             if entry is not None and entry[:2] == identity:
                 return entry
-            return (*identity, trigger_prompt_certifiable(prompt) is None)
+            return (*identity, trigger_prompt_certifiable(prompt))
 
         entry = await asyncio.to_thread(certify, self._certifiable_cache.get(key))
         self._certifiable_cache[key] = entry
-        return resolved.check_seconds if entry[2] else 0
+        return entry[2]
 
     def _sweep_trigger_checks(self, now: int) -> None:
         """Cancel and forget every pending check whose trigger no longer has checks enabled."""
@@ -1184,8 +1192,8 @@ class PersistentTaskScheduler:
         config = parse_trigger_config(task.prompt)
         fingerprint = trigger_config_fingerprint(config or {})
         key = (task.workspace_id, task.id)
-        # Bounded by the header and body caps; hashed off the event loop.
-        reason = await asyncio.to_thread(trigger_prompt_certifiable, task.prompt)
+        # Certified off the event loop, once per prompt value.
+        reason = await self._certification(task)
         run = self._trigger_checks.get(key)
         if reason is not None:
             # An uncertifiable prompt never benefits from a check: cancel any

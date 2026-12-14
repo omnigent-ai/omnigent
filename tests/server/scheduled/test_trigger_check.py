@@ -4036,15 +4036,7 @@ async def test_one_check_reads_the_agent_row_once(
 async def test_an_unrecordable_result_keeps_its_search_window(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    # The two window-loss sequences, with a real stored state and a
-    # source fake that filters by the requested window. A new answer that
-    # cannot be recorded — a complete result larger than the label holds, or an
-    # incomplete page — leaves the unresolved marker carrying the bound the
-    # search started at. A later poll's run time, accepted or not, cannot move
-    # the window past it, and no answer skips while the marker stands: an
-    # over-capacity marker owes known polls and retries until they are counted,
-    # while an incomplete marker is not retried at all — its window cannot
-    # become complete — so its poll is sent with no source call.
+    # Unrecordable results retain their searched bound until coverage debt is satisfied.
     def marker_of(conversation_id, task_id):
         seen_key = trigger_check_label_keys(task_id)[1]
         saved = conversation_store.get_conversation(conversation_id, label_keys=(seen_key,)).labels
@@ -5043,3 +5035,25 @@ async def test_the_cadence_lookup_never_certifies_on_the_loop(store, monkeypatch
     oversized = replace(observed, prompt=_Recording(GITHUB_PROMPT + "x" * (200 * 1024)))
     assert await scheduler._check_seconds(oversized, clock["now"]) == 0
     assert hash_threads == [] and cert_threads == [], "an oversized prompt is never hashed"
+
+
+def test_key_bytes_are_bounded_without_encoding_an_over_long_key() -> None:
+    # The byte bound counts UTF-8, stops at the first key past it, and refuses a
+    # key with more characters than the bound has bytes before encoding it.
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_MAX_RESULT_BYTES,
+        part_within_bounds,
+    )
+
+    encoded: list[int] = []
+
+    class _Key(str):
+        def encode(self, *args, **kwargs):
+            encoded.append(len(self))
+            return str.encode(self, *args, **kwargs)
+
+    half = TRIGGER_CHECK_MAX_RESULT_BYTES // 2
+    assert part_within_bounds(["é" * half]), "two-byte characters up to the bound fit"
+    assert not part_within_bounds(["é" * (half + 1)]), "but one more is over in bytes"
+    assert not part_within_bounds([_Key("x" * (TRIGGER_CHECK_MAX_RESULT_BYTES + 1)), _Key("y")])
+    assert encoded == [], "the over-long key and the keys after it were never encoded"

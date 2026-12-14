@@ -242,10 +242,25 @@ def part_within_bounds(keys: Sequence[str]) -> bool:
     The shipped adapters enforce ``result_within_bounds`` themselves; this central
     bound keeps the record and byte guarantees for one that does not.
     """
-    return (
-        len(keys) <= TRIGGER_CHECK_MAX_RECORDS
-        and sum(len(key.encode("utf-8")) for key in keys) <= TRIGGER_CHECK_MAX_RESULT_BYTES
-    )
+    if len(keys) > TRIGGER_CHECK_MAX_RECORDS:
+        return False
+    return _keys_within_bytes(keys)
+
+
+def _keys_within_bytes(keys: Sequence[str]) -> bool:
+    """Whether the keys fit ``TRIGGER_CHECK_MAX_RESULT_BYTES`` in UTF-8, stopping early.
+
+    A key's characters never outnumber its bytes, so an over-long key is refused before
+    it is encoded, and the running total stops at the first key past the bound.
+    """
+    total = 0
+    for key in keys:
+        if len(key) > TRIGGER_CHECK_MAX_RESULT_BYTES - total:
+            return False
+        total += len(key.encode("utf-8"))
+        if total > TRIGGER_CHECK_MAX_RESULT_BYTES:
+            return False
+    return True
 
 
 def result_within_bounds(keys: Sequence[str], call: PlannedCall) -> bool:
@@ -260,7 +275,7 @@ def result_within_bounds(keys: Sequence[str], call: PlannedCall) -> bool:
         return False
     if call.page_size is not None and len(keys) > call.page_size:
         return False
-    return sum(len(key.encode("utf-8")) for key in keys) <= TRIGGER_CHECK_MAX_RESULT_BYTES
+    return _keys_within_bytes(keys)
 
 
 @dataclass(frozen=True)
