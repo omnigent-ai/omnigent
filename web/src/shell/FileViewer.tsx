@@ -883,12 +883,18 @@ function FileViewerBody({
   const [refreshingPath, setRefreshingPath] = useState<string | null>(null);
   const [previewReloadToken, setPreviewReloadToken] = useState(0);
   const refetchFile = fileQuery.refetch;
+  const shownPathRef = useRef(path);
+  shownPathRef.current = path;
   const refreshFile = useCallback(async () => {
     const before = fileQuery.data?.content;
     setRefreshingPath(path);
     try {
       const result = await refetchFile();
-      if (!result.isError && result.data?.content === before) setPreviewReloadToken((t) => t + 1);
+      // A read that finishes after the user opened another file must not reload that file's frame.
+      const stillShown = shownPathRef.current === path;
+      if (stillShown && !result.isError && result.data?.content === before) {
+        setPreviewReloadToken((t) => t + 1);
+      }
     } finally {
       setRefreshingPath((current) => (current === path ? null : current));
     }

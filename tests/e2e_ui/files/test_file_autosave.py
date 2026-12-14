@@ -48,6 +48,23 @@ def _seed_file(base_url: str, session_id: str, path: str, content: str) -> None:
     resp.raise_for_status()
 
 
+def _disk_path(base_url: str, session_id: str, path: str) -> Path:
+    """Return where the session's workspace keeps ``path`` on disk."""
+    listing = httpx.get(
+        f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem",
+        timeout=10.0,
+    )
+    listing.raise_for_status()
+    return Path(listing.json()["base"]) / path
+
+
+def _replace_on_disk(disk_path: Path, content: str) -> None:
+    """Atomically rewrite a file outside the app, as another process would."""
+    staged = disk_path.with_name(f".{disk_path.name}.tmp")
+    staged.write_text(content)
+    os.replace(staged, disk_path)
+
+
 def _read_file(base_url: str, session_id: str, path: str) -> str:
     resp = httpx.get(
         f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem/{path}",
@@ -175,17 +192,7 @@ def test_open_markdown_follows_other_writers(
     path = "shared_worklog.md"
     _seed_file(base_url, session_id, path, "# Worklog\n\nFirst entry.\n")
     try:
-        listing = httpx.get(
-            f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem",
-            timeout=10.0,
-        )
-        listing.raise_for_status()
-        disk_path = Path(listing.json()["base"]) / path
-
-        def replace_on_disk(content: str) -> None:
-            staged = disk_path.with_name(f".{path}.tmp")
-            staged.write_text(content)
-            os.replace(staged, disk_path)
+        disk_path = _disk_path(base_url, session_id, path)
 
         page.goto(f"{base_url}/c/{session_id}?file={path}")
         viewer = page.locator('[data-testid="file-viewer"]:visible')
@@ -199,7 +206,7 @@ def test_open_markdown_follows_other_writers(
         first_entry.click(position={"x": box["width"] - 2, "y": box["height"] / 2})
 
         # Another process replaces the file on disk.
-        replace_on_disk("# Worklog\n\nFirst entry.\n\nFrom another process.\n")
+        _replace_on_disk(disk_path, "# Worklog\n\nFirst entry.\n\nFrom another process.\n")
         expect(editor).to_contain_text("From another process.", timeout=10_000)
 
         # Another session saves the same file through its own filesystem API.
@@ -231,7 +238,7 @@ def test_open_markdown_follows_other_writers(
             lambda route: route.abort() if route.request.method == "PUT" else route.continue_(),
         )
         page.keyboard.type(" Unsaved.")
-        replace_on_disk(persisted + "\nFrom a later writer.\n")
+        _replace_on_disk(disk_path, persisted + "\nFrom a later writer.\n")
         expect(viewer.get_by_text("modified externally", exact=False)).to_be_visible(
             timeout=10_000
         )

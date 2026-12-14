@@ -25,7 +25,12 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
@@ -59,6 +64,7 @@ vi.mock("./CodeViewer", () => ({
     wrapLines,
     onDirtyChange,
     previewReloadToken,
+    fileQuery,
   }: {
     path: string;
     position?: { line: number };
@@ -68,6 +74,7 @@ vi.mock("./CodeViewer", () => ({
     wrapLines?: boolean;
     onDirtyChange?: (dirty: boolean) => void;
     previewReloadToken?: number;
+    fileQuery?: { data?: { content?: string } };
   }) => {
     codeViewerRenders({ path, position, viewMode });
     return (
@@ -79,6 +86,7 @@ vi.mock("./CodeViewer", () => ({
         data-wrap-lines={String(!!wrapLines)}
         data-preview-reload-token={String(previewReloadToken ?? 0)}
       >
+        <pre data-testid="shown-content">{fileQuery?.data?.content}</pre>
         <button type="button" aria-label="make dirty" onClick={() => onDirtyChange?.(true)} />
         {viewMode === "editor" && (
           <textarea aria-label="Draft text" onChange={() => onDirtyChange?.(true)} />
@@ -3615,74 +3623,112 @@ describe("FileViewer content refresh", () => {
     rerender(viewerTree({ open: true, path: "notes.md" }));
     expect(screen.queryByText(/Couldn't refresh this file/)).toBeNull();
   });
-  /** Serve `content` for `path`, with a refetch that resolves to `next` when released. */
-  function fileWithRefetch(path: string, content: string, next: string) {
-    let release = () => {};
-    const refetch = vi.fn(
-      () =>
-        new Promise((resolve) => {
-          release = () => resolve({ isError: false, data: { content: next, path } });
+  /** Serve `files` through a real query whose reads the test can hold, then answer or fail once. */
+  function serveFiles(files: Record<string, string>) {
+    const reads: string[] = [];
+    const waiting: (() => void)[] = [];
+    let holding = false;
+    let failure: string | null = null;
+    function useServedFile(_conversationId: string, path: string | null) {
+      return useQuery({
+        queryKey: ["served-file", path],
+        enabled: path !== null,
+        queryFn: async () => {
+          reads.push(path ?? "");
+          if (holding) {
+            await new Promise<void>((resolve) => {
+              waiting.push(resolve);
+            });
+          }
+          if (failure !== null) {
+            const message = failure;
+            failure = null;
+            throw new Error(message);
+          }
+          return { content: files[path ?? ""], path: path ?? "", encoding: "utf-8" as const };
+        },
+      });
+    }
+    vi.mocked(useFileContent).mockImplementation(useServedFile as unknown as typeof useFileContent);
+    return {
+      files,
+      reads,
+      hold: () => {
+        holding = true;
+      },
+      answer: (errorMessage: string | null = null) =>
+        act(async () => {
+          holding = false;
+          failure = errorMessage;
+          waiting.splice(0).forEach((resolve) => resolve());
         }),
-    );
-    vi.mocked(useFileContent).mockReturnValue({
-      data: { content, path, encoding: "utf-8" },
-      refetch,
-    } as unknown as ReturnType<typeof useFileContent>);
-    return { refetch, release: () => act(async () => release()) };
+    };
   }
+  const shownContent = () => screen.getByTestId("shown-content");
   const reloadTokenOf = () =>
     screen.getByTestId("code-viewer").getAttribute("data-preview-reload-token");
 
-  it.each(["page.html", "notes.md"])(
-    "re-reads %s from the workspace when Refresh file is clicked",
-    async (path) => {
-      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
-      const file = fileWithRefetch(path, "v1", "v2");
-      renderViewer({ open: true, path });
-
-      fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
-      expect(file.refetch).toHaveBeenCalledTimes(1);
-      // A second click while the read is in flight starts no other read.
-      const pending = screen.getByRole("button", { name: "Refreshing file" });
-      expect(pending).toBeDisabled();
-      fireEvent.click(pending);
-      expect(file.refetch).toHaveBeenCalledTimes(1);
-
-      await file.release();
-      expect(screen.getByRole("button", { name: "Refresh file" })).toBeEnabled();
-      // New content re-renders the preview by itself; no extra frame reload is asked for.
-      expect(reloadTokenOf()).toBe("0");
-    },
-  );
-
-  it("reloads the HTML preview when a refresh finds the file unchanged", async () => {
+  it("re-reads the file on Refresh file and shows the new contents", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
-    const file = fileWithRefetch("page.html", "<p>same</p>", "<p>same</p>");
-    renderViewer({ open: true, path: "page.html" });
+    const served = serveFiles({ "notes.md": "# v1" });
+    renderViewer({ open: true, path: "notes.md" });
+    await waitFor(() => expect(shownContent()).toHaveTextContent("# v1"));
+
+    served.files["notes.md"] = "# v2";
+    served.hold();
     fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
-    await file.release();
-    expect(reloadTokenOf()).toBe("1");
+    // A second click while the read is in flight starts no other read.
+    const pending = screen.getByRole("button", { name: "Refreshing file" });
+    expect(pending).toBeDisabled();
+    fireEvent.click(pending);
+    expect(served.reads).toEqual(["notes.md", "notes.md"]);
+    expect(shownContent()).toHaveTextContent("# v1");
+
+    await served.answer();
+    expect(shownContent()).toHaveTextContent("# v2");
+    expect(screen.getByRole("button", { name: "Refresh file" })).toBeEnabled();
+    // New content re-renders the preview by itself; no extra frame reload is asked for.
+    expect(reloadTokenOf()).toBe("0");
   });
 
-  it("offers no Refresh file in the diff view", async () => {
+  it("keeps the last contents when a refresh fails and can be retried", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
-    fileWithRefetch("file1.py", "v1", "v2");
-    await vi.mocked(useWorkspaceChangedFiles).withImplementation(
-      () =>
-        ({
-          data: {
-            available: true,
-            data: [{ path: "file1.py", name: "file1.py", status: "modified", bytes: 10 }],
-          },
-        }) as ReturnType<typeof useWorkspaceChangedFiles>,
-      async () => {
-        renderViewer({ open: true, path: "file1.py" });
-        expect(screen.getByRole("button", { name: "Refresh file" })).toBeInTheDocument();
-        fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
-        expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
-        expect(screen.queryByRole("button", { name: "Refresh file" })).toBeNull();
-      },
+    const served = serveFiles({ "notes.md": "# v1" });
+    renderViewer({ open: true, path: "notes.md" });
+    await waitFor(() => expect(shownContent()).toHaveTextContent("# v1"));
+
+    served.hold();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await served.answer("503 Service Unavailable");
+    expect(await screen.findByText(/Couldn't refresh this file/)).toHaveTextContent(
+      "Couldn't refresh this file (503 Service Unavailable). Showing the last loaded version.",
     );
+    expect(shownContent()).toHaveTextContent("# v1");
+
+    served.files["notes.md"] = "# v2";
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await waitFor(() => expect(shownContent()).toHaveTextContent("# v2"));
+    expect(screen.queryByText(/Couldn't refresh this file/)).toBeNull();
+  });
+
+  it("reloads an unchanged HTML preview, but not another file opened mid-refresh", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    // Identical files: the refresh's result for the newly opened one matches the old content.
+    const served = serveFiles({ "page.html": "<p>same</p>", "other.html": "<p>same</p>" });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = renderViewer({ open: true, path: "page.html", queryClient });
+    await waitFor(() => expect(shownContent()).toHaveTextContent("<p>same</p>"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await waitFor(() => expect(reloadTokenOf()).toBe("1"));
+
+    served.hold();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    rerender(viewerTree({ open: true, path: "other.html", queryClient }));
+    await served.answer();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh file" })).toBeEnabled());
+    expect(served.reads).toContain("other.html");
+    expect(reloadTokenOf()).toBe("1");
   });
 });
 

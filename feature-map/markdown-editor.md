@@ -183,6 +183,11 @@ These runs do not cover every Markdown shape or establish the limits for every m
   caret mapping are covered by component tests
   (`MarkdownRichTextViewer.integration.test.tsx`,
   `MonacoCodeEditor.autosave.test.tsx`, `TipTapEditorHelpers.test.ts`).
+- `large-files`, `live-refresh`: `tests/e2e_ui/files/test_file_refresh.py`
+  replaces a file above the poll cap on disk, shows the viewer still on the old
+  version, then clicks Refresh file: a Markdown file in the tabs sidebar's Files
+  tab and an HTML report in the Workspace panel, whose unchanged refresh re-runs
+  its scripts.
 - `files`, `review`:
   `tests/e2e_ui/comments/test_markdown_editor_comments.py::test_markdown_rich_text_editor_add_comment`
   submits a comment and checks its stored anchor. The heading variant is
@@ -319,7 +324,9 @@ instead of treating one comparison clip as complete feature verification.
   reload there does not prove server/runner persistence or external-file edits.
 - Live refresh polls only an on-screen UTF-8 file up to 256 KiB, every two
   seconds; hidden browser tabs pause. Larger and binary files, and the diff
-  view, refresh when shown again or when the session finishes a turn.
+  view, refresh when shown again or when the session finishes a turn. Refresh
+  file in the viewer toolbar re-reads any workspace file now; an unchanged HTML
+  preview reloads its frame. It is absent in the diff view and for project files.
 - Every autosave re-reads the file first and raises the conflict if another
   writer changed it. Saves are still last-writer-wins: a write landing between
   that read and the save can be overwritten.
