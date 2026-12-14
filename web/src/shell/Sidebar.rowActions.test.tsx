@@ -1743,10 +1743,11 @@ describe("narrow session action panel", () => {
   it("does not open the panel in selection mode", () => {
     renderSidebar();
     fireEvent.click(screen.getByRole("button", { name: "Select sessions" }));
-    fireEvent.pointerEnter(screen.getByRole("link", { name: "My Session" }), {
-      pointerType: "mouse",
-    });
+    const link = screen.getByRole("link", { name: "My Session" });
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    act(() => link.focus());
+    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
   });
 
   it("closes the panel while editing", () => {

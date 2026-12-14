@@ -7341,11 +7341,11 @@ function ConversationRowImpl({
     document.removeEventListener("pointercancel", endPointerPress);
   }, []);
   useEffect(() => {
-    if (isMobile || isEditing || selectionMode) {
+    if (isMobile || isEditing) {
       cancelHoverOpen();
       setFlyoutOpen(false);
     }
-  }, [isMobile, isEditing, selectionMode, cancelHoverOpen]);
+  }, [isMobile, isEditing, cancelHoverOpen]);
   useEffect(() => {
     cancelHoverOpen();
     setFlyoutOpen(false);
@@ -7859,8 +7859,7 @@ function ConversationRowImpl({
             !isMobile &&
             !isProvisionalRow &&
             !pointerDown.current &&
-            !restoringMenuFocus.current &&
-            !selectionMode
+            !restoringMenuFocus.current
           ) {
             if (narrowActions) {
               cancelHoverOpen();
