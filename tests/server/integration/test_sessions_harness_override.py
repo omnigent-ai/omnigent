@@ -655,13 +655,14 @@ async def test_override_growth_rejects_patch_without_mutation(client: httpx.Asyn
     assert conv.title != "must not persist"
 
 
-async def test_acp_permission_mode_is_stamped_on_the_session_and_forwarded_each_turn(
+async def test_acp_permission_mode_is_stamped_on_the_session_and_sent_in_the_runner_init(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A New Chat ACP mode is validated, kept as the session's label, and sent on each turn.
+    """A New Chat ACP mode is validated, kept as the session's label, and sent in its init.
 
     A client-supplied label for the key is replaced by the validated mode, so a label
-    can't set a mode the create path would refuse.
+    can't set a mode the create path would refuse. The runner reads the mode from the
+    init snapshot's own field, so the turn doesn't carry it.
     """
     captured = _stub_runner_client(monkeypatch)
     agent = await create_test_agent(client)
@@ -686,8 +687,9 @@ async def test_acp_permission_mode_is_stamped_on_the_session_and_forwarded_each_
         },
     )
     assert event.status_code == 202, event.text
-    assert captured["body"]["session_acp_permission_mode"] == "acceptEdits"
-    assert "acp_permission_mode" not in captured["body"]
+    (init,) = [body for path, body in captured["posts"] if path == "/v1/sessions"]
+    assert init["session_init"]["snapshot"]["acp_permission_mode"] == "acceptEdits"
+    assert {"acp_permission_mode", "session_acp_permission_mode"}.isdisjoint(captured["body"])
 
 
 @pytest.mark.parametrize("mode", ACP_PERMISSION_MODES["antigravity-acp"])
@@ -834,8 +836,9 @@ async def test_acp_create_without_a_mode_keeps_the_label_absent(
         },
     )
     assert event.status_code == 202, event.text
-    assert captured["body"]["session_acp_permission_mode"] is None
-    assert "acp_permission_mode" not in captured["body"]
+    (init,) = [body for path, body in captured["posts"] if path == "/v1/sessions"]
+    assert init["session_init"]["snapshot"]["acp_permission_mode"] is None
+    assert {"acp_permission_mode", "session_acp_permission_mode"}.isdisjoint(captured["body"])
 
 
 async def test_acp_permission_mode_cannot_be_edited_after_create(

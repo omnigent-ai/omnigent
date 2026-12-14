@@ -10,7 +10,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
-    acp_permission_turn_flag,
+    acp_permission_init_mode,
     automatic_review_launch_args,
     created_session_launch_args,
     inherited_permission_mode,
@@ -239,17 +239,32 @@ def test_acp_refusal_names_the_acp_choices() -> None:
 
 
 @pytest.mark.parametrize(
-    ("labels", "expected"),
+    ("labels", "harness_override", "expected"),
     [
-        ({ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}, "acceptEdits"),
-        ({ACP_PERMISSION_MODE_LABEL_KEY: ""}, None),
-        ({"omnigent.other": "acceptEdits"}, None),
-        (None, None),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}, "antigravity-acp", "acceptEdits"),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "plan"}, None, "plan"),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}, "claude-native", None),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "yolo"}, None, None),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: ""}, "antigravity-acp", None),
+        ({"omnigent.other": "acceptEdits"}, "antigravity-acp", None),
+        (None, "antigravity-acp", None),
     ],
-    ids=["set", "empty", "other-label", "no-labels"],
+    ids=[
+        "acp-override",
+        "agent-harness",
+        "non-acp-override",
+        "mode-no-acp-harness-offers",
+        "empty",
+        "other-label",
+        "no-labels",
+    ],
 )
-def test_acp_turn_flag_always_carries_the_labels_mode(
-    labels: dict[str, str] | None, expected: str | None
+def test_acp_init_mode_is_the_labels_mode_for_a_harness_that_offers_it(
+    labels: dict[str, str] | None, harness_override: str | None, expected: str | None
 ) -> None:
-    """The server-only key is always present, so client data spread before it can't set it."""
-    assert acp_permission_turn_flag(labels) == {"session_acp_permission_mode": expected}
+    """The init snapshot carries the label's mode only when the session's harness offers it.
+
+    Without an override, any ACP harness's mode passes; the runner checks it against the
+    harness it spawns.
+    """
+    assert acp_permission_init_mode(labels, harness_override) == expected

@@ -9527,17 +9527,14 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
-    from omnigent.native.permission_modes import (
-        SERVER_OWNED_ACP_TURN_KEYS,
-        acp_permission_turn_flag,
-    )
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_TURN_KEYS
     from omnigent.tools.browser_agent_tools import (
         browser_agent_tools_turn_flag,
         host_chrome_turn_flag,
     )
 
-    # The ACP mode is server-owned: only the session's label sets it, for new and old runners.
-    for key in SERVER_OWNED_ACP_TURN_KEYS:
+    # The ACP mode is server-owned; runners that read it from the turn trust these keys.
+    for key in ACP_PERMISSION_MODE_TURN_KEYS:
         forwarded_data.pop(key, None)
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
@@ -9569,7 +9566,6 @@ async def _forward_event_to_runner(
         **browser_agent_tools_turn_flag(conv.labels),
         # So a runner hears host Chrome turned on without asking the server.
         **host_chrome_turn_flag(),
-        **acp_permission_turn_flag(conv.labels),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
