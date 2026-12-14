@@ -255,6 +255,7 @@ def test_conversation_url_plain_server_unchanged(tmp_path, monkeypatch) -> None:
         "omnigent.cli_auth._token_file_path",
         lambda: tmp_path / "auth_tokens.json",
     )
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
 
     assert (
         conversation_url("http://127.0.0.1:6767", "conv_abc123")
@@ -318,7 +319,9 @@ def test_strip_conversation_path_inverts_conversation_url(
     assert browser.strip_conversation_path(link) == base
 
 
-def test_announce_conversation_url_echo_sink() -> None:
+def test_announce_conversation_url_echo_sink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The announcement emits one stable, greppable line and returns the URL.
 
     A headless CI wrapper scrapes this line to surface the session link the
@@ -327,6 +330,7 @@ def test_announce_conversation_url_echo_sink() -> None:
 
     :returns: None.
     """
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
     captured: list[str] = []
     url = browser.announce_conversation_url(
         base_url="http://127.0.0.1:6767",
@@ -340,6 +344,7 @@ def test_announce_conversation_url_echo_sink() -> None:
 
 
 def test_announce_conversation_url_defaults_to_stderr(
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """With no echo sink the line goes to stderr, never stdout.
@@ -350,6 +355,7 @@ def test_announce_conversation_url_defaults_to_stderr(
     :param capsys: Pytest capture fixture.
     :returns: None.
     """
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
     browser.announce_conversation_url(
         base_url="http://127.0.0.1:6767",
         conversation_id="x",

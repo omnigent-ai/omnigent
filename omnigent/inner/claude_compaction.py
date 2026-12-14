@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import copy
 from typing import TYPE_CHECKING
 
@@ -144,19 +146,71 @@ class ClaudeCompactionTranscript:
 
 
 def compaction_transport(
-    options: ClaudeAgentOptions, transcript: ClaudeCompactionTranscript
+    options: ClaudeAgentOptions,
+    transcript: ClaudeCompactionTranscript,
+    *,
+    elicitation_handler: Callable[[Message], Awaitable[Message]] | None = None,
 ) -> Transport:
     """Tap the CLI transport before SDK parsing loses checkpoint fields.
 
     :param options: Client launch options; caller-owned permission settings are preserved.
     :param transcript: Recorder scoped to this client's lifetime.
+    :param elicitation_handler: Answer MCP requests unsupported by the SDK's control router.
     :returns: SDK subprocess transport that records raw frames before forwarding them.
     """
     from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 
+    elicitation_tasks: dict[str, asyncio.Task[None]] = {}
+    closing = False
+
     class CapturingTransport(SubprocessCLITransport):
+        async def _answer_elicitation(
+            self,
+            request_id: str,
+            request: Message,
+            handler: Callable[[Message], Awaitable[Message]],
+        ) -> None:
+            try:
+                response = await handler(request)
+                await self.write(
+                    json.dumps(
+                        {
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": request_id,
+                                "response": response,
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+            except Exception:
+                logger.exception("Failed to answer Claude MCP elicitation")
+            finally:
+                elicitation_tasks.pop(request_id, None)
+
         async def read_messages(self) -> AsyncIterator[Message]:
             async for frame in super().read_messages():
+                request_id = frame.get("request_id")
+                request = frame.get("request")
+                if (
+                    elicitation_handler is not None
+                    and frame.get("type") == "control_request"
+                    and isinstance(request_id, str)
+                    and isinstance(request, dict)
+                    and request.get("subtype") == "elicitation"
+                ):
+                    if not closing:
+                        elicitation_tasks[request_id] = asyncio.create_task(
+                            self._answer_elicitation(request_id, request, elicitation_handler)
+                        )
+                    continue
+                if frame.get("type") == "control_cancel_request" and isinstance(request_id, str):
+                    pending = elicitation_tasks.get(request_id)
+                    if pending is not None:
+                        pending.cancel()
+                        continue
                 try:
                     transcript.observe(frame)
                 except Exception:
@@ -164,6 +218,32 @@ def compaction_transport(
                     logger.warning("Failed to record Claude compaction frame", exc_info=True)
                     transcript.invalidate()
                 yield frame
+
+        async def cancel_pending_elicitations(self) -> None:
+            nonlocal closing
+            closing = True
+            pending = [task for task in elicitation_tasks.values() if not task.done()]
+            if not pending:
+                return
+            owner_loop = pending[0].get_loop()
+            if owner_loop is not asyncio.get_running_loop():
+                if owner_loop.is_running():
+                    await asyncio.wrap_future(
+                        asyncio.run_coroutine_threadsafe(
+                            self.cancel_pending_elicitations(), owner_loop
+                        )
+                    )
+                elif not owner_loop.is_closed():
+                    for task in pending:
+                        task.cancel()
+                return
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        async def close(self) -> None:
+            await self.cancel_pending_elicitations()
+            await super().close()
 
     async def streaming_prompt() -> AsyncIterator[Message]:
         return

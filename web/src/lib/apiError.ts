@@ -53,7 +53,8 @@ export { parseRetryAfterMs };
  *
  * Databricks-backed stores propagate rejections as a top-level
  * `{"error_code": "…", "message": "…"}` envelope (e.g. a title the
- * workspace storage refuses), so that shape is read as well.
+ * workspace storage refuses), so that shape is read as well. A FastAPI
+ * structured `detail: {code, message}` envelope is read too.
  */
 export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let message = `${res.status} ${res.statusText}`.trim();
@@ -65,13 +66,19 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
       message?: unknown;
       error_code?: unknown;
     };
-    // FastAPI's validation errors put a list in `detail`; only a plain
-    // string is a message meant for the user.
+    // Validation arrays are not a structured error detail.
+    const detail =
+      body.detail !== null && typeof body.detail === "object" && !Array.isArray(body.detail)
+        ? body.detail
+        : {};
     if (body.error?.message) message = body.error.message;
     else if (typeof body.detail === "string" && body.detail) message = body.detail;
+    else if ("message" in detail && typeof detail.message === "string" && detail.message)
+      message = detail.message;
     else if (typeof body.message === "string" && body.message) message = body.message;
     if (body.error?.code) code = body.error.code;
     else if (typeof body.error_code === "string" && body.error_code) code = body.error_code;
+    else if ("code" in detail && typeof detail.code === "string" && detail.code) code = detail.code;
   } catch {
     // Non-JSON / empty body — keep the status-line fallback.
   }

@@ -7,6 +7,7 @@ server without any provider. A server without Factory registers no Factory provi
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import Iterator
@@ -168,7 +169,8 @@ async def test_session_init_reads_sealed_settings_only_under_the_workspace_princ
                 for p in session_instructions._providers
                 if isinstance(p, FactoryInstructionsProvider)
             ]
-            text = provider.current_instructions(conversation)
+            # Session init reads providers in a worker thread, never on the event loop.
+            text = await asyncio.to_thread(provider.current_instructions, conversation)
     finally:
         set_background_scope(None)
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
