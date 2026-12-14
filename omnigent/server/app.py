@@ -3114,7 +3114,11 @@ def create_app(
             # flag-gated refusal recording matches them; built before the deps
             # that capture it.
             trigger_poll = TriggerPollResolver(
-                feature_enabled=lambda: resolved_feature_flags.enabled(Feature.TRIGGER_MCP_CHECK),
+                # The app's current flags, read at each use, so replacing them
+                # turns checks on or off without a restart.
+                feature_enabled=lambda: app_inst.state.feature_flags.enabled(
+                    Feature.TRIGGER_MCP_CHECK
+                ),
                 defaults=trigger_poll_defaults,
                 hook=(
                     scheduled_task_dispatch or ScheduledTaskDispatchHooks()
