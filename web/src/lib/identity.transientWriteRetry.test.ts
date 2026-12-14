@@ -78,6 +78,17 @@ describe("authenticatedFetch transient write retries", () => {
     },
   );
 
+  it("waits out a 503's Retry-After before each retry, not only the backoff", async () => {
+    const unavailable = () =>
+      new Response("unavailable", { status: 503, headers: { "Retry-After": "10" } });
+    answers(unavailable, unavailable, ok);
+
+    const res = (await send(RENAME)) as Response;
+
+    expect(res.status).toBe(200);
+    expect(sentAt).toEqual([0, 10_000, 20_000]);
+  });
+
   it("rides out a lost connection on a write that names what it replaces", async () => {
     answers(lost, lost, ok);
 

@@ -903,7 +903,7 @@ async function waitToRetry(
  *
  * @param since - When the budget started: the first refusal.
  * @param retry - How many retries came before this one.
- * @param retryAfterMs - The latest refusal's `Retry-After`, or `null` when it gave none.
+ * @param retryAfterMs - The latest failure's `Retry-After`, or `null` when it gave none.
  * @param signals - Each stops the wait, rejecting with its reason.
  * @returns `false` when even the last try would come past the budget, which a
  *   timer that fired late (a hidden tab, a sleeping laptop) can't stretch either.
@@ -918,7 +918,13 @@ async function waitOutRateLimitWindow(
   // count it again.
   const hintEndsAt = Date.now() + (retryAfterMs ?? 0);
   const backoff = Math.min(RATE_LIMIT_BASE_MS * 2 ** retry, RATE_LIMIT_MAX_MS);
-  const waitMs = Math.max(rateLimitWaitMs(), backoff / 2 + Math.random() * backoff);
+  // The failure's own Retry-After is a floor too: a 429 already holds the page's window that
+  // long, but a 502/503/504 doesn't open it.
+  const waitMs = Math.max(
+    rateLimitWaitMs(),
+    retryAfterMs ?? 0,
+    backoff / 2 + Math.random() * backoff,
+  );
   if (!(await waitWithinBudget(waitMs, since, signals))) {
     return waitForFinalTry(since, hintEndsAt, signals);
   }
