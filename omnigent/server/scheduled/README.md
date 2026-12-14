@@ -624,7 +624,11 @@ patches and create-time stripping both do — before the feature is enabled, bec
 only servers write them. Hosts and runners may lag; that is already handled. A label
 written by an older server before the rollout is the one residual risk: it is
 client-reachable, unauthenticated, and bounded by the safety-net poll. Enable
-`trigger_mcp_check` only after every server replica runs this version.
+`trigger_mcp_check` only after every server replica runs this version. Before enabling it
+for the first time, after that upgrade, check that no such label exists:
+`SELECT count(*) FROM conversation_labels WHERE substr(key, 1, 23) = 'omnigent.trigger_check.'`
+should return zero, since only an enabled check writes them. Any row it finds came from a
+client and can be deleted.
 
 The check loads the manager with the labels the continued-session rules read (a fixed set, listed
 beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),
