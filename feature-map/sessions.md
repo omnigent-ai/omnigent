@@ -850,9 +850,14 @@ the header menu), and each place is a separate entry point.
   returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
   the project side pane; Escape or **Close** returns to the ticket. The link button
   copies the ticket's URL. Long labels stay on one line, with the full text on hover or
-  focus. Editors use **+** after the labels to open a searchable checklist: Enter adds
-  typed text as "key" or "key: value", replacing a label with the same key, and
-  unchecking a label removes it. They pick the role from **Assignee**. The person an open question waits on answers it
+  focus. Editors use **+** after the labels to open a checklist with separate key
+  and value columns; long values show their full text on hover. Checking or
+  unchecking adds or removes a label. Arrow keys move between rows; Enter or Space
+  toggles them. **+ New label** opens a required **Key** and optional **Value**,
+  with **Add** and **Cancel**. Enter in either field adds the label; an existing
+  key shows a replacement note. Escape cancels the form first, then closes the
+  picker. The 20-label limit and server permissions for protected labels still
+  apply. They pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its

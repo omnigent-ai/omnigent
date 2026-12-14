@@ -2,13 +2,14 @@
 // for Editors a label editor and an assignee picker. Every change is an ordinary
 // ticket edit, so the server keeps deciding who may add a sign-off, `kind` or `risk`.
 
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
 import { CircleCheckIcon, HandIcon, PlusIcon, TagIcon, UserRoundIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Command, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Input } from "@/components/ui/input";
+import { Command, CommandItem, CommandList } from "@/components/ui/command";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -261,17 +262,8 @@ function CompactLabel({
   );
 }
 
-/** Add, replace or remove a ticket's labels (Editor); the server refuses what isn't theirs. */
+/** Add, replace or remove a ticket's labels; the server checks protected labels. */
 const ADD_LABEL_VALUE = "__add_label__";
-
-/** Typed picker text as a label: "key" or "key: value", split on the first colon. */
-function parseTypedLabel(text: string): { key: string; value: string } {
-  const separator = text.indexOf(":");
-  return {
-    key: (separator < 0 ? text : text.slice(0, separator)).trim(),
-    value: separator < 0 ? "" : text.slice(separator + 1).trim(),
-  };
-}
 
 export function TicketLabelEditor({
   labels,
@@ -281,36 +273,38 @@ export function TicketLabelEditor({
   write: TicketEditWrite;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const newLabelRef = useRef<HTMLSpanElement | null>(null);
+  const returnToNew = useRef(false);
   const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [draft, setDraft] = useState({ key: "", value: "" });
+  const draftRef = useRef(draft);
   const [selected, setSelected] = useState("");
+  const [choices, setChoices] = useState<readonly TicketLabel[]>([]);
   const [problem, setProblem] = useState<string | null>(null);
-  const text = search.trim();
-  const { key, value } = parseTypedLabel(text);
-  // Match on the parsed "key: value" form, so "priority:soon" finds "priority: soon".
-  const typed = (value ? `${key}: ${value}` : key).toLowerCase();
-  // An exact match comes first, so the list's first item is the label Enter toggles.
-  const matching = labels
-    .filter((label) =>
-      `${label.key}${label.value ? `: ${label.value}` : ""}`.toLowerCase().includes(typed),
-    )
-    .sort(
-      (a, b) =>
-        Number(b.key === key && b.value === value) - Number(a.key === key && a.value === value),
-    );
-  const canCreate =
-    text.length > 0 && !labels.some((label) => label.key === key && label.value === value);
-  // Adding a key that already has a label replaces it, so the Add item names that label.
+  const key = draft.key.trim();
+  const value = draft.value.trim();
   const sameKey = labels.find((label) => label.key === key);
-  const replaced = sameKey ? labelText(sameKey) : null;
-  // Typed text highlights its exact label, so Enter toggles that one; otherwise Add,
-  // so Enter adds the text rather than removing a partial match.
-  function highlightFor(next: string): string {
-    const typedText = next.trim();
-    if (!typedText) return "";
-    const parsed = parseTypedLabel(typedText);
-    const exact = labels.find((label) => label.key === parsed.key && label.value === parsed.value);
-    return exact ? exact.key : ADD_LABEL_VALUE;
+  const rows = new Map(choices.map((label) => [label.key, label]));
+  for (const label of labels) rows.set(label.key, label);
+
+  useEffect(() => {
+    if (creating) inputRef.current?.focus();
+    else if (returnToNew.current) {
+      newLabelRef.current?.closest<HTMLElement>("[role=option]")?.focus();
+      returnToNew.current = false;
+    }
+  }, [creating]);
+
+  function changeDraft(next: typeof draft) {
+    draftRef.current = next;
+    setDraft(next);
+    setProblem(null);
+  }
+  function cancel() {
+    returnToNew.current = true;
+    setCreating(false);
+    changeDraft({ key: "", value: "" });
   }
   function add() {
     const found =
@@ -322,27 +316,36 @@ export function TicketLabelEditor({
           : null);
     setProblem(found);
     if (found || write.isPending) return;
-    const submitted = search;
+    const submitted = draftRef.current;
     write.mutate(labelAddEdit(key, value), {
-      // Text typed while the save was pending is kept.
-      onSuccess: () => setSearch((current) => (current === submitted ? "" : current)),
+      onSuccess: () => {
+        // Keep edits made while the save was pending.
+        if (draftRef.current === submitted) cancel();
+      },
     });
   }
-  function remove(labelKey: string) {
+  function toggle(label: TicketLabel) {
     if (write.isPending) return;
     setProblem(null);
-    inputRef.current?.focus();
-    write.mutate(labelRemoveEdit(labelKey));
+    setChoices(Array.from(rows.values()));
+    write.mutate(
+      labels.some((current) => current.key === label.key)
+        ? labelRemoveEdit(label.key)
+        : labelAddEdit(label.key, label.value),
+    );
   }
   return (
     <Popover
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (!next) {
-          setSearch("");
-          setProblem(null);
-          // A write still in flight keeps its state, so its result or refusal still shows.
+        if (next) {
+          setChoices(labels);
+          setSelected(labels[0]?.key ?? ADD_LABEL_VALUE);
+        } else {
+          setCreating(false);
+          changeDraft({ key: "", value: "" });
+          // A write still in flight keeps its result or refusal visible.
           if (!write.isPending) write.reset();
         }
       }}
@@ -365,9 +368,13 @@ export function TicketLabelEditor({
         className="w-80 max-w-[calc(100vw-1rem)] gap-2 p-1"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          // CommandInput doesn't forward refs, so find its input in the opened content.
-          inputRef.current = (event.currentTarget as HTMLElement).querySelector("input");
-          inputRef.current?.focus();
+          (event.currentTarget as HTMLElement).querySelector<HTMLElement>("[role=option]")?.focus();
+        }}
+        onEscapeKeyDown={(event) => {
+          if (creating) {
+            event.preventDefault();
+            cancel();
+          }
         }}
       >
         <Command
@@ -376,60 +383,108 @@ export function TicketLabelEditor({
           onValueChange={setSelected}
           onKeyDownCapture={(event) => {
             if (event.nativeEvent.isComposing) return;
-            if (event.key === " " && !search && selected) {
+            const options = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>("[role=option]"),
+            );
+            const activeRow = document.activeElement?.closest<HTMLElement>("[role=option]");
+            const index = activeRow ? options.indexOf(activeRow) : -1;
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               event.stopPropagation();
-              remove(selected);
+              const step = event.key === "ArrowDown" ? 1 : -1;
+              options[(index + step + options.length) % options.length]?.focus();
+            } else if (event.key === " " || event.key === "Enter") {
+              event.preventDefault();
+              event.stopPropagation();
+              options[index]?.click();
             }
           }}
         >
-          <CommandInput
-            aria-label="Change or add labels"
-            placeholder="Change or add labels…"
-            value={search}
-            onValueChange={(next) => {
-              setSearch(next);
-              setProblem(null);
-              setSelected(highlightFor(next));
-            }}
-          />
           <CommandList aria-label="Labels">
-            {canCreate && (
-              <CommandItem value={ADD_LABEL_VALUE} disabled={write.isPending} onSelect={add}>
-                <PlusIcon />
-                <span className="min-w-0 truncate">
-                  Add “{text}”{replaced ? ` (replaces ${replaced})` : ""}
-                </span>
-              </CommandItem>
-            )}
-            {matching.map((label) => (
+            {Array.from(rows.values()).map((label) => {
+              const checked = labels.some((current) => current.key === label.key);
+              return (
+                <CommandItem
+                  key={label.key}
+                  value={label.key}
+                  tabIndex={0}
+                  onFocus={() => setSelected(label.key)}
+                  disabled={write.isPending}
+                  onSelect={() => toggle(label)}
+                  aria-label={label.value ? `${label.key}: ${label.value}` : label.key}
+                  aria-checked={checked}
+                  className="[&>svg:last-child]:hidden"
+                >
+                  <Checkbox
+                    checked={checked}
+                    tabIndex={-1}
+                    aria-hidden
+                    disabled={write.isPending}
+                    onClick={(event) => event.stopPropagation()}
+                    onCheckedChange={() => toggle(label)}
+                  />
+                  <span className="min-w-0 truncate font-normal">{label.key}</span>
+                  <span
+                    title={label.value}
+                    className="ml-auto min-w-0 truncate text-muted-foreground"
+                  >
+                    {label.value}
+                  </span>
+                </CommandItem>
+              );
+            })}
+            {!creating && (
               <CommandItem
-                key={label.key}
-                value={label.key}
-                disabled={write.isPending}
-                onSelect={() => remove(label.key)}
-                // An option's children are presentational, so the option carries the state.
-                aria-checked
+                value={ADD_LABEL_VALUE}
+                tabIndex={0}
+                onFocus={() => setSelected(ADD_LABEL_VALUE)}
+                onSelect={() => setCreating(true)}
+                aria-label="+ New label"
                 className="[&>svg:last-child]:hidden"
               >
-                <Checkbox
-                  checked
-                  tabIndex={-1}
-                  aria-hidden
-                  disabled={write.isPending}
-                  onClick={(event) => event.stopPropagation()}
-                  onCheckedChange={() => remove(label.key)}
-                />
-                <span className="min-w-0 truncate">
-                  {label.value ? `${label.key}: ${label.value}` : label.key}
-                </span>
+                <PlusIcon />
+                <span ref={newLabelRef}>New label</span>
               </CommandItem>
-            ))}
-            {!labels.length && !text && (
-              <p className="px-2 py-3 text-sm text-muted-foreground">No labels yet.</p>
             )}
           </CommandList>
         </Command>
+        {creating && (
+          <form
+            className="flex flex-col gap-2 p-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              add();
+            }}
+          >
+            <label className="flex flex-col gap-1 text-sm">
+              Key
+              <Input
+                ref={inputRef}
+                required
+                value={draft.key}
+                onChange={(event) => changeDraft({ ...draft, key: event.target.value })}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              Value
+              <Input
+                value={draft.value}
+                onChange={(event) => changeDraft({ ...draft, value: event.target.value })}
+              />
+            </label>
+            {sameKey && (
+              <p className="text-xs text-muted-foreground">Replaces {labelText(sameKey)}</p>
+            )}
+            <div className="flex gap-2">
+              <Button type="submit" size="sm" disabled={!key || write.isPending}>
+                Add
+              </Button>
+              <Button type="button" variant="ghost" size="sm" onClick={cancel}>
+                Cancel
+              </Button>
+            </div>
+          </form>
+        )}
         <p className="px-2 pb-1 text-xs text-muted-foreground">
           A label with the same name is replaced. Up to {TICKET_LABELS_MAX} labels.
         </p>

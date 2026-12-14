@@ -1418,7 +1418,7 @@ describe("Factory project home gate", () => {
 });
 
 describe("Factory ticket label picker", () => {
-  it("shows a long label's full text on focus, adds a key and value with Enter and unchecks a label", async () => {
+  it("shows separate key and value rows, toggles labels and creates replacements with two fields", async () => {
     const user = userEvent.setup();
     const longValue = "upstream half is T-329 and the managed PR passes after the sync";
     let labels = [
@@ -1459,72 +1459,49 @@ describe("Factory ticket label picker", () => {
     expect(await screen.findByRole("tooltip")).toHaveTextContent(`waiting: ${longValue}`);
     const trigger = within(panel).getByRole("button", { name: "Add or remove labels" });
     await user.click(trigger);
-    const search = await screen.findByPlaceholderText("Change or add labels…");
-    expect(search).toHaveFocus();
-    expect(screen.getByRole("option", { name: "priority: soon" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    // Enter on text that only partly matches a label adds it, never removes the match.
-    await user.type(search, "prior{Enter}");
-    await waitFor(() =>
-      expect(screen.getByRole("option", { name: "prior" })).toHaveAttribute("aria-checked", "true"),
-    );
-    expect(screen.getByRole("option", { name: "priority: soon" })).toBeInTheDocument();
-    await user.type(search, "context : first: second {Enter}");
-    await waitFor(() =>
-      expect(screen.getByRole("option", { name: "context: first: second" })).toHaveAttribute(
-        "aria-checked",
-        "true",
-      ),
-    );
-    await waitFor(() => expect(search).toHaveValue(""));
-    // Enter on an exactly typed label toggles that label off.
-    await user.type(search, "context: first: second{Enter}");
-    await waitFor(() =>
-      expect(screen.queryByRole("option", { name: "context: first: second" })).toBeNull(),
-    );
-    // A typed key that already has a value says which label it replaces.
-    await user.clear(search);
-    await user.type(search, "priority");
-    expect(
-      screen.getByRole("option", { name: "Add “priority” (replaces priority: soon)" }),
-    ).toBeInTheDocument();
-    // The same label typed without the space still matches it, and Enter removes it.
-    await user.clear(search);
-    await user.type(search, "priority:soon");
-    expect(screen.getByRole("option", { name: "priority: soon" })).toBeInTheDocument();
-    await user.keyboard("{Enter}");
-    await waitFor(() =>
-      expect(screen.queryByRole("option", { name: "priority: soon" })).toBeNull(),
-    );
-    await user.clear(search);
-    await user.click(screen.getByRole("option", { name: `waiting: ${longValue}` }));
-    await waitFor(() =>
-      expect(screen.queryByRole("option", { name: `waiting: ${longValue}` })).toBeNull(),
-    );
-    // Text typed while a save is pending stays in the search box.
-    await user.type(search, "owner: a{Enter}");
+    expect(screen.queryByPlaceholderText("Change or add labels…")).toBeNull();
+    const priority = screen.getByRole("option", { name: "priority: soon" });
+    expect(within(priority).getByText("priority", { exact: true })).toBeInTheDocument();
+    expect(within(priority).getByText("soon", { exact: true })).toBeInTheDocument();
+    const waiting = screen.getByRole("option", { name: `waiting: ${longValue}` });
+    expect(within(waiting).getByText(longValue)).toHaveAttribute("title", longValue);
+    await user.click(priority);
+    await waitFor(() => expect(priority).toHaveAttribute("aria-checked", "false"));
+    await user.click(priority);
+    await waitFor(() => expect(priority).toHaveAttribute("aria-checked", "true"));
+    await user.click(screen.getByRole("option", { name: "+ New label" }));
+    const key = screen.getByRole("textbox", { name: "Key" });
+    const value = screen.getByRole("textbox", { name: "Value" });
+    expect(key).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+    await user.type(key, "owner");
+    await user.type(value, "payments{Enter}");
     await waitFor(() => expect(release).toBeDefined());
-    await user.type(search, "x");
+    // Edits made while the save is pending stay in the form.
+    await user.type(value, " team");
     release?.();
-    await within(panel).findByText("owner: a");
-    expect(search).toHaveValue("owner: ax");
+    await within(panel).findByText("owner: payments");
+    expect(value).toHaveValue("payments team");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("option", { name: "+ New label" }));
+    await user.type(screen.getByRole("textbox", { name: "Key" }), "priority");
+    expect(screen.getByText("Replaces priority: soon")).toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", { name: "Value" }), "later");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await within(panel).findByText("priority: later");
     expect(
       recorded.filter((request) => request.method === "PATCH").map((request) => request.body),
     ).toEqual([
-      { add_labels: [{ key: "prior", value: "" }] },
-      { add_labels: [{ key: "context", value: "first: second" }] },
-      { remove_labels: ["context"] },
       { remove_labels: ["priority"] },
-      { remove_labels: ["waiting"] },
-      { add_labels: [{ key: "owner", value: "a" }] },
+      { add_labels: [{ key: "priority", value: "soon" }] },
+      { add_labels: [{ key: "owner", value: "payments" }] },
+      { add_labels: [{ key: "priority", value: "later" }] },
     ]);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(trigger).toHaveFocus());
   });
 
-  it("removes only the exact match on Enter when another label contains the typed text", async () => {
+  it("moves between rows with arrows, toggles with Space and Enter, and cancels before closing", async () => {
     const user = userEvent.setup();
     let labels = [
       { key: "review-owner", value: "" },
@@ -1537,8 +1514,9 @@ describe("Factory ticket label picker", () => {
       override: (method, path, body) => {
         if (path !== ticketPath) return undefined;
         if (method === "PATCH") {
-          const edit = body as { remove_labels?: string[] };
+          const edit = body as { remove_labels?: string[]; add_labels?: typeof labels };
           labels = labels.filter((label) => !edit.remove_labels?.includes(label.key));
+          labels = labels.concat(edit.add_labels ?? []);
         }
         return [200, ticket({ labels })];
       },
@@ -1546,21 +1524,30 @@ describe("Factory ticket label picker", () => {
     renderHome(true);
     const panel = await openTicketCard();
     await within(panel).findByText("review-owner");
-    await user.click(within(panel).getByRole("button", { name: "Add or remove labels" }));
-    const search = await screen.findByPlaceholderText("Change or add labels…");
-    // A trailing colon, with or without a space, still finds the valueless label.
-    await user.type(search, "owner:");
-    expect(screen.getByRole("option", { name: "owner" })).toBeInTheDocument();
-    await user.type(search, " ");
-    expect(screen.getByRole("option", { name: "owner" })).toBeInTheDocument();
-    await user.clear(search);
-    await user.type(search, "owner{Enter}");
-    await waitFor(() =>
-      expect(recorded.filter((request) => request.method === "PATCH").length).toBeGreaterThan(0),
-    );
+    const trigger = within(panel).getByRole("button", { name: "Add or remove labels" });
+    await user.click(trigger);
+    await user.keyboard("{ArrowDown} ");
+    const owner = screen.getByRole("option", { name: "owner" });
+    await waitFor(() => expect(owner).toHaveAttribute("aria-checked", "false"));
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(owner).toHaveAttribute("aria-checked", "true"));
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(screen.getByRole("textbox", { name: "Key" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("textbox", { name: "Key" })).toBeNull();
+    expect(screen.getByRole("option", { name: "+ New label" })).toHaveFocus();
+    await user.keyboard("{ArrowUp}{ArrowUp}");
+    expect(screen.getByRole("option", { name: "review-owner" })).toHaveFocus();
+    await user.keyboard("{ArrowDown}{ArrowDown} ");
+    await user.type(screen.getByRole("textbox", { name: "Key" }), "context{Enter}");
+    await within(panel).findByText("context");
     expect(recorded.filter((request) => request.method === "PATCH").map((r) => r.body)).toEqual([
       { remove_labels: ["owner"] },
+      { add_labels: [{ key: "owner", value: "" }] },
+      { add_labels: [{ key: "context", value: "" }] },
     ]);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 });
 
