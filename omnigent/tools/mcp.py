@@ -137,6 +137,9 @@ _CIRCUIT_BREAKER_COOLDOWN_SECONDS = 30.0
 # Bound for ``McpServerConnection.abandon`` to give a cancelled lifecycle's
 # unwinding — which terminates a stdio subprocess — time to finish.
 _ABANDON_TIMEOUT_SECONDS = 10.0
+# Abandoned lifecycles still unwinding past that bound, held until they finish so
+# their cleanup is never garbage-collected midway.
+_UNWINDING_LIFECYCLES: set[asyncio.Task[Any]] = set()
 
 
 class McpServerDisabledError(Exception):
@@ -1035,6 +1038,8 @@ class McpServerConnection:
         # not cancel it on timeout, unlike ``wait_for``.
         _done, pending = await asyncio.wait({task}, timeout=_ABANDON_TIMEOUT_SECONDS)
         if pending:
+            _UNWINDING_LIFECYCLES.add(task)
+            task.add_done_callback(_UNWINDING_LIFECYCLES.discard)
             _logger.error(
                 "MCP server %r: cancellation did not finish within %.1fs; "
                 "its cleanup continues in the background",

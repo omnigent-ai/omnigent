@@ -3116,3 +3116,33 @@ async def test_bounded_discovery_rejects_repeated_cursor() -> None:
             session.list_tools.assert_awaited_with(cursor="same-page")
         finally:
             await conn.close()
+
+
+async def test_an_abandoned_lifecycle_is_held_until_its_cleanup_finishes(monkeypatch) -> None:
+    # A lifecycle that keeps unwinding past the abandon bound is left to finish
+    # on its own, so the module holds it until it does: a pending task with no
+    # reference could be garbage-collected midway through its cleanup.
+    from omnigent.tools import mcp as mcp_module
+
+    monkeypatch.setattr(mcp_module, "_ABANDON_TIMEOUT_SECONDS", 0.05)
+    release = asyncio.Event()
+    unwinding = asyncio.Event()
+
+    async def stubborn_lifecycle() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            unwinding.set()
+            await release.wait()
+
+    conn = McpServerConnection(config=_make_http_config())
+    task = asyncio.create_task(stubborn_lifecycle())
+    await asyncio.sleep(0)
+    conn._lifecycle_task = task
+    await conn.abandon()
+
+    assert unwinding.is_set()
+    assert task in mcp_module._UNWINDING_LIFECYCLES, "the unwinding lifecycle is held"
+    release.set()
+    await task
+    assert task not in mcp_module._UNWINDING_LIFECYCLES, "and released once it finishes"
