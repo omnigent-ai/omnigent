@@ -51,6 +51,8 @@ describe("isRetryableRequestError", () => {
     expect(isRetryableRequestError(new Error("404 Not Found"))).toBe(false);
     expect(isRetryableRequestError(new Error("403 "))).toBe(false);
     expect(isRetryableRequestError(new Error("502 Bad Gateway"))).toBe(true);
+    // Only a 4xx or 5xx reads as a status line.
+    expect(isRetryableRequestError(new Error("200 items failed to load"))).toBe(true);
   });
 });
 
