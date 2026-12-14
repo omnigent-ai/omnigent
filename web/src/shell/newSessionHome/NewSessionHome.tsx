@@ -11,13 +11,17 @@ export function NewSessionGreeting({
   heading: string;
   showGreeting: boolean;
 }) {
-  if (!heading) return null;
   const hour = new Date().getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
   return (
     <header className="new-session-home-heading">
       <BrandLogo variant="eyes" className="h-14 w-auto shrink-0" />
-      <h1 className="text-3xl font-normal">{showGreeting ? greeting + ". " + heading : heading}</h1>
+      {/* An explicitly empty deployment heading hides only the text, never the logo. */}
+      {heading ? (
+        <h1 className="text-3xl font-normal">
+          {showGreeting ? greeting + ". " + heading : heading}
+        </h1>
+      ) : null}
     </header>
   );
 }

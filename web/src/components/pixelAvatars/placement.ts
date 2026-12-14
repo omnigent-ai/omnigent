@@ -35,7 +35,7 @@ export function fitPrimaryPortrait(
   const adjusted = Math.max(base * 0.88, Math.min(base * 1.2, optical));
   const extent = Math.max(centerX - left, right - centerX, centerY - top, bottom - centerY);
   // Preserve the accepted optical sizes, including their original safety cap.
-  // Stella alone receives the user's requested small (6%) reduction.
+  // Stella's portrait renders 6% smaller than the shared optical size.
   const correction = identity?.seed === "agent-52" ? 0.94 : 1;
   const scale =
     Math.min(adjusted, (artwork.tile * (0.5 - PRIMARY_PORTRAIT_MARGIN)) / extent) * correction;

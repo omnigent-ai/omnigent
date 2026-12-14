@@ -8716,6 +8716,10 @@ describe("NewChatLandingScreen", () => {
       await screen.findByTestId("new-chat-landing-input");
       if (heading) expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(heading);
       else expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+      // An empty heading hides only the text; the brand logo still shows.
+      const greetingHeader = document.querySelector(".new-session-home-heading");
+      expect(greetingHeader).not.toBeNull();
+      expect(greetingHeader!.querySelector("svg, img")).not.toBeNull();
     },
   );
 

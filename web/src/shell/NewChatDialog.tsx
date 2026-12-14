@@ -7826,10 +7826,7 @@ function NewChatLandingContent({
         {floating ? null : onProjectHome ? (
           isMobileViewport && workspaceControls
         ) : showNewSessionHome ? (
-          <>
-            <NewSessionGreeting heading={heading} showGreeting={branding.heading === null} />
-            {isMobileViewport && workspaceControls}
-          </>
+          <NewSessionGreeting heading={heading} showGreeting={branding.heading === null} />
         ) : isPlainNewSession ? (
           <>
             <div className="new-session-home mb-6 min-h-0 w-full flex-1 overflow-y-auto">

@@ -15,6 +15,10 @@ describe("homepage avatar artwork", () => {
     expect(frames[AVATAR_DISSOLVE_STEPS / 2].frames[16].cells.every((role) => role === ".")).toBe(
       true,
     );
+    // The frames beside each endpoint still draw pixels, so the checks below are not vacuous.
+    for (const frame of [frames[1], frames.at(-2)!]) {
+      expect(frame.frames[16].cells.some((role) => role !== ".")).toBe(true);
+    }
     for (const frame of frames.slice(1, -1)) {
       const art = frame.frames[16];
       expect(art.cells).toHaveLength(art.tile * art.tile);
