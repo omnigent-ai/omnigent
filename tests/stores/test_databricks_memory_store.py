@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 from typing import cast
 
@@ -208,15 +209,15 @@ def test_unexpected_entry_identity_is_rejected_before_mutation(
     assert next(iter(managed_memory_api.entries.values())) == original
 
 
-@pytest.mark.parametrize("operation", ["get", "list", "search", "write", "delete"])
-@pytest.mark.parametrize(
-    ("status", "code", "expected"),
-    [
-        (401, "UNAUTHENTICATED", ErrorCode.INTERNAL_ERROR),
-        (403, "PERMISSION_DENIED", ErrorCode.UPSTREAM_PERMISSION_DENIED),
-    ],
-)
-def test_backend_auth_failures_are_explicit_and_do_not_expose_credentials(
+_AUTH_FAILURES = [
+    (401, "UNAUTHENTICATED", ErrorCode.INTERNAL_ERROR),
+    (403, "PERMISSION_DENIED", ErrorCode.UPSTREAM_PERMISSION_DENIED),
+]
+
+
+@pytest.mark.parametrize("operation", ["get", "list", "search"])
+@pytest.mark.parametrize(("status", "code", "expected"), _AUTH_FAILURES)
+def test_backend_read_auth_failures_are_explicit_and_do_not_expose_credentials(
     managed_memory_api: ManagedMemoryAPI,
     store: MemoryStore,
     operation: str,
@@ -231,6 +232,45 @@ def test_backend_auth_failures_are_explicit_and_do_not_expose_credentials(
 
     assert error.value.code == expected
     assert "private-test-credential" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("operation", "seeded", "failing_method"),
+    [
+        ("write", False, "POST"),
+        ("write", True, "PATCH"),
+        ("delete", True, "DELETE"),
+    ],
+    ids=["write-create", "write-update", "delete"],
+)
+@pytest.mark.parametrize(("status", "code", "expected"), _AUTH_FAILURES)
+def test_backend_mutation_auth_failures_are_explicit_and_do_not_expose_credentials(
+    managed_memory_api: ManagedMemoryAPI,
+    store: MemoryStore,
+    operation: str,
+    seeded: bool,
+    failing_method: str,
+    status: int,
+    code: str,
+    expected: ErrorCode,
+) -> None:
+    if seeded:
+        store.write(ALICE, "/p", "original")
+    entries_before = copy.deepcopy(managed_memory_api.entries)
+    requests_before = len(managed_memory_api.requests)
+    managed_memory_api.failure = status, code
+    managed_memory_api.fail_method = failing_method
+
+    with pytest.raises(OmnigentError) as error:
+        _operation(store, operation)
+
+    assert error.value.code == expected
+    assert "private-test-credential" not in str(error.value)
+    assert _calls(managed_memory_api, requests_before) == [
+        ("GET", 200 if seeded else 404),
+        (failing_method, status),
+    ]
+    assert managed_memory_api.entries == entries_before
 
 
 @pytest.mark.parametrize("operation", ["get", "list", "search", "write", "delete"])
