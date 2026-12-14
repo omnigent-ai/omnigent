@@ -125,6 +125,7 @@ from omnigent.stores.space_store import (
     SpaceFiles,
     StoreError,
 )
+from omnigent.stores.space_store.deadline import unfenced
 
 __all__ = [
     "DEFAULT_LIMITS",
@@ -1145,18 +1146,21 @@ class ImmutableDocumentStore:
             self._committed(
                 ref.collection, ref.doc_id, self._version_of(ref, revision), kind in _GONE
             )
-        if kind == _CREATE:
-            self._index_create(ref, operation_id, number)
-        if self._changes is not None and kind in _CHANGING:
-            # Noted once the revision is committed, so a reader never passes a note whose
-            # write is still pending. A crash in between is covered by the periodic re-read.
-            try:
-                self._changes.note(ref.collection)
-            except (StoreError, OSError):
-                # The write is committed; its change is left to the periodic re-read.
-                _log.warning(
-                    "could not note a committed change in %s", ref.collection, exc_info=True
-                )
+        # The write is committed: what follows is bookkeeping, run without the write's deadline
+        # and ownership fence, so a fence that ends now cannot fail a done write.
+        with unfenced():
+            if kind == _CREATE:
+                self._index_create(ref, operation_id, number)
+            if self._changes is not None and kind in _CHANGING:
+                # Noted once the revision is committed, so a reader never passes a note whose
+                # write is still pending. A crash in between is covered by the periodic re-read.
+                try:
+                    self._changes.note(ref.collection)
+                except (StoreError, OSError):
+                    # The write is committed; its change is left to the periodic re-read.
+                    _log.warning(
+                        "could not note a committed change in %s", ref.collection, exc_info=True
+                    )
         return self._result(ref, revision)
 
     @contextlib.contextmanager

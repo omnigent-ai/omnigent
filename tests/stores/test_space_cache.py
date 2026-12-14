@@ -9,14 +9,13 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from omnigent.stores.space_store import (
-    BatchResult,
     Conflict,
     CorruptData,
     NotFound,
@@ -593,7 +592,16 @@ def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_loc
     assert files.read_json("data/cards/a.json") == {"name": "A"}  # nothing survived the drop
 
 
-def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
+def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_deadline(
+    scope: LocalSpaceFiles,
+) -> None:
+    # Four writers join one batch behind a held flush: two plain creates, one of a file that
+    # exists, and one made under a fence whose deadline has passed. The pool runs them all, each
+    # under its own caller's fence, and only the conflicting and the expired write fail.
+    from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
+
+    scope.mkdirs("data/cards")
+    scope.create_json("data/cards/taken.json", {"by": "earlier"})
     commit = GroupCommit(linger_seconds=2.0)
     started = threading.Event()
     release = threading.Event()
@@ -608,32 +616,45 @@ def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
 
     outcomes: dict[str, str] = {}
 
-    def taken() -> None:
-        raise Conflict("taken")
-
-    def submit(name: str, operation: Callable[[], str]) -> None:
+    def submit(name: str, path: str, expired: bool = False) -> None:
+        fence = write_fence(-1.0) if expired else contextlib.nullcontext()
         try:
-            outcomes[name] = commit.run(operation)
+            with fence:
+                commit.run(lambda: scope.create_json(path, {"by": name}))
+            outcomes[name] = "written"
         except Conflict:
             outcomes[name] = "conflict"
+        except WriteDeadlineExceeded:
+            outcomes[name] = "past-deadline"
 
     writers = [
-        threading.Thread(target=submit, args=("one", lambda: "one")),
-        threading.Thread(target=submit, args=("bad", taken)),
-        threading.Thread(target=submit, args=("two", lambda: "two")),
+        threading.Thread(target=submit, args=("one", "data/cards/one.json")),
+        threading.Thread(target=submit, args=("taken", "data/cards/taken.json")),
+        threading.Thread(target=submit, args=("late", "data/cards/late.json", True)),
+        threading.Thread(target=submit, args=("two", "data/cards/two.json")),
     ]
     for writer in writers:
         writer.start()
-    # All three are admitted to the batch that waits behind the held flush before it is released.
+    # All four are admitted to the batch that waits behind the held flush before it is released.
     deadline = time.monotonic() + 10
-    while _batch_size(commit) < 3 and time.monotonic() < deadline:
+    while _batch_size(commit) < 4 and time.monotonic() < deadline:
         time.sleep(0.001)
-    assert _batch_size(commit) == 3
+    assert _batch_size(commit) == 4
     release.set()
     for thread in [holder, *writers]:
         thread.join(timeout=10)
 
-    assert outcomes == {"one": "one", "two": "two", "bad": "conflict"}
+    assert outcomes == {
+        "one": "written",
+        "two": "written",
+        "taken": "conflict",
+        "late": "past-deadline",
+    }
+    assert scope.read_json("data/cards/one.json") == {"by": "one"}
+    assert scope.read_json("data/cards/two.json") == {"by": "two"}
+    assert scope.read_json("data/cards/taken.json") == {"by": "earlier"}
+    with pytest.raises(NotFound):
+        scope.read_json("data/cards/late.json")
 
 
 def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together() -> None:
@@ -709,40 +730,42 @@ def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
     assert cache.cached_bytes() == 0
 
 
-class NativeBatchFiles(DelegatingFiles):
-    """A store that says it answers several reads in one call, as a remote store does; each
-    answer comes from the real local files, and each batch call's paths are recorded."""
+def _record_reads(monkeypatch: pytest.MonkeyPatch, root: Path) -> tuple[list[str], list[str]]:
+    """The files opened and the directories listed under *root*, relative to it, from here on:
+    what reached the store's filesystem."""
+    opened: list[str] = []
+    listed: list[str] = []
+    real_open, real_scandir = io.open, os.scandir
 
-    batches_reads = True
+    def recording_open(file: Any, *args: Any, **keywords: Any) -> Any:
+        if str(file).startswith(str(root)):
+            opened.append(str(Path(file).relative_to(root)))
+        return real_open(file, *args, **keywords)
 
-    def __init__(self, inner: SpaceFiles) -> None:
-        super().__init__(inner)
-        self.batches: list[tuple[str, list[str]]] = []
+    def recording_scandir(path: Any = ".") -> Any:
+        if str(path).startswith(str(root)):
+            listed.append(str(Path(path).relative_to(root)))
+        return real_scandir(path)
 
-    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        self.batches.append(("read", list(paths)))
-        return SpaceFiles.read_json_batch(self, paths)
-
-    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        self.batches.append(("list", list(paths)))
-        return SpaceFiles.list_paths_batch(self, paths)
+    monkeypatch.setattr(io, "open", recording_open)
+    monkeypatch.setattr(os, "scandir", recording_scandir)
+    return opened, listed
 
 
 def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_store(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(scope, "data/cards/a.json", {"name": "a"})
     _write(scope, "data/cards/b.json", {"name": "b"})
     _write(scope, "data/cards/broken.json", {"name": "broken"})
     scope.mkdirs("data/notes")
-    store = NativeBatchFiles(scope)
-    files = _cache().files(store, SPACE, SHARED)
-    assert files.batches_reads is True
+    files = _cache().files(scope, SPACE, SHARED)
     files.read_json("data/cards/a.json")
     # The store changes behind the cache: a hit answers with the old value, a miss with the new.
     _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A"})
     _write_behind_the_cache(scope, "data/cards/b.json", {"name": "B"})
     _write_behind_the_cache(scope, "data/cards/broken.json", "{not json")
+    opened, listed = _record_reads(monkeypatch, scope._root)
 
     paths = ["data/cards/a.json", "data/cards/b.json", "data/cards/gone.json"]
     results = files.read_json_batch([*paths, "data/cards/broken.json"])
@@ -750,35 +773,36 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     assert [r.value for r in results[:2]] == [{"name": "a"}, {"name": "B"}]
     assert isinstance(results[2].error, NotFound)
     assert isinstance(results[3].error, CorruptData)  # one path's failure leaves the rest
-    # One store call, for the misses only: the hit never reaches the store.
-    assert store.batches == [
-        ("read", ["data/cards/b.json", "data/cards/gone.json", "data/cards/broken.json"])
-    ]
-    store.batches.clear()
+    # Only the misses reached the store's files: the hit never did.
+    assert "data/cards/a.json" not in opened
+    assert {"data/cards/b.json", "data/cards/broken.json"} <= set(opened)
+    opened.clear()
     # The batch cached what it read, but not the failure: b answers from memory, and the
     # repaired file is read again.
     _write_behind_the_cache(scope, "data/cards/b.json", {"name": "b"})
     _write_behind_the_cache(scope, "data/cards/broken.json", {"name": "fixed"})
+    opened.clear()  # the writes behind the cache opened files too
     again = files.read_json_batch(["data/cards/b.json", "data/cards/broken.json"])
     assert [r.value for r in again] == [{"name": "B"}, {"name": "fixed"}]
-    assert store.batches == [("read", ["data/cards/broken.json"])]
-    store.batches.clear()
+    assert set(opened) == {"data/cards/broken.json"}
 
     # Listings are batched the same way, and a listing answered by the batch is cached.
-    listed = files.list_paths_batch(["data/cards", "data/notes"])
-    assert [r.value for r in listed] == [["a.json", "b.json", "broken.json"], []]
+    listed_now = files.list_paths_batch(["data/cards", "data/notes"])
+    assert [r.value for r in listed_now] == [["a.json", "b.json", "broken.json"], []]
     _write(scope, "data/notes/late.json", {"name": "late"})
+    listed.clear()
+    opened.clear()
     assert files.list_paths_batch(["data/notes"])[0].value == []
-    assert store.batches == [("list", ["data/cards", "data/notes"])]
-    store.batches.clear()
+    assert listed == []  # answered from memory
 
     # Inside a store lock a batch reads the store, so a lock holder sees the latest writes.
+    opened.clear()
     with files.exclusive("records"):
         held = files.read_json_batch(["data/cards/b.json"])
         held_listing = files.list_paths_batch(["data/notes"])
     assert held[0].value == {"name": "b"}
     assert held_listing[0].value == ["late.json"]
-    assert store.batches == [("read", ["data/cards/b.json"]), ("list", ["data/notes"])]
+    assert "data/cards/b.json" in opened and "data/notes" in listed
 
 
 def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_rejected(
@@ -858,27 +882,6 @@ def test_a_submission_failure_settles_every_caller_and_runs_the_submitted_ones(
     assert all(slot.done.is_set() for slot in slots)
     assert slots[0].result == 1
     assert isinstance(slots[1].error, RuntimeError) and isinstance(slots[2].error, RuntimeError)
-
-
-def test_a_batched_write_runs_under_its_callers_deadline() -> None:
-    from omnigent.stores.space_store.deadline import (
-        WriteDeadlineExceeded,
-        check_write_fence,
-        write_fence,
-    )
-    from omnigent.stores.space_store.group_commit import _Slot
-
-    commit = GroupCommit(workers=2)
-    # Both callers are queued in a batch from a thread with no fence: the pool runs them, and the
-    # fence each was created under must still apply to its own write.
-    with write_fence(-1.0):
-        expired = _Slot(check_write_fence)
-    open_slot = _Slot(lambda: "written")
-
-    commit._execute([expired, open_slot])
-
-    assert isinstance(expired.error, WriteDeadlineExceeded)
-    assert open_slot.result == "written"
 
 
 class FakeClock:
@@ -1000,14 +1003,6 @@ def _hold_the_next_read_after_its_bytes(
 
     monkeypatch.setattr(io, "open", opened)
     return taken, resume
-
-
-def _outcome(read) -> object:  # type: ignore[no-untyped-def]
-    """What a read answers: its value, or ``"absent"`` when the file is missing."""
-    try:
-        return read()
-    except NotFound:
-        return "absent"
 
 
 def test_an_entry_written_behind_the_owners_back_is_stale_until_the_max_age(
