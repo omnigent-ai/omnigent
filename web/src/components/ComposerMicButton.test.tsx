@@ -113,11 +113,11 @@ function installSpeechRecognition() {
   vi.stubGlobal("SpeechRecognition", FakeRecognition);
 }
 
-/** Build a SpeechRecognition `result` event carrying one final transcript. */
-function resultEvent(transcript: string) {
+/** Build a SpeechRecognition `result` event carrying one transcript. */
+function resultEvent(transcript: string, isFinal = true) {
   return {
     resultIndex: 0,
-    results: { length: 1, 0: { length: 1, isFinal: true, 0: { transcript } } },
+    results: { length: 1, 0: { length: 1, isFinal, 0: { transcript } } },
   };
 }
 
@@ -235,6 +235,41 @@ describe("ComposerMicButton", () => {
 
     act(() => handlers.result?.(resultEvent("  hello world  ")));
     expect(onTranscript).toHaveBeenCalledWith("hello world");
+  });
+
+  it("streams interim results into onInterim until the utterance is final", () => {
+    const onTranscript = vi.fn();
+    const onInterim = vi.fn();
+    let interimResults = false;
+    startSpy.mockImplementation(function (this: { interimResults: boolean }) {
+      interimResults = this.interimResults;
+    });
+    render(<ComposerMicButton onTranscript={onTranscript} onInterim={onInterim} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    act(() => handlers.start?.({}));
+    // A browser sends partial hypotheses only when the recognizer asks for them.
+    expect(interimResults).toBe(true);
+
+    act(() => handlers.result?.(resultEvent("hello wor", false)));
+    expect(onInterim).toHaveBeenLastCalledWith("hello wor");
+    expect(onTranscript).not.toHaveBeenCalled();
+
+    act(() => handlers.result?.(resultEvent("hello world")));
+    expect(onTranscript).toHaveBeenCalledWith("hello world");
+    expect(onInterim).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a partial the recognizer ends without finalizing", () => {
+    const onTranscript = vi.fn();
+    render(<ComposerMicButton onTranscript={onTranscript} onInterim={vi.fn()} />);
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    fireEvent.click(button);
+    act(() => handlers.start?.({}));
+    act(() => handlers.result?.(resultEvent("almost done", false)));
+
+    fireEvent.click(button);
+    act(() => handlers.end?.({}));
+    expect(onTranscript).toHaveBeenCalledWith("almost done");
   });
 
   it("does not emit a transcript while the composer is disabled", () => {

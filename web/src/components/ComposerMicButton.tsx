@@ -82,12 +82,10 @@ export interface ComposerMicButtonProps {
   onTranscript: (text: string) => void;
   className?: string;
   /**
-   * Streaming partial transcripts (server dictation only): called with the
-   * revisable in-progress utterance as it forms, and with "" when the take
-   * ends without finalizing it. Utterances that do finalize arrive via
-   * onTranscript, which supersedes the pending interim. When absent, the
-   * server path still works but only finals are inserted — the same
-   * behavior the Web Speech path has always had.
+   * Streaming partial transcripts: called with the revisable in-progress
+   * utterance as it forms, and with "" when the take ends without finalizing
+   * it. Utterances that do finalize arrive via onTranscript, which supersedes
+   * the pending interim. When absent, only finals are inserted.
    */
   onInterim?: (text: string) => void;
   disabled?: boolean;
@@ -191,9 +189,9 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // Lets the mount-time Web Speech error handler start the fallback take
   // without closing over toggleServer's identity.
   const toggleServerRef = useRef<() => Promise<void>>(async () => {});
-  // Latest server partial for the current take, so a crash can preserve what
-  // was spoken instead of blanking it. Set on each partial, cleared on final,
-  // and reset when a take starts so a stale partial can't resurrect.
+  // Latest partial for the current take, so a crash or a recognizer that ends
+  // early can preserve what was spoken instead of blanking it. Set on each
+  // partial, cleared on final, and reset when a take starts.
   const interimRef = useRef("");
   // Web Speech take the user has started and not stopped. While set, a
   // recognizer that ends on its own is restarted rather than ending the take.
@@ -223,7 +221,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     const recognition = new Ctor();
     // Ask for one long take; handleEnd restarts browsers that end it anyway.
     recognition.continuous = true;
-    recognition.interimResults = false;
+    // Interim results show words while the user speaks, not only after a pause.
+    recognition.interimResults = true;
     recognition.lang = lang;
 
     // A dead recognizer keeps firing start/end/error after the take has
@@ -244,6 +243,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         return;
       }
       discardingRef.current = false;
+      interimRef.current = "";
       setError(null);
       setIsListening(true);
       // Snapshot point: let the parent record the text so Esc can revert to it.
@@ -281,6 +281,13 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     const handleEnd = () => {
       if (serverTakeOwnsState()) return;
       transitionRef.current = false;
+      // A recognizer can end before finalizing its last words; keep them.
+      const pending = interimRef.current;
+      interimRef.current = "";
+      if (pending && !discardingRef.current) {
+        if (disabledRef.current) onInterimRef.current?.("");
+        else onTranscriptRef.current(pending);
+      }
       if (restartTake()) return;
       webSpeechTakeRef.current = null;
       setIsListening(false);
@@ -318,16 +325,22 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       if (disabledRef.current || discardingRef.current) return;
       const speechEvent = event as SpeechRecognitionEventLike;
       let finalTranscript = "";
+      let interimTranscript = "";
       for (let i = speechEvent.resultIndex; i < speechEvent.results.length; i += 1) {
         const result = speechEvent.results[i];
-        if (result.isFinal) {
-          finalTranscript += result[0]?.transcript ?? "";
-        }
+        const transcript = result[0]?.transcript ?? "";
+        if (result.isFinal) finalTranscript += transcript;
+        else interimTranscript += transcript;
       }
       const trimmed = finalTranscript.trim();
-      if (!trimmed) return;
-      if (webSpeechTakeRef.current) webSpeechTakeRef.current.lastSpeechAt = Date.now();
-      onTranscriptRef.current(trimmed);
+      const interim = interimTranscript.trim();
+      if ((trimmed || interim) && webSpeechTakeRef.current) {
+        webSpeechTakeRef.current.lastSpeechAt = Date.now();
+      }
+      if (trimmed) onTranscriptRef.current(trimmed);
+      // A final already replaced the previous partial; otherwise revise it.
+      if (interim || (!trimmed && interimRef.current)) onInterimRef.current?.(interim);
+      interimRef.current = interim;
     };
 
     recognition.addEventListener("start", handleStart);
