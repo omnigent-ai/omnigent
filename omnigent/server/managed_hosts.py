@@ -1086,15 +1086,23 @@ class ManagedSandboxDeployment:
     factory_project_enabled: Callable[[str | None], bool] | None = None
 
     def factory_provider(
-        self, provider: str | None, owner: str, project_id: str | None
+        self,
+        provider: str | None,
+        owner: str,
+        project_id: str | None,
+        *,
+        factory_active: bool | None = None,
     ) -> str | None:
         """Select an allowed Factory provider while preserving explicit and recorded choices."""
         allowed = self.factory_allowed_providers
-        if (
-            allowed is None
-            or self.factory_project_enabled is None
-            or not self.factory_project_enabled(project_id)
-        ):
+        if allowed is None:
+            return provider
+        if factory_active is None:
+            factory_active = (
+                self.factory_project_enabled is not None
+                and self.factory_project_enabled(project_id)
+            )
+        if not factory_active:
             return provider
         if provider is not None:
             if provider in allowed:

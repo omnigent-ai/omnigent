@@ -2569,6 +2569,11 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         ("profile-scheduled", True, ("provider-a",), False, None, "provider-a"),
         ("policy-error", True, ("provider-a",), False, None, None),
         ("gate-once", True, ("provider-a",), False, None, "provider-a"),
+        ("profile-explicit", True, ("provider-a",), False, "provider-b", None),
+        ("profile-inherited", True, ("provider-a",), False, None, None),
+        ("multipart", True, ("provider-a",), False, "provider-b", None),
+        ("profile-project-read", True, ("provider-a",), False, None, "provider-a"),
+        ("profile-fork", True, ("provider-a",), False, "provider-b", None),
     ],
     ids=[
         "closed-refused",
@@ -2587,6 +2592,11 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         "profile-scheduled",
         "policy-error",
         "gate-once",
+        "profile-explicit",
+        "profile-inherited",
+        "multipart",
+        "profile-project-read",
+        "profile-fork",
     ],
 )
 async def test_factory_provider_launch_policy(
@@ -2648,8 +2658,60 @@ async def test_factory_provider_launch_policy(
         SqlAlchemyFactorySettingsStore(db_uri).update(
             project_id, actor_user_id=_OWNER, changes={"enabled": True}
         )
-    if source in ("create", "profile-create"):
-        response = await env.create("json", project_id=project_id, sandbox_provider=provider)
+    if source in ("profile-inherited", "profile-fork"):
+        parent = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
+        assert parent.status_code == 201, parent.text
+        parent_id = parent.json()["id"]
+        env.catalog.bind_session(
+            parent_id, env.catalog.resolve("build", provider="provider-b", user_id=_OWNER)
+        )
+        if source == "profile-fork":
+            env.conversations.set_conversation_project(parent_id, project_id)
+    if source == "profile-project-read":
+        project_reads = Mock(wraps=env.app.state.factory.project)
+        monkeypatch.setattr(env.app.state.factory, "project", project_reads)
+    if source in (
+        "create",
+        "profile-create",
+        "profile-explicit",
+        "profile-inherited",
+        "multipart",
+        "profile-project-read",
+        "profile-fork",
+    ):
+        before = env.persisted()
+        metadata = {"project_id": project_id, "sandbox_provider": provider}
+        if source in ("profile-explicit", "profile-fork"):
+            metadata["sandbox_profile_id"] = "build"
+        if source == "profile-inherited":
+            metadata["parent_session_id"] = parent_id
+        if source == "profile-fork":
+            response = await env.client.post(
+                f"/v1/sessions/{parent_id}/fork",
+                json={
+                    "host_type": "managed",
+                    "sandbox_provider": provider,
+                    "sandbox_profile_id": "build",
+                },
+            )
+        else:
+            response = await env.create(
+                "multipart" if source == "multipart" else "json", **metadata
+            )
+        if expected is None:
+            assert response.status_code == 400, response.text
+            assert env.persisted() == before
+            assert env.recording.allocations == []
+            reason = (
+                "No sandbox provider allowed for Factory projects could start for this owner"
+                if provider is None and source != "profile-inherited"
+                else (
+                    "Sandbox provider 'provider-b' isn't allowed for Factory projects "
+                    "in this deployment"
+                )
+            )
+            assert reason in response.text
+            return
         assert response.status_code == 201, response.text
         session_id = response.json()["id"]
         launch = env.app.state.managed_launches.get(session_id)
@@ -2691,6 +2753,8 @@ async def test_factory_provider_launch_policy(
     assert launch.settled.is_set()
     if source == "gate-once":
         assert lead_reads.call_count == 1
+    if source == "profile-project-read":
+        assert project_reads.call_count == 1
     if profiles_on:
         assert env.catalog.get_session_snapshot(session_id)["provider"] == "provider-a"
         assert bindings.call_args_list

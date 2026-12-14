@@ -14066,6 +14066,7 @@ async def _create_session_from_existing_agent(
             project_identity_id=role_session.identity_id,
         )
     body = project_resolution.body
+    launch_project = project_resolution.project
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
     identity_expected = project_resolution.project_identity_active_session_id
@@ -14106,6 +14107,7 @@ async def _create_session_from_existing_agent(
         )
         if source_project is not None:
             project_id = created_by_project_id
+            launch_project = source_project
     creation_metadata(
         parent_session_id=body.parent_session_id,
         host_type=body.host_type,
@@ -14245,7 +14247,11 @@ async def _create_session_from_existing_agent(
         )
     else:
         sandbox_profile = await prepare_profile(
-            request, body, user_id=user_id, inherited_session_id=body.parent_session_id
+            request,
+            body,
+            user_id=user_id,
+            inherited_session_id=body.parent_session_id,
+            project=launch_project,
         )
     if sandbox_profile is not None and body.host_type == "managed":
         body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 
@@ -12,6 +12,9 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores import ConversationStore
+
+if TYPE_CHECKING:
+    from omnigent.entities import Project
 
 _logger = logging.getLogger(__name__)
 
@@ -22,9 +25,47 @@ async def prepare_profile(
     *,
     user_id: str | None = None,
     inherited_session_id: str | None = None,
+    project: Project | None = None,
 ) -> dict[str, Any] | None:
     """Resolve a selection, inherit an already-authorized session's, or use the default."""
     catalog = getattr(request.app.state, "sandbox_profiles", None)
+    snapshot = (
+        await asyncio.to_thread(catalog.get_session_snapshot, inherited_session_id)
+        if catalog is not None
+        and body.sandbox_profile_id is None
+        and inherited_session_id is not None
+        and (
+            getattr(body, "parent_session_id", None) is not None
+            or getattr(body, "side_chat", False)
+        )
+        else None
+    )
+    provider = body.sandbox_provider
+    deployment = getattr(request.app.state, "sandbox_config", None)
+    if (
+        body.host_type == "managed"
+        and deployment is not None
+        and getattr(deployment, "factory_allowed_providers", None) is not None
+    ):
+        if body.sandbox_profile_id is not None:
+            provider = provider or deployment.default.provider
+        elif snapshot is not None:
+            provider = provider or snapshot["provider"]
+        factory = getattr(request.app.state, "factory", None)
+        active = None
+        if project is not None:
+            active = (
+                factory is not None
+                and factory.may_be_enabled()
+                and await asyncio.to_thread(factory.project_active, project)
+            )
+        provider = await asyncio.to_thread(
+            deployment.factory_provider,
+            provider,
+            user_id or RESERVED_USER_LOCAL,
+            project.id if project is not None else getattr(body, "project_id", None),
+            factory_active=active,
+        )
     if body.sandbox_profile_id is not None:
         if catalog is None:
             raise OmnigentError("Sandbox profiles are unavailable", code=ErrorCode.INVALID_INPUT)
@@ -32,32 +73,19 @@ async def prepare_profile(
             catalog.resolve,
             body.sandbox_profile_id,
             expected_revision=body.sandbox_profile_revision,
-            provider=body.sandbox_provider,
+            provider=provider,
             user_id=user_id,
         )
     if catalog is None:
         deployment = getattr(request.app.state, "sandbox_config", None)
         if body.host_type == "managed" and deployment is not None:
-            entry = (
-                deployment.for_provider(body.sandbox_provider)
-                if body.sandbox_provider
-                else deployment.default
-            )
+            entry = deployment.for_provider(provider) if provider else deployment.default
             if entry is not None and entry.managed_launch_supported and entry.manages_profiles:
                 raise OmnigentError(
                     "This provider requires sandbox profiles; enable the sandbox_profiles feature",
                     code=ErrorCode.INVALID_INPUT,
                 )
         return None
-    snapshot = (
-        await asyncio.to_thread(catalog.get_session_snapshot, inherited_session_id)
-        if inherited_session_id is not None
-        and (
-            getattr(body, "parent_session_id", None) is not None
-            or getattr(body, "side_chat", False)
-        )
-        else None
-    )
     if snapshot is not None:
         snapshot = await asyncio.to_thread(catalog.inherit_snapshot, snapshot, user_id)
         if body.sandbox_provider not in (None, snapshot["provider"]):
@@ -66,15 +94,6 @@ async def prepare_profile(
                 code=ErrorCode.INVALID_INPUT,
             )
     elif body.host_type == "managed":
-        provider = body.sandbox_provider
-        deployment = getattr(request.app.state, "sandbox_config", None)
-        if deployment is not None and deployment.factory_allowed_providers is not None:
-            provider = await asyncio.to_thread(
-                deployment.factory_provider,
-                provider,
-                user_id or RESERVED_USER_LOCAL,
-                getattr(body, "project_id", None),
-            )
         snapshot = await asyncio.to_thread(catalog.default_selection, provider, user_id=user_id)
         if snapshot is None:
             await asyncio.to_thread(catalog.require_selection, provider, user_id=user_id)

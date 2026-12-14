@@ -2752,6 +2752,7 @@ def register_core_routes(
             parsed_metadata,
             user_id=user_id,
             inherited_session_id=parsed_metadata.parent_session_id,
+            project=project_resolution.project,
         )
         if sandbox_profile is not None and parsed_metadata.host_type == "managed":
             parsed_metadata = parsed_metadata.model_copy(
@@ -6081,12 +6082,15 @@ def register_core_routes(
             )
         continuation_cap = continuation_level_cap(source) if continue_source else None
 
-        sandbox_profile = await prepare_profile(
-            request, body, user_id=user_id, inherited_session_id=source_id
-        )
-        if sandbox_profile is not None and body.host_type == "managed":
-            body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
-
+        deployment = getattr(request.app.state, "sandbox_config", None)
+        factory_admission = getattr(deployment, "factory_allowed_providers", None) is not None
+        sandbox_profile = None
+        if not factory_admission:
+            sandbox_profile = await prepare_profile(
+                request, body, user_id=user_id, inherited_session_id=source_id
+            )
+            if sandbox_profile is not None and body.host_type == "managed":
+                body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
         from omnigent.server.routes.sandbox_inference import (
             actual_harness,
             configured_snapshot,
@@ -6558,6 +6562,7 @@ def register_core_routes(
         # semantics. A shared source's foreign project retains the historical
         # terminal behavior: silently leave the fork unfiled.
         fork_project_id = None
+        fork_project = None
         from omnigent.server.routes._session_create_validation import (
             resolve_project_session_create,
         )
@@ -6602,6 +6607,18 @@ def register_core_routes(
                 raise
         else:
             fork_project_id = fork_resolution.project_id
+            fork_project = fork_resolution.project
+
+        if factory_admission:
+            sandbox_profile = await prepare_profile(
+                request,
+                body,
+                user_id=user_id,
+                inherited_session_id=source_id,
+                project=fork_project,
+            )
+            if sandbox_profile is not None and body.host_type == "managed":
+                body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
 
         # The deep-copied items reference the source's session-scoped file
         # resources by raw file_id (attachment blocks are persisted
