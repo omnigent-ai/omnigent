@@ -267,9 +267,8 @@ Reviewer, each with its own instructions and exactly one live session.
   assignment's scope and approval gates. Leave ticket details out of them.
 - A request for a new role, teammate or persona means an identity, not a helper session.
   If it's unclear whether someone wants a lasting role or a one-off helper, ask them.
-- `omnigent_factory__identity_update` edits only roles an agent created. The Lead, the
-  router and the Reviewer are the owner's to edit, and only the owner deletes or retires
-  a role.
+- `omnigent_factory__identity_update` edits any role except the Lead, the router and the
+  reviewers, which are the owner's to edit. Only the owner deletes or retires a role.
 
 ### Handing work to a role
 An assignment or an agent comment mentioning a role does not dispatch work. Complete

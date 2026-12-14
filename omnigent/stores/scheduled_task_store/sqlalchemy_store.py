@@ -1058,39 +1058,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
 
-    def scan_tasks_page(
-        self,
-        *,
-        after: tuple[int, str] | None = None,
-        limit: int = 100,
-    ) -> builtins.list[tuple[int, str, str | None, str]]:
-        """See base class. Raw primary-key batches; the caller filters."""
-        if not 1 <= limit <= 500:
-            raise ValueError("limit must be between 1 and 500")
-        stmt = (
-            select(
-                SqlScheduledTask.workspace_id,
-                SqlScheduledTask.id,
-                SqlScheduledTask.session_id,
-                SqlScheduledTask.state,
-            )
-            .order_by(asc(SqlScheduledTask.workspace_id), asc(SqlScheduledTask.id))
-            .limit(limit)
-        )
-        if after is not None:
-            stmt = stmt.where(
-                keyset_after(
-                    self._engine.dialect.name,
-                    (SqlScheduledTask.workspace_id, SqlScheduledTask.id),
-                    after,
-                )
-            )
-        with self._session("scan_tasks") as session:
-            return [
-                (row.workspace_id, row.id, row.session_id, decode_scheduled_task_state(row.state))
-                for row in session.execute(stmt).all()
-            ]
-
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
     ) -> tuple[builtins.list[ScheduledTask], str | None]:
@@ -2025,6 +1992,70 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
 
         return run_write_transaction(self._session_immediate, "fail_stale_task_runs", write)
+
+    def list_failed_runs(
+        self, scheduled_task_id: str, *, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """Up to *limit* of a task's ``failed`` runs, newest first.
+
+        One task-status index seek per trigger kind, merged, so the read never walks the
+        task's other runs.
+        """
+        failed_code = encode_scheduled_task_run_status("failed")
+        runs: builtins.list[ScheduledTaskRun] = []
+        with self._session("list_failed_task_runs") as session:
+            for kind in (None, *SCHEDULED_TASK_RUN_TRIGGER_KIND.values()):
+                stmt = (
+                    select(SqlScheduledTaskRun)
+                    .where(
+                        SqlScheduledTaskRun.workspace_id == current_workspace_id(),
+                        SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id,
+                        SqlScheduledTaskRun.status == failed_code,
+                        SqlScheduledTaskRun.trigger_kind.is_(None)
+                        if kind is None
+                        else SqlScheduledTaskRun.trigger_kind == kind,
+                    )
+                    .order_by(desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id))
+                    .limit(limit)
+                )
+                runs.extend(_run_to_entity(row) for row in session.execute(stmt).scalars())
+        runs.sort(key=lambda run: (run.scheduled_at, run.id), reverse=True)
+        return runs[:limit]
+
+    def get_in_flight_run_for_conversation(
+        self, conversation_id: str, *, running_since: int
+    ) -> ScheduledTaskRun | None:
+        """The conversation's starting or running run, held until *running_since* ages it out.
+
+        Recovery can keep a starting run open past its lease while its launch is unsettled, so
+        the stale-run cutoff, not the lease, bounds both statuses.
+        """
+        starting_code = encode_scheduled_task_run_status("starting")
+        running_code = encode_scheduled_task_run_status("running")
+        with self._session("select_in_flight_run_by_conversation") as session:
+            stmt = (
+                select(SqlScheduledTaskRun)
+                .where(
+                    SqlScheduledTaskRun.workspace_id == current_workspace_id(),
+                    SqlScheduledTaskRun.conversation_id == conversation_id,
+                    SqlScheduledTaskRun.status.in_((starting_code, running_code)),
+                )
+                .limit(_RUNNING_RUN_READ_LIMIT)
+            )
+            rows = list(session.execute(stmt).scalars())
+            fresh = next((row for row in rows if _began(row) > running_since), None)
+            if fresh is not None:
+                return _run_to_entity(fresh)
+            if len(rows) < _RUNNING_RUN_READ_LIMIT:
+                return None
+            # A full page of stale runs could hide a fresh one: busy, and clear one page.
+            busy = _run_to_entity(rows[0])
+            stale_task = next(
+                (row.scheduled_task_id for row in rows if row.status == running_code), None
+            )
+        if stale_task is not None:
+            self.has_unfinished_run(stale_task, running_since=running_since)
+        return busy
 
     def get_running_run_by_conversation(self, conversation_id: str) -> ScheduledTaskRun | None:
         """Return the ``running`` run for a conversation, or ``None``.
