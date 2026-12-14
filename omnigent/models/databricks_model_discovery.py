@@ -561,16 +561,21 @@ def select_servable_model(requested: str, servable: Iterable[str]) -> str | None
         selected service is never swapped for a differently-spelled sibling.
         Ties below the exact match resolve in fold order — the prefix/dot
         fold first, then the catalog-leaf fold for ids a workspace lists
-        under a full Unity Catalog name.
+        under a full Unity Catalog name. The leaf tier never matches two
+        differently-qualified ids against each other, so a request naming
+        a service the workspace does not serve passes through for the
+        caller to decline.
     """
     from omnigent.models.codex_model_vocabulary import (
         catalog_leaf_model_id,
         comparable_model_id,
+        is_catalog_qualified,
     )
 
     wanted = comparable_model_id(requested)
     leaf = catalog_leaf_model_id(requested)
     exact = requested.strip().lower()
+    requested_qualified = is_catalog_qualified(requested)
     folded: str | None = None
     leafed: str | None = None
     for model_id in servable:
@@ -578,6 +583,10 @@ def select_servable_model(requested: str, servable: Iterable[str]) -> str | None
             return model_id
         if folded is None and comparable_model_id(model_id) == wanted:
             folded = model_id
-        if leafed is None and catalog_leaf_model_id(model_id) == leaf:
+        if (
+            leafed is None
+            and catalog_leaf_model_id(model_id) == leaf
+            and not (requested_qualified and is_catalog_qualified(model_id))
+        ):
             leafed = model_id
     return folded if folded is not None else leafed

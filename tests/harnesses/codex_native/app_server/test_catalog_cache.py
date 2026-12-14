@@ -402,10 +402,16 @@ def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
         for row in mark_launch_default(list(reversed(rows)), "my_catalog.default.glm-5-3")
     ] == [True, None]
     # A route-spelled pin still marks the only row naming that model.
-    leafed = [{"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}]
+    leafed: list[dict[str, object]] = [
+        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}
+    ]
     assert [row.get("isDefault") for row in mark_launch_default(leafed, "system.ai.glm-5-3")] == [
         True
     ]
+    # A pin naming an unlisted custom service marks no default at all.
+    assert [
+        row.get("isDefault") for row in mark_launch_default(leafed, "beta.default.glm-5-3")
+    ] == [None]
 
 
 @pytest.mark.parametrize("reprobe", [False, True])

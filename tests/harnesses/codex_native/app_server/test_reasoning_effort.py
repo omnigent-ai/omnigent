@@ -127,6 +127,17 @@ def test_effort_uses_the_entry_spelled_like_the_running_model() -> None:
         == "high"
     )
     assert app_server.clamp_codex_effort_for_model("xhigh", "system.ai.glm-5-3", catalog) == "low"
+    # A service no listed entry names borrows no other catalog's ladder.
+    custom_only = [
+        {
+            "id": "alpha.models.glm-5-3",
+            "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
+        }
+    ]
+    assert (
+        app_server.clamp_codex_effort_for_model("ultra", "beta.default.glm-5-3", custom_only)
+        == "ultra"
+    )
 
 
 @pytest.mark.parametrize(

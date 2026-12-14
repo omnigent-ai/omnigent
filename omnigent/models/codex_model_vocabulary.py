@@ -69,25 +69,31 @@ _CATALOG_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
 _CATALOG_SCHEMA_SEGMENT_RE = re.compile(r"[a-z0-9_]+")
 
 
-def _strip_catalog_schema_prefix(bare: str) -> str:
-    """Drop a leading ``<catalog>.<schema>.`` from a bare model id.
+def _split_catalog_schema_prefix(bare: str) -> tuple[str | None, str]:
+    """Split a bare id's leading ``<catalog>.<schema>.`` off, when it has both.
 
-    A workspace whose model services live in a Unity Catalog schema other than
-    system.ai lists the same model under its full three-part name, so
+    A workspace whose model services live in a Unity Catalog schema other
+    than system.ai lists the same model under its full three-part name, so
     ``my_catalog.default.glm-5-3`` and ``system.ai.glm-5-3`` name one model.
     Only two plain identifier segments qualify: anything else (a codex slug,
-    a two-segment id, a segment with a hyphen) is returned unchanged.
+    a two-segment id, a segment with a hyphen) is returned unsplit.
 
     :param bare: A lower-cased id with the catalog prefix already stripped.
-    :returns: The id without its leading catalog and schema, when it has both.
+    :returns: ``("<catalog>.<schema>", model_id)`` when both leading segments
+        are plain identifiers, else ``(None, bare)``.
     """
     catalog, dot, rest = bare.partition(".")
     if not dot or _CATALOG_SCHEMA_SEGMENT_RE.fullmatch(catalog) is None:
-        return bare
+        return None, bare
     schema, dot, model_id = rest.partition(".")
     if not dot or _CATALOG_SCHEMA_SEGMENT_RE.fullmatch(schema) is None or not model_id:
-        return bare
-    return model_id
+        return None, bare
+    return f"{catalog}.{schema}", model_id
+
+
+def _strip_catalog_schema_prefix(bare: str) -> str:
+    """Drop a leading ``<catalog>.<schema>.`` from a bare model id."""
+    return _split_catalog_schema_prefix(bare)[1]
 
 
 #: A bare gpt id, split into family, major, optional minor, and optional
@@ -171,6 +177,27 @@ def catalog_leaf_model_id(model: str) -> str:
     return _strip_catalog_schema_prefix(bare).replace(".", "-")
 
 
+def is_catalog_qualified(model: str) -> bool:
+    """Whether *model* carries its own ``<catalog>.<schema>.`` qualification.
+
+    The system route and the ``databricks-`` endpoint prefix are deployment
+    spellings of a model, not the service's own qualification, so they do
+    not count. Two differently-qualified ids name different services even
+    when their leaves match, so the row selectors' leaf tier never matches
+    one against the other.
+
+    :param model: Any model id, catalog or codex spelling.
+    :returns: ``True`` for ``"my_catalog.default.glm-5-3"``, ``False`` for
+        ``"system.ai.glm-5-3"`` and ``"glm-5-3"``.
+    """
+    bare = model.strip().lower().removesuffix("[1m]")
+    for prefix in _CATALOG_PREFIXES:
+        if bare.startswith(prefix):
+            bare = bare[len(prefix) :]
+            break
+    return _split_catalog_schema_prefix(bare)[0] is not None
+
+
 def codex_spawn_model(model: str) -> str | None:
     """Translate a servable model id into codex's ``spawn_agent`` slug.
 
@@ -235,7 +262,10 @@ def codex_reachable_model_slug(
         the row it named, whichever order the list carries. Ties below the
         exact match resolve in fold order — the prefix/dot fold first, then
         the catalog-leaf fold — so a same-service alias still beats a
-        different-catalog leaf match.
+        different-catalog leaf match. The leaf tier never matches two
+        differently-qualified ids against each other
+        (:func:`is_catalog_qualified`): a pick naming a service the list
+        does not carry is a decline, not a substitute.
     """
     if not isinstance(model, str) or not model.strip():
         return None
@@ -243,6 +273,7 @@ def codex_reachable_model_slug(
     exact = pick.lower()
     target = comparable_model_id(pick)
     leaf = catalog_leaf_model_id(pick)
+    pick_qualified = is_catalog_qualified(pick)
     folded: str | None = None
     leafed: str | None = None
     for option in options:
@@ -261,6 +292,10 @@ def codex_reachable_model_slug(
                 return slug.strip()
             if folded is None and comparable_model_id(spelling) == target:
                 folded = slug.strip()
-            if leafed is None and catalog_leaf_model_id(spelling) == leaf:
+            if (
+                leafed is None
+                and catalog_leaf_model_id(spelling) == leaf
+                and not (pick_qualified and is_catalog_qualified(spelling))
+            ):
                 leafed = slug.strip()
     return folded if folded is not None else leafed

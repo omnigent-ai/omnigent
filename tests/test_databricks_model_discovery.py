@@ -515,6 +515,18 @@ def test_select_servable_model_folds_a_catalog_qualified_request() -> None:
     assert select_servable_model("databricks-glm-5-3", both) == "system.ai.glm-5-3"
 
 
+def test_select_servable_model_does_not_substitute_a_custom_catalog_service() -> None:
+    """A request naming an unlisted custom service passes through, unresolved.
+
+    Two differently-qualified ids sharing a leaf are distinct services; the
+    caller then sends the request untouched so the gateway's own error
+    surfaces instead of a silent substitution.
+    """
+    from omnigent.models.databricks_model_discovery import select_servable_model
+
+    assert select_servable_model("beta.default.glm-5-3", ["alpha.models.glm-5-3"]) is None
+
+
 def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback() -> None:
     """Gemini discovery honors declared Gemini wire types and falls back on legacy listings."""
     from omnigent.models.databricks_model_discovery import discover_databricks_gemini_models

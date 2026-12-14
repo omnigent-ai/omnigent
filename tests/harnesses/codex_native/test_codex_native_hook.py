@@ -1459,6 +1459,34 @@ def test_apply_thread_model_switches_between_distinct_qualified_services(
     )
 
 
+def test_apply_thread_model_declines_a_routed_service_the_pane_does_not_list(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A routed custom service with only another catalog's leaf listed declines.
+
+    Sharing a leaf does not make one service serveable as the other, so the
+    switch is refused — the pane keeps its own model and the reason is said
+    out loud, the same outcome a pane predating this vocabulary had.
+    """
+    codex_home_for_bridge_dir(bridge_dir).mkdir(parents=True, exist_ok=True)
+    catalog: list[dict[str, object]] = [
+        {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"}
+    ]
+    client = _install_fake_client(monkeypatch, _FakeAppServerClient(catalog))
+
+    declined = codex_native_hook._apply_thread_model(
+        bridge_dir, "beta.default.glm-5-3", current_model="alpha.models.glm-5-3"
+    )
+
+    assert declined is not None
+    assert "not in this pane's catalog" in declined
+    # The catalog was read, and no switch was requested.
+    assert client.requests == [("model/list", {"includeHidden": True})]
+    assert client.closed is True
+
+
 def test_apply_thread_model_declines_when_the_catalog_cannot_be_read(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,

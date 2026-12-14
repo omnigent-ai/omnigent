@@ -14,6 +14,7 @@ from omnigent.models.codex_model_vocabulary import (
     codex_reachable_model_slug,
     codex_spawn_model,
     comparable_model_id,
+    is_catalog_qualified,
 )
 from omnigent.util.reasoning_effort import clamp_effort_for_model
 
@@ -234,6 +235,32 @@ def test_a_comparable_alias_beats_an_earlier_leaf_match() -> None:
         {"id": "system.ai.glm-5-3", "model": "system.ai.glm-5-3"},
     ]
     assert codex_reachable_model_slug("databricks-glm-5-3", rows) == "system.ai.glm-5-3"
+
+
+def test_is_catalog_qualified_distinguishes_deployment_spellings() -> None:
+    """Only a service's own ``<catalog>.<schema>.`` counts as qualification."""
+    assert is_catalog_qualified("my_catalog.default.glm-5-3")
+    assert is_catalog_qualified("MAIN.DEFAULT.GLM-5-3")
+    # The route and endpoint prefixes are deployment spellings, not services.
+    assert not is_catalog_qualified("system.ai.glm-5-3")
+    assert not is_catalog_qualified("databricks-glm-5-3")
+    assert not is_catalog_qualified("glm-5-3")
+    # Two segments name no schema-qualified service.
+    assert not is_catalog_qualified("my_catalog.glm-5-3")
+
+
+def test_a_leaf_match_never_crosses_custom_catalogs() -> None:
+    """A pick naming an unlisted custom service declines, not substitutes.
+
+    Two differently-qualified ids sharing a leaf are distinct services, so
+    the leaf tier must not hand one back for the other.
+    """
+    only_alpha = [{"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"}]
+    assert codex_reachable_model_slug("beta.default.glm-5-3", only_alpha) is None
+    # A pick the deployment itself spells (route, endpoint, or bare) still
+    # folds onto the custom-qualified row listing the same leaf.
+    for pick in ("system.ai.glm-5-3", "databricks-glm-5-3", "glm-5-3"):
+        assert codex_reachable_model_slug(pick, only_alpha) == "alpha.models.glm-5-3"
 
 
 def test_an_id_no_row_names_is_not_reachable() -> None:

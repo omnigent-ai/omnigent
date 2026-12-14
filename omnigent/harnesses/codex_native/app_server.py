@@ -847,7 +847,9 @@ def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object]
     the entry the running spelling declares — its own ladder or upgrade.
     Ties below the exact match resolve in fold order — the prefix/dot fold
     first, then the catalog-leaf fold for ids a workspace lists under a
-    full Unity Catalog name.
+    full Unity Catalog name. The leaf tier never matches two
+    differently-qualified ids against each other, so a model the catalog
+    does not carry lends no other service's ladder.
     """
     if isinstance(catalog, dict):
         models = catalog.get("models")
@@ -858,11 +860,13 @@ def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object]
     from omnigent.models.codex_model_vocabulary import (
         catalog_leaf_model_id,
         comparable_model_id,
+        is_catalog_qualified,
     )
 
     model_key = comparable_model_id(model)
     leaf = catalog_leaf_model_id(model)
     exact = model.strip().lower()
+    model_qualified = is_catalog_qualified(model)
     folded: dict[str, object] | None = None
     leafed: dict[str, object] | None = None
     for entry in models:
@@ -876,7 +880,11 @@ def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object]
                 return entry
             if folded is None and comparable_model_id(name) == model_key:
                 folded = entry
-            if leafed is None and catalog_leaf_model_id(name) == leaf:
+            if (
+                leafed is None
+                and catalog_leaf_model_id(name) == leaf
+                and not (model_qualified and is_catalog_qualified(name))
+            ):
                 leafed = entry
     return folded if folded is not None else leafed
 
@@ -2072,11 +2080,13 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     The launch-pinned model wins when a row names it (either spelling), and
     a row spelled exactly like the pin wins over a folded alias — one model
     listed under two spellings must mark the row the configuration selected.
-    A pinned model no visible row names (a hidden configured default is
-    explicitly supported) marks NO default: crowning a different visible
-    model would let the launch path pin a model the configuration never
-    selected. Without a pin, keep Codex's own first default: that is the
-    model an unpinned Codex launch runs. Rows are otherwise verbatim.
+    The leaf tier never matches a differently-qualified pinned service onto
+    another catalog's row. A pinned model no visible row names (a hidden
+    configured default is explicitly supported) marks NO default: crowning
+    a different visible model would let the launch path pin a model the
+    configuration never selected. Without a pin, keep Codex's own first
+    default: that is the model an unpinned Codex launch runs. Rows are
+    otherwise verbatim.
 
     :param rows: Raw ``model/list`` rows.
     :param pinned_model: The model the session runs, or ``None``.
@@ -2085,6 +2095,7 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     from omnigent.models.codex_model_vocabulary import (
         catalog_leaf_model_id,
         comparable_model_id,
+        is_catalog_qualified,
     )
 
     codex_default_index: int | None = None
@@ -2094,6 +2105,7 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     pinned_key = comparable_model_id(pinned_model) if pinned_model else None
     pinned_exact = pinned_model.strip().lower() if pinned_model else None
     pinned_leaf = catalog_leaf_model_id(pinned_model) if pinned_model else None
+    pinned_qualified = is_catalog_qualified(pinned_model) if pinned_model else False
     marked: list[_JsonObject] = []
     for index, row in enumerate(rows):
         cleaned = {key: value for key, value in row.items() if key != "isDefault"}
@@ -2113,7 +2125,9 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
                 if comparable_model_id(spelling) == pinned_key:
                     pinned_index = index
             if pinned_leaf_index is None and pinned_leaf is not None:
-                if catalog_leaf_model_id(spelling) == pinned_leaf:
+                if catalog_leaf_model_id(spelling) == pinned_leaf and not (
+                    pinned_qualified and is_catalog_qualified(spelling)
+                ):
                     pinned_leaf_index = index
     if pinned_key is not None:
         # The effective model is authoritative even when hidden from the
