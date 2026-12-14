@@ -28,6 +28,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.server.auth import AuthProvider
+from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
     factory_project_runtime_target,
@@ -37,6 +38,8 @@ from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
     ProjectList,
+    ProjectMcpDisabledRequest,
+    ProjectMcpDisabledResponse,
     ProjectOrderRequest,
     ProjectOrderResponse,
     UpdateProjectRequest,
@@ -51,6 +54,7 @@ from omnigent.stores.project_store import (
     apply_project_order,
 )
 from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
+from omnigent.stores.project_store.mcp_disabled import ProjectMcpDisabledLimitError
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
@@ -180,6 +184,9 @@ def create_projects_router(
     auth_provider: AuthProvider | None = None,
     conversation_store: ConversationStore | None = None,
     permission_store: PermissionStore | None = None,
+    *,
+    mcp_disabled_servers: McpDisabledServersGate | None = None,
+    feature_flags: FeatureFlags | None = None,
 ) -> APIRouter:
     """Build the projects router (``/v1/projects``).
 
@@ -188,9 +195,23 @@ def create_projects_router(
         ``None`` in single-user mode (owner scope is ``None``).
     :param conversation_store: Resolves the calling session an agent tool names.
     :param permission_store: Checks whether that session is shared with edit access.
+    :param mcp_disabled_servers: MCP enablement gate; ``None`` hides the MCP routes.
+    :param feature_flags: Per-family MCP enablement flags, read with that gate.
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
+
+    def _mcp_active_harnesses() -> list[str]:
+        if mcp_disabled_servers is None or feature_flags is None:
+            return []
+        return active_harnesses(mcp_disabled_servers, feature_flags)
+
+    def _mcp_disabled_response(
+        project_id: str, active: list[str], disabled: list[dict[str, str]]
+    ) -> ProjectMcpDisabledResponse:
+        return ProjectMcpDisabledResponse.model_validate(
+            {"project_id": project_id, "active_harnesses": active, "disabled": disabled}
+        )
 
     async def _require_private_source(request: Request, user_id: str | None) -> None:
         """Refuse an agent-tool write whose calling session is shared with edit access."""
@@ -410,6 +431,71 @@ def create_projects_router(
         announce_projects_changed(user_id)
         open_settings = _opens_settings(request, user_id)
         return await asyncio.to_thread(_to_response_or_plain, project, open_settings)
+
+    @router.get("/projects/{project_id}/mcp-disabled")
+    async def get_project_mcp_disabled(
+        request: Request, project_id: str
+    ) -> ProjectMcpDisabledResponse:
+        """Return the MCP servers one of the caller's projects disables.
+
+        :raises OmnigentError: 404 while no harness family applies MCP enablement,
+            or if the project is not found or not owned by the caller.
+        """
+        from omnigent.mcp_disabled_servers import server_key_entries
+
+        user_id = require_user(request, auth_provider)
+        active = _mcp_active_harnesses()
+        if not active:
+            raise OmnigentError("MCP enablement is not enabled", code=ErrorCode.NOT_FOUND)
+        entries = await asyncio.to_thread(
+            project_store.get_mcp_disabled, project_id, user_id=user_id
+        )
+        if entries is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        return _mcp_disabled_response(project_id, active, server_key_entries(entries))
+
+    @router.put("/projects/{project_id}/mcp-disabled")
+    async def set_project_mcp_disabled(
+        request: Request, project_id: str, body: ProjectMcpDisabledRequest
+    ) -> ProjectMcpDisabledResponse:
+        """Disable one MCP server for a project's sessions, or remove that disable.
+
+        Other saved disables are kept. A project can only disable more servers:
+        removing its disable leaves host toggles and strict policy in force.
+
+        :raises OmnigentError: 404 while the body's harness family doesn't apply MCP
+            enablement or the project is not the caller's; 400 for a reserved or
+            invalid name or past the project's limit.
+        """
+        from omnigent.mcp_disabled_servers import (
+            DisabledServerWriteError,
+            ServerKey,
+            server_key_entries,
+        )
+
+        user_id = require_user(request, auth_provider)
+        active = _mcp_active_harnesses()
+        if body.harness not in active:
+            raise OmnigentError("MCP enablement is not enabled", code=ErrorCode.NOT_FOUND)
+        await _require_private_source(request, user_id)
+        key = ServerKey(body.harness, body.server, body.plugin)
+        try:
+            entries = await asyncio.to_thread(
+                project_store.set_mcp_disabled,
+                project_id,
+                user_id=user_id,
+                key=key,
+                disabled=body.disabled,
+            )
+        except DisabledServerWriteError as exc:
+            raise OmnigentError(
+                f"Cannot disable this MCP server: {exc.code}", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        except ProjectMcpDisabledLimitError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        if entries is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        return _mcp_disabled_response(project_id, active, server_key_entries(entries))
 
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:

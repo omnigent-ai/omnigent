@@ -6761,3 +6761,41 @@ class UpdateProjectRequest(BaseModel):
         if len(trimmed) > 100:
             raise ValueError("name must be at most 100 characters")
         return trimmed
+
+
+class ProjectMcpServerKey(BaseModel):
+    """An MCP server a project disables, named as its harness configures it.
+
+    :param harness: Harness family, ``"claude"`` or ``"codex"``.
+    :param server: Server name, e.g. ``"github"``.
+    :param plugin: Claude plugin bundling the server, e.g. ``"figma"``.
+    """
+
+    harness: Literal["claude", "codex"]
+    server: str = Field(min_length=1, max_length=1024)
+    plugin: str | None = Field(default=None, max_length=1024)
+
+
+class ProjectMcpDisabledRequest(ProjectMcpServerKey):
+    """Request body for ``PUT /v1/projects/{project_id}/mcp-disabled``.
+
+    :param disabled: ``True`` to disable the server for the project's sessions,
+        ``False`` to remove the project's disable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    disabled: bool
+
+
+class ProjectMcpDisabledResponse(BaseModel):
+    """A project's MCP disables, applied on top of each host's own toggles.
+
+    :param active_harnesses: Harness families whose launches apply them now.
+    :param disabled: Every saved disable, including other families'.
+    """
+
+    object: Literal["project.mcp_disabled"] = "project.mcp_disabled"
+    project_id: str
+    active_harnesses: list[Literal["claude", "codex"]]
+    disabled: list[ProjectMcpServerKey]
