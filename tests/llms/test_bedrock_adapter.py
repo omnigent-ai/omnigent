@@ -4,13 +4,16 @@ import json
 
 import pytest
 
+from omnigent.llms._responses_to_chat import chat_stream_to_response_events
 from omnigent.llms.adapters.bedrock import (
     _build_converse_kwargs,
     _converse_to_chat,
     _convert_tools,
     _messages_to_converse,
+    _stream_converse,
     _translate_part_to_converse,
 )
+from omnigent.llms.types import FunctionCallOutput, ResponseCompletedEvent
 
 # ── Request translation ──────────────────────────────────
 
@@ -438,6 +441,65 @@ def test_stream_usage_chunk_structure() -> None:
     assert chunk["usage"]["prompt_tokens"] == 10
     assert chunk["usage"]["completion_tokens"] == 5
     assert chunk["usage"]["total_tokens"] == 15
+
+
+@pytest.mark.asyncio
+async def test_stream_converse_preserves_tool_calls() -> None:
+    """Streamed tool input fragments retain their IDs and block order."""
+    events = [
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Checking."}}},
+        {
+            "contentBlockStart": {
+                "contentBlockIndex": 1,
+                "start": {"toolUse": {"toolUseId": "call_first", "name": "lookup"}},
+            }
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 1,
+                "delta": {"toolUse": {"input": '{"item":'}},
+            }
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 1,
+                "delta": {"toolUse": {"input": '"alpha"}'}},
+            }
+        },
+        {"contentBlockStop": {"contentBlockIndex": 1}},
+        {
+            "contentBlockStart": {
+                "contentBlockIndex": 2,
+                "start": {"toolUse": {"toolUseId": "call_second", "name": "lookup"}},
+            }
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 2,
+                "delta": {"toolUse": {"input": '{"item":"beta"}'}},
+            }
+        },
+        {"contentBlockStop": {"contentBlockIndex": 2}},
+        {"messageStop": {"stopReason": "tool_use"}},
+    ]
+
+    class FakeBedrockClient:
+        def converse_stream(self, **kwargs: object) -> dict[str, object]:
+            return {"stream": events}
+
+    stream = _stream_converse(FakeBedrockClient(), {"modelId": "example-model"})
+    responses = [
+        event async for event in chat_stream_to_response_events(stream, model="example-model")
+    ]
+    completed = responses[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    tool_calls = [
+        output for output in completed.response.output if isinstance(output, FunctionCallOutput)
+    ]
+    assert [(call.call_id, call.name, json.loads(call.arguments)) for call in tool_calls] == [
+        ("call_first", "lookup", {"item": "alpha"}),
+        ("call_second", "lookup", {"item": "beta"}),
+    ]
 
 
 # ── None content becomes empty blocks ────────────────────
