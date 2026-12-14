@@ -48,25 +48,12 @@ async def test_a_change_from_another_thread_reaches_the_space_log_in_order(scope
         assert bob.space.entries == cursor.space.entries
         assert not bob.viewer.entries
     else:
-        # A viewer change reaches its own log only; the other viewer's stays empty.
-        assert not bob.viewer.entries and not bob.space.entries
-
-
-async def test_a_viewer_change_stays_in_its_viewers_log_and_out_of_the_shared_log() -> None:
-    hub = SpaceUpdateHub()
-    hub.subscribe(SPACE, "alice")
-    hub.subscribe(SPACE, "bob")
-    alice = hub.cursor(SPACE, "alice")
-    bob = hub.cursor(SPACE, "bob")
-
-    hub.publish(SPACE, "viewer", CHANGE, "alice")
-    await _settle()
-
-    assert [event["seq"] for event in alice.viewer.entries] == [1]
-    assert not bob.viewer.entries
-    assert not alice.space.entries and not bob.space.entries
+        # A viewer change reaches its own log only, and never the shared log; the space's
+        # head still advances, so every socket on it is woken to look.
+        assert not bob.viewer.entries and not cursor.space.entries
+        assert not bob.space.entries
     # The space's head still advances, so every socket on it is woken to look.
-    assert alice.space.head == bob.space.head == 1
+    assert bob.space.head == 1
 
 
 async def test_sequences_are_per_space_and_increase_at_each_commit() -> None:
@@ -265,23 +252,19 @@ async def test_revoking_a_user_s_sockets_reaches_their_spaces_and_no_other_user(
     assert not bob.revoked and not bob.notice.is_set()
 
 
-async def test_a_user_past_the_cap_is_refused_until_a_socket_leaves() -> None:
+async def test_a_user_past_the_cap_is_refused_until_a_socket_leaves_and_ends_the_space() -> None:
     hub = SpaceUpdateHub(max_per_viewer=2)
     first = hub.subscribe(SPACE, "alice")
-    assert hub.subscribe(SPACE, "alice") is not None
+    second = hub.subscribe(SPACE, "bob")
+    third = hub.subscribe(SPACE, "alice")
+    assert first is not None and second is not None and third is not None
     assert hub.subscribe(SPACE, "alice") is None
 
-    hub.unsubscribe(first)  # type: ignore[arg-type]
-
-    assert hub.subscribe(SPACE, "alice") is not None
-
-
-async def test_the_last_socket_of_a_space_reports_it_is_idle() -> None:
-    hub = SpaceUpdateHub()
-    first = hub.subscribe(SPACE, "alice")
-    second = hub.subscribe(SPACE, "bob")
-    assert first is not None and second is not None
-
+    # A departure releases the user's cap; the last socket of the space reports it idle.
+    assert hub.unsubscribe(third) is False
+    returning = hub.subscribe(SPACE, "alice")
+    assert returning is not None
+    assert hub.unsubscribe(returning) is False
     assert hub.unsubscribe(first) is False
     assert hub.unsubscribe(second) is True
 

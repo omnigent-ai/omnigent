@@ -2002,12 +2002,6 @@ class _GroupGrantStore(SpaceGrantStore):
         return [user_id, "team"] if user_id == BOB else [user_id]
 
 
-@contextlib.contextmanager
-def _client_for(stores: SimpleNamespace, tmp_path: Path, **overrides: Any) -> Iterator[TestClient]:
-    """A test client without the app lifespan, which these routes do not need."""
-    yield TestClient(_app(stores, tmp_path, **overrides))
-
-
 def _create(
     client: TestClient, space: dict, title: str, operation: str, collection: str = "cards"
 ) -> dict:
@@ -2127,7 +2121,7 @@ def _subscribe(space: dict, limit: int = 10, collections: list[str] | None = Non
 def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    with _client_for(stores, tmp_path, features="spaces") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces") as client:
         space = _published_sync(client)
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
@@ -2139,7 +2133,7 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
 def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         first = _create(client, space, "Ship", "c1")
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
@@ -2161,7 +2155,7 @@ def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write
 def test_a_later_subscribe_replaces_the_set_and_is_answered_with_its_own_snapshot(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
@@ -2203,7 +2197,7 @@ def test_changes_committed_during_a_snapshot_are_sent_after_it(
         return original_read(self, path)
 
     monkeypatch.setattr(LocalSpaceFiles, "read_json", held_read)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client)
@@ -2229,7 +2223,7 @@ def test_turning_the_feature_off_closes_a_live_socket_with_4404(
 ) -> None:
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client)
@@ -2248,7 +2242,7 @@ def test_turning_the_feature_off_closes_a_live_socket_with_4404(
 def test_an_oversized_subscribe_is_refused(
     stores: SimpleNamespace, tmp_path: Path, refusal: str
 ) -> None:
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
@@ -2278,7 +2272,7 @@ def test_a_refused_handshake_is_closed_with_4409_and_the_routing_key(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     owner = _Ownership(True)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
@@ -2296,54 +2290,82 @@ def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
 ) -> None:
     from starlette.websockets import WebSocket
 
-    held = threading.Event()
-    release = threading.Event()
+    released = threading.Event()
     original_send = WebSocket.send
-    sends = [0]
 
     async def held_send(self: WebSocket, message: dict) -> None:
-        if message.get("type") == "websocket.send":
-            sends[0] += 1
-            if sends[0] == 2:
-                # Hold the first changed frame, so later changes accumulate in the ring.
-                held.set()
-                await asyncio.to_thread(release.wait, 30)
+        # Every changed frame waits, so each socket's burst accumulates in its log
+        # before either sender builds its frame.
+        if message.get("type") == "websocket.send" and '"changed"' in message.get("text", ""):
+            await asyncio.to_thread(released.wait, 30)
         await original_send(self, message)
 
     monkeypatch.setattr(WebSocket, "send", held_send)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client)
-        records = [_create(client, space, f"Card {number}", f"c{number}") for number in range(3)]
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space, limit=3))
-            assert socket.receive_json()["type"] == "snapshot"
-            # More changes than one frame may carry, all below the ring's capacity.
-            for number in range(3, 3 + SPACE_UPDATES_MAX_IDS_PER_COLLECTION + 60):
-                records.append(_create(client, space, f"Card {number}", f"c{number}"))
-            assert held.wait(30)
-            release.set()
-            overflowed = None
-            while overflowed is None:
-                frame = socket.receive_json()
-                if frame["type"] == "changed" and "cards" not in frame["changed"]:
-                    # The overflowing collection is omitted from the changed frame...
-                    overflowed = frame
-            assert overflowed["resync"] is True
-            # ...and reconciled with the snapshot the client already understands.
-            reconciled = socket.receive_json()
-            assert reconciled["type"] == "snapshot"
-            assert reconciled["collections"]["cards"] == [
+        records = [_create(client, space, f"Card {number}", f"c{number}") for number in range(8)]
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as narrow:
+            narrow.send_json(_subscribe(space, limit=3))
+            assert narrow.receive_json()["type"] == "snapshot"
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as wide:
+                wide.send_json(_subscribe(space, limit=8))
+                assert wide.receive_json()["type"] == "snapshot"
+
+                # More changes than one frame may carry, all below the ring's capacity.
+                for number in range(8, 8 + SPACE_UPDATES_MAX_IDS_PER_COLLECTION + 60):
+                    records.append(_create(client, space, f"Card {number}", f"c{number}"))
+                released.set()
+
+                def reconcile(socket: Any) -> dict:
+                    # Frames up to the overflow: a changed frame without the collection,
+                    # then the reconciliation snapshot with it.
+                    while True:
+                        frame = socket.receive_json()
+                        if frame["type"] == "changed" and "cards" not in frame["changed"]:
+                            assert frame["resync"] is True
+                            reconciled = socket.receive_json()
+                            assert reconciled["type"] == "snapshot"
+                            assert "cards" in reconciled["collections"]
+                            return reconciled
+
+                narrow_reconciled = reconcile(narrow)
+                wide_reconciled = reconcile(wide)
+
+            # Each socket's reconciliation carries its own limit's first records — the
+            # limits are part of what the shared re-read is keyed by.
+            assert narrow_reconciled["collections"]["cards"] == [
                 {"id": record["id"], "version": record["version"]} for record in records[:3]
             ]
+            assert wide_reconciled["collections"]["cards"] == [
+                {"id": record["id"], "version": record["version"]} for record in records[:8]
+            ]
+
+            # A change committed after the reconciliations still reaches the socket: the
+            # sender's cursor retreated to the reconciliation's own frontier.
+            late = _create(client, space, "After the reconciliation", "c1000")
+            while True:
+                frame = narrow.receive_json()
+                if frame["type"] == "changed" and "cards" in frame["changed"]:
+                    assert frame["changed"]["cards"] == [
+                        {"id": late["id"], "version": late["version"], "deleted": False}
+                    ]
+                    break
 
 
+@pytest.mark.parametrize("provider", ["attested", "unattested", "epoch-zero"])
 def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
     # The write is admitted while the feature is off, so it carries no publisher: its change
-    # can never be pushed. The socket's snapshot must therefore wait for it to finish.
+    # can never be pushed. The socket's snapshot must therefore wait for it to finish, on
+    # every provider: the wait is about writes, not about cache eligibility.
+    ownership = {
+        "attested": None,
+        "unattested": _Ownership(True, attested=False),
+        "epoch-zero": _Ownership(True, epoch=0),
+    }[provider]
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     real_link = os.link
     armed = {"on": False}
@@ -2369,7 +2391,7 @@ def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
         return real_link(source, target, *args, **kwargs)
 
     monkeypatch.setattr(os, "link", held_link)
-    with _one_loop_client(stores, tmp_path, features="spaces") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces", ownership=ownership) as client:
         space = _published_sync(client)
         record = _create(client, space, "Ship", "c1")
 
@@ -2396,6 +2418,12 @@ def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
             socket.send_json(_subscribe(space))
             resume_commit.set()
             assert committed.wait(10)
+            # While the request is still held after its commit, no snapshot may arrive:
+            # the barrier waits for the request to end, not only its commit.
+            from tests._helpers.websocket import receive_json_before
+
+            with pytest.raises(TimeoutError):
+                receive_json_before(socket, time.monotonic() + 0.5)
             resume_after.set()
             snapshot = socket.receive_json()
         written["response"].raise_for_status()
@@ -2447,12 +2475,70 @@ def test_a_socket_disconnect_while_its_catch_up_is_queued_releases_the_reservati
     assert answer["type"] == "snapshot"
 
 
+def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A joiner shares the leader's data AND the leader's cursor: a change that commits
+    # between the leader's first collection read and the joiner's join is delivered to the
+    # joiner as the next frame, not skipped past a cursor it never saw.
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    listed: list[str] = []
+    held = threading.Event()
+    release = threading.Event()
+    original_list = ImmutableDocumentStore.list
+
+    def held_second_collection(  # type: ignore[no-untyped-def]
+        self, collection, limit=100, cursor=None, *, bulk=False
+    ):
+        if collection == "notes":
+            # The leader's second collection read is held across the joiner's subscribe
+            # and the commit that lands in between.
+            held.set()
+            release.wait(10)
+        listed.append(collection)
+        return original_list(self, collection, limit, cursor, bulk=bulk)
+
+    monkeypatch.setattr(ImmutableDocumentStore, "list", held_second_collection)
+    wanted = _TWO_COLLECTIONS_SCHEMA
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client, schema=wanted)
+        _create(client, space, "Card", "c1")
+        _create(client, space, "Note", "n1", collection="notes")
+
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as leader:
+            leader.send_json(_subscribe(space, collections=["cards", "notes"]))
+            assert held.wait(10)  # the leader is between its two collection reads
+            late = _create(client, space, "Late card", "c9")
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as joiner:
+                joiner.send_json(_subscribe(space, collections=["cards", "notes"]))
+                release.set()
+                leader_snapshot = leader.receive_json()
+                joiner_snapshot = joiner.receive_json()
+                # The joiner shared the leader's answer: the late card is not in it.
+                assert joiner_snapshot["collections"] == leader_snapshot["collections"]
+                assert late["id"] not in {
+                    record["id"] for record in joiner_snapshot["collections"]["cards"]
+                }
+                # The shared cursor is the leader's, taken before the late commit: the
+                # commit reaches the joiner as the very next frame.
+                joiner_change = joiner.receive_json()
+                leader_change = leader.receive_json()
+
+    assert joiner_change["type"] == "changed"
+    assert joiner_change["changed"]["cards"] == [
+        {"id": late["id"], "version": late["version"], "deleted": False}
+    ]
+    assert leader_change["type"] == "changed"
+    assert listed.count("cards") == 1  # one shared load, not one per subscriber
+
+
 def test_a_stream_snapshot_waits_out_the_grace_without_an_epoch(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _short_grace(monkeypatch)
     owner = _Ownership(True, epoch=None)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
@@ -2474,14 +2560,26 @@ def test_a_socket_from_unknown_ownership_is_rechecked_when_the_space_is_acquired
 ) -> None:
     _short_grace(monkeypatch)
     owner = _Ownership(True, epoch=None)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
         record = _create(client, space, "Ship", "c1")
         owner.answer = None  # ownership can no longer be told
+        registered = threading.Event()
+        original_subscribe = SpaceUpdateHub.subscribe
+
+        def registering(self: SpaceUpdateHub, space_id: str, user_id: str) -> Any:
+            subscriber = original_subscribe(self, space_id, user_id)
+            registered.set()
+            return subscriber
+
+        monkeypatch.setattr(SpaceUpdateHub, "subscribe", registering)
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
+            # The socket is a registered watcher only after its handshake authorization;
+            # the acquisition that follows must reach it.
+            assert registered.wait(10)
             owner.answer = True
             owner.notify_acquired(space["id"])
             with pytest.raises(WebSocketDisconnect) as closed:
@@ -2615,7 +2713,7 @@ def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
 def test_a_new_subscriber_who_cannot_read_is_answered_like_a_missing_space(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)  # ALICE's private space
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as socket:
@@ -2645,7 +2743,7 @@ def test_turning_the_feature_off_stops_a_snapshot_between_its_collections(
         return original_read(self, path)
 
     monkeypatch.setattr(LocalSpaceFiles, "read_json", held_read)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
@@ -2691,7 +2789,7 @@ def test_a_write_that_outlives_the_feature_turning_off_pushes_nothing(
         return original_write(self, path, value)
 
     monkeypatch.setattr(LocalSpaceFiles, "create_json", flipping_write)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         apps["client"] = client
@@ -2730,7 +2828,7 @@ def test_a_heartbeat_frame_does_no_store_io(
 
     monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
     monkeypatch.setattr(LocalSpaceFiles, "create_json", counting_write)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client)
@@ -2850,7 +2948,7 @@ def test_a_snapshot_waits_out_the_flag_warm_up(
 
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 1.0)
-    with _client_for(stores, tmp_path, features="spaces") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces") as client:
         # Setup runs with the feature off, so the warm-up starts only at the flip below.
         space = _published_sync(client)
         client.app.state.feature_flags = on
@@ -2868,7 +2966,7 @@ def test_losing_ownership_mid_stream_closes_with_the_routing_key(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     owner = _Ownership(True)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
@@ -2903,7 +3001,7 @@ def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
 
     monkeypatch.setattr(LocalSpaceFiles, "read_json", held_read)
     owner = _Ownership(True)
-    with _client_for(
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
@@ -2924,18 +3022,22 @@ def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_wi
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner = _Ownership(True)
-    registrations = stores.permissions.account_registrations
+    registered = threading.Event()
     lost: list[str] = []
 
-    def lose_meanwhile(user_ids: list[str]) -> dict:
-        # The real account lookup runs, and ownership is lost before its caller sees it.
-        answer = registrations(user_ids)
-        if lost:
-            owner.notify_lost(lost.pop())
-        return answer
+    original_subscribe = SpaceUpdateHub.subscribe
 
-    monkeypatch.setattr(stores.permissions, "account_registrations", lose_meanwhile)
-    with _client_for(
+    def registering(self: SpaceUpdateHub, space_id: str, user_id: str) -> Any:
+        subscriber = original_subscribe(self, space_id, user_id)
+        if subscriber is not None:
+            registered.set()
+            if lost:
+                owner.answer = False
+                owner.notify_lost(lost.pop())
+        return subscriber
+
+    monkeypatch.setattr(SpaceUpdateHub, "subscribe", registering)
+    with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
@@ -2944,6 +3046,9 @@ def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_wi
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.receive_json()
 
+    # The handshake completed its authentication and the socket registered; the loss that
+    # lands with the registration closes it with the routing key.
+    assert registered.is_set()
     assert closed.value.code == 4409
 
 
@@ -3076,7 +3181,7 @@ def test_a_revoke_with_the_feature_off_schedules_no_recheck(
     monkeypatch.setattr(SpaceUpdateHub, "watching_users", counting_watchers)
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
-    with _client_for(grouped, tmp_path, features="spaces") as client:
+    with _one_loop_client(grouped, tmp_path, features="spaces") as client:
         space = _published_sync(client)
         _grant_read(client, space, BOB)
 
@@ -3100,28 +3205,29 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
     # out after storage is restored.
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
-    from omnigent.stores.space_store.local import LocalSpaceFiles
 
-    original_watchers = SpaceUpdateHub.watching_users
-    entered = threading.Event()
-    gate = threading.Event()
-    failing = {"on": False}
-    original_read = LocalSpaceFiles.read_json
+    original_revoke = grants.revoke_for_space
+    revoked_committed = threading.Event()
+    armed = {"on": False}
+    release_worker = threading.Event()
+    real_open = io.open
 
-    def latched_watchers(self: SpaceUpdateHub, space_id: str) -> list[str]:
-        if not entered.is_set():
-            # The re-check's pass is held until the metadata fault is armed.
-            entered.set()
-            gate.wait(10)
-        return original_watchers(self, space_id)
+    def committing_revoke(user_id: str, space_id: str) -> bool:
+        answer = original_revoke(user_id, space_id)
+        revoked_committed.set()
+        return answer
 
-    def failing_metadata(self: Any, path: str) -> dict:
-        if failing["on"] and path.endswith("space.json"):
+    def failing_metadata_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        # The first space metadata read after the revoke commits — the re-check's — is
+        # held off the loop, then fails at the filesystem once the test releases it.
+        if armed["on"] and str(file).endswith("space.json"):
+            if not release_worker.is_set():
+                release_worker.wait(10)
             raise OSError("metadata read failed")
-        return original_read(self, path)
+        return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(SpaceUpdateHub, "watching_users", latched_watchers)
-    monkeypatch.setattr(LocalSpaceFiles, "read_json", failing_metadata)
+    monkeypatch.setattr(grants, "revoke_for_space", committing_revoke)
+    monkeypatch.setattr(io, "open", failing_metadata_open)
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         _grant_read(client, space, BOB)
@@ -3136,10 +3242,11 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
                     f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
                 )
                 assert removed.status_code == 204, removed.text
-                assert entered.wait(10)
-                # The fault is armed while the re-check pass is held mid-flight.
-                failing["on"] = True
-                gate.set()
+                # The revoke is committed; the re-check's metadata read is held at the
+                # filesystem. Arm the fault, then let the held read fail.
+                assert revoked_committed.wait(10)
+                armed["on"] = True
+                release_worker.set()
 
                 # Unverifiable access reads as revoked: both watchers are closed.
                 assert member.receive_json()["type"] == "revoked"
@@ -3152,13 +3259,60 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
                 assert owner_closed.value.code == 4403
 
         # Storage restored: the revoked grant stays gone, and the owner watches again.
-        failing["on"] = False
+        armed["on"] = False
         _create(client, space, "After the failure", "c9")
         with pytest.raises(WebSocketDisconnect) as refused:
             with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as again:
                 again.send_json(_subscribe(space))
                 again.receive_json()
         assert refused.value.code == 4404
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
+            owner.send_json(_subscribe(space))
+            assert owner.receive_json()["type"] == "snapshot"
+
+
+def test_denied_sockets_pin_no_stream_capacity(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A socket that cannot read the space is refused before it is registered, so it can
+    # pin neither a watcher slot nor a shared or viewer log: an account with no access
+    # to any real space cannot exhaust the process-wide tables with arbitrary IDs.
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    unreachable = {"id": "c" * 32, "published_revision": "unused"}
+    registrations = []
+    original_subscribe = SpaceUpdateHub.subscribe
+
+    def counting_subscribe(self: SpaceUpdateHub, space_id: str, user_id: str) -> Any:
+        subscriber = original_subscribe(self, space_id, user_id)
+        registrations.append(user_id)
+        return subscriber
+
+    monkeypatch.setattr(SpaceUpdateHub, "subscribe", counting_subscribe)
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)  # ALICE's private space; BOB holds no grant
+        registrations.clear()
+
+        for _ in range(3):
+            # An idle keeper: the connection itself is denied, before any subscribe.
+            with pytest.raises(WebSocketDisconnect) as denied:
+                with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as idle:
+                    idle.send_json(_subscribe(space))
+                    idle.receive_json()
+            assert denied.value.code == 4404
+
+        # A transient, denied subscribe for a space the account cannot read either.
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with client.websocket_connect(
+                _socket_path(unreachable), headers=_as(BOB)
+            ) as transient:
+                transient.send_json(_subscribe(unreachable))
+                transient.receive_json()
+        assert refused.value.code == 4404
+
+        # Nothing was pinned, and no denied connection even registered: the process
+        # still serves a legitimate subscription.
+        assert registrations == []
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
             owner.send_json(_subscribe(space))
             assert owner.receive_json()["type"] == "snapshot"
@@ -3204,7 +3358,7 @@ def test_a_socket_closes_with_4409_at_its_lifetime_bound(
 
     monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_LIFETIME_SECONDS", 0.05)
     monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_LIFETIME_JITTER_SECONDS", 0.0)
-    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
@@ -3219,7 +3373,7 @@ def test_a_collection_asking_for_more_than_the_list_maximum_gets_a_per_collectio
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     # The refused collection is answered as an error; a valid one beside it still succeeds.
-    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
         record = _create(client, space, "A note", "n1", collection="notes")
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
@@ -3246,7 +3400,7 @@ def test_a_subscribe_to_a_space_that_does_not_exist_closes_with_4404(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     missing = {"id": "f" * 32, "published_revision": "unused"}
-    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(missing), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(missing))
@@ -3258,7 +3412,7 @@ def test_the_per_space_socket_bound_is_configurable_and_closes_with_4429(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE", "2")
-    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as first:
             first.send_json(_subscribe(space))
@@ -3278,7 +3432,7 @@ def test_the_per_space_socket_bound_is_configurable_and_closes_with_4429(
 def test_deleting_a_space_closes_its_open_push_sockets_with_4404(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:

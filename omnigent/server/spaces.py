@@ -1821,12 +1821,7 @@ def create_spaces_router(
         if auth_provider is not None and user_id is None:
             await websocket.close(code=1008)
             return
-        # Registered before the next await and before the final ownership check, so a loss
-        # during authentication finds this socket and closes it.
-        subscriber = hub.subscribe(app_id, user_id or RESERVED_USER_LOCAL)
-        if subscriber is None:
-            await websocket.close(code=CLOSE_TOO_MANY)
-            return
+        subscriber: Subscriber | None = None
         try:
             if ownership.owns(app_id) is False:
                 await websocket.close(code=CLOSE_MOVED, reason=_routing_key(app_id))
@@ -1836,9 +1831,27 @@ def create_spaces_router(
             except OmnigentError:
                 await websocket.close(code=4403)
                 return
+
+            # Authorized before the socket is registered: a watcher and its logs pin
+            # capacity, and a viewer that cannot read the space must not pin any. Off the
+            # loop, as every account and store read here is.
+            def may_subscribe() -> bool:
+                return SpaceService(
+                    space_store, space_access, viewer, None, _display_names
+                ).can_read(app_id)
+
+            if not await asyncio.to_thread(may_subscribe):
+                await websocket.close(code=4404)
+                return
+            # Registered after authorization, and before the next await, so a loss during
+            # the rest of the handshake finds this socket and closes it.
+            subscriber = hub.subscribe(app_id, user_id or RESERVED_USER_LOCAL)
+            if subscriber is None:
+                await websocket.close(code=CLOSE_TOO_MANY)
+                return
             await _serve_space_updates(websocket, app_id, viewer, subscriber)
         finally:
-            if hub.unsubscribe(subscriber):
+            if subscriber is not None and hub.unsubscribe(subscriber):
                 # The space has no sockets left: its log is dropped on the loop, where it lives.
                 hub.evict_if_idle(app_id)
 
@@ -1864,6 +1877,12 @@ def create_spaces_router(
             ):
                 # Ownership may still settle to this process, or a former owner's write may
                 # still commit; a snapshot taken now could miss either.
+                await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
+                continue
+            if uncached_requests.get(app_id):
+                # An admitted write may still commit without a publisher — one admitted
+                # before the feature turned on carries none — whatever this provider's
+                # cache eligibility: a snapshot beside it would miss it.
                 await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
                 continue
             decision = _decide(True, app_id)
@@ -1912,28 +1931,17 @@ def create_spaces_router(
         """The first records of each collection as ``{id, version}``, and the cursor they reflect.
 
         The cursor is taken before the records are read, so every change at or below it is in
-        them. With *shared*, concurrent subscribes with the same set share one collection read;
-        each subscriber still establishes its own permission, before it joins the shared read
-        and again before the snapshot is delivered, so a revoke cannot be bypassed by joining
-        another subscriber's load. A page can stop before its limit (a byte or scan budget,
-        deleted entries), so the pages are followed until the collection's limit or its end.
+        them. With *shared*, concurrent subscribes with the same set share one read and its
+        cursor, so a joiner sees the same frontier its data reflects; each subscriber still
+        establishes its own permission, before it joins the shared read and again before the
+        snapshot is delivered, so a revoke cannot be bypassed by joining another subscriber's
+        load. A page can stop before its limit (a byte or scan budget, deleted entries), so
+        the pages are followed until the collection's limit or its end.
         """
 
-        # The cursor is taken on the loop, before the store is read, so the snapshot covers it.
-        try:
-            cursor = hub.cursor(app_id, viewer.user_id)
-        except HubBusy:
-            # Every logged space is watched: this process cannot take another socket.
-            raise _Close(CLOSE_TOO_MANY) from None
-
-        def may_read() -> bool:
-            # A fresh service each time: a revoke between the checks must be seen, not a
-            # memoized answer from before it.
-            return SpaceService(space_store, space_access, viewer, None, _display_names).can_read(
-                app_id
-            )
-
-        def read_collections() -> dict[str, Any]:
+        def authorized_service() -> SpaceService | None:
+            # One memoized resolution answers the permission check and every collection read;
+            # None means the viewer may not read the space now.
             service = SpaceService(
                 space_store,
                 space_access,
@@ -1943,6 +1951,16 @@ def create_spaces_router(
                 cache=cache,
                 memoize_access=True,
             )
+            return service if service.can_read(app_id) else None
+
+        def still_reads() -> bool:
+            # A fresh, unmemoized resolution each time: a revoke between the checks must be
+            # seen, not the answer from before it.
+            return SpaceService(space_store, space_access, viewer, None, _display_names).can_read(
+                app_id
+            )
+
+        def read_collections(service: SpaceService) -> dict[str, Any]:
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
@@ -1961,24 +1979,39 @@ def create_spaces_router(
                     errors[name] = CapacityExceeded.__name__
             return {"collections": answers, "errors": errors}
 
+        def take_cursor() -> Cursor:
+            # On the loop, before the store is read, so the snapshot covers the cursor.
+            try:
+                return hub.cursor(app_id, viewer.user_id)
+            except HubBusy:
+                # Every logged space is watched: this process cannot take another socket.
+                raise _Close(CLOSE_TOO_MANY) from None
+
         async def load() -> tuple[dict[str, Any], Cursor]:
-            # Each subscriber establishes its own permission before it joins a shared read.
-            if not await asyncio.to_thread(may_read):
+            # Each subscriber establishes its own permission, and its service, before it
+            # joins a shared read.
+            authorized = await asyncio.to_thread(authorized_service)
+            if authorized is None:
                 # Missing and unreadable answer a new subscriber alike, so a subscribe cannot
                 # probe whether a space exists; 4403 ends an established subscription.
                 raise _Close(4404)
             if not shared:
-                return await asyncio.to_thread(read_collections), cursor
+                return await asyncio.to_thread(read_collections, authorized), take_cursor()
+
+            async def shared_load() -> tuple[dict[str, Any], Cursor]:
+                # The leader's cursor is taken with its data: every joiner advances to the
+                # frontier the shared answer reflects, never past a change it lacks.
+                frontier = take_cursor()
+                return await asyncio.to_thread(read_collections, authorized), frontier
+
             key = (app_id, viewer.key, revision_id, tuple(collections))
-            answer = await asyncio.shield(
-                _single_flight(
-                    inflight_snapshots, key, lambda: asyncio.to_thread(read_collections)
-                )
+            answer, frontier = await asyncio.shield(
+                _single_flight(inflight_snapshots, key, shared_load)
             )
             # A revoke that lands while the shared read is held stops delivery here.
-            if not await asyncio.to_thread(may_read):
+            if not await asyncio.to_thread(still_reads):
                 raise _Close(4404)
-            return answer, cursor
+            return answer, frontier
 
         return await load()
 
@@ -2037,8 +2070,9 @@ def create_spaces_router(
                 websocket.app.state
             )
 
-        def current_records_of(name: str) -> dict[str, list[dict[str, Any]]]:
-            """The collection's current first records, as a snapshot frame's collections field.
+        def current_records_of(name: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+            """The collection's current first *limit* records, as a snapshot frame's collections
+            field.
 
             Too much history answers an empty field: every watch of the collection then sees
             a state unlike its own and reads it itself. Runs off the event loop."""
@@ -2048,12 +2082,7 @@ def create_spaces_router(
             try:
                 return {
                     name: _collection_records(
-                        service,
-                        app_id,
-                        state["revision_id"],
-                        name,
-                        dict(state["collections"])[name],
-                        feature_on,
+                        service, app_id, state["revision_id"], name, limit, feature_on
                     )
                 }
             except (CapacityExceeded, InvalidInput):
@@ -2192,31 +2221,55 @@ def create_spaces_router(
                 )
                 for frame in frames:
                     await raced(send(frame))
+                wanted = dict(state["collections"])
+                reconciled_through = head
                 for name in sorted(overflowed):
                     # A collection with too many changes for one frame is sent as the
                     # snapshot every client already reconciles with; its resync flag alone
-                    # is ignored by the ones in the field.
+                    # is ignored by the ones in the field. Sockets of one viewer watching
+                    # the collection with the same limit share one re-read and its frontier,
+                    # as snapshots share one load and its cursor.
+                    limit = wanted[name]
+
+                    def reload(
+                        bound_name: str = name, bound_limit: int = limit, bound_head: int = head
+                    ) -> Any:
+                        async def run() -> tuple[dict[str, list[dict[str, Any]]], int]:
+                            frontier = bound_head
+                            return (
+                                await asyncio.to_thread(
+                                    current_records_of, bound_name, bound_limit
+                                ),
+                                frontier,
+                            )
+
+                        return run()
+
+                    answer, reload_frontier = await asyncio.shield(
+                        _single_flight(
+                            inflight_overflows,
+                            (app_id, state["revision_id"], name, limit, viewer.key),
+                            reload,
+                        )
+                    )
+                    # The cursor retreats to the reconciliation's own frontier, so changes
+                    # that committed while the shared re-read ran are still delivered.
+                    reconciled_through = min(reconciled_through, reload_frontier)
                     await raced(
                         send(
                             {
                                 "type": "snapshot",
                                 "incarnation": cursor.space.incarnation,
-                                "seq": head,
-                                "collections": await asyncio.shield(
-                                    _single_flight(
-                                        inflight_overflows,
-                                        (app_id, state["revision_id"], name, viewer.key),
-                                        lambda bound_name=name: asyncio.to_thread(
-                                            current_records_of, bound_name
-                                        ),
-                                    )
-                                ),
+                                "seq": reload_frontier,
+                                "collections": answer,
                                 "errors": {},
                             }
                         )
                     )
                 state["resynced"] = False
-                state["cursor"] = Cursor(space=cursor.space, viewer=cursor.viewer, seq=head)
+                state["cursor"] = Cursor(
+                    space=cursor.space, viewer=cursor.viewer, seq=reconciled_through
+                )
 
         async def keepalive() -> None:
             while True:
