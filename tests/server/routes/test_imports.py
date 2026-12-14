@@ -1811,3 +1811,5 @@ async def test_host_disconnect_marker_ends_the_import_as_host_disconnected() -> 
         await first
     assert raised.value.import_code == ImportErrorCode.HOST_DISCONNECTED
     assert raised.value.retryable is True
+    # The status and global code a dropped host has always answered with.
+    assert (raised.value.code, raised.value.http_status) == (ErrorCode.INTERNAL_ERROR, 500)

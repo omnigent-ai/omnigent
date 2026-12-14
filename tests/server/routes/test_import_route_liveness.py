@@ -147,6 +147,62 @@ class HostLivenessTest(ImportPatchTestCase):
 
         asyncio.run(scenario())
 
+    def test_buffered_import_cut_off_by_its_host_answers_500_and_keeps_its_sessions(
+        self,
+    ) -> None:
+        def deregister(pair: TunnelPair) -> None:
+            pair.registry.deregister(HOST_ID, workspace_id=0, conn=pair.conn)
+
+        def replace(pair: TunnelPair) -> None:
+            pair.registry.register(
+                HOST_ID,
+                ws=mock.create_autospec(WebSocketLike, instance=True),
+                hello=HostHelloFrame(version="0", frame_protocol_version=1, name="laptop"),
+                owner=None,
+                workspace_id=0,
+            )
+
+        for name, cut_off in (("deregister", deregister), ("replace", replace)):
+            with self.subTest(name):
+                store = self.new_store()
+                ids = [f"{name}-{i}" for i in range(3)]
+
+                async def scenario(
+                    cut_off: Any = cut_off, ids: list[str] = ids, store: Any = store
+                ) -> Any:
+                    pair = TunnelPair()
+                    app = imports_app(store, host_registry=pair.registry, host=host_record())
+                    cut: list[bool] = []
+
+                    def on_append(_conversation_id: str, _items: list[Any]) -> None:
+                        if not cut:
+                            cut.append(True)
+                            cut_off(pair)
+
+                    store.on_append = on_append
+                    with patch_local_sessions(
+                        {sid: local_session(sid) for sid in ids}, load_delay_s=0.05
+                    ):
+                        async with pair:
+                            async with client(app) as http:
+                                return await http.post("/v1/imports/local", json=_stream_body())
+
+                response = asyncio.run(scenario())
+                assert response.status_code == 500, response.text
+                error = response.json()["error"]
+                assert (error["code"], error["import_code"], error["retryable"]) == (
+                    ErrorCode.INTERNAL_ERROR,
+                    ImportErrorCode.HOST_DISCONNECTED,
+                    True,
+                )
+                # What was saved before the drop stays saved, and the body counts it.
+                saved = [
+                    sid
+                    for sid in ids
+                    if store.find_conversation_by_external_session_id(sid) is not None
+                ]
+                assert 1 <= len(saved) == error["imported"] < 3
+
     # ── A silent registered tunnel fails fast ────────────────────────────────────
 
     def test_silent_tunnel_is_unreachable_before_any_wait(self) -> None:
