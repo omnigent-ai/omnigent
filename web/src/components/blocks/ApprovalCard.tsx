@@ -497,11 +497,8 @@ interface ApprovalCardProps {
    */
   onSubmit?: SubmitApprovalFn;
   /**
-   * Renders the pending card without its verdict actions. Set when the session
-   * is structurally read-only: answering an approval resumes the turn, so leaving the
-   * buttons live would be a way around that gate. The request itself stays
-   * visible — hiding the card would lose the explanation of why the session is
-   * parked.
+   * Hides the verdict actions in a structurally read-only session, where an answer
+   * would resume the turn; the request stays visible to explain why it is parked.
    */
   readOnly?: boolean;
   /** Set when the prompt was mirrored up from a sub-agent session. */

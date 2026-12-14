@@ -337,20 +337,23 @@ export function InboxPage() {
       : [],
   });
   // Kept apart so the card can say whether the session or the viewer's access stops an answer.
+  // The server authorizes a sub-agent's approval through its parent, so the listed row's
+  // access decides it, not the sub-agent's own grant.
   const approvalAccess = items.map((item, index) => {
+    const answerable = isEditorLevel(item.row.permission_level);
     if (item.resolveSessionId === item.row.id) {
       return {
         structurallyReadOnly: readOnlyReasonForSessionLabels(null, item.row) !== null,
-        answerable: isEditorLevel(item.row.permission_level),
+        answerable,
       };
     }
     if (!subagentReadOnlyChecks) {
-      return { structurallyReadOnly: false, answerable: isEditorLevel(item.row.permission_level) };
+      return { structurallyReadOnly: false, answerable };
     }
     const target = targetSessionQueries[index]?.data;
     return {
       structurallyReadOnly: target == null || readOnlyReasonForSessionLabels(target, null) !== null,
-      answerable: isEditorLevel(target?.permissionLevel ?? item.row.permission_level),
+      answerable,
     };
   });
   const approvalAccessById = new Map(

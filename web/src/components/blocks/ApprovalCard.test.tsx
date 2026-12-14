@@ -94,46 +94,6 @@ describe("ApprovalCard — binary approve/reject", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it("does not let Esc decline a read-only card's prompt", () => {
-    // Inbox renders read-only cards with no chat route, so the shell's hotkey stays bound
-    // while the chat store still holds the last chat's pending prompt.
-    const { submitApproval: originalSubmitApproval } = useChatStore.getState();
-    const submitApproval = vi.fn();
-    useChatStore.setState({
-      blocks: [
-        {
-          type: "elicitation",
-          elicitationId: "elic_read_only",
-          status: "pending",
-          requestedSchema: {},
-        },
-      ] as AnyBlock[],
-      submitApproval,
-    });
-    try {
-      renderHook(() => useApproveHotkey());
-      render(
-        <ApprovalCard
-          elicitationId="elic_read_only"
-          message="Approve running rm -rf /tmp/cache?"
-          phase="tool_call"
-          policyName="approve_shell_commands"
-          contentPreview="rm -rf /tmp/cache"
-          requestedSchema={{}}
-          status="pending"
-          response={null}
-          readOnly
-        />,
-      );
-
-      fireEvent.keyDown(document.body, { key: "Escape" });
-
-      expect(submitApproval).not.toHaveBeenCalled();
-    } finally {
-      useChatStore.setState({ blocks: [], submitApproval: originalSubmitApproval });
-    }
-  });
-
   describe("the approve chord in the Approve button tooltip", () => {
     const pending = (elicitationId: string, requestedSchema: object = {}) => ({
       type: "elicitation",

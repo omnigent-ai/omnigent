@@ -49,7 +49,7 @@ import {
 } from "@/lib/askUserQuestionDrafts";
 import type { CommentInbox } from "@/hooks/useCommentInbox";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
-import { LEVEL_READ } from "@/lib/permissionsApi";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import {
   isConversationUnseen,
   isExplicitlyUnread,
@@ -820,14 +820,20 @@ describe("InboxPage approval items", () => {
 
   it("routes the verdict to the child session when the prompt is mirrored", async () => {
     // WHY: a mirrored child prompt carries target_session_id; the resolve POST
-    // must target that session, not the row it surfaced under.
-    const row = conversation({ id: "parent" });
+    // must target that session, not the row it surfaced under. The server
+    // authorizes it through the parent, so the viewer's direct read grant on
+    // the child must not hide an answer their parent edit access allows.
+    const row = conversation({ id: "parent", permission_level: LEVEL_EDIT });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     vi.mocked(sessionsApi.getSession).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_child", "Child approval?", { target_session_id: "child" }),
       ],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+      labels: {},
+      permissionLevel: LEVEL_READ,
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
     renderPage(undefined, false, { inbox_subagent_read_only: true });
 
     await waitFor(() =>
