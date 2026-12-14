@@ -1113,6 +1113,7 @@ def create_spaces_router(
                 on_repair=owner_cache.drop_space,
                 on_gone=owner_cache.drop_space,
                 cached_space=app_id,
+                on_created=owner_cache.drop_space,
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.

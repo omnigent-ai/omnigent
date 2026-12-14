@@ -2065,6 +2065,55 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
         assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
+@pytest.mark.parametrize("made_by", ["copy", "template-use"])
+async def test_a_space_made_by_copy_or_template_reads_as_made_once_its_request_answers(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made_by: str
+) -> None:
+    # The new space is listed before its publication commits, so a read meanwhile can cache it
+    # unpublished. Once the request that makes it has answered, a read agrees with that answer
+    # at once, without waiting for the cached entry's max age.
+    real_link = os.link
+    armed = {"on": False}
+    holding, release = threading.Event(), threading.Event()
+
+    def held_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+        if armed["on"] and "/state/publication/current/" in str(target):
+            armed["on"] = False
+            holding.set()  # the new space's publication commit is held at the filesystem
+            release.wait(10)
+        real_link(source, target, *args, **keywords)
+
+    monkeypatch.setattr(os, "link", held_link)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        source = await _published(client, as_template=made_by == "template-use")
+        path = (
+            f"/v1/spaces/{source['id']}/copy"
+            if made_by == "copy"
+            else f"/v1/spaces/templates/{source['template_id']}/use"
+        )
+        listed = await client.get("/v1/spaces", headers=_as(ALICE))
+        before = {item["id"] for item in listed.json()["items"]}
+        armed["on"] = True
+        making = asyncio.create_task(client.post(path, json={}, headers=_as(ALICE)))
+        try:
+            assert await asyncio.to_thread(holding.wait, 10)
+            listed = await client.get("/v1/spaces", headers=_as(ALICE))
+            [made_id] = {item["id"] for item in listed.json()["items"]} - before
+            while_made = await client.get(f"/v1/spaces/{made_id}", headers=_as(ALICE))
+        finally:
+            release.set()
+        made = await making
+        after = await client.get(f"/v1/spaces/{made_id}", headers=_as(ALICE))
+
+    assert made.status_code == 201, made.text
+    assert while_made.json()["published_revision"] is None  # read, and cached, while made
+    assert made.json()["published_revision"] is not None
+    assert after.json()["published_revision"] == made.json()["published_revision"]
+
+
 async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
