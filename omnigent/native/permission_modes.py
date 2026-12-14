@@ -72,11 +72,9 @@ ACP_PERMISSION_MODES: dict[str, tuple[str, ...]] = {
     "antigravity-acp": ("default", "acceptEdits", "plan", "bypassPermissions"),
 }
 ACP_PERMISSION_MODE_LABEL_KEY = "omnigent.acp.permission_mode"
-# The per-turn runner field carrying the session's ACP mode, read into the spawn env. Only
-# the server sets it: an older server forwards client event data as sent.
-ACP_PERMISSION_MODE_TURN_KEY = "session_acp_permission_mode"
-# Turn fields a client may not send: the one above, and the one older runners read.
-SERVER_OWNED_ACP_TURN_KEYS = (ACP_PERMISSION_MODE_TURN_KEY, "acp_permission_mode")
+# Turn fields earlier runners read the ACP mode from; the server strips them from client
+# event data. Runners now read it only from the session-init snapshot.
+ACP_PERMISSION_MODE_TURN_KEYS = ("acp_permission_mode", "session_acp_permission_mode")
 
 # Shared by every rejection of an automation's permission_mode.
 AGENT_DEFAULT_PERMISSION_MODE_HINT = "JSON null (not the string 'null') for the agent default"
@@ -138,18 +136,26 @@ def _permission_mode_args(harness: str | None) -> dict[str, list[str]]:
     return PERMISSION_LAUNCH_ARGS.get(harness or "", {})
 
 
-def acp_permission_turn_flag(labels: Mapping[str, str] | None) -> dict[str, str | None]:
+def acp_permission_init_mode(
+    labels: Mapping[str, str] | None, harness_override: str | None
+) -> str | None:
     """
-    The session's ACP permission mode, to spread into its per-turn runner message.
+    The session's ACP permission mode for its runner init snapshot, from the server's label.
 
-    The key is always present, so it overrides any client event data spread before it.
+    The runner checks it again against the harness it spawns, which for a session on its
+    agent's own harness only the runner resolves.
 
-    :param labels: The session's labels.
-    :returns: ``{"session_acp_permission_mode": <mode>}``, with ``None`` when the session has
-        none.
+    :param labels: The session's labels, e.g. ``{"omnigent.acp.permission_mode": "plan"}``.
+    :param harness_override: The session's harness override, e.g. ``"antigravity-acp"``.
+    :returns: The mode, or ``None`` when unset or not offered by the override's harness
+        (by any ACP harness when there is no override).
     """
     mode = (labels or {}).get(ACP_PERMISSION_MODE_LABEL_KEY)
-    return {ACP_PERMISSION_MODE_TURN_KEY: mode or None}
+    if harness_override is not None:
+        offered = ACP_PERMISSION_MODES.get(harness_override, ())
+    else:
+        offered = tuple(m for modes in ACP_PERMISSION_MODES.values() for m in modes)
+    return mode if mode in offered else None
 
 
 def without_codex_permission_args(

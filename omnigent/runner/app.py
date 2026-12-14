@@ -87,11 +87,7 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
-from omnigent.native.permission_modes import (
-    ACP_PERMISSION_MODE_LABEL_KEY,
-    ACP_PERMISSION_MODE_TURN_KEY,
-    ACP_PERMISSION_MODES,
-)
+from omnigent.native.permission_modes import ACP_PERMISSION_MODES
 from omnigent.process_logging import data_dir
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
@@ -1918,6 +1914,9 @@ def create_runner_app(
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
     # effort only from the forwarded turn body, which is built field by field.
     _session_reasoning_effort: dict[str, str] = {}
+    # session_id → the ACP permission mode from the session-init snapshot's own field, the
+    # only source trusted: an older server forwards client labels and event data as sent.
+    _session_acp_permission_modes: dict[str, str] = {}
     _session_skills_cache: dict[
         str, tuple[float, list[SkillSpec], bool, bool, frozenset[str]]
     ] = {}
@@ -3487,6 +3486,10 @@ def create_runner_app(
             _session_sub_agent_names[session_id] = envelope.sub_agent_name
         if snapshot.reasoning_effort:
             _session_reasoning_effort[session_id] = snapshot.reasoning_effort
+        if snapshot.acp_permission_mode:
+            _session_acp_permission_modes[session_id] = snapshot.acp_permission_mode
+        else:
+            _session_acp_permission_modes.pop(session_id, None)
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
@@ -4017,9 +4020,7 @@ def create_runner_app(
                     session_id=session_id,
                     model_override=_model_override,
                     resource_registry=resource_registry,
-                    acp_permission_mode=(init_context.labels or {}).get(
-                        ACP_PERMISSION_MODE_LABEL_KEY
-                    ),
+                    acp_permission_mode=_session_acp_permission_modes.get(session_id),
                 )
             except (OmnigentError, HarnessSandboxValidationError) as exc:
                 policy_error = exc.__cause__ if isinstance(exc, OmnigentError) else exc
@@ -5110,6 +5111,7 @@ def create_runner_app(
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
         _session_reasoning_effort.pop(session_id, None)
+        _session_acp_permission_modes.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
         _session_agent_ids.pop(session_id, None)
@@ -7499,7 +7501,7 @@ def create_runner_app(
                 model_override=cast(str | None, msg_body.get("model_override")),
                 session_id=conv,
                 resource_registry=resource_registry,
-                acp_permission_mode=cast(str | None, msg_body.get(ACP_PERMISSION_MODE_TURN_KEY)),
+                acp_permission_mode=_session_acp_permission_modes.get(conv),
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
@@ -7965,7 +7967,7 @@ def create_runner_app(
                     on_unresolved_sub_agent=functools.partial(
                         _reject_unresolved_sub_agent, generation=spec_cache_generation
                     ),
-                    acp_permission_mode=cast(str | None, body.get(ACP_PERMISSION_MODE_TURN_KEY)),
+                    acp_permission_mode=_session_acp_permission_modes.get(conv_id),
                 )
                 harness_name, spawn_env = launch.harness, launch.spawn_env
                 selected_spec_entry = launch.spec_entry
