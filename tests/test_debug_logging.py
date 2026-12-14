@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import random
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -802,6 +805,59 @@ def test_record_to_row_shape_and_coercions() -> None:
         "workspace_id",
         "app_name",
     }
+
+
+def test_record_to_row_makes_its_id_without_os_randomness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``os.urandom`` gives up the interpreter lock, which stalls a busy server's event loop."""
+    record = logging.LogRecord("omnigent.server", logging.INFO, __file__, 10, "hello", (), None)
+
+    def refuse(size: int) -> bytes:
+        raise AssertionError(f"record_to_row read {size} bytes of os randomness")
+
+    monkeypatch.setattr(os, "urandom", refuse)
+    first = dl.record_to_row(record, source="server")["log_id"]
+    second = dl.record_to_row(record, source="server")["log_id"]
+
+    assert first != second
+    assert isinstance(first, str)
+    assert uuid.UUID(first).version == 4 and uuid.UUID(first).hex == first
+
+
+def test_record_to_row_ids_ignore_the_shared_random_state() -> None:
+    """Rows are deduplicated by id, so code that reseeds ``random`` must not repeat ids."""
+    record = logging.LogRecord("omnigent.server", logging.INFO, __file__, 10, "hello", (), None)
+    state = random.getstate()
+    try:
+        random.seed(1234)
+        first = dl.record_to_row(record, source="server")["log_id"]
+        random.seed(1234)
+        second = dl.record_to_row(record, source="server")["log_id"]
+    finally:
+        random.setstate(state)
+
+    assert first != second
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_does_not_repeat_its_parents_row_ids() -> None:
+    record = logging.LogRecord("omnigent.runner", logging.INFO, __file__, 10, "hello", (), None)
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.write(write_fd, str(dl.record_to_row(record, source="runner")["log_id"]).encode())
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    os.waitpid(child, 0)
+    with os.fdopen(read_fd) as pipe:
+        child_id = pipe.read()
+
+    # Without a reseed in the child, both draw this id from the state they shared.
+    assert child_id
+    assert child_id != dl.record_to_row(record, source="runner")["log_id"]
 
 
 @pytest.mark.parametrize("captured_stack", [False, True])
