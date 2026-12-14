@@ -119,6 +119,8 @@ def test_both_read_paths_report_projects_and_milestone(
         "milestone": {"number": 4, "title": "v1.0", "dueOn": None},
     }
     monkeypatch.setattr(github, "_gh_pr_view", lambda *_args, **_kwargs: data)
+    answered = (data, github.PrReadOutcome(github.PR_READ_ANSWERED))
+    monkeypatch.setattr(github, "_gh_pr_view_outcome", lambda *_args, **_kwargs: answered)
     monkeypatch.setattr(github, "_list_accounts", lambda _root: (True, []))
     monkeypatch.setattr(github, "_account_token_for", lambda _root: None)
     monkeypatch.setattr(github, "_git", lambda *_args, **_kwargs: (0, "branch\n", ""))

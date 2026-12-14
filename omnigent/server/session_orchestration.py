@@ -71,6 +71,7 @@ def require_owned_session(
     conversation_cache: dict[str, Conversation | None] | None = None,
     return_root: bool = False,
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
+    owner_private: bool = False,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -128,19 +129,19 @@ def require_owned_session(
         if grant is None or grant.level < min_level:
             break
         if private:
-            # Child access comes from the root. Read-only viewers, including the
-            # public grant, cannot add input, so they cannot steer other sessions.
-            if _shared_with_editors(current.id, user_id, permissions) or (
-                project_shares_input(user_id, current)
-                and not (
-                    project_message_check is not None and project_message_check(current, chain)
-                )
+            # Owner-private data stays closed to editors of a shared session.
+            if owner_private and (
+                _shared_with_editors(current.id, user_id, permissions)
+                or project_shares_input(user_id, current)
             ):
                 raise OmnigentError(
                     "Sessions shared with edit access cannot send messages, launch "
                     "independent sessions or organize other sessions and projects",
                     code=ErrorCode.FORBIDDEN,
                 )
+            # Same-project messages record their author here. Grants still gate access.
+            if project_message_check is not None and project_shares_input(user_id, current):
+                project_message_check(current, chain)
             if current.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
                 # Side chats keep their own grants but inherit source restrictions.
                 source_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
@@ -160,6 +161,8 @@ def require_private_bound_source(
     permissions: PermissionStore,
     *,
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
+    conversation_cache: dict[str, Conversation | None] | None = None,
+    owner_private: bool = False,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
     source = require_owned_session(
@@ -169,6 +172,8 @@ def require_private_bound_source(
         permissions,
         private=True,
         project_message_check=project_message_check,
+        conversation_cache=conversation_cache,
+        owner_private=owner_private,
     )
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:
@@ -225,9 +230,14 @@ def require_named_source_private(
     user_id: str | None,
     conversations: ConversationStore,
     permissions: PermissionStore | None,
+    *,
+    owner_private: bool = False,
 ) -> None:
     """
-    Refuse an agent-tool write whose named calling session is shared with edit access.
+    Verify the named calling session as a private owned session for an agent-tool write.
+
+    With ``owner_private``, a session shared with editors is refused, because the
+    write reaches the owner's private data.
 
     Requests without the orchestration-source header, and servers without
     per-user sharing (no auth or the local user), are left alone.
@@ -236,7 +246,9 @@ def require_named_source_private(
         return
     if user_id is None or user_id == RESERVED_USER_LOCAL or permissions is None:
         return
-    require_private_bound_source(request, user_id, conversations, permissions)
+    require_private_bound_source(
+        request, user_id, conversations, permissions, owner_private=owner_private
+    )
 
 
 def require_orchestration_source(
@@ -262,7 +274,10 @@ def require_orchestration_source(
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
     if not user_id or permissions is None:
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
+    request.state.factory_message_project_active = False
     target_root: Conversation | None = None
+    project_message = False
+    ownership_cache: dict[str, Conversation | None] = {}
 
     def destination_root() -> Conversation:
         nonlocal target_root
@@ -275,17 +290,20 @@ def require_orchestration_source(
                 permissions,
                 min_level=LEVEL_EDIT,
                 return_root=True,
+                conversation_cache=ownership_cache,
             )
         return target_root
 
     def project_message_allowed(root: Conversation, chain: Sequence[Conversation]) -> bool:
+        nonlocal project_message
         if not root.project_id or any(
             session.side_chat_parent_id or session.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
             for session in chain
         ):
             return False
         try:
-            return destination_root().project_id == root.project_id
+            project_message = destination_root().project_id == root.project_id
+            return project_message
         except OmnigentError:
             return False
 
@@ -295,7 +313,33 @@ def require_orchestration_source(
         conversations,
         permissions,
         project_message_check=project_message_allowed if target_id is not None else None,
+        conversation_cache=ownership_cache,
     )
+    if project_message:
+        from omnigent.server.routes._auth_helpers import attribution_user
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+        actor = attribution_user(source.labels.get(_TURN_ACTOR_LABEL))
+        request.state.factory_message_actor = actor
+        from omnigent.factory.access import agent_caller
+
+        factory = request.app.state.factory
+        project = factory.project(source.project_id) if factory.may_be_enabled() else None
+        if project is not None and factory.project_active(project):
+            agent_caller(
+                factory,
+                project,
+                source.id,
+                actor,
+                conversation=source,
+                credential_owner=user_id,
+            )
+            request.state.factory_message_project_active = True
+        elif not actor or not actor.strip():
+            raise OmnigentError(
+                "The initiating author is required for a project message",
+                code=ErrorCode.FORBIDDEN,
+            )
     if target_id is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
@@ -307,9 +351,15 @@ def require_orchestration_source(
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
         peer_message_context(request.app.state, source, target_id)
-        destination_root()
+        target = destination_root()
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
+        source_root = ownership_cache.get(source.root_conversation_id)
+        request.state.factory_same_project_message = bool(
+            source_root is not None
+            and source_root.project_id
+            and source_root.project_id == target.project_id
+        )
     return source
 
 

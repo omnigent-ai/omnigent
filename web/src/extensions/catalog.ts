@@ -1,4 +1,5 @@
 import { authenticatedFetch } from "@/lib/identity";
+import { ApiError } from "@/lib/sessionsApi";
 import type {
   ExtensionCatalogItem,
   ExtensionCatalogResponse,
@@ -15,7 +16,9 @@ function isCatalogResponse(value: unknown): value is ExtensionCatalogResponse {
 
 export async function fetchExtensionCatalog(signal?: AbortSignal): Promise<ExtensionCatalogItem[]> {
   const response = await authenticatedFetch("/v1/extensions", { signal });
-  if (!response.ok) throw new Error(`Failed to load extensions (${response.status})`);
+  if (!response.ok) {
+    throw new ApiError(`Failed to load extensions (${response.status})`, response.status, null);
+  }
   const payload: unknown = await response.json();
   if (!isCatalogResponse(payload)) throw new Error("Invalid extension catalog response");
   return payload.data.filter((extension) => extension.status === "enabled");

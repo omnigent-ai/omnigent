@@ -16,8 +16,13 @@ import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { TicketCardAgents, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
-import { askNeedsViewer } from "./factoryTicketDecision";
+import {
+  TicketCardActivity,
+  TicketCardAgents,
+  TicketCardStatusLine,
+  useCardStatus,
+} from "./FactoryTicketCardStatus";
+import { askAttentionText, askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
@@ -211,10 +216,10 @@ export function TicketCard({
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
   const statusContext = useCardStatus();
-  // A question for the viewer shows once, as the hand mark, not also as a label chip.
+  // A routed ask has its own attention badge instead of a second label chip.
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
   const chipAsk = statusContext.enabled ? ticket.ask : undefined;
-  const labels = needsYou
+  const labels = chipAsk
     ? ticket.labels.filter((label) => label.key !== NEEDS_HUMAN_LABEL)
     : ticket.labels;
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
@@ -249,6 +254,9 @@ export function TicketCard({
         "focus-visible:border-primary/60 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
         related && "border-muted-foreground/50 bg-muted/30",
         cancelled && "bg-muted/40 text-muted-foreground",
+        needsYou &&
+          !selected &&
+          "border-brand-accent/60! bg-brand-accent/5! ring-1 ring-brand-accent/15 focus-visible:border-primary/60! focus-visible:bg-primary/5!",
         selected && "border-primary ring-1 ring-primary/20",
         dragging && "opacity-40",
       )}
@@ -259,7 +267,6 @@ export function TicketCard({
           <span
             className={cn(
               "line-clamp-2 font-medium leading-snug break-words",
-              unread && "font-semibold",
               cancelled && "line-through decoration-muted-foreground/60",
             )}
           >
@@ -267,18 +274,11 @@ export function TicketCard({
           </span>
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
-        {needsYou && <NeedsYouMark />}
-        {unread && (
-          <span
-            className={cn(
-              "size-2 shrink-0 rounded-full bg-primary",
-              ticket.number == null ? "mt-1.5" : "mt-6",
-            )}
-          >
-            <span className="sr-only">Unread</span>
-          </span>
-        )}
+        {!needsYou && <TicketCardActivity status={ticket.card_status} />}
       </span>
+      {chipAsk && (
+        <AskAttentionMark ask={chipAsk} viewerId={statusContext.viewerId} needsYou={needsYou} />
+      )}
       {labels.length > 0 && (
         <TicketLabelChips
           labels={labels}
@@ -293,15 +293,8 @@ export function TicketCard({
       <TicketCardStatusLine
         status={ticket.card_status}
         ask={ticket.ask}
-        // The chip names the ask's audience, as the line would: phone chips always show it,
-        // and compact ones do on coarse pointers.
-        waitChip={
-          chipAsk && labels.some((label) => label.key === NEEDS_HUMAN_LABEL)
-            ? desktopPresentation
-              ? "coarse"
-              : "shown"
-            : undefined
-        }
+        // The attention badge already names the question's audience on every pointer type.
+        waitChip={chipAsk ? "shown" : undefined}
       />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
@@ -311,18 +304,45 @@ export function TicketCard({
           {ticket.owner_id && <TicketOwner ownerId={ticket.owner_id} />}
         </span>
         <span className="flex shrink-0 items-center gap-2">
-          <TicketCardAgents ticketId={ticket.id} status={ticket.card_status} />
-          {ticket.comment_count > 0 && (
-            <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
-              {desktopPresentation ? (
-                <>
-                  <MessageSquareIcon aria-hidden className="size-3.5" />
-                  <span aria-hidden>{ticket.comment_count}</span>
-                  <span className="sr-only">{commentLabel}</span>
-                </>
-              ) : (
-                commentLabel
+          <TicketCardAgents
+            ticketId={ticket.id}
+            status={ticket.card_status}
+            activityMark={!needsYou}
+          />
+          {(ticket.comment_count > 0 || unread) && (
+            <span
+              data-testid="factory-card-comments"
+              data-unread={unread || undefined}
+              // New activity shows only on the comment count, in the theme's accent.
+              className={cn(
+                "flex shrink-0 items-center gap-1 tabular-nums",
+                unread && "font-semibold text-brand-accent",
               )}
+              title={ticket.comment_count > 0 ? commentLabel : undefined}
+            >
+              {desktopPresentation ? (
+                <span className="relative inline-flex">
+                  <MessageSquareIcon aria-hidden className="size-3.5" />
+                  {unread && (
+                    <span
+                      aria-hidden
+                      className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-brand-accent ring-2 ring-card-solid"
+                    />
+                  )}
+                </span>
+              ) : (
+                unread && <span aria-hidden className="size-1.5 rounded-full bg-brand-accent" />
+              )}
+              {ticket.comment_count > 0 &&
+                (desktopPresentation ? (
+                  <>
+                    <span aria-hidden>{ticket.comment_count}</span>
+                    <span className="sr-only">{commentLabel}</span>
+                  </>
+                ) : (
+                  commentLabel
+                ))}
+              {unread && <span className="sr-only">Unread</span>}
             </span>
           )}
         </span>
@@ -347,24 +367,35 @@ function TicketOwner({ ownerId }: { ownerId: string }) {
   );
 }
 
-/** The card's question waits on the viewer: the hand in the theme's accent, on a tint of it. */
-function NeedsYouMark() {
+/** The open ticket ask, distinct from a linked session's runtime permission state. */
+function AskAttentionMark({
+  ask,
+  viewerId,
+  needsYou,
+}: {
+  ask: NonNullable<Ticket["ask"]>;
+  viewerId: string | null;
+  needsYou: boolean;
+}) {
+  const text = askAttentionText(ask, viewerId);
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>
         <TooltipTrigger asChild>
           <span
             role="img"
-            aria-label="Needs your input"
-            data-testid="factory-card-needs-you"
-            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-full bg-brand-accent/15 text-brand-accent pointer-coarse:w-auto pointer-coarse:px-2"
+            aria-label={text}
+            data-testid={needsYou ? "factory-card-needs-you" : "factory-card-waiting"}
+            className={cn(
+              "inline-flex max-w-full items-center gap-1.5 self-start rounded-md px-2 py-1 text-xs font-medium",
+              needsYou ? "bg-brand-accent/15 text-brand-accent" : "bg-muted text-muted-foreground",
+            )}
           >
-            <HandIcon aria-hidden className="size-[15px]" />
-            {/* Touch has no tooltip, so phones read the words beside the hand. */}
-            <span className="hidden text-xs font-medium pointer-coarse:inline">Needs you</span>
+            <HandIcon aria-hidden className="size-3.5 shrink-0" />
+            <span className="min-w-0 break-words">{text}</span>
           </span>
         </TooltipTrigger>
-        <TooltipContent {...CARD_TOOLTIP_GUARDS}>Needs your input</TooltipContent>
+        <TooltipContent {...CARD_TOOLTIP_GUARDS}>{text}</TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );

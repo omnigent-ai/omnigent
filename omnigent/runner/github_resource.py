@@ -65,6 +65,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -76,8 +77,8 @@ from omnigent import config as _config
 from omnigent.git_providers import EnvInstances, host_of
 from omnigent.git_providers.github import GitHubProvider
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.runner import gh_call_tally, github_rate_limit, pr_resource
 from omnigent.runner import github_review_fields as review_fields
-from omnigent.runner import pr_resource
 from omnigent.runner.git_providers import (
     COMMIT_OBJECT,
     MERGE_OPTIONS_OBJECT,
@@ -92,6 +93,7 @@ from omnigent.runner.git_providers import (
     ReviewerRef,
     local_git,
 )
+from omnigent.runner.pull_request_errors import RateLimitedError
 from omnigent.runner.session_prs import PullRequestRef
 from omnigent.runtime.filesystem_registry import _git_timeout_seconds
 
@@ -115,9 +117,14 @@ _bound_pr_token: ContextVar[tuple[str, str | None] | None] = ContextVar(
 
 @dataclass
 class GhCallCount:
-    """How many ``gh`` processes started inside a :func:`_gh_call_count_scope`."""
+    """How many ``gh`` processes started inside a :func:`_gh_call_count_scope`.
+
+    :ivar by_command: The same starts by ``(command, host)``, as
+        :func:`gh_call_tally.gh_command` names them, e.g. ``("pr view", "github.com")``.
+    """
 
     started: int = 0
+    by_command: Counter[tuple[str, str | None]] = field(default_factory=Counter)
 
 
 _gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", default=None)
@@ -276,8 +283,14 @@ def _gh_invocation(argv: list[str], *, token: str | None, host: str | None) -> G
 def _gh(
     argv: list[str], *, cwd: str, token: str | None = None, timeout: float | None = None
 ) -> tuple[int | None, str, str]:
-    # ``timeout`` replaces the per-call limit: higher for a slow call such as a video
-    # upload, lower for a best-effort one.
+    """Run ``gh`` with *argv*; see :func:`_run` for the answer.
+
+    With ``github_read_budget`` on, an answer that ran into a rate limit is noted for the
+    enclosing :func:`watch_rate_limit` block, so the read that failed can say so.
+
+    :param timeout: Replaces the per-call limit: higher for a slow call such as a video
+        upload, lower for a best-effort one.
+    """
     timeout = timeout or _gh_timeout_seconds()
     if (deadline := _gh_deadline.get()) is not None:
         timeout = min(timeout, deadline - time.monotonic())
@@ -287,7 +300,12 @@ def _gh(
     invocation = _gh_invocation(argv, token=token, host=_gh_target_host.get())
     if (count := _gh_call_count.get()) is not None:
         count.started += 1
+        command, host = gh_call_tally.gh_command(argv)
+        count.by_command[(command, host or invocation.host)] += 1
+    gh_call_tally.TALLY.record(argv, invocation.host)
     result = _run(invocation.argv, cwd=cwd, timeout=timeout, env=invocation.env)
+    if pr_resource.github_read_budget_on():
+        _note_read_limit(_answer_rate_limit(argv, invocation.host, result))
     if (
         deadline is not None
         and result[0] is None
@@ -296,6 +314,70 @@ def _gh(
     ):
         _gh_timed_out.set(True)
     return result
+
+
+@dataclass(frozen=True)
+class ReadRateLimit:
+    """A rate limit one ``gh`` answer ran into: on which host, and when it was answered."""
+
+    host: str | None
+    limit: github_rate_limit.RateLimit
+    answered_epoch: float
+
+    def payload(self, host: str | None = None) -> dict[str, object]:
+        """The ``rate_limited`` object an info payload carries; *host* overrides this one's."""
+        return self.limit.payload(host or self.host, self.answered_epoch)
+
+
+def _answer_rate_limit(
+    argv: list[str], invocation_host: str | None, result: tuple[int | None, str, str]
+) -> ReadRateLimit | None:
+    """The rate limit a finished ``gh`` call's own answer names, or ``None``."""
+    if (limit := github_rate_limit.classify(*result)) is None:
+        return None
+    host = github_rate_limit.call_host(argv) or invocation_host
+    _logger.warning("github_resource: GitHub is rate limiting %s (%s)", host, limit.kind)
+    return ReadRateLimit(host, limit, time.time())
+
+
+@dataclass
+class RateLimitWatch:
+    """The rate limit the last ``gh`` call in a :func:`watch_rate_limit` block hit, if any."""
+
+    limit: ReadRateLimit | None = None
+
+
+_gh_rate_limit_watch: ContextVar[RateLimitWatch | None] = ContextVar(
+    "gh_rate_limit_watch", default=None
+)
+
+
+def _note_read_limit(limit: ReadRateLimit | None) -> None:
+    if (watch := _gh_rate_limit_watch.get()) is not None:
+        watch.limit = limit
+
+
+@contextmanager
+def watch_rate_limit() -> Iterator[RateLimitWatch]:
+    """Hear whether the block's last ``gh`` call was rate limited, from its own answer.
+
+    So a failed read reports only its own limit, never another call's.
+    """
+    watch = RateLimitWatch()
+    token = _gh_rate_limit_watch.set(watch)
+    try:
+        yield watch
+    finally:
+        _gh_rate_limit_watch.reset(token)
+
+
+def raise_if_rate_limited(watch: RateLimitWatch) -> None:
+    """Refuse a failed read with the rate limit, when that is why it failed.
+
+    :raises RateLimitedError: When the watched read's own answer was rate limited.
+    """
+    if (read := watch.limit) is not None:
+        raise RateLimitedError(read.host, read.limit.retry_after_s)
 
 
 @contextmanager
@@ -377,9 +459,9 @@ _accounts_clock = time.monotonic
 _accounts_lock = threading.Lock()
 # One listing runs at a time; the reads waiting on it take its answer.
 _accounts_refresh_lock = threading.Lock()
-# ``(listed_at, authenticated, accounts, listed_at_wall)``: logins, hosts and states only,
-# never a token.
-_accounts_listed: tuple[float, bool, list[dict[str, Any]], float] | None = None
+# ``(listed_at, authenticated, accounts, listed_at_wall, read_budget)``: logins, hosts and
+# states only, never a token, classified under that ``github_read_budget`` state.
+_accounts_listed: tuple[float, bool, list[dict[str, Any]], float, bool] | None = None
 
 
 class _AccountsAnswer(NamedTuple):
@@ -391,6 +473,8 @@ class _AccountsAnswer(NamedTuple):
     unanswered: bool = False
     # When the accounts were listed, in seconds since the epoch; None when none were.
     listed_at: float | None = None
+    # Hosts whose own check gave no answer, so their accounts are the last good ones, or none.
+    unanswered_hosts: frozenset[str] = frozenset()
 
 
 _NO_ACCOUNTS = _AccountsAnswer(False, [], unanswered=True)
@@ -401,6 +485,8 @@ _accounts_refreshed = _NO_ACCOUNTS
 # When the last refresh finished, answered or not: one that gave no answer isn't retried
 # until the freshness window has passed again, so a rate-limited gh isn't asked on every read.
 _accounts_refreshed_at: float | None = None
+# The `github_read_budget` state the last refresh classified its accounts under.
+_accounts_refreshed_budget: bool | None = None
 
 
 @dataclass
@@ -410,16 +496,23 @@ class AccountsCheck:
 
     unanswered: bool = False
     listed_at: float | None = None
+    unanswered_hosts: set[str] = field(default_factory=set)
 
     def report(self, info: dict[str, Any]) -> dict[str, Any]:
         """Add ``accounts_check`` and ``accounts_checked_at`` to *info*, and return it.
 
         ``accounts_check`` is ``"failed"`` only when a check gave no answer, so the page can
-        tell a check it couldn't make from a real sign-out.
+        tell a check it couldn't make from a real sign-out. One host's unanswered check marks
+        only a read of that host, or one that names no host.
         """
         if self.listed_at is not None:
             info["accounts_checked_at"] = self.listed_at
-        if self.unanswered:
+        repo = info.get("repo")
+        host = repo.get("host") if isinstance(repo, dict) else None
+        if self.unanswered or (
+            self.unanswered_hosts
+            and (not isinstance(host, str) or host.lower() in self.unanswered_hosts)
+        ):
             info["accounts_check"] = "failed"
         return info
 
@@ -438,10 +531,16 @@ def accounts_check_scope() -> Iterator[AccountsCheck]:
         _accounts_check.reset(token)
 
 
-def _note_accounts_check(*, unanswered: bool = False, listed_at: float | None = None) -> None:
+def _note_accounts_check(
+    *,
+    unanswered: bool = False,
+    listed_at: float | None = None,
+    unanswered_hosts: frozenset[str] = frozenset(),
+) -> None:
     if (check := _accounts_check.get()) is None:
         return
     check.unanswered = check.unanswered or unanswered
+    check.unanswered_hosts.update(unanswered_hosts)
     if listed_at is not None:
         check.listed_at = listed_at
 
@@ -462,17 +561,26 @@ def _reporting_accounts_check(
 def _forget_gh_accounts() -> None:
     """Drop the cached listing, so the next read asks ``gh``; for tests."""
     global _accounts_listed, _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
+    global _accounts_refreshed_budget
     with _accounts_lock:
         _accounts_listed = None
         _accounts_refreshes = 0
         _accounts_refreshed = _NO_ACCOUNTS
         _accounts_refreshed_at = None
+        _accounts_refreshed_budget = None
 
 
 def _cached_accounts(max_age: float) -> _AccountsAnswer | None:
+    """The kept listing under *max_age* old, classified under the current flag, or ``None``.
+
+    With ``github_read_budget`` on, a rate-limited check is listed unchecked; off, it is a
+    failing one. So a listing kept under the other state is never reused.
+    """
     with _accounts_lock:
         listed = _accounts_listed
     if listed is None or _accounts_clock() - listed[0] > max_age:
+        return None
+    if listed[4] != pr_resource.github_read_budget_on():
         return None
     return _AccountsAnswer(listed[1], [dict(a) for a in listed[2]], listed_at=listed[3])
 
@@ -490,7 +598,11 @@ def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
     which of these it was.
     """
     answer = _shared_accounts(root)
-    _note_accounts_check(unanswered=answer.unanswered, listed_at=answer.listed_at)
+    _note_accounts_check(
+        unanswered=answer.unanswered,
+        listed_at=answer.listed_at,
+        unanswered_hosts=answer.unanswered_hosts,
+    )
     return answer.authenticated, [dict(a) for a in answer.accounts]
 
 
@@ -505,7 +617,10 @@ def _recent_accounts() -> _AccountsAnswer | None:
         return fresh
     with _accounts_lock:
         refreshed_at, refreshed = _accounts_refreshed_at, _accounts_refreshed
+        refreshed_budget = _accounts_refreshed_budget
     if refreshed_at is None or _accounts_clock() - refreshed_at > _ACCOUNTS_FRESH_SECONDS:
+        return None
+    if refreshed_budget != pr_resource.github_read_budget_on():
         return None
     if not refreshed.unanswered or refreshed.listed_at is None:
         return refreshed
@@ -514,6 +629,8 @@ def _recent_accounts() -> _AccountsAnswer | None:
 
 def _shared_accounts(root: str) -> _AccountsAnswer:
     global _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
+    global _accounts_refreshed_budget
+    budget = pr_resource.github_read_budget_on()
     if (recent := _recent_accounts()) is not None:
         return recent
     with _accounts_lock:
@@ -528,8 +645,9 @@ def _shared_accounts(root: str) -> _AccountsAnswer:
             return _last_good_unanswered() or _NO_ACCOUNTS
     try:
         with _accounts_lock:
-            if _accounts_refreshes != seen:
-                # A refresh finished while this read waited: its outcome, failed or not.
+            if _accounts_refreshes != seen and _accounts_refreshed_budget == budget:
+                # A refresh finished while this read waited: its outcome, failed or not, unless
+                # it classified its accounts under the other flag state.
                 return _accounts_refreshed
         # One may also have finished between the first look and taking the lock.
         if (recent := _recent_accounts()) is not None:
@@ -539,6 +657,7 @@ def _shared_accounts(root: str) -> _AccountsAnswer:
             _accounts_refreshes += 1
             _accounts_refreshed = answer
             _accounts_refreshed_at = _accounts_clock()
+            _accounts_refreshed_budget = budget
         return answer
     finally:
         _accounts_refresh_lock.release()
@@ -574,14 +693,30 @@ def _listed_accounts(root: str) -> list[dict[str, Any]] | None:
                     "active": bool(entry.get("active")),
                     "state": entry.get("state"),
                     "host": entry.get("host") or host,
+                    # Why the check failed, only to tell a rate limit apart; never reported.
+                    "_error": entry.get("error") if isinstance(entry.get("error"), str) else "",
                 }
             )
     return accounts
 
 
+def _rate_limited_check(account: dict[str, Any]) -> bool:
+    """Whether a failing account check failed on a rate limit, with ``github_read_budget`` on.
+
+    Only the check's own error text says so; any other failure is a failing sign-in.
+    """
+    if account.get("state") != "error" or not pr_resource.github_read_budget_on():
+        return False
+    return github_rate_limit.classify_message(str(account.get("_error") or "")) is not None
+
+
 def _read_accounts(root: str) -> _AccountsAnswer:
     global _accounts_listed
     accounts = _listed_accounts(root)
+    if accounts is not None and any(_rate_limited_check(account) for account in accounts):
+        return _partly_answered(accounts)
+    if accounts is not None:
+        accounts = [{k: v for k, v in a.items() if k != "_error"} for a in accounts]
     if accounts is not None:
         authenticated = any(a.get("state") == "success" for a in accounts)
         listed_at = time.time()
@@ -591,6 +726,7 @@ def _read_accounts(root: str) -> _AccountsAnswer:
                 authenticated,
                 [dict(a) for a in accounts],
                 listed_at,
+                pr_resource.github_read_budget_on(),
             )
         return _AccountsAnswer(authenticated, accounts, listed_at=listed_at)
     # No listing: keep the last one gh gave, if there is one young enough.
@@ -608,6 +744,68 @@ def _read_accounts(root: str) -> _AccountsAnswer:
 # sysexits' "temporary failure, try again": how a rate-limiting gh wrapper refuses a call.
 # gh itself never exits with it.
 _EX_TEMPFAIL = 75
+
+
+def _account_key(account: dict[str, Any]) -> tuple[str, str]:
+    return str(account.get("host")).lower(), str(account.get("login"))
+
+
+def _partly_answered(accounts: list[dict[str, Any]]) -> _AccountsAnswer:
+    """A listing where some accounts' checks were rate limited.
+
+    A rate-limited check reads as a failing one, but says nothing about the sign-in, and
+    neither would the plain check. Those accounts keep their last good state, or are listed
+    unchecked, and every other account's answer stands, failing sign-ins included.
+    """
+    limited = {
+        _account_key(account): account for account in accounts if _rate_limited_check(account)
+    }
+    answered = [
+        {k: v for k, v in account.items() if k != "_error"}
+        for account in accounts
+        if _account_key(account) not in limited
+    ]
+    last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
+    if last_good is not None:
+        _keep_answered_accounts(answered, limited)
+    cached = {_account_key(a): a for a in (last_good.accounts if last_good else [])}
+    # gh's listing says who the account is now, active or not; only its state is kept.
+    kept = [
+        {
+            **{k: v for k, v in account.items() if k != "_error"},
+            "state": cached[key].get("state") if key in cached else None,
+        }
+        for key, account in limited.items()
+    ]
+    listed = answered + kept
+    return _AccountsAnswer(
+        authenticated=any(account.get("state") == "success" for account in listed),
+        accounts=listed,
+        listed_at=last_good.listed_at if last_good and kept else time.time(),
+        unanswered_hosts=frozenset(host for host, _ in limited),
+    )
+
+
+def _keep_answered_accounts(
+    answered: list[dict[str, Any]], limited: dict[tuple[str, str], dict[str, Any]]
+) -> None:
+    """Put the answered accounts in the kept listing, so a later check with no answer never
+    brings back an older success. The kept listing keeps its age, and with it the limited
+    accounts' last good states, under what gh lists for them now.
+    """
+    global _accounts_listed
+    with _accounts_lock:
+        if (previous := _accounts_listed) is None:
+            return
+        kept_clock, _, previous_accounts, kept_at, read_budget = previous
+        kept = [
+            {**{k: v for k, v in limited[key].items() if k != "_error"}, "state": a.get("state")}
+            for a in previous_accounts
+            if (key := _account_key(a)) in limited
+        ]
+        accounts = [dict(a) for a in answered] + kept
+        authenticated = any(a.get("state") == "success" for a in accounts)
+        _accounts_listed = (kept_clock, authenticated, accounts, kept_at, read_budget)
 
 
 def _last_good_unanswered() -> _AccountsAnswer | None:
@@ -1251,6 +1449,98 @@ def _refused_pr_fields(stderr: str) -> set[str]:
     }
 
 
+class PrReadOutcome(NamedTuple):
+    """How a ``gh pr view`` read ended: ``read`` is one of the ``PR_READ_*`` values, and
+    ``reason`` one of :data:`PR_READ_NO_ANSWER_REASONS` or :data:`PR_READ_FAILED_REASONS`
+    (``None`` for an answer). Both are fixed strings, so no ``gh`` text reaches the page.
+    """
+
+    read: str
+    reason: str | None = None
+
+
+PR_READ_ANSWERED = "answered"
+PR_READ_NO_ANSWER = "no_answer"
+PR_READ_FAILED = "failed"
+PR_READ_NO_ANSWER_REASONS = frozenset({"timed_out", "rate_limited", "unavailable"})
+PR_READ_FAILED_REASONS = frozenset(
+    {
+        "auth_required",
+        "bad_credentials",
+        "sso_required",
+        "ip_allow_list",
+        "token_scopes",
+        "not_found",
+        "forbidden",
+        "other",
+    }
+)
+_PR_ANSWERED = PrReadOutcome(PR_READ_ANSWERED)
+_PR_UNKNOWN_HOST = PrReadOutcome(PR_READ_FAILED, "other")
+# gh's exit for "not signed in", and the command_timer wrapper's refusal (EX_TEMPFAIL).
+_GH_AUTH_REQUIRED_EXIT = 4
+_GH_TEMPFAIL_EXIT = 75
+# Only gh's own error lines are read: an HTTP or GraphQL error, a failed request
+# (``Post "<url>": dial tcp ...``), or its sign-in prompt. Other stderr text is ignored.
+_GH_ERROR_LINE = re.compile(
+    r'^(?:HTTP \d{3}:|GraphQL:|(?:Post|Get) "[^"]*":|error connecting to'
+    r"|To get started with GitHub CLI)"
+)
+# Checked in this order: a rate limit can be a 403, so it comes before forbidden.
+_PR_READ_PATTERNS: tuple[tuple[PrReadOutcome, re.Pattern[str]], ...] = tuple(
+    (PrReadOutcome(read, reason), re.compile(pattern, re.IGNORECASE))
+    for read, reason, pattern in (
+        (PR_READ_NO_ANSWER, "rate_limited", r"API rate limit exceeded|secondary rate limit"),
+        (
+            PR_READ_NO_ANSWER,
+            "unavailable",
+            r"^HTTP 50[234]:|dial tcp|i/o timeout|connection reset|TLS handshake timeout"
+            r"|^error connecting to",
+        ),
+        (PR_READ_FAILED, "auth_required", r"^To get started with GitHub CLI"),
+        (PR_READ_FAILED, "bad_credentials", r"^HTTP 401:|^GraphQL: Bad credentials"),
+        # An organization's name can't hold these phrases, so they go before the SSO match.
+        (PR_READ_FAILED, "ip_allow_list", r"\bIP allow list\b"),
+        (
+            PR_READ_FAILED,
+            "token_scopes",
+            r"has not been granted the required scopes|has only been granted the:",
+        ),
+        (
+            PR_READ_FAILED,
+            "sso_required",
+            r"organization SAML enforcement|\b(?-i:SSO)\b.*\borganization\b",
+        ),
+        (
+            PR_READ_FAILED,
+            "not_found",
+            r"Could not resolve to a (?:PullRequest|Repository)\b|^HTTP 404:",
+        ),
+        (PR_READ_FAILED, "forbidden", r"^HTTP 403:|Resource not accessible"),
+    )
+)
+
+
+def _pr_read_outcome(rc: int | None, err: str) -> PrReadOutcome:
+    """Classify a ``gh pr view`` that gave no PR by its exit status and gh's error lines.
+
+    It never returns an answer: stderr only chooses among outcomes that carry no data.
+    """
+    if rc is None:
+        return PrReadOutcome(PR_READ_NO_ANSWER, "timed_out")
+    if rc == _GH_TEMPFAIL_EXIT:
+        return PrReadOutcome(PR_READ_NO_ANSWER, "rate_limited")
+    if rc == 0:
+        return PrReadOutcome(PR_READ_NO_ANSWER, "unavailable")
+    if rc == _GH_AUTH_REQUIRED_EXIT:
+        return PrReadOutcome(PR_READ_FAILED, "auth_required")
+    error_lines = [line for raw in err.splitlines() if _GH_ERROR_LINE.match(line := raw.strip())]
+    for outcome, pattern in _PR_READ_PATTERNS:
+        if any(pattern.search(line) for line in error_lines):
+            return outcome
+    return PrReadOutcome(PR_READ_FAILED, "other")
+
+
 def _gh_pr_view(
     args: list[str],
     fields: str,
@@ -1259,10 +1549,23 @@ def _gh_pr_view(
     token: str | None = None,
     expected_host: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return ``gh pr view <args> --json <fields>`` as a dict, or ``None``.
+    """Return ``gh pr view <args> --json <fields>`` as a dict, or ``None``."""
+    return _gh_pr_view_outcome(args, fields, cwd=cwd, token=token, expected_host=expected_host)[0]
+
+
+def _gh_pr_view_outcome(
+    args: list[str],
+    fields: str,
+    *,
+    cwd: str,
+    token: str | None = None,
+    expected_host: str | None = None,
+) -> tuple[dict[str, Any] | None, PrReadOutcome]:
+    """Return ``gh pr view <args> --json <fields>`` as a dict or ``None``, and how it ended.
 
     Retry without optional checks, reviewer, planning, or merge fields only when the
-    error names them. Each retry removes fields, so unrelated failures never retry here.
+    error names them. Each retry removes fields, so unrelated failures never retry here;
+    the outcome is the last call's.
 
     :param expected_host: The host the PR and *token* are for. The conversation is read
         only there; ``None`` reads it on any known host, which only an untokened call may.
@@ -1283,18 +1586,18 @@ def _gh_pr_view(
             refused.update(_PR_REVIEW_FIELDS)
         remaining = ",".join(field for field in fields.split(",") if field not in refused)
         if not remaining or remaining == fields:
-            return None
+            return None, _pr_read_outcome(rc, err)
         fields = remaining
         rc, out, err = _gh(["pr", "view", *args, "--json", fields], cwd=cwd, token=token)
     try:
         data = json.loads(out)
     except ValueError:
-        return None
+        return None, _pr_read_outcome(rc, err)
     if not isinstance(data, dict):
-        return None
+        return None, _pr_read_outcome(rc, err)
     if "comments" in fields.split(","):
         _refresh_conversation(data, cwd=cwd, token=token, expected_host=expected_host)
-    return data
+    return data, _PR_ANSWERED
 
 
 # How long gh keeps a conversation read, and the PRs whose conversation changed since.
@@ -1589,7 +1892,10 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
         return payload
 
     # No PR. Probe repo reachability to tell "no PR yet" from "can't reach repo".
-    rc, out, _ = _gh(["repo", "view", "--json", "nameWithOwner,url"], cwd=root, token=token)
+    with watch_rate_limit() as watch:
+        rc, out, _ = _gh(["repo", "view", "--json", "nameWithOwner,url"], cwd=root, token=token)
+    if rc != 0 and watch.limit is not None:
+        payload["rate_limited"] = watch.limit.payload()
     if rc == 0:
         try:
             view = json.loads(out)
@@ -1724,9 +2030,16 @@ def _one_pr_account(root: str, reference: PullRequestRef, *, timed_out: str) -> 
 
 
 def _pr_json(root: str, reference: PullRequestRef, fields: str) -> dict[str, Any] | None:
+    return _pr_json_outcome(root, reference, fields)[0]
+
+
+def _pr_json_outcome(
+    root: str, reference: PullRequestRef, fields: str
+) -> tuple[dict[str, Any] | None, PrReadOutcome]:
+    """:func:`_pr_json` and how its read ended; an unknown host is ``other`` with no gh run."""
     if not _known_github_host(reference.host):
-        return None
-    return _gh_pr_view(
+        return None, _PR_UNKNOWN_HOST
+    return _gh_pr_view_outcome(
         [str(reference.number), "-R", _repo_argument(reference)],
         fields,
         cwd=root,
@@ -1764,12 +2077,20 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
         [a for a in accounts if a.get("host") == reference.host],
         _config.github_account_preference(_repo_argument(reference)),
     )
-    data = _pr_json(
-        root,
-        reference,
-        _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
-    )
+    with watch_rate_limit() as watch:
+        data, outcome = _pr_json_outcome(
+            root,
+            reference,
+            _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
+        )
+    info["pr_read"] = outcome.read
+    if outcome.reason is not None:
+        info["pr_read_reason"] = outcome.reason
     if data is None:
+        if (read_limit := watch.limit) is not None:
+            info["rate_limited"] = read_limit.payload(reference.host)
+            # A GraphQL RATE_LIMITED answer can exit zero, which reads as unavailable.
+            info.update(pr_read=PR_READ_NO_ANSWER, pr_read_reason="rate_limited")
         return info
     author = data.get("author")
     info.update(
@@ -2050,18 +2371,20 @@ def _pr_changed_files(root: str, reference: PullRequestRef | None) -> dict[str, 
     if number is None:
         return empty
     repository = reference.repository if reference else "{owner}/{repo}"
-    rc, out, _ = _gh(
-        [
-            "api",
-            *host_args,
-            "--paginate",
-            *(["--slurp"] if reference else []),
-            f"repos/{repository}/pulls/{number}/files?per_page=100",
-        ],
-        cwd=root,
-        token=token,
-    )
+    with watch_rate_limit() as watch:
+        rc, out, _ = _gh(
+            [
+                "api",
+                *host_args,
+                "--paginate",
+                *(["--slurp"] if reference else []),
+                f"repos/{repository}/pulls/{number}/files?per_page=100",
+            ],
+            cwd=root,
+            token=token,
+        )
     if rc != 0:
+        raise_if_rate_limited(watch)
         raise ValueError("GitHub could not load the PR's changed files. Refresh to retry.")
     try:
         entries = json.loads(out)
@@ -2217,8 +2540,10 @@ def _pr_patch(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
     if number is None:
         return empty
     repo_args = ["-R", _repo_argument(reference)] if reference else []
-    rc, out, _ = _gh(["pr", "diff", str(number), *repo_args], cwd=root, token=token)
+    with watch_rate_limit() as watch:
+        rc, out, _ = _gh(["pr", "diff", str(number), *repo_args], cwd=root, token=token)
     if rc != 0:
+        raise_if_rate_limited(watch)
         raise ValueError("GitHub could not load the PR diff. Refresh or open the PR on GitHub.")
     return {"object": "session.github.pr_diff", "patch": out}
 
@@ -2449,12 +2774,12 @@ def _host_args(root: str, reference: PullRequestRef) -> list[str]:
 
 
 def _pr_api(root: str, reference: PullRequestRef, endpoint: str) -> dict[str, Any]:
-    rc, out, _ = _gh(
-        ["api", *_host_args(root, reference), endpoint],
-        cwd=root,
-        token=_pr_token(root, reference),
-    )
+    host_args = _host_args(root, reference)
+    token = _pr_token(root, reference)
+    with watch_rate_limit() as watch:
+        rc, out, _ = _gh(["api", *host_args, endpoint], cwd=root, token=token)
     if rc != 0:
+        raise_if_rate_limited(watch)
         raise ValueError("GitHub could not load the selected PR's file content")
     try:
         result = json.loads(out)

@@ -200,10 +200,13 @@ vi.mock("../panesViewGate", async (importOriginal) => ({
   usePanesSplitsAllowed: (readOnly: boolean) => panesGate.shown && !readOnly,
 }));
 
-const floatingPanes = vi.hoisted(() => ({ on: false, wide: true }));
+// `on`: the Floating panes corners. `layout`: the floating design, whichever corners are chosen.
+const floatingPanes = vi.hoisted(() => ({ on: false, wide: true, layout: true }));
 vi.mock("../useFloatingPanes", () => ({
   useFloatingPanes: () => floatingPanes.on,
   useFloatingPanesShown: () => floatingPanes.on && floatingPanes.wide,
+  useFloatingLayout: () => floatingPanes.layout,
+  useFloatingLayoutShown: () => floatingPanes.layout && floatingPanes.wide,
 }));
 
 // How many strip entries the strip shares its width among, as the panel last said.
@@ -306,6 +309,7 @@ beforeEach(() => {
   placeViews.owns.clear();
   floatingPanes.on = false;
   floatingPanes.wide = true;
+  floatingPanes.layout = true;
 });
 
 afterEach(() => {
@@ -508,19 +512,26 @@ describe("the gutter beside floating panes", () => {
 describe("the strip's Collapse right panel button", () => {
   const collapse = () => screen.getByRole("button", { name: "Collapse right panel", hidden: true });
 
-  it("with floating panes, shows the collapse-right icon, stays in a narrow strip and hides the sidebar", () => {
-    floatingPanes.on = true;
-    const onHide = vi.fn();
-    renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
-    expect(collapse().querySelector(".lucide-panel-right-close")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-x")).toBeNull();
-    // The header hides its own toggle while this sidebar is open, so this one never folds away.
-    expect(collapse().className).not.toContain("@max-[240px]/rail:hidden");
-    fireEvent.click(collapse());
-    expect(onHide).toHaveBeenCalledTimes(1);
-  });
+  it.each([
+    ["floating panes", true],
+    ["sharp corners", false],
+  ])(
+    "with %s, shows the collapse-right icon, stays in a narrow strip and hides the sidebar",
+    (_, floating) => {
+      floatingPanes.on = floating;
+      const onHide = vi.fn();
+      renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
+      expect(collapse().querySelector(".lucide-panel-right-close")).not.toBeNull();
+      expect(collapse().querySelector(".lucide-x")).toBeNull();
+      // The header hides its own toggle while this sidebar is open, so this one never folds away.
+      expect(collapse().className).not.toContain("@max-[240px]/rail:hidden");
+      fireEvent.click(collapse());
+      expect(onHide).toHaveBeenCalledTimes(1);
+    },
+  );
 
-  it("without floating panes, keeps its X and leaves a narrow strip to the header's toggle", () => {
+  it("without the floating design, keeps its X and leaves a narrow strip to the header's toggle", () => {
+    floatingPanes.layout = false;
     renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
     expect(collapse().querySelector(".lucide-x")).not.toBeNull();
     expect(collapse().querySelector(".lucide-panel-right-close")).toBeNull();
@@ -554,6 +565,7 @@ describe("All tabs' place in the strip", () => {
     document.querySelectorAll('aside[aria-label="Workspace"] [data-slot="separator"]');
 
   it("leads the strip as layers before the tabs, with the divider after New tab", () => {
+    floatingPanes.layout = false;
     renderPanels([{ conversationId: "conv_a", open: true }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -563,8 +575,11 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(stripDividers()[0]!, button("Full screen"))).toBe(true);
   });
 
-  it("with floating panes, opens from a chevron beside Full screen, after the divider", () => {
-    floatingPanes.on = true;
+  it.each([
+    ["floating panes", true],
+    ["sharp corners", false],
+  ])("with %s, opens from a chevron beside Full screen, after the divider", (_, floating) => {
+    floatingPanes.on = floating;
     renderPanels([{ conversationId: "conv_a", open: true }]);
     const allTabs = button("All tabs");
     expect(precedes(firstTab(), allTabs)).toBe(true);
@@ -607,12 +622,46 @@ describe("All tabs' place in the strip", () => {
     );
   });
 
-  it("with floating panes, lines its list up with the button's end", async () => {
-    floatingPanes.on = true;
+  it.each([
+    ["floating panes", true],
+    ["sharp corners", false],
+  ])("with %s, lines its list up with the button's end", async (_, floating) => {
+    floatingPanes.on = floating;
     renderPanels([{ conversationId: "conv_a", open: true }]);
     await userEvent.click(button("All tabs"));
     const list = await screen.findByRole("dialog", { hidden: true });
     expect(list).toHaveAttribute("data-align", "end");
+  });
+});
+
+describe("the strip with either Pane corners", () => {
+  // The strip's header controls and dividers, in document order.
+  const stripControls = () =>
+    [
+      ...document.querySelectorAll(
+        'aside[aria-label="Workspace"] button[aria-label], aside[aria-label="Workspace"] [data-slot="separator"]',
+      ),
+    ]
+      .filter((element) => !element.closest('[role="tab"]'))
+      .map((element) => {
+        if (element.getAttribute("data-slot") === "separator") return "divider";
+        const icon = element.querySelector("svg[class*='lucide-']")?.getAttribute("class") ?? "";
+        const iconName = icon
+          .split(" ")
+          .find((name) => name.startsWith("lucide-") && name !== "lucide");
+        return `${element.getAttribute("aria-label")}:${iconName ?? ""}`;
+      });
+
+  it("shows the same controls in the same order, so the corners change only the styling", () => {
+    floatingPanes.on = true;
+    renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
+    const withFloatingPanes = stripControls();
+    cleanup();
+    floatingPanes.on = false;
+    renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
+    expect(withFloatingPanes).toContain("All tabs:lucide-chevron-down");
+    expect(withFloatingPanes).toContain("Collapse right panel:lucide-panel-right-close");
+    expect(stripControls()).toEqual(withFloatingPanes);
   });
 });
 

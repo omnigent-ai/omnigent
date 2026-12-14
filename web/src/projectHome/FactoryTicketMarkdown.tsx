@@ -11,8 +11,11 @@ import {
   type ComponentProps,
 } from "react";
 import { parseMarkdownIntoBlocks } from "streamdown";
-import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
-import { WORKSPACE_IMAGE_ATTR } from "@/components/ai-elements/streamdown-security";
+import { MarkdownLink, ProseMarkdown } from "@/components/blocks/ChatMarkdown";
+import {
+  WORKSPACE_FILE_LINK_ATTR,
+  WORKSPACE_IMAGE_ATTR,
+} from "@/components/ai-elements/streamdown-security";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { markdownPreviewText } from "@/lib/markdownPreviewText";
@@ -21,9 +24,11 @@ import { getSessionSharePath } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
+import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 
+import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
-import { ticketMediaDocuments } from "./factoryTicketMediaFormat";
+import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
 /** Text longer than either bound folds to an excerpt behind "Show more". */
@@ -85,7 +90,22 @@ function TicketMarkdownImage({
     <span>{alt || "Attachment unavailable"}</span>
   );
 }
-const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage };
+function TicketMarkdownLink(props: ComponentProps<"a">) {
+  const projectId = useContext(TicketMediaProjectContext);
+  // File-path links park their href and keep the path on the marked attribute.
+  const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
+  const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
+    typeof marked === "string" ? marked : (props.href ?? ""),
+  );
+  return projectId && match?.[1] === projectId && props.title === TEXT_ATTACHMENT_TITLE ? (
+    <FactoryTicketFileLink projectId={projectId} fileId={match[2]}>
+      {props.children}
+    </FactoryTicketFileLink>
+  ) : (
+    <MarkdownLink {...props} />
+  );
+}
+const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage, a: TicketMarkdownLink };
 
 /** Ticket Markdown whose file paths open in *sessionId*'s file viewer. */
 export function TicketMarkdown({
@@ -93,11 +113,15 @@ export function TicketMarkdown({
   sessionId,
   projectId,
   className,
+  personMentions,
+  roleMentions,
 }: {
   children: string;
   sessionId?: string | null;
   projectId?: string;
   className?: string;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
 }) {
   return (
     <TicketMediaProjectContext.Provider value={projectId}>
@@ -109,6 +133,8 @@ export function TicketMarkdown({
               className={cn("text-sm wrap-anywhere", className)}
               components={projectId ? TICKET_MEDIA_COMPONENTS : undefined}
               allowWorkspaceImages={Boolean(projectId)}
+              personMentions={personMentions}
+              roleMentions={roleMentions}
             >
               {document}
             </ProseMarkdown>
@@ -206,11 +232,15 @@ export function FoldedTicketMarkdown({
   sessionId,
   projectId,
   className,
+  personMentions,
+  roleMentions,
 }: {
   children: string;
   sessionId?: string | null;
   projectId?: string;
   className?: string;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
@@ -226,6 +256,8 @@ export function FoldedTicketMarkdown({
             sessionId={sessionId}
             projectId={projectId}
             className={className}
+            personMentions={personMentions}
+            roleMentions={roleMentions}
           >
             {shown.text}
           </TicketMarkdown>

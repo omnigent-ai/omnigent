@@ -140,6 +140,7 @@ import {
   DEFAULT_WORKSPACE_TAB_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
+  NESTED_AGENTS_PLACEMENT_ENTRY,
   UI_FONT_FAMILY_ENTRY,
   UI_FONT_SIZE_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
@@ -322,6 +323,13 @@ import {
   writeSessionRowQuickActions,
 } from "@/lib/sessionRowQuickActionsPreferences";
 import {
+  DEFAULT_NESTED_AGENTS_PLACEMENT,
+  NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
+  useNestedAgentsPlacement,
+  writeNestedAgentsPlacement,
+  type NestedAgentsPlacement,
+} from "@/lib/nestedAgentsPlacementPreferences";
+import {
   DEFAULT_WORKSPACE_TAB,
   defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
@@ -436,6 +444,7 @@ import {
   writeBackgroundSessionTitlesEnabled,
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+import { ChromeBrowserSettingsGroup } from "./settings/ChromeBrowserSettingsGroup";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
 import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
@@ -1299,6 +1308,55 @@ function SessionRowQuickActionsControl() {
   );
 }
 
+const nestedAgentsPlacementChoices: { value: NestedAgentsPlacement; label: string }[] = [
+  { value: "sidebar", label: "In the sidebar" },
+  { value: "title", label: "In the session title" },
+];
+
+/** Where to switch between a session and its nested agents: the sidebar, or a title menu. */
+function NestedAgentsPlacementControl() {
+  const placement = useNestedAgentsPlacement();
+  const current = nestedAgentsPlacementChoices.find((choice) => choice.value === placement);
+  return (
+    <SettingsItem
+      entry={NESTED_AGENTS_PLACEMENT_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={NESTED_AGENTS_PLACEMENT_ENTRY} className="flex-1" />
+      <SettingsOwner entry={NESTED_AGENTS_PLACEMENT_ENTRY}>
+        <Select
+          value={placement}
+          onValueChange={(next) => {
+            const choice = nestedAgentsPlacementChoices.find((option) => option.value === next);
+            if (choice) writeNestedAgentsPlacement(choice.value);
+          }}
+          componentId="settings.appearance.nested_agents_placement"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(NESTED_AGENTS_PLACEMENT_ENTRY)}
+            data-testid="nested-agents-placement-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(NESTED_AGENTS_PLACEMENT_ENTRY)}>
+            {nestedAgentsPlacementChoices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`nested-agents-placement-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
 function AppearanceSection() {
   const { setTheme } = useTheme();
   const [resetKey, setResetKey] = useState(0);
@@ -1330,6 +1388,7 @@ function AppearanceSection() {
     writeProjectFolderCollapse(DEFAULT_PROJECT_FOLDER_COLLAPSE);
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
+    writeNestedAgentsPlacement(DEFAULT_NESTED_AGENTS_PLACEMENT);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1363,6 +1422,7 @@ function AppearanceSection() {
           PROJECT_FOLDER_COLLAPSE_STORAGE_KEY,
           PROJECT_FOLDER_PAGE_SIZE_STORAGE_KEY,
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
+          NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
@@ -1454,6 +1514,9 @@ function AppearanceSection() {
             <SessionRowQuickActionsControl />
             <div className="mt-4 border-t border-border pt-4">
               <ProjectFolderPaginationControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <NestedAgentsPlacementControl />
             </div>
           </SettingsGroup>
 
@@ -2443,6 +2506,7 @@ function GeneralSection() {
             {pullRequestsV2 && <PullRequestOpenDestinationControl />}
           </SettingsGroup>
         )}
+        {chromeBrowserOffered && <ChromeBrowserSettingsGroup />}
         {desktopAppHandoffSupported() && (
           <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
             <OpenInDesktopAppControl />
@@ -2888,7 +2952,7 @@ function StepperButton({
         onClick();
       }}
       className={cn(
-        "flex w-9 items-center justify-center text-muted-foreground transition-colors",
+        "flex w-9 cursor-pointer items-center justify-center text-muted-foreground transition-colors",
         "hover:bg-muted hover:text-foreground dark:hover:bg-muted/50",
         "disabled:pointer-events-none disabled:opacity-40",
       )}

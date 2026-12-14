@@ -17,6 +17,7 @@ describe("validFrameError", () => {
     ["rpc_failed", "other"],
     ["revision_changed", "REVISION_CHANGED"],
     ["consent_declined", "sessions_read"],
+    ["consent_declined", "tickets_read"],
     ["protocol_violations", "protocol_violations"],
   ])("accepts %s with its detail %s", (category, detail) => {
     expect(validFrameError(category, detail)).toEqual({ category, detail });

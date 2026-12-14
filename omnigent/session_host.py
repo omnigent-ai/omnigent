@@ -128,7 +128,7 @@ def _readdress_to_refused_host(request: httpx.Request, base_url: str, host_id: s
 
 
 def _split_session_path(request: httpx.Request) -> tuple[str, str] | None:
-    """Return the path before ``/v1/sessions`` and the route after it, or None."""
+    """Find the session addressed by a session route."""
     try:
         path = request.url.raw_path.split(b"?", 1)[0].decode("ascii")
     except UnicodeDecodeError:

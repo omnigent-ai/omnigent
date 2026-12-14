@@ -1,4 +1,4 @@
-import { getCachedServerInfo, initialServerInfo, reducedUiPollingEnabled } from "./capabilities";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "./capabilities";
 
 /** Apply the server's visibility policy, catching up once when a paused tab is shown. */
 export function startVisibleInterval(
@@ -7,8 +7,7 @@ export function startVisibleInterval(
   onVisible: () => void = callback,
 ): () => void {
   if (typeof document === "undefined" || typeof window === "undefined") return () => {};
-  const pauseWhileHidden = reducedUiPollingEnabled();
-  let cancelled = false;
+  let pauseWhileHidden = reducedUiPollingEnabled();
   let timer: number | undefined;
   const clear = () => {
     window.clearInterval(timer);
@@ -18,23 +17,23 @@ export function startVisibleInterval(
     timer = window.setInterval(callback, intervalMs);
   };
   const onVisibilityChange = () => {
+    if (!pauseWhileHidden) return;
     clear();
     if (document.visibilityState === "hidden") return;
     onVisible();
     start();
   };
   if (!pauseWhileHidden || document.visibilityState !== "hidden") start();
-  if (pauseWhileHidden) document.addEventListener("visibilitychange", onVisibilityChange);
-  if (getCachedServerInfo() === null) {
-    void initialServerInfo.then(() => {
-      if (cancelled || !reducedUiPollingEnabled()) return;
-      clear();
-      if (document.visibilityState !== "hidden") start();
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    });
-  }
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  const unsubscribe = subscribeServerInfo(() => {
+    const next = reducedUiPollingEnabled();
+    if (pauseWhileHidden === next) return;
+    pauseWhileHidden = next;
+    clear();
+    if (!pauseWhileHidden || document.visibilityState !== "hidden") start();
+  });
   return () => {
-    cancelled = true;
+    unsubscribe();
     clear();
     document.removeEventListener("visibilitychange", onVisibilityChange);
   };

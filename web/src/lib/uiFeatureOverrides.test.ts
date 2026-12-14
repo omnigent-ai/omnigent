@@ -173,25 +173,17 @@ describe("UI feature overrides", () => {
     expect(isFeatureEnabled(reported, "floating_panes")).toBe(false);
   });
 
-  it.each([
-    { sidebar: false, override: true, floating: true },
-    { sidebar: true, override: false, floating: false },
-  ])(
-    "floating panes follows the sidebar's override where the server's follows it: %o",
-    ({ sidebar, override, floating }) => {
-      // Equal resolved values: the server's floating_panes is on Automatic, following the sidebar.
-      const reported = info({
-        quick_pick_palette: true,
-        workspace_sidebar_v2: sidebar,
-        floating_panes: sidebar,
-      });
-      expect(writeUiFeatureOverride("workspace_sidebar_v2", override)).toBe(true);
-      expect(isFeatureEnabled(reported, "floating_panes")).toBe(floating);
-      // Automatic again: the server's values.
-      expect(writeUiFeatureOverride("workspace_sidebar_v2", null)).toBe(true);
-      expect(isFeatureEnabled(reported, "floating_panes")).toBe(sidebar);
-    },
-  );
+  it("keeps sharp corners when a browser turns on Workspace sidebar v2", () => {
+    // The server's floating_panes stands whatever the sidebar override is.
+    const reported = info({
+      quick_pick_palette: true,
+      workspace_sidebar_v2: false,
+      floating_panes: false,
+    });
+    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(true);
+    expect(isFeatureEnabled(reported, "floating_panes")).toBe(false);
+  });
 
   it("opens pull requests in Omnigent with a browser's Pull Requests v2, as the server would", () => {
     // The server's v2 is off and its click policy follows it.
@@ -207,47 +199,44 @@ describe("UI feature overrides", () => {
   });
 
   it.each([
-    { sidebar: true, floating: false, override: false },
-    { sidebar: false, floating: true, override: true },
-    { sidebar: false, floating: true, override: false },
+    { leader: true, follower: false, override: false },
+    { leader: false, follower: true, override: true },
+    { leader: false, follower: true, override: false },
   ])(
-    "floating panes keeps the server's value where the server set it explicitly: %o",
-    ({ sidebar, floating, override }) => {
-      // Values that differ prove the server set floating_panes itself.
+    "a follower keeps the server's value where the server set it explicitly: %o",
+    ({ leader, follower, override }) => {
+      // Values that differ prove the server set pull_request_open_in_omnigent itself.
       const reported = info({
         quick_pick_palette: true,
-        workspace_sidebar_v2: sidebar,
-        floating_panes: floating,
+        pull_requests_v2: leader,
+        pull_request_open_in_omnigent: follower,
       });
-      expect(writeUiFeatureOverride("workspace_sidebar_v2", override)).toBe(true);
-      expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(override);
-      expect(isFeatureEnabled(reported, "floating_panes")).toBe(floating);
+      expect(writeUiFeatureOverride("pull_requests_v2", override)).toBe(true);
+      expect(isFeatureEnabled(reported, "pull_requests_v2")).toBe(override);
+      expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(follower);
     },
   );
 
-  it("can't tell an explicit floating panes equal to the sidebar, so the override drives it", () => {
-    // `-workspace_sidebar_v2,-floating_panes` reaches the page just as following does.
+  it("can't tell an explicit follower equal to its leader, so the override drives it", () => {
+    // `-pull_requests_v2,-pull_request_open_in_omnigent` reaches the page just as following does.
     const reported = info({
       quick_pick_palette: true,
-      workspace_sidebar_v2: false,
-      floating_panes: false,
+      pull_requests_v2: false,
+      pull_request_open_in_omnigent: false,
     });
-    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
-    expect(isFeatureEnabled(reported, "floating_panes")).toBe(true);
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(true);
   });
 
-  it("follows the sidebar's override only with the palette on and both flags reported", () => {
-    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
-    const both = { workspace_sidebar_v2: false, floating_panes: false };
-    expect(isFeatureEnabled(info({ ...both, quick_pick_palette: false }), "floating_panes")).toBe(
+  it("follows the leader's override only with the palette on and both flags reported", () => {
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    const both = { pull_requests_v2: false, pull_request_open_in_omnigent: false };
+    const follower = "pull_request_open_in_omnigent";
+    expect(isFeatureEnabled(info({ ...both, quick_pick_palette: false }), follower)).toBe(false);
+    expect(isFeatureEnabled(info({ quick_pick_palette: true, [follower]: false }), follower)).toBe(
       false,
     );
-    expect(
-      isFeatureEnabled(info({ quick_pick_palette: true, floating_panes: false }), "floating_panes"),
-    ).toBe(false);
-    expect(isFeatureEnabled(info({ ...both, quick_pick_palette: true }), "floating_panes")).toBe(
-      true,
-    );
+    expect(isFeatureEnabled(info({ ...both, quick_pick_palette: true }), follower)).toBe(true);
   });
 
   it("does not read or write without a server identity", () => {
