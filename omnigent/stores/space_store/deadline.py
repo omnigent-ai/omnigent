@@ -31,6 +31,7 @@ __all__ = [
     "WRITE_DEADLINE_MARGIN_SECONDS",
     "WriteDeadlineExceeded",
     "check_write_fence",
+    "fences_another_space",
     "now",
     "unfenced",
     "write_fence",
@@ -58,6 +59,8 @@ class _Fence:
     deadline: float
     # Only True (current ownership confirmed) lets the write go on; False and None refuse it.
     still_owned: Callable[[], bool | None] | None
+    # The one space the request was admitted for, or None for a request admitted for none.
+    space_id: str | None = None
 
 
 _fence: contextvars.ContextVar[_Fence | None] = contextvars.ContextVar(
@@ -76,11 +79,12 @@ def write_fence(
     still_owned: Callable[[], bool | None] | None = None,
     *,
     admitted_at: float | None = None,
+    space_id: str | None = None,
 ) -> Iterator[None]:
     """Run the enclosed write under a deadline *seconds* after *admitted_at* (now, if omitted),
-    and the ownership check."""
+    and the ownership check of *space_id*, the space the request was admitted for."""
     start = now() if admitted_at is None else admitted_at
-    token = _fence.set(_Fence(start + seconds, still_owned))
+    token = _fence.set(_Fence(start + seconds, still_owned, space_id))
     try:
         yield
     finally:
@@ -96,6 +100,14 @@ def unfenced() -> Iterator[None]:
         yield
     finally:
         _fence.reset(token)
+
+
+def fences_another_space(space_id: str) -> bool:
+    """Whether a fence is in force that was admitted for a space other than *space_id*. Its
+    ownership check is that other space's, so a write to *space_id* under it would bypass
+    *space_id*'s own owner: the caller leaves that write to a request admitted for it."""
+    fence = _fence.get()
+    return fence is not None and fence.space_id != space_id
 
 
 def check_write_fence() -> None:

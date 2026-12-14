@@ -100,7 +100,7 @@ from omnigent.stores.space_store import (
     is_space_id,
 )
 from omnigent.stores.space_store.cache import SpaceCache
-from omnigent.stores.space_store.deadline import unfenced
+from omnigent.stores.space_store.deadline import fences_another_space, unfenced
 
 _log = logging.getLogger(__name__)
 
@@ -843,6 +843,7 @@ class SpaceService:
         on_commit: Callable[[str], None] | None = None,
         on_gone: Callable[[str], None] | None = None,
         on_access_lost: Callable[[str], None] | None = None,
+        cached_space: str | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -857,6 +858,9 @@ class SpaceService:
         :param publish: Called as ``publish(space_id, scope, change, viewer_key)`` after each
             committed data write, to push it to watching sockets; ``None`` pushes nothing. The
             viewer key includes the registration, so a name registered again is someone else.
+        :param cached_space: The one space *cache* serves, the one the request was admitted
+            for; any other space this service reads is read from the store. ``None`` lets the
+            cache serve every space, for a caller that owns them all.
         """
         self.store = store
         self.access = access
@@ -867,6 +871,7 @@ class SpaceService:
         self._memoize_access = memoize_access
         self._change_publisher = publish
         self._denied = denied
+        self._cached_space = cached_space
         # Called with a space ID after this request repaired its settings, so any process
         # cache that holds the old settings drops them. Reads with no cache still repair.
         self._on_repair = on_repair
@@ -977,15 +982,23 @@ class SpaceService:
         if gone and self._on_gone is not None:
             self._on_gone(space_id)
 
+    def _cache_for(self, space_id: str) -> SpaceCache | None:
+        """The owner cache, for the space the request was admitted for only: another space this
+        request reads, such as one a session shows, may be owned by another process."""
+        if self._cached_space is not None and space_id != self._cached_space:
+            return None
+        return self._cache
+
     def _cached(self, space: Space, files: SpaceFiles, scope: str) -> SpaceFiles:
-        if self._cache is None:
+        cache = self._cache_for(space.id)
+        if cache is None:
             return files
-        return self._cache.files(files, space.id, scope)
+        return cache.files(files, space.id, scope)
 
     def _record(self, app_id: str) -> Space | None:
         """The space's record, from the owner cache when this process owns it. A fill is
         accepted only if no write to the space landed while the store was read."""
-        cache = self._cache
+        cache = self._cache_for(app_id)
         if cache is None:
             return self.store.get(app_id)
         cached = cache.record(app_id)
@@ -1077,6 +1090,10 @@ class SpaceService:
         settings = self._settings(space)
         stored = self._state(space).get("settings", "current")
         if stored is not None and stored.value.get("name") != space.name:
+            if fences_another_space(space.id):
+                # Read under a fence admitted for another space: the repair is a write to this
+                # one, its own owner's to make. Answer with the name the metadata holds.
+                return {**settings, "name": space.name}
             repaired = False
             try:
                 with self._files(space).exclusive("lifecycle") as held:

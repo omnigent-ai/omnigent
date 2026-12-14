@@ -383,22 +383,6 @@ def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFil
     assert other.read_json("data/cards/a.json")["name"] == "a"
 
 
-def test_a_read_inside_the_store_lock_sees_the_store_not_the_cache(
-    scope: LocalSpaceFiles,
-) -> None:
-    # Inside the store lock a read goes to the store, whichever wrapper of the space makes it:
-    # each service call wraps the space's files afresh, and a write it holds is not yet cached.
-    _write(scope, "data/cards/one.json", {"title": "Ship"})
-    cache = _cache()
-    holder = cache.files(scope, SPACE, SHARED)
-    assert holder.read_json("data/cards/one.json") == {"title": "Ship"}
-
-    (scope._root / "data/cards/one.json").write_text(json.dumps({"title": "Reclaimed!"}))
-    reading = cache.files(scope, SPACE, SHARED)  # another wrapper of the space
-    with holder.exclusive("cards"):
-        assert reading.read_json("data/cards/one.json") == {"title": "Reclaimed!"}
-
-
 class _Snapshot:
     """What a patched ``os.scandir`` hands back: the entries the real call already read."""
 
@@ -738,7 +722,8 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     _write(scope, "data/cards/b.json", {"name": "b"})
     _write(scope, "data/cards/broken.json", {"name": "broken"})
     scope.mkdirs("data/notes")
-    files = _cache().files(scope, SPACE, SHARED)
+    cache = _cache()
+    files = cache.files(scope, SPACE, SHARED)
     files.read_json("data/cards/a.json")
     # The store changes behind the cache: a hit answers with the old value, a miss with the new.
     _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A"})
@@ -774,13 +759,18 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     assert files.list_paths_batch(["data/notes"])[0].value == []
     assert listed == []  # answered from memory
 
-    # Inside a store lock a batch reads the store, so a lock holder sees the latest writes.
+    # Inside a store lock a read goes to the store, batched or single, through whichever
+    # wrapper of the space makes it (each service call wraps the files afresh), so a lock
+    # holder sees the latest writes.
     opened.clear()
+    another_wrapper = cache.files(scope, SPACE, SHARED)
     with files.exclusive("records"):
         held = files.read_json_batch(["data/cards/b.json"])
         held_listing = files.list_paths_batch(["data/notes"])
+        single = another_wrapper.read_json("data/cards/b.json")
     assert held[0].value == {"name": "b"}
     assert held_listing[0].value == ["late.json"]
+    assert single == {"name": "b"}
     assert "data/cards/b.json" in opened and "data/notes" in listed
 
 
