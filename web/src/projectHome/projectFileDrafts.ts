@@ -19,7 +19,7 @@ const schema = z.object({
 });
 export type ProjectFileDraft = z.infer<typeof schema>;
 const drafts = createWindowDrafts({ namespace: "project-file-comments", schema });
-// Keep the current window's revisions usable when sessionStorage refuses a write.
+// Keep this window's revisions usable while sessionStorage refuses reads or writes.
 const memoryDrafts = new Map<string, ProjectFileDraft | null>();
 const acknowledgements = new Map<
   string,
@@ -38,14 +38,14 @@ export function readProjectFileDraft(
 ): ProjectFileDraft | null {
   if (owner === SIGNED_OUT_DRAFT_OWNER) return null;
   const id = key(projectId, fileId, owner);
-  if (memoryDrafts.has(id)) return memoryDrafts.get(id) ?? null;
-  return (
+  if (memoryDrafts.has(id) && !onReadError) return memoryDrafts.get(id) ?? null;
+  const stored =
     drafts
       .loadAll((failed) => {
         if (failed === undefined || failed === id) onReadError?.();
       })
-      .find((draft) => draft.key === id)?.value ?? null
-  );
+      .find((draft) => draft.key === id)?.value ?? null;
+  return memoryDrafts.has(id) ? (memoryDrafts.get(id) ?? null) : stored;
 }
 
 export function saveProjectFileDraft(
@@ -79,7 +79,7 @@ export function updateProjectFileDraft(
     edits: {},
     ...(stored ?? fallback),
   };
-  if (readFailed) return current;
+  if (readFailed && !stored && !fallback) return current;
   const next = { ...current, ...(typeof value === "function" ? value(current) : value) };
   if (
     next.body !== current.body ||
@@ -96,12 +96,9 @@ export function updateProjectFileDraft(
       } else if (next.edits[id] !== current.edits[id]) next.editRevisions[id] = randomUUID();
     }
   }
-  saveProjectFileDraft(
-    projectId,
-    fileId,
-    next.body || Object.keys(next.edits).length ? next : null,
-    owner,
-  );
+  const retained = next.body || Object.keys(next.edits).length ? next : null;
+  if (readFailed) memoryDrafts.set(key(projectId, fileId, owner), retained);
+  else saveProjectFileDraft(projectId, fileId, retained, owner);
   return next;
 }
 

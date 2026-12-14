@@ -1100,12 +1100,21 @@ function FileViewerBody({
     pages: new Map<number, HTMLElement>(),
   });
   const handlePdfTextLayerReady = useCallback(
-    (page: number, element: HTMLElement) =>
+    (page: number, element: HTMLElement) => {
       setPdfTextPages((current) => ({
         blob: pdfBlob,
         pages: new Map(current.blob === pdfBlob ? current.pages : []).set(page, element),
-      })),
-    [pdfBlob],
+      }));
+      const restored = restoredDraftSelection.current;
+      if (restored && restored === selectionRef.current) {
+        const anchor = decodePdfAnchor(restored.anchor_content);
+        if (anchor?.page === page && !pdfAnchorMatchesPage(anchor, element)) {
+          setActiveSelection(null);
+          saveDraft({ selection: null });
+        }
+      }
+    },
+    [pdfBlob, saveDraft],
   );
   const [pdfAnchorVersion, setPdfAnchorVersion] = useState<{
     blob: Blob;
@@ -1197,13 +1206,19 @@ function FileViewerBody({
     if (!fileQuery.data || markdownAnchorPending) return null;
     const anchor = activeSelection.anchor_content;
     if (!anchor) return activeSelection;
-    if (isPdfAnchor(anchor))
+    const restored = activeSelection === restoredDraftSelection.current;
+    if (isPdfAnchor(anchor)) {
+      const decoded = decodePdfAnchor(anchor);
+      const page =
+        pdfTextPages.blob === pdfBlob ? pdfTextPages.pages.get(decoded?.page ?? 0) : undefined;
       return fileQuery.data.content_type !== "application/pdf" ||
-        !decodePdfAnchor(anchor) ||
+        !decoded ||
         pdfAnchorPending ||
-        activeSelection === stalePdfSelection
+        activeSelection === stalePdfSelection ||
+        (restored && (!page || !pdfAnchorMatchesPage(decoded, page)))
         ? null
         : activeSelection;
+    }
     const comment: Comment = {
       ...activeSelection,
       id: "",
@@ -1215,7 +1230,6 @@ function FileViewerBody({
       updated_at: 0,
       created_by: null,
     };
-    const restored = activeSelection === restoredDraftSelection.current;
     if (detectLang(path) === "markdown") {
       if (restored && !projectAnchorMatch?.originalRangeMatches(comment)) return null;
       const moved = projectAnchorMatch?.remap(comment);
@@ -1238,6 +1252,8 @@ function FileViewerBody({
     unanchoredIds,
     stalePdfSelection,
     pdfAnchorPending,
+    pdfTextPages,
+    pdfBlob,
     conversationId,
     path,
     projectAnchorMatch,
@@ -3135,8 +3151,15 @@ function FileViewerBody({
               }}
               onDeleteComment={(id) => {
                 if (viewedSelection?.comment_id === id) setViewedSelection(null);
-                if (project) void writeProjectComment(() => deleteComment.mutateAsync(id));
-                else deleteComment.mutate(id);
+                if (project) {
+                  void writeProjectComment(() => deleteComment.mutateAsync(id)).then((saved) => {
+                    if (saved)
+                      saveDraft((current) => {
+                        const { [id]: _removed, ...edits } = current.edits;
+                        return { edits };
+                      });
+                  });
+                } else deleteComment.mutate(id);
                 const deleted = [...openComments, ...addressedComments].find((c) => c.id === id);
                 if (
                   deleted &&

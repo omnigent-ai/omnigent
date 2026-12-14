@@ -7,7 +7,7 @@ import { onlineManager } from "@tanstack/react-query";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
-import { readProjectFileDraft } from "./projectFileDrafts";
+import { readProjectFileDraft, saveProjectFileDraft } from "./projectFileDrafts";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FileViewer, PROJECT_COMMENT_LINK_MAX_PAGES } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
@@ -826,7 +826,16 @@ describe("Factory files", () => {
       r.method === "GET" && r.url.pathname.endsWith("/comments")
         ? json(page([], "later"))
         : undefined;
-    mount();
+    state.content += "\n\n[Related notes](/v1/projects/project/files/other/content)";
+    vi.spyOn(window, "open").mockReturnValue(null);
+    const client = mount(
+      <>
+        <URLState />
+        <ProjectFileViewerHost projectId="project" level={2} />
+      </>,
+      undefined,
+      ["/?artifact=file"],
+    );
     await screen.findByLabelText("File comment");
     fill("File comment", "Fresh comment");
     click("Post comment");
@@ -842,9 +851,20 @@ describe("Factory files", () => {
     fill("Edit file comment", "Resolved edit");
     click("Save comment");
     await screen.findByText("Resolved edit", { selector: "p" });
+    const finish = holdRequest(state, "DELETE", "/comments/created-1");
     click("Delete comment");
+    click("Edit comment");
+    fill("Edit file comment", "Edit during deletion");
+    await act(async () => finish());
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    const draft = readProjectFileDraft("project", "file", OWNER);
+    expect
+      .soft([draft?.edits["created-1"], draft?.editRevisions?.["created-1"]])
+      .toEqual([undefined, undefined]);
     await waitFor(() => expect(state.comments).toEqual([]));
     await waitFor(() => expect(screen.queryByText("Resolved edit")).toBeNull());
+    fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+    await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=other"));
   });
 
   it("holds pending deletion through Escape and removes the hosted artifact URL only after closing", async () => {
@@ -1796,34 +1816,56 @@ describe("project comment draft lifetimes", () => {
         }
       }
       const submitted = readProjectFileDraft("project", "file", OWNER);
+      const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(JSON.stringify([OWNER, "project", "file"]))}`;
+      const nativeRead = Storage.prototype.getItem;
       const readFailure =
         lifetime === "unreadable"
-          ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-              throw new Error("Storage read refused");
+          ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+              this: Storage,
+              entryKey,
+            ) {
+              if (entryKey === storageKey) throw new Error("Storage read refused");
+              return nativeRead.call(this, entryKey);
             })
           : null;
       const storedWrite = vi.spyOn(Storage.prototype, "setItem");
       const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
       await act(async () => finish());
       await waitFor(() => expect(client.isMutating()).toBe(0));
+      if (lifetime === "unreadable") {
+        fill("File comment", "Still typing");
+        fill("File comment", "Still typing more");
+        expect.soft(screen.getByLabelText("File comment")).toHaveValue("Still typing more");
+        fill("Edit file comment", "Keep typing this edit");
+        click(/^Resolved/);
+        click(/^Open\s*\d*$/);
+        expect
+          .soft(screen.getByLabelText("Edit file comment"))
+          .toHaveValue("Keep typing this edit");
+      }
       readFailure?.mockRestore();
       if (lifetime === "unreadable") {
         expect
           .soft(
-            [...storedWrite.mock.calls, ...storedRemoval.mock.calls].filter(([storageKey]) =>
-              storageKey.includes(":project-file-comments:"),
+            [...storedWrite.mock.calls, ...storedRemoval.mock.calls].filter(([entryKey]) =>
+              entryKey.includes(":project-file-comments:"),
             ),
           )
           .toEqual([]);
-        expect.soft(readProjectFileDraft("project", "file", OWNER)).toEqual(submitted);
+        expect
+          .soft(JSON.parse(window.sessionStorage.getItem(storageKey)!).value)
+          .toEqual(submitted);
       }
       if (lifetime === "closed") mount(undefined, client);
       if (lifetime === "panel") click("Show comments");
       expect(await screen.findByLabelText("File comment")).toHaveValue(
-        lifetime.startsWith("new") || lifetime === "refused" || lifetime === "unreadable"
-          ? draftBody
-          : "",
+        lifetime === "unreadable"
+          ? "Still typing more"
+          : lifetime.startsWith("new") || lifetime === "refused"
+            ? draftBody
+            : "",
       );
+      if (lifetime === "unreadable") saveProjectFileDraft("project", "file", null, OWNER);
       if (lifetime === "panel") {
         // A retained edit keeps the draft record alive after the new comment is posted.
         cleanup();
