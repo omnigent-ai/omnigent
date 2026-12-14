@@ -23,36 +23,45 @@ Developer ID certificate is not on contributor machines, so sign with the user's
 own certificate:
 
 ```sh
+ROOT=$(git rev-parse --show-toplevel)   # run from inside the checkout
 security find-identity -v -p codesigning   # pick an "Apple Development: …" hash
-just _ensure-web _ensure-electron
-cd web/electron
-pnpm run build:overlay
-# Use --x64 instead of --arm64 on Intel Macs.
-pnpm exec electron-builder --mac dir --arm64 \
-  -c.mac.identity=<identity-hash> -c.mac.notarize=false \
-  -c.directories.output=dist-dogfood
+(cd "$ROOT" && just _ensure-web _ensure-electron)
+# Use --x64 instead of --arm64 on Intel Macs. Output goes to the ignored dist/.
+(cd "$ROOT/web/electron" && pnpm run build:overlay && \
+  pnpm exec electron-builder --mac dir --arm64 \
+    -c.mac.identity=<identity-hash> -c.mac.notarize=false)
 ```
 
 Takes a few minutes; run it in the background. If there is no signing identity,
 stop and ask: an unsigned build can't reuse the installed app's keychain items.
 
-Verify, then swap it in. Quitting closes the user's Omnigent windows; tell them first.
+Verify, then swap it in. Quitting closes the user's Omnigent windows; tell them
+first. Run this as one block: it touches `/Applications/Omnigent.app` only after
+the new bundle verifies and has been staged in the backup folder, it moves the
+installed app to the backup, and it never overwrites an existing backup.
 
 ```sh
-A=web/electron/dist-dogfood/mac-arm64/Omnigent.app   # mac/ on x64
-defaults read "$PWD/$A/Contents/Info.plist" CFBundleIdentifier   # ai.omnigent.desktop
-codesign --verify --deep --strict "$A"
-osascript -e 'tell application id "ai.omnigent.desktop" to quit'
-# wait until: ! pgrep -f /Applications/Omnigent.app/Contents/MacOS/Omnigent
-mkdir -p ~/omnigent-app-backup
-mv /Applications/Omnigent.app ~/omnigent-app-backup/Omnigent-<version>.app
-ditto "$A" /Applications/Omnigent.app
-open /Applications/Omnigent.app
+ROOT=$(git rev-parse --show-toplevel)
+APP="$ROOT/web/electron/dist/mac-arm64/Omnigent.app"   # dist/mac/ on x64
+BACKUP_DIR=~/omnigent-app-backup
+BACKUP="$BACKUP_DIR/Omnigent-<version>.app"
+STAGED="$BACKUP_DIR/staged/Omnigent.app"
+if [ "$(defaults read "$APP/Contents/Info.plist" CFBundleIdentifier)" = ai.omnigent.desktop ] &&
+   codesign --verify --deep --strict "$APP" &&
+   [ ! -e "$BACKUP" ] && [ ! -e "$STAGED" ] &&
+   mkdir -p "$BACKUP_DIR/staged" && ditto "$APP" "$STAGED"; then
+  osascript -e 'tell application id "ai.omnigent.desktop" to quit'
+  while pgrep -f /Applications/Omnigent.app/Contents/MacOS/Omnigent >/dev/null; do sleep 1; done
+  { [ ! -e /Applications/Omnigent.app ] || mv /Applications/Omnigent.app "$BACKUP"; } &&
+    mv "$STAGED" /Applications/Omnigent.app && open /Applications/Omnigent.app
+else
+  echo "Not installed: bundle check failed, or the backup or staged path exists." >&2
+fi
 ```
 
-- Back up an official release (`codesign -dv` shows the release team) before
-  replacing it; an earlier source build can simply be replaced. Never overwrite
-  an existing backup.
+- Name the backup after the version it holds (`codesign -dv` shows whether it
+  is an official release or an earlier source build). If a backup by that name
+  exists, pick another name; don't delete an official release's backup.
 - macOS may ask once whether the new build may use its keychain item: Always Allow.
 - Set the app's updates to manual: the update feed serves signed releases that
   won't install over, or will replace, a source build.
@@ -72,6 +81,7 @@ and asks for a password, so the user runs these themselves:
 ```sh
 brew install mkcert
 mkcert -install
+mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/omnidev/dev-tls"
 mkcert -cert-file "${XDG_CACHE_HOME:-$HOME/.cache}/omnidev/dev-tls/cert.pem" \
        -key-file  "${XDG_CACHE_HOME:-$HOME/.cache}/omnidev/dev-tls/key.pem" \
        localhost 127.0.0.1 ::1
@@ -101,6 +111,9 @@ just dev ui --https --server 'https://<workspace-host>/?o=<org-id>' --databricks
   `curl -s https://localhost:<port>/health` returns `{"status":"ok"}`.
 - `getaddrinfo ENOTFOUND` from the proxy means the server's host doesn't
   resolve (often a dropped VPN), not a UI bug.
+
+To run a Linux host from the latest `main` and keep it updated, use
+`dev/dogfood/README.md` instead; it doesn't cover the desktop app.
 
 ## Hand-off
 
