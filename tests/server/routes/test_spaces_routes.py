@@ -960,14 +960,47 @@ async def test_one_request_runs_one_volume_cleanup_step(
             headers=_as(ALICE),
         )
         assert created.status_code == 200, created.text
+        record_id = created.json()["result"]["id"]
         trash_lists = [
             call for call in files.calls if call.startswith("list:") and "/.trash" in call
         ]
         assert len(trash_lists) == 1, files.calls
-        # A second request may run its own step; the first never ran two.
+        # The step's own outcome: the small pending tree and its note are
+        # gone after the one step, and the request's record reads back.
+        notes = [
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        ]
+        assert notes == [], "the pending note drained within the one step"
+        assert not [
+            path for path in files.tree() if f"/spaces/{space['id']}/files/data/old" in path
+        ], "the retired tree drained within the one step"
+        read = await client.post(
+            f"{base}/rpc", json=_rpc(space, "get", id=record_id), headers=_as(ALICE)
+        )
+        assert read.status_code == 200, read.text
+        assert read.json()["result"]["value"]["title"] == "Ship", read.text
+
+        # A second pending note before the next request: the request's
+        # accounting has reset, so it runs its own single step again.
+        handle.mkdirs("data/second")
+        handle.create_json("data/second/y.json", {"n": 2})
+        handle.delete_tree("data/second")
         files.reset_calls()
-        listed = await client.post(f"{base}/rpc", json=_rpc(space, "list"), headers=_as(ALICE))
-        assert listed.status_code == 200, listed.text
+        second = await client.post(
+            f"{base}/rpc",
+            json=_rpc(space, "create", value={"title": "Second"}, operation_id="c2"),
+            headers=_as(ALICE),
+        )
+        assert second.status_code == 200, second.text
+        trash_lists = [
+            call for call in files.calls if call.startswith("list:") and "/.trash" in call
+        ]
+        assert len(trash_lists) == 1, "the second request ran its own step"
+        assert not [
+            path for path in files.tree() if f"/spaces/{space['id']}/files/data/second" in path
+        ], "the second pending tree drained within the second step"
 
 
 async def test_a_volume_store_lock_failure_answers_busy_through_the_route(

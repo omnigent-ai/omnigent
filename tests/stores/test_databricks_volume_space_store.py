@@ -1583,6 +1583,42 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
     assert [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
     assert [p for p in files.tree() if "docs/a.json" in p and "/.p/" not in p]
 
+    # A corrupt commit record cannot starve the cleanup either: two of
+    # them ahead of a healthy note would spend every piggyback step's note
+    # allowance. The corrupt ones are rejected — retained, spending no
+    # allowance, skipped by the candidate cursor — so the healthy note
+    # drains through piggyback-sized steps while they stay.
+    twin = store.create("harald@example.com", "Twin")
+    twin_files = store.space_files(twin.id)
+    twin_files.mkdirs("data/notes")
+    twin_files.create_json("data/notes/b.json", {"n": 2})
+    twin_files.delete_tree("data/notes")
+    twin_pointer = f"{VOLUME_ROOT}/spaces/{twin.id}/.p/data/notes/.ptr"
+    files.write_raw(twin_pointer, b"not a number")
+    healthy = store.create("heidi@example.com", "Healthy")
+    healthy_files = store.space_files(healthy.id)
+    healthy_files.mkdirs("data/notes")
+    healthy_files.create_json("data/notes/a.json", {"n": 1})
+    healthy_files.delete_tree("data/notes")
+    for _ in range(4):
+        if not [
+            p
+            for p in files.tree()
+            if f"/spaces/{healthy.id}/files/data/notes" in p
+        ]:
+            break
+        store._drain_step(
+            budget=volume_module._DRAIN_PIGGYBACK_REMOVALS,
+            reads=volume_module._DRAIN_PIGGYBACK_READS,
+            notes=volume_module._DRAIN_PIGGYBACK_NOTES,
+        )
+    assert not [p for p in files.tree() if f"/spaces/{healthy.id}/files/data/notes" in p], (
+        "the healthy note drained past the corrupt one"
+    )
+    # The corrupt note and its retired tree are both still there.
+    assert [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+    assert [p for p in files.tree() if "docs/a.json" in p and "/.p/" not in p]
+
 
 def test_a_directory_only_frontier_drains_one_entry_at_a_time() -> None:
     # A tree of empty directories only: every removal is a directory, so
@@ -1904,6 +1940,32 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
         store._drain_step(reads=4000)
     assert f"{live_root}/olq.g1/x.json" in files.tree(), "the sibling content stands"
     assert live_files.read_json("data/old/fresh.json") == {"n": 2}
+
+    # A note whose doomed path is valid but whose saved frontier escapes the
+    # retired tree through a `..` component — the transport normalizes it, so
+    # string containment is not enough — is rejected before any call. An
+    # empty component is the same corruption. The live sibling and its
+    # directory survive, and the note is kept.
+    escape = store.create("grace@example.com", "Escape")
+    escape_files = store.space_files(escape.id)
+    escape_files.mkdirs("data/old")
+    escape_files.create_json("data/old/x.json", {"n": 1})
+    escape_files.mkdirs("data/keep")
+    escape_files.create_json("data/keep/live.json", {"n": 2})
+    before_escape = trash_notes()
+    escape_files.delete_tree("data/old")
+    escape_note = (trash_notes() - before_escape).pop()
+    plan = json.loads(store._download(escape_note))
+    doomed_tree = plan["doomed"]
+    assert escape_files.read_json("data/keep/live.json") == {"n": 2}
+    for frontier in (f"{doomed_tree}/../keep", f"{doomed_tree}//x"):
+        plan["frontier"] = [frontier]
+        store._upload(escape_note, json.dumps(plan).encode("utf-8"), overwrite=True)
+        for _ in range(4):
+            store._drain_step(reads=4000)
+        assert escape_files.read_json("data/keep/live.json") == {"n": 2}, frontier
+        assert escape_files.list_paths("data") == ["keep"], frontier
+    assert escape_note in files.tree(), "the corrupt-frontier note is kept"
 
 
 def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:

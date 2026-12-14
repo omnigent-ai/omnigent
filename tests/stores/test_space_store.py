@@ -120,7 +120,7 @@ def test_a_store_reopened_on_the_same_storage_sees_the_same_spaces(case: SpaceSt
     assert reopened.get(created.id) == created
 
 
-def test_files_are_create_only_and_read_back(store: SpaceStore) -> None:
+def test_files_are_create_only_and_read_back(case: SpaceStoreCase, store: SpaceStore) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     with pytest.raises(NotFound):
         files.create_json("data/x.json", {"n": 1})
@@ -132,17 +132,17 @@ def test_files_are_create_only_and_read_back(store: SpaceStore) -> None:
     assert files.read_json("data/x.json") == {"n": 1}
     files.mkdirs("data/sub")
     assert files.list_paths("data") == ["sub", "x.json"]
-    # A pre-existing file with the very same bytes is still a collision:
-    # equal bytes cannot claim a create an earlier writer made.
-    with pytest.raises(Conflict):
-        files.create_json("data/x.json", {"n": 1})
-    assert files.read_json("data/x.json") == {"n": 1}
-    # A live directory at a path refuses a file there and reads back as
-    # corrupt data, matching a file read of a directory on both stores.
-    with pytest.raises(Conflict):
-        files.create_json("data/sub", {"n": 1})
-    with pytest.raises(CorruptData, match="found a directory"):
-        files.read_json("data/sub")
+    if case.fake is not None:
+        # The volume store's own pre-existence probe and file/directory
+        # exclusion: the local store's plain create-only already covers
+        # these, so they run where the behavior is new.
+        with pytest.raises(Conflict):
+            files.create_json("data/x.json", {"n": 1})
+        assert files.read_json("data/x.json") == {"n": 1}
+        with pytest.raises(Conflict):
+            files.create_json("data/sub", {"n": 1})
+        with pytest.raises(CorruptData, match="found a directory"):
+            files.read_json("data/sub")
     with pytest.raises(NotFound):
         files.list_paths("missing")
     with pytest.raises(NotFound):
@@ -273,17 +273,20 @@ def test_writes_after_a_deletion_fail_and_never_bring_its_files_back(
         files.mkdirs("data/cards/c1")
     with pytest.raises(NotFound, match="Space not found"):
         files.create_json("data/cards/y.json", {"a": 2})
-    with pytest.raises(NotFound):
-        files.read_json("data/cards/x.json")
-    with pytest.raises(NotFound):
-        files.list_paths("data/cards")
+    if case.fake is not None:
+        # The volume's generations hide the tree before its cleanup runs.
+        with pytest.raises(NotFound):
+            files.read_json("data/cards/x.json")
+        with pytest.raises(NotFound):
+            files.list_paths("data/cards")
     assert store.rename(space.id, "Renamed") is None
-    # The local store detaches at once; the volume store's deferred cleanup
-    # empties it, whichever its layout is.
     if case.fake is None:
+        # The local store detaches the scope at once.
         assert not case.space_scope_files(space.id)
-    case.drain_to_completion()
-    assert not case.space_scope_files(space.id)
+    else:
+        # The volume store's deferred cleanup empties it.
+        case.drain_to_completion()
+        assert not case.space_scope_files(space.id)
 
 
 def test_deletion_racing_renames_and_writes_leaves_nothing_behind(

@@ -170,6 +170,23 @@ _GENERATION_SUFFIX = re.compile(r"\.g(\d+)$")
 _POINTER_VALUE = re.compile(rb"[0-9]+")
 
 
+def _canonical_path(path: str) -> bool:
+    """A path whose every component is a real name: none empty, ``.`` or ``..``.
+
+    The transport normalizes those components away, so a path that carries
+    one can address content outside the tree its text seems to name. The one
+    leading slash of an absolute volume path is not a component.
+    """
+    body = path[1:] if path.startswith("/") else path
+    return all(part not in ("", ".", "..") for part in body.split("/"))
+
+
+def _assert_canonical(path: str) -> None:
+    """Refuse a listing or delete path a component can lead out of its tree."""
+    if not _canonical_path(path):
+        raise InvalidInput("A space path carries an empty, '.' or '..' component")
+
+
 def _decode_pointer(raw: bytes) -> int:
     """A pointer file's generation: a positive decimal number, as the store
     itself writes. Anything else is corruption, so every reader — and the
@@ -694,11 +711,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         try:
             self._client.files.upload(path, payload, overwrite=overwrite)
         except TypeError:
-            # Some SDK versions fail reporting an upload with a TypeError
-            # from their request logger; the upload itself is worth one
-            # retry. The store may have persisted the file before the
-            # logger raised, so a colliding retry of these same bytes is
-            # that upload's success, not a collision.
+            # The SDK logger can fail after upload; retry once and reconcile
+            # identical stored bytes.
             errors = _errors()
             payload.seek(0)
             self._spend_calls()
@@ -746,6 +760,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
 
     def _delete_file(self, path: str) -> None:
         """Remove one file, tolerating its absence."""
+        _assert_canonical(path)
         self._spend_calls()
         errors = _errors()
         with contextlib.suppress(errors.NotFound):
@@ -757,6 +772,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         The call is spent whether it succeeds or not — the attempt is the
         cost — so a drain step's budget counts failed removals too.
         """
+        _assert_canonical(path)
         self._spend_calls()
         errors = _errors()
         try:
@@ -791,6 +807,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """One page of a directory listing, as its own SDK request — the same
         request the SDK's own auto-paginating iterator would make, made here
         so every page is a charged call."""
+        _assert_canonical(path)
         query: dict[str, object] = {"page_size": page_size}
         if page_token is not None:
             query["page_token"] = page_token
@@ -1494,6 +1511,12 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             committed = self._note_committed(plan)
         except _BudgetSpent:
             return 0, False, False  # Unvalidated: the note stays for the next step.
+        except CorruptData:
+            # A commit record that names no positive generation is
+            # corruption, not a busy deletion: the note is rejected — kept,
+            # spending no allowance, skipped by the candidate cursor.
+            _LOG.warning("A cleanup note's commit record is corrupt; it stays")
+            return 0, False, True
         if committed is None:
             return 0, False, False  # The deletion is in flight; the note stays.
         if not committed:
@@ -1544,7 +1567,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         parts = plan.get("parts") or []
         if not isinstance(parts, list):
             return None, None
-        if not all(isinstance(part, str) and part for part in parts):
+        if not all(isinstance(part, str) and part not in (".", "..") for part in parts):
             return None, None
         if kind == "space":
             space_id = plan.get("space_id")
@@ -1622,19 +1645,28 @@ class DatabricksVolumeSpaceStore(SpaceStore):
 
     def _note_paths_bound(self, plan: dict) -> bool:
         """The doomed root and every frontier path stay inside the note's own
-        validated scope, at exactly the recorded names and generations — a
-        shared volume prefix, a sibling name, or the live generation is not
-        enough."""
+        validated scope, at exactly the recorded names and generations, and
+        no component of either can escape after path normalization — a
+        shared volume prefix, a sibling name, the live generation, or a
+        ``..`` component is not enough."""
         scope_root, parts = self._note_scope_root(plan)
         if scope_root is None or parts is None:
             return False
         doomed = plan.get("doomed")
+        if not isinstance(doomed, str) or not _canonical_path(doomed):
+            return False
         if not self._doomed_bound(plan, scope_root, parts):
             return False
-        return all(
-            isinstance(step, str) and (step == doomed or step.startswith(f"{doomed}/"))
-            for step in plan.get("frontier") or []
-        )
+        doomed_components = doomed.split("/")
+        for step in plan.get("frontier") or []:
+            if not isinstance(step, str) or not _canonical_path(step):
+                return False
+            # Component by component, before any Files API call: a path
+            # whose components match the doomed tree's, and only continues
+            # below it, is inside it.
+            if step.split("/")[: len(doomed_components)] != doomed_components:
+                return False
+        return True
 
     def _note_committed(self, plan: dict) -> bool | None:
         """Whether a note's deletion committed; ``None`` when it is in flight
@@ -1684,22 +1716,19 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 return self._pointer_advanced(pointer, plan.get("generation"))
         return False  # An unknown plan never removes anything.
 
-    def _pointer_advanced(self, pointer_path: str, doomed_generation: object) -> bool | None:
+    def _pointer_advanced(self, pointer_path: str, doomed_generation: object) -> bool:
         """Whether the pointer moved past the generation a note dooms.
 
-        ``None`` when the pointer exists but does not name a generation: a
-        malformed record proves nothing either way, so the note stays and
-        the next step retries — nothing is removed on an unproven record.
+        A pointer that exists but names no positive generation raises
+        ``CorruptData``: a malformed record proves nothing either way, so
+        the note it belongs to is rejected — kept and skipped, never
+        retried each step — and nothing is removed on an unproven record.
         """
         try:
             raw = self._download(pointer_path)
         except NotFound:
-            return False
-        try:
-            generation = _decode_pointer(raw or b"")
-        except CorruptData:
-            _LOG.warning("A generation pointer is not a positive number; its note stays")
-            return None
+            return False  # The pointer never moved: the deletion did not commit.
+        generation = _decode_pointer(raw or b"")
         return generation > (doomed_generation if isinstance(doomed_generation, int) else 0)
 
     def _drain_subtree(self, stack: list[str], allowance: int) -> tuple[int, bool, list[str]]:

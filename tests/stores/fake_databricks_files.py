@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import io
 import os
+import posixpath
 import threading
 import time
 import urllib.parse
@@ -38,6 +39,12 @@ from omnigent.stores.space_store import SpaceStore, _user_key
 
 # How many entries one fake page serves, matching the Files API's own page.
 _FAKE_PAGE_SIZE = 1000
+
+
+def _normalized(path: str) -> str:
+    """The transport's own path view: `.` and `..` components and empty ones
+    are resolved away before the request is served, as the HTTP layer does."""
+    return posixpath.normpath(path)
 
 
 def _sdk_errors():
@@ -197,6 +204,7 @@ class FakeDatabricksFiles:
     # ── the files API surface ────────────────────────────────
 
     def upload(self, file_path: str, contents: object, *, overwrite: bool = False) -> None:
+        file_path = _normalized(file_path)
         self._gated(file_path)
         self._calls.append(f"upload:{file_path}")
         data = contents.read() if hasattr(contents, "read") else contents
@@ -219,6 +227,7 @@ class FakeDatabricksFiles:
                 raise TypeError("the request logger failed")
 
     def download(self, file_path: str) -> _DownloadResponse:
+        file_path = _normalized(file_path)
         self._gated(file_path)
         self._calls.append(f"download:{file_path}")
         with self._lock:
@@ -228,6 +237,7 @@ class FakeDatabricksFiles:
             return _DownloadResponse(found.content)
 
     def delete(self, file_path: str) -> None:
+        file_path = _normalized(file_path)
         self._gated(file_path)
         self._calls.append(f"delete:{file_path}")
         with self._lock:
@@ -237,6 +247,7 @@ class FakeDatabricksFiles:
             del self._entries[file_path]
 
     def delete_directory(self, directory_path: str) -> None:
+        directory_path = _normalized(directory_path)
         self._gated(directory_path)
         self._calls.append(f"delete_directory:{directory_path}")
         with self._lock:
@@ -252,6 +263,7 @@ class FakeDatabricksFiles:
             del self._entries[directory_path]
 
     def get_metadata(self, file_path: str) -> None:
+        file_path = _normalized(file_path)
         self._gated(file_path)
         self._calls.append(f"get_metadata:{file_path}")
         with self._lock:
@@ -260,6 +272,7 @@ class FakeDatabricksFiles:
                 raise _sdk_errors().NotFound(f"no file at {file_path}")
 
     def get_directory_metadata(self, directory_path: str) -> None:
+        directory_path = _normalized(directory_path)
         self._gated(directory_path)
         self._calls.append(f"get_directory_metadata:{directory_path}")
         with self._lock:
@@ -268,6 +281,7 @@ class FakeDatabricksFiles:
                 raise _sdk_errors().NotFound(f"no directory at {directory_path}")
 
     def create_directory(self, directory_path: str) -> None:
+        directory_path = _normalized(directory_path)
         self._gated(directory_path)
         self._calls.append(f"create_directory:{directory_path}")
         with self._lock:
@@ -286,6 +300,7 @@ class FakeDatabricksFiles:
     ) -> tuple[list[tuple[str, bool, int | None]], str | None]:
         """One page of a directory listing: the entries, and the token the
         next page continues from, as the Files API answers it."""
+        directory_path = _normalized(directory_path)
         self._gated(directory_path)
         self._calls.append(f"list:{directory_path}")
         with self._lock:
@@ -317,6 +332,7 @@ class FakeDatabricksFiles:
     def list_directory_contents(
         self, directory_path: str, *, page_size: int | None = None, page_token: str | None = None
     ) -> Iterator[_DirectoryEntry]:
+        directory_path = _normalized(directory_path)
         self._gated(directory_path)
         self._calls.append(f"list:{directory_path}")
         with self._lock:
