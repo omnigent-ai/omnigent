@@ -4,12 +4,13 @@ name: CI
 # split across directory-based matrix groups (runtime-*, server-*, inner-rest,
 # tools, repl-sdk, spec-llms, runner-app, stores, db, harnesses, misc) so slow
 # files don't bottleneck one runner; the slowest groups use `--dist=worksteal`
-# to fan tests out within a file. `server-integration-core` and `stores-core`
-# take the slowest files out of `server-integration` and `stores`; new files in
-# those directories stay on the original lane. The `misc` group is a catch-all so new
-# top-level tests/<dir>/ are picked up automatically (it ignores the dirs that
-# have their own group). When Python tests run, `ci-tooling` (tests/scripts) is
-# kept only if the PR touches CI, release or dev tooling or a manifest (see
+# to fan tests out within a file. `server-integration-core`, `stores-core`,
+# `server-rest-core` and `misc-core` take the slowest files out of their parent
+# lanes; new files in those directories stay on the parent lane. The `misc`
+# group is a catch-all so new top-level tests/<dir>/ are picked up automatically
+# (it ignores the dirs that have their own group). When Python tests run,
+# `ci-tooling` (tests/scripts) is kept only if the PR touches CI, release or dev
+# tooling or a manifest (see
 # dependency_scope.py); push, scheduled and manual runs always include it.
 # Dialect lanes run on a PR only when dependency_scope.py marks the diff
 # as database-relevant. Push, scheduled and manual runs always run them.
@@ -113,8 +114,9 @@ jobs:
 
       - name: Set up Node.js for local relay and harness CLI tests
         if: >-
-          matrix.group == 'misc' || matrix.group == 'harnesses' ||
-          matrix.group == 'inner-rest' || matrix.group == 'ci-tooling'
+          matrix.group == 'misc' || matrix.group == 'misc-core' ||
+          matrix.group == 'harnesses' || matrix.group == 'inner-rest' ||
+          matrix.group == 'ci-tooling'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
@@ -122,7 +124,7 @@ jobs:
       # Tests that exercise a real harness CLI skip without it; install the
       # pinned CLI only in the lanes that run them.
       - name: Install Codex CLI
-        if: matrix.group == 'misc' || matrix.group == 'harnesses' || matrix.group == 'inner-rest'
+        if: matrix.group == 'misc' || matrix.group == 'misc-core' || matrix.group == 'harnesses' || matrix.group == 'inner-rest'
         uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
         with:
           harness: codex
