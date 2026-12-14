@@ -112,3 +112,63 @@ async def test_acp_selection_survives_init_and_turn_without_override(
             assert env["HARNESS_ACP_MODEL"] == "goose-model"
         await client.delete("/v1/sessions/selection")
     assert spec.executor.config["harness"] == "acp:gemini"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turn_fields", "expected"),
+    [
+        ({"session_acp_permission_mode": "acceptEdits"}, "acceptEdits"),
+        ({"acp_permission_mode": "bypassPermissions"}, "plan"),
+        ({}, "plan"),
+    ],
+    ids=["server-key", "old-key-only", "absent"],
+)
+async def test_a_turn_sets_the_acp_mode_only_from_the_servers_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn_fields: dict[str, str], expected: str
+) -> None:
+    """An older server forwards client event data as sent, so the runner trusts one key.
+
+    **What breaks if this fails**: behind such a server, a client's
+    ``acp_permission_mode: bypassPermissions`` turns off approval cards.
+    """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"acp": {"agents": []}}))
+    spec = AgentSpec(
+        spec_version=1,
+        name="agy",
+        executor=ExecutorSpec(
+            type="omnigent", config={"harness": "antigravity-acp", "permission_mode": "plan"}
+        ),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    harness = _ScriptedHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"response","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _FakeProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager, spec_resolver=resolve, server_client=NullServerClient()
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions/agy-mode/events?stream=true",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent",
+                "content": [{"type": "input_text", "text": "hello"}],
+                **turn_fields,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert manager.get_client_calls
+        for _session, _family, env in manager.get_client_calls:
+            assert env is not None
+            assert env["HARNESS_ACP_PERMISSION_MODE"] == expected
+        await client.delete("/v1/sessions/agy-mode")

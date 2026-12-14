@@ -3243,7 +3243,7 @@ async def test_skill_slash_command_persists_visible_item_and_hidden_meta_message
             "chrome_browser_agent_tools": False,
             "chrome_browser": False,
             # The session has no ACP permission mode label.
-            "acp_permission_mode": None,
+            "session_acp_permission_mode": None,
             # The forwarded message is the meta item; its store id lets the
             # runner dedup it on a cold-cache history reload.
             "persisted_item_id": meta["id"],

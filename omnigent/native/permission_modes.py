@@ -72,8 +72,11 @@ ACP_PERMISSION_MODES: dict[str, tuple[str, ...]] = {
     "antigravity-acp": ("default", "acceptEdits", "plan", "bypassPermissions"),
 }
 ACP_PERMISSION_MODE_LABEL_KEY = "omnigent.acp.permission_mode"
-# The per-turn runner field carrying the session's ACP mode, read into the spawn env.
-ACP_PERMISSION_MODE_TURN_KEY = "acp_permission_mode"
+# The per-turn runner field carrying the session's ACP mode, read into the spawn env. Only
+# the server sets it: an older server forwards client event data as sent.
+ACP_PERMISSION_MODE_TURN_KEY = "session_acp_permission_mode"
+# Turn fields a client may not send: the one above, and the one older runners read.
+SERVER_OWNED_ACP_TURN_KEYS = (ACP_PERMISSION_MODE_TURN_KEY, "acp_permission_mode")
 
 # Shared by every rejection of an automation's permission_mode.
 AGENT_DEFAULT_PERMISSION_MODE_HINT = "JSON null (not the string 'null') for the agent default"
@@ -142,7 +145,8 @@ def acp_permission_turn_flag(labels: Mapping[str, str] | None) -> dict[str, str 
     The key is always present, so it overrides any client event data spread before it.
 
     :param labels: The session's labels.
-    :returns: ``{"acp_permission_mode": <mode>}``, with ``None`` when the session has none.
+    :returns: ``{"session_acp_permission_mode": <mode>}``, with ``None`` when the session has
+        none.
     """
     mode = (labels or {}).get(ACP_PERMISSION_MODE_LABEL_KEY)
     return {ACP_PERMISSION_MODE_TURN_KEY: mode or None}
