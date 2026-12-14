@@ -28,6 +28,7 @@ vi.mock("@/lib/capabilities", async (importOriginal) => ({
 
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { githubPollFocus, UNFOCUSED_POLL_PAUSE_MS } from "@/lib/githubPollFocus";
+import { IDLE_POLL_AFTER_MS } from "@/lib/githubPollIdle";
 import { useChatStore } from "@/store/chatStore";
 import {
   usePullRequestInfo,
@@ -69,7 +70,7 @@ function Probe({
 }: {
   id: string | undefined;
   batch?: boolean;
-  poll?: true | "linked";
+  poll?: true | "list" | "linked";
 }) {
   usePullRequestInfo(id, { poll });
   usePullRequestInfos(id, batch ? ["https://github.com/org/repo/pull/1"] : []);
@@ -355,6 +356,56 @@ describe("the open PR's poll with the read budget", () => {
       fetchMock.mockClear();
       await act(() => vi.advanceTimersByTimeAsync(3 * 60_000));
 
+      expect(fetchMock).toHaveBeenCalledTimes(reads);
+    },
+  );
+
+  it.each([false, true])(
+    "with the flag %s, a composer's linked poll keeps reading every 30 s in an unfocused window",
+    async (on) => {
+      vi.useFakeTimers();
+      budget.on = on;
+      vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      stubChatStore("conv_live", "idle");
+      const url = "https://github.com/org/repo/pull/1";
+      fetchMock.mockResolvedValue(pullRequestInfoResponse({ pr: { url, state: "OPEN" } }));
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={client}>
+          <Probe id="conv_live" poll="linked" />
+        </QueryClientProvider>,
+      );
+      await act(() => vi.advanceTimersByTimeAsync(UNFOCUSED_POLL_PAUSE_MS + 60_000));
+      fetchMock.mockClear();
+      await act(() => vi.advanceTimersByTimeAsync(3 * 60_000));
+
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+    },
+  );
+
+  it.each([
+    ["the open PR's tracking poll", true, 2],
+    ["a selected list row", "list", 8],
+  ] as const)(
+    "with the flag on, %s (poll %s) reads %i times in 4 min of an idle window",
+    async (_name, poll, reads) => {
+      vi.useFakeTimers();
+      budget.on = true;
+      // A focused window, so only idle pacing applies.
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      stubChatStore("conv_live", "idle");
+      fetchMock.mockResolvedValue(pullRequestInfoResponse({ tracking_available: true }));
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={client}>
+          <Probe id="conv_live" poll={poll} />
+        </QueryClientProvider>,
+      );
+      await act(() => vi.advanceTimersByTimeAsync(IDLE_POLL_AFTER_MS + 5 * 60_000));
+      fetchMock.mockClear();
+      await act(() => vi.advanceTimersByTimeAsync(4 * 60_000));
+
+      // Only the open PR's 30 s tracking read slows, 4 times; a row keeps its 30 s.
       expect(fetchMock).toHaveBeenCalledTimes(reads);
     },
   );

@@ -31,6 +31,7 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) =>
 );
 
 import { IDLE_POLL_AFTER_MS, IDLE_POLL_FACTOR } from "@/lib/githubPollIdle";
+import { CHECKS_FAST_POLL_MS } from "@/lib/pullRequestChecksPacing";
 import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
 import { usePullRequestInfo } from "./usePullRequests";
 
@@ -50,8 +51,13 @@ afterEach(() => {
   resetHostTransportRecovery();
 });
 
+const SETTLED_CHECKS = () => ({ passing: 1, failing: 0, pending: 0, total: 1, runs: [] });
+
 /** The open PR's poll for `ms`; returns the waits between its reads. */
-async function openPullRequestReadGaps(ms: number): Promise<number[]> {
+async function openPullRequestReadGaps(
+  ms: number,
+  checks: (read: number) => Record<string, unknown> = SETTLED_CHECKS,
+): Promise<number[]> {
   vi.useFakeTimers();
   const readsAt: number[] = [];
   vi.stubGlobal(
@@ -78,7 +84,7 @@ async function openPullRequestReadGaps(ms: number): Promise<number[]> {
             base_ref: "main",
             head_ref: "feature",
             head_sha: "a1",
-            checks: { passing: 1, failing: 0, pending: 0, total: 1, runs: [] },
+            checks: checks(readsAt.length),
           },
         }),
       );
@@ -112,4 +118,16 @@ it.each([
   budget.on = on;
   const gaps = await openPullRequestReadGaps(IDLE_POLL_AFTER_MS + 10 * 60_000);
   expect(gaps.slice(-3)).toEqual([every, every, every]);
+});
+
+it("with the flag on, an open PR whose checks keep changing reads every 5 s in an idle window", async () => {
+  // Each read finds one more check done, so the checks poll stays in its fast phase.
+  const gaps = await openPullRequestReadGaps(IDLE_POLL_AFTER_MS + 2 * 60_000, (read) => ({
+    passing: read,
+    failing: 0,
+    pending: 1,
+    total: read + 1,
+    runs: [],
+  }));
+  expect(gaps.slice(-3)).toEqual([CHECKS_FAST_POLL_MS, CHECKS_FAST_POLL_MS, CHECKS_FAST_POLL_MS]);
 });

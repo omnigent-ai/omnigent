@@ -145,7 +145,7 @@ export function pacedPollInterval(
     /** This poll is the one that reads first once the cooldown ends, as the page's list is. */
     recovers?: boolean;
     kind?: PollKind;
-    /** A poll an idle window slows: a list poll, or the open PR's own with the read budget on. */
+    /** A poll an idle window slows: a list poll, or the open PR's 30 s tracking read. */
     idlePaced?: boolean;
   } = {},
 ): number | false {
