@@ -869,6 +869,14 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
             fresh_key = _lock_material(store_a._root, _LOCK_NS, "test", "c")
             with store_a._hold([(fresh_key, True)], query_name="fresh_c", timeout_s=10) as fresh:
                 assert fresh is True
+                probe_c = store_b._hold([(fresh_key, True)], query_name="probe_c", timeout_s=0)
+                with probe_c as probe:
+                    assert probe is False
+            # The inner block's lock ended with that block; A's is still held.
+            with store_b._hold([(fresh_key, True)], query_name="take_c", timeout_s=0) as taken:
+                assert taken is True
+            with store_b._hold([(key_a, True)], query_name="probe_a", timeout_s=0) as probe:
+                assert probe is False
         # With A's scope closed, B can take A.
         with store_b._hold([(key_a, True)], query_name="take_a", timeout_s=10) as got:
             assert got
@@ -1126,6 +1134,54 @@ def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
     resume.set()
     thread.join(10)
     assert [item.id for item in listed[0].items] == [f"c{number:02d}" for number in range(12)]
+
+
+def test_independent_record_creates_in_one_collection_all_land(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A create's directory and order-slot locks end with their own operation,
+    # so creates of different records in one collection never wait out each
+    # other's whole record write.
+    from omnigent.spaces.documents import ImmutableDocumentStore
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+
+    class SlowFiles(FakeDatabricksFiles):
+        delay_s = 0.0
+
+        def _gated(self, path: str) -> None:
+            time.sleep(self.delay_s)
+            super()._gated(path)
+
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
+    files_api = SlowFiles()
+    store = DatabricksVolumeSpaceStore(
+        VOLUME_URI,
+        lock_coordinator=InProcessLocks(),
+        workspace_client=FakeWorkspaceClient(files_api),
+    )
+    documents = ImmutableDocumentStore(store.space_files(store.create(ALICE, "Board").id), "data")
+    documents.create("cards", "seed", {"title": "Seed"}, "o-seed", ALICE)
+    files_api.delay_s = 0.02  # Each call now takes a while, as it does remotely.
+    start = threading.Barrier(3)
+    failures: list[BaseException] = []
+
+    def create(number: int) -> None:
+        start.wait(10)
+        try:
+            value = {"title": f"Card {number}"}
+            documents.create("cards", f"c{number}", value, f"o{number}", ALICE)
+        except BaseException as error:
+            failures.append(error)
+
+    threads = [threading.Thread(target=create, args=(number,)) for number in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert failures == []
+    files_api.delay_s = 0.0
+    listed = documents.list("cards", limit=100).items
+    assert sorted(item.id for item in listed) == ["c0", "c1", "c2", "seed"]
 
 
 def test_a_failed_directory_delete_keeps_its_files_and_its_fence() -> None:
@@ -1468,7 +1524,9 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
     ], surviving
 
 
-def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
+def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A delete resolves a directory, pauses before the
     # lock, and two other deletes meanwhile move the directory through two
     # generations. The slow delete resolves the CURRENT pointer under the lock,
@@ -1514,35 +1572,45 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
     handle.create_json("docs/fresh.json", {"n": 4})
     assert handle.read_json("docs/fresh.json") == {"n": 4}
 
-    # A retained shared hold never satisfies the deletion's exclusive
-    # request: two writers under different record locks keep shared holds
-    # on the directory, and the one deleting it below its own lock is
-    # refused — upgrading would have to exclude the other writer's hold.
-    holder, release = threading.Event(), threading.Event()
+    # A writer mid-write holds the directory shared, so a deletion waits it
+    # out and answers busy; once that write ends the deletion proceeds, even
+    # while the writer still holds its record lock.
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
+    arrived, resume = files.gate_calls("docs/held.json")
+    written, release = threading.Event(), threading.Event()
 
-    def retaining_writer() -> None:
+    def writer() -> None:
         with handle.exclusive("records/hold") as got:
             assert got
             handle.create_json("docs/held.json", {"n": 5})
-            holder.set()
+            written.set()
             release.wait(10)
 
-    writer_thread = threading.Thread(target=retaining_writer)
+    writer_thread = threading.Thread(target=writer)
     writer_thread.start()
-    assert holder.wait(10)
+    assert arrived.wait(10)
     with handle.exclusive("records/other") as got:
         assert got
         handle.create_json("docs/mine.json", {"n": 6})
         with pytest.raises(Busy, match="busy"):
             handle.delete_tree("docs")
+    resume.set()
+    assert written.wait(10)
+    handle.delete_tree("docs")
     release.set()
     writer_thread.join(10)
-    assert handle.read_json("docs/held.json") == {"n": 5}
-    assert handle.read_json("docs/mine.json") == {"n": 6}
-    # Outside the record locks the deletion works again.
-    handle.delete_tree("docs")
-    with pytest.raises(NotFound):
-        handle.read_json("docs/mine.json")
+    for name in ("held", "mine"):
+        with pytest.raises(NotFound):
+            handle.read_json(f"docs/{name}.json")
+    # Below this thread's own live shared hold, a deletion is refused at
+    # once: the upgrade would have to exclude that very hold.
+    handle.mkdirs("docs")
+    with store._hold_shared_chain(handle._scope, ["docs"], query_name="test") as held:
+        assert held
+        started = time.monotonic()
+        with pytest.raises(Busy, match="busy"):
+            handle.delete_tree("docs")
+        assert time.monotonic() - started < 0.1
 
 
 def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:

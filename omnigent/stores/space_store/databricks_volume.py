@@ -55,18 +55,17 @@ partly removed tree.
 Postgres transaction-scoped advisory locks, one lazy small-pool engine.
 Writers take a shared lock on their scope root and each ancestor directory,
 excluding a deletion of any of them; a directory deletion takes the exclusive
-lock on that directory alone — an upgrade of the writer's own shared hold is
-refused as busy, so a delete inside a write must take the lock before the
-write's chain does (readers hold nothing, so they are not excluded — the
-pointer consult keeps them correct); a space or user-scope deletion takes
-the exclusive lock on the scope root. ``exclusive(name)``
+lock on that directory alone — an upgrade of a shared hold the same thread
+still has live is refused as busy (readers hold nothing, so they are not
+excluded — the pointer consult keeps them correct); a space or user-scope
+deletion takes the exclusive lock on the scope root. ``exclusive(name)``
 locks in its own namespace, so a held record or queue lock never blocks
 unrelated file reads. Nested holds run in the thread's one open session, so
-a record lock with a write inside it takes a single connection; a key the
-lease already holds is covered without asking again, so a block that writes
-into a directory and then removes it — the document layer's record pattern —
-rides on its own earlier hold (the record lock is what excludes that
-directory's other writers there). A wait past five seconds answers
+a record lock with a write inside it takes a single connection; each nested
+block's own locks end with that block (a savepoint rollback), so a directory
+or order-slot lock lasts only as long as the operation that took it, and a
+key a live outer block holds is covered without asking again. A wait past
+five seconds answers
 ``Busy``, which the routes map to a retryable 503; a
 zero-timeout acquisition tries without waiting — Postgres's
 ``lock_timeout=0`` means no timeout, so that case uses the ``pg_try_``
@@ -310,9 +309,34 @@ class _AdvisoryLease:
     def __init__(self, session_cm: contextlib.AbstractContextManager, session: Session) -> None:
         self._session_cm = session_cm
         self._session = session
+        self._scopes = 0
+
+    def open_scope(self) -> str:
+        """Open a savepoint whose rollback releases the locks taken after it."""
+        from sqlalchemy import text
+
+        self._scopes += 1
+        name = f"omnigent_scope_{self._scopes}"
+        self._session.execute(text(f"SAVEPOINT {name}"))
+        return name
+
+    def close_scope(self, name: str) -> None:
+        """Release the locks taken since *name* opened; earlier ones stay held.
+
+        A failure here leaves them held until the lease closes, which is safe.
+        """
+        from sqlalchemy import text
+
+        with contextlib.suppress(DBAPIError):
+            self._session.execute(text(f"ROLLBACK TO SAVEPOINT {name}"))
+            self._session.execute(text(f"RELEASE SAVEPOINT {name}"))
 
     def acquire(
-        self, requests: Sequence[tuple[str, bool]], *, timeout_s: float, nested: bool = False
+        self,
+        requests: Sequence[tuple[str, bool]],
+        *,
+        timeout_s: float,
+        savepoint: str | None = None,
     ) -> bool:
         """Take each (key, exclusive) lock; whether all were held.
 
@@ -320,12 +344,10 @@ class _AdvisoryLease:
         disables the timeout rather than skipping the wait, so that case uses
         the ``pg_try_`` variants and their Boolean results.
 
-        A waiting acquisition in a session that already holds locks runs
-        inside a savepoint. A timed-out statement aborts the whole
-        transaction, which would release the session's earlier
-        transaction-scoped locks at once; rolling back to the savepoint
-        keeps every lock taken before it held (ones taken after it are
-        released with it) and the session usable.
+        A timed-out statement aborts the whole transaction, which would
+        release the session's earlier locks at once, so inside an open
+        *savepoint* a failure rolls back to it: every lock taken before it
+        stays held and the session stays usable.
         """
         from sqlalchemy import text
 
@@ -354,20 +376,16 @@ class _AdvisoryLease:
             function = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
             columns.append(f"{function}(:key{index})")
             params[f"key{index}"] = AdvisoryLocks.lock_number(key)
-        if nested:
-            self._session.execute(text("SAVEPOINT omnigent_lock"))
         self._session.execute(
             text("SELECT set_config('lock_timeout', :ms, true)"),
             {"ms": str(int(timeout_s * 1000))},
         )
         try:
             self._session.execute(text("SELECT " + ", ".join(columns)), params)
-            if nested:
-                self._session.execute(text("RELEASE SAVEPOINT omnigent_lock"))
         except DBAPIError as error:
-            if nested:
+            if savepoint is not None:
                 with contextlib.suppress(DBAPIError):
-                    self._session.execute(text("ROLLBACK TO SAVEPOINT omnigent_lock"))
+                    self._session.execute(text(f"ROLLBACK TO SAVEPOINT {savepoint}"))
             if getattr(getattr(error, "orig", None), "sqlstate", None) == _LOCK_NOT_AVAILABLE:
                 return False
             raise
@@ -381,8 +399,9 @@ class AdvisoryLocks:
     """Transaction-scoped Postgres advisory locks behind the store's coordination.
 
     A lease is one managed session: every lock the store takes on a thread
-    lands in that thread's open lease, and all of them release when its
-    outermost block ends, whichever way the session closes. Session-level
+    lands in that thread's open lease. A nested block's locks release when it
+    ends, by rolling back its savepoint, and the outermost block's when the
+    session closes, whichever way it closes. Session-level
     advisory locks do not survive a connection pooler, so only the
     transaction-scoped calls are used.
     """
@@ -528,11 +547,10 @@ class DatabricksVolumeSpaceStore(SpaceStore):
 
     def _lock_state(self) -> dict[str, object]:
         # "lease" is the thread's open session; "keys" the locks its live
-        # blocks hold, each [depth, exclusive]; "sticky" the keys the lease
-        # holds after an inner block left — xact locks release with it.
+        # blocks hold, each [depth, exclusive].
         state = getattr(self._held, "state", None)
         if state is None:
-            state = {"lease": None, "keys": {}, "sticky": {}}
+            state = {"lease": None, "keys": {}}
             self._held.state = state
         return state  # type: ignore[no-any-return]
 
@@ -547,27 +565,25 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """Hold the (key, exclusive) locks, covering nested takes of the same key.
 
         Nested holds run in the thread's already-open lease, taking one
-        connection per thread however deep the nesting; the locks an inner
-        hold took stay until the outermost block ends, which only lengthens
-        every hold. A key the lease already holds — live or sticky — covers
-        a shared request, or any request when held exclusively. A shared
-        hold never covers an exclusive one: the upgrade is refused as busy,
-        because acquiring it would have to exclude this very hold, and two
-        upgraders would deadlock waiting on each other.
+        connection per thread however deep the nesting. An inner hold takes
+        its own locks inside a savepoint it rolls back when its block ends, so
+        every lock lasts as long as its own block. A key a live block holds
+        covers a shared request, or any request when held exclusively. A
+        shared hold never covers an exclusive one: the upgrade is refused as
+        busy, because acquiring it would have to exclude this very hold, and
+        two upgraders would deadlock waiting on each other.
         """
         wait_s = _LOCK_WAIT_S if timeout_s is None else timeout_s
         state = self._lock_state()
         keys: dict[str, list] = state["keys"]  # type: ignore[assignment]
-        sticky: dict[str, bool] = state["sticky"]  # type: ignore[assignment]
         covered: list[str] = []
         fresh: list[tuple[str, bool]] = []
         refused = False
         for key, exclusive in requests:
             live = keys.get(key)
-            held_exclusive = live[1] if live is not None else sticky.get(key)
-            if held_exclusive is None:
+            if live is None:
                 fresh.append((key, exclusive))
-            elif held_exclusive or not exclusive:
+            elif live[1] or not exclusive:
                 covered.append(key)
             else:
                 refused = True
@@ -575,8 +591,6 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             yield False
             return
         for key in covered:
-            if key not in keys:
-                keys[key] = [0, sticky.get(key, False)]
             keys[key][0] += 1
         if not fresh:
             try:
@@ -586,33 +600,34 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             return
         lease: _AdvisoryLease | None = state["lease"]  # type: ignore[assignment]
         owns_lease = lease is None
+        scope: str | None = None
         try:
             if lease is None:
                 lease = self._lock_source().open_lease(query_name)
                 state["lease"] = lease
-            got = lease.acquire(fresh, timeout_s=wait_s, nested=bool(keys or sticky))
-        except StoreError:
-            self._release_covered(keys, covered)
-            raise
+            else:
+                scope = lease.open_scope()
+            got = lease.acquire(fresh, timeout_s=wait_s, savepoint=scope)
         except Exception as error:
             self._release_covered(keys, covered)
-            self._close_owned_lease(state, lease, owns_lease)
+            self._end_hold(state, lease, owns_lease, scope)
+            if isinstance(error, StoreError):
+                raise
             raise Busy("The space locks are busy; try again") from error
         if not got:
             self._release_covered(keys, covered)
-            self._close_owned_lease(state, lease, owns_lease)
+            self._end_hold(state, lease, owns_lease, scope)
             yield False
             return
         for key, exclusive in fresh:
             keys[key] = [1, exclusive]
-            sticky[key] = exclusive
         try:
             yield True
         finally:
             for key, _ in fresh:
                 keys.pop(key, None)
             self._release_covered(keys, covered)
-            self._close_owned_lease(state, lease, owns_lease)
+            self._end_hold(state, lease, owns_lease, scope)
 
     @staticmethod
     def _release_covered(keys: dict[str, list], covered: Sequence[str]) -> None:
@@ -620,8 +635,15 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             entry = keys.get(key)
             if entry is not None:
                 entry[0] -= 1
-                if entry[0] <= 0:
-                    keys.pop(key, None)  # the lease keeps holding it
+
+    def _end_hold(
+        self, state: dict[str, object], lease: object, owns_lease: bool, scope: str | None
+    ) -> None:
+        """Release what one hold took: its whole lease if it opened one, else its scope."""
+        if owns_lease:
+            self._close_owned_lease(state, lease)
+        elif scope is not None and lease is not None:
+            lease.close_scope(scope)  # type: ignore[attr-defined]
 
     def _close_owned_lease(
         self, state: dict[str, object], lease: object = None, owns_lease: bool = True
@@ -629,7 +651,6 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if not owns_lease:
             return
         state["lease"] = None
-        state["sticky"] = {}
         if lease is not None:
             with contextlib.suppress(Exception):
                 lease.close()  # type: ignore[attr-defined]
@@ -939,13 +960,13 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         the removal begins.
         """
         state = self._lock_state()
-        saved = (state["lease"], state["keys"], state["sticky"])
-        state["lease"], state["keys"], state["sticky"] = None, {}, {}
+        saved = (state["lease"], state["keys"])
+        state["lease"], state["keys"] = None, {}
         try:
             with self._hold(requests, query_name=query_name, timeout_s=timeout_s) as held:
                 yield held
         finally:
-            state["lease"], state["keys"], state["sticky"] = saved  # type: ignore[assignment]
+            state["lease"], state["keys"] = saved  # type: ignore[assignment]
 
     def _probe_pointers(
         self, paths: dict[str, str], *, liveness: str | None = None

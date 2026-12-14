@@ -410,19 +410,34 @@ class _InProcessLease:
     """One open lock session of the in-process double.
 
     Everything the lease takes releases when it closes, as a Postgres
-    transaction does; the store layers re-entrancy per thread on top.
+    transaction does, and a scope's takes when the scope closes, as a
+    savepoint rollback does; the store layers re-entrancy per thread on top.
     """
 
     def __init__(self, locks: InProcessLocks) -> None:
         self._locks = locks
         self._taken: list[tuple[str, bool]] = []
 
+    def open_scope(self) -> str:
+        # The scope's mark: how many takes the lease held when it opened.
+        return str(len(self._taken))
+
+    def close_scope(self, mark: str) -> None:
+        # Release the takes since the mark, as rolling back a savepoint does.
+        index = int(mark)
+        self._locks._release(self._taken[index:])
+        del self._taken[index:]
+
     def acquire(
-        self, requests: Sequence[tuple[str, bool]], *, timeout_s: float, nested: bool = False
+        self,
+        requests: Sequence[tuple[str, bool]],
+        *,
+        timeout_s: float,
+        savepoint: str | None = None,
     ) -> bool:
         # A zero timeout tries without waiting, as pg_try does. There is no
-        # transaction to abort in-process, so a failed nested take changes
-        # nothing the savepoint protects on Postgres.
+        # transaction to abort in-process, so a failed take inside a scope
+        # changes nothing the savepoint protects on Postgres.
         deadline = time.monotonic() + (0 if timeout_s <= 0 else timeout_s)
         gained: list[tuple[str, bool]] = []
         for key, exclusive in requests:
