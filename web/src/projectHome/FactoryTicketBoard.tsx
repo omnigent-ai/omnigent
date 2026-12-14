@@ -1,7 +1,15 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   DndContext,
   DragOverlay,
@@ -95,6 +103,7 @@ import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
+import { FactoryProjectMemory } from "./FactoryProjectMemory";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
@@ -302,7 +311,16 @@ function FactoryProjectHome({
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
   // An old view=files link names the Files tool until the rewrite below replaces it.
-  const unavailableTools = useUnavailableProjectTools();
+  const unavailableAutomationTools = useUnavailableProjectTools();
+  const unavailableTools = useMemo(() => {
+    const unavailable = new Set(unavailableAutomationTools);
+    if (settings.data?.beta_available !== true) unavailable.add("memory");
+    return unavailable;
+  }, [unavailableAutomationTools, settings.data?.beta_available]);
+  const [memorySelection, setMemorySelection] = useState<{
+    projectId: string;
+    path: string;
+  } | null>(null);
   const requestedTool = availableProjectTool(
     searchParams.get(PROJECT_TOOL_PARAM) ?? (searchParams.get("view") === "files" ? "files" : null),
     unavailableTools,
@@ -731,6 +749,15 @@ function FactoryProjectHome({
             projectName={projectName}
             canEdit={canEditBoard(level)}
             level={level}
+            onClose={closeTool}
+          />
+        ) : tool === "memory" ? (
+          <FactoryProjectMemory
+            key={projectId}
+            projectId={projectId}
+            selectedPath={memorySelection?.projectId === projectId ? memorySelection.path : null}
+            onSelectPath={(path) => setMemorySelection({ projectId, path })}
+            focusOnOpen={loadedTool !== "memory"}
             onClose={closeTool}
           />
         ) : tool === "automations" ? (
