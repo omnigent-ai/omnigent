@@ -196,6 +196,7 @@ from omnigent.server.routes._sessions.common import (
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
     _RUN_IN_BACKGROUND_TYPE,
+    _RUNNER_SESSION_INIT_TIMEOUT_S,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
@@ -247,6 +248,7 @@ from omnigent.server.routes._sessions.helpers import (
     _persist_external_reasoning_effort_change,
     _persist_external_session_title,
     _persist_external_subagent_start,
+    _persist_native_policy_notice,
     _persist_policy_deny_sentinel,
     _persist_session_status_error_labels,
     _prune_session_read_state,
@@ -2270,9 +2272,13 @@ def register_events_routes(
                 raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
 
         async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
-            """Ready the Lead for a forward, refusing the forward if that fails."""
+            """Ready the Lead for a forward, refusing the forward if that fails or stalls."""
             try:
-                return await attempt
+                if forwarding_source_id is None:
+                    return await attempt
+                # Each step gets the setup request's own budget, which the tunnel doesn't enforce.
+                async with asyncio.timeout(_RUNNER_SESSION_INIT_TIMEOUT_S):
+                    return await attempt
             except WrongReplicaError:
                 raise  # The sender re-addresses the replica that holds the host.
             except OmnigentError as error:
@@ -4677,6 +4683,11 @@ def register_events_routes(
             )
             if terminal.error is not None:
                 await refuse_forwarding_unavailable()
+            if terminal.policy_notice is not None:
+                # The runner reports this once, so it's saved here, not left to dispatch.
+                await _persist_native_policy_notice(
+                    session_id, conversation_store, terminal.policy_notice
+                )
             native_terminal_ready = True
         if message_agent is not None and message_agent.id == conv.agent_id:
             _agent = message_agent

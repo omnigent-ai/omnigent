@@ -706,16 +706,18 @@ async def test_manual_run_requires_an_active_current_binding(manager: Any) -> No
 def _fake_runner(
     monkeypatch: pytest.MonkeyPatch,
     sent: list[dict[str, Any]],
-    faults: dict[str, httpx.Response] | None = None,
+    faults: dict[str, httpx.Response | None] | None = None,
 ) -> httpx.AsyncClient:
     """Answer as a runner at its HTTP boundary, recording each event body in *sent*. A path
-    ending in a key of *faults* gets that answer instead."""
+    ending in a key of *faults* gets that answer instead, or never an answer for ``None``."""
 
-    def runner_api(request: httpx.Request) -> httpx.Response:
+    async def runner_api(request: httpx.Request) -> httpx.Response:
         if request.method != "GET":
             sent.append(json.loads(request.content or b"{}"))
         for ending, answer in (faults or {}).items():
             if request.url.path.endswith(ending):
+                if answer is None:
+                    await asyncio.Event().wait()
                 return answer
         if request.method == "GET" and request.url.path.endswith("/stream"):
             # The runner's event stream opens with the heartbeat the server waits for.
@@ -1113,6 +1115,8 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
         "agent-removed",
         "older-runtime",
         "terminal-not-ready",
+        "setup-stalls",
+        "policy-off",
         "archived",
         "runner-not-connected",
     ],
@@ -1126,6 +1130,7 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     from omnigent.factory.beta.store import day_of
     from omnigent.server.routes import sessions
     from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_events
     from omnigent.stores.conversation_store import STARTUP_LABEL
 
     env, sent, launched = manager, [], []
@@ -1136,9 +1141,13 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
             201, json={"session_init_protocol_version": 2, "terminal_ready": True}
         )
     }
+    policy_off = {"policy_hook_disabled_reason": "The policy hook isn't available."}
     faults = {
         # Set up without confirming its terminal, which then fails to start.
         "terminal-not-ready": {"/resources/terminals": httpx.Response(500, json={})},
+        "setup-stalls": {"/v1/sessions": None},  # The runner never answers its setup.
+        # Set up without confirming its terminal, which starts with policy enforcement off.
+        "policy-off": {"/resources/terminals": httpx.Response(200, json=policy_off)},
         "relay-fails": {**ready, "/stream": stream},  # The stream closes before its heartbeat.
         "agent-removed": {
             "/v1/sessions": httpx.Response(410, json={"error": "session_agent_missing"})
@@ -1148,6 +1157,7 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     env.conversations.update_conversation(env.router, harness_override="claude-native")
     env.conversations.set_runner_id(env.router, "lead-runner")
     monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(routes_events, "_RUNNER_SESSION_INIT_TIMEOUT_S", 0.2)
     if lead == "starting":
         env.conversations.set_labels(env.router, {STARTUP_LABEL: "pending"})
     elif lead == "older-runtime":
@@ -1182,10 +1192,15 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
             response = await env.client.post(
                 "/v1/sessions/lead/events", headers=env.headers, json=event
             )
-        if lead == "idle":
+        if lead in ("idle", "policy-off"):
             assert response.is_success and "rejected" not in response.json(), response.text
             assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
             assert "session_init" in json.dumps(sent[0]), "set up before it's sent"
+            transcript = env.conversations.list_items(env.router, type="error").data
+            notices = [item.data.message for item in transcript]
+            assert (policy_off["policy_hook_disabled_reason"] in json.dumps(notices)) == (
+                lead == "policy-off"
+            ), "the one-time policy warning is kept"
             return
         if lead == "terminal-not-ready":
             # The next poll, in the same runner generation, is refused the same way.
