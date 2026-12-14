@@ -371,6 +371,32 @@ class TestSingleTransactionTerminator:
     def test_other_statements_count_as_writes(self, statement: str) -> None:
         assert not _is_read_only_statement(statement)
 
+    def test_long_statements_are_classified_once_per_compiled_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from omnigent.db import utils as db_utils
+
+        compiled = select(SqlUser.id).compile()
+        padding = " ".join(f"c{i}" for i in range(600))
+        read = f"SELECT {padding} FROM users"
+        write = f"SELECT {padding} FROM users FOR UPDATE"
+        assert len(read) > db_utils._MAX_CACHED_STATEMENT_LENGTH
+        scans: list[str] = []
+        classify = db_utils._classify_read_only_statement
+
+        def counting(statement: str) -> bool:
+            scans.append(statement)
+            return classify(statement)
+
+        monkeypatch.setattr(db_utils, "_classify_read_only_statement", counting)
+        assert _is_read_only_statement(read, compiled)
+        assert _is_read_only_statement("".join(read), compiled)
+        assert scans == [read]
+        # New text for the same compiled statement is scanned again, keeping write detection.
+        assert not _is_read_only_statement(write, compiled)
+        assert not _is_read_only_statement(write)
+        assert scans == [read, write, write]
+
     def test_read_only_session_ends_with_one_rollback(
         self, db_uri: str, record_terminators: Callable[[Engine], list[str]]
     ) -> None:
