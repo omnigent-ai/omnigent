@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import sqlalchemy as _sqlalchemy
 import yaml
 
 import omnigent.connections.databricks as connections
@@ -31,6 +32,10 @@ from tests.deploy.test_databricks_app_lakebase_cold_start import (  # noqa: F401
     _stub_downstream_boot,
     boot_exit_codes,
 )
+
+# The real engine builder, bound at import before any test's fixtures patch
+# ``sqlalchemy.create_engine``.
+_REAL_CREATE_ENGINE = _sqlalchemy.create_engine
 
 _SANDBOX = {"provider": "modal", "server_url": "https://omnigent.example.com"}
 
@@ -342,7 +347,6 @@ def test_the_deploy_boot_serves_spaces_through_the_volume_store(
     API path and hold no connection."""
     from types import SimpleNamespace
 
-    import sqlalchemy
     from fastapi import FastAPI
 
     from omnigent.server.feature_flags import resolve_feature_flags
@@ -350,6 +354,9 @@ def test_the_deploy_boot_serves_spaces_through_the_volume_store(
     from tests.stores.fake_databricks_files import FakeDatabricksFiles, FakeWorkspaceClient
 
     monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    # The boot harness first: its own setup replaces the SDK modules, so the
+    # monitored fake goes in after it, over the harness's stub.
+    exit_codes = request.getfixturevalue("boot_exit_codes")
 
     # External services, faked at the SDK seam the boot itself uses: the Files
     # API behind the workspace client the boot builds its store with, and a
@@ -365,11 +372,10 @@ def test_the_deploy_boot_serves_spaces_through_the_volume_store(
 
     import omnigent.db.utils as db_utils
 
-    real_create_engine = sqlalchemy.create_engine
     monkeypatch.setattr(
         db_utils,
         "_create_engine",
-        lambda *_args, **kw: real_create_engine(f"sqlite:///{tmp_path / 'boot.db'}", **kw),
+        lambda *_args, **kw: _REAL_CREATE_ENGINE(f"sqlite:///{tmp_path / 'boot.db'}", **kw),
     )
 
     _patch_migrations(monkeypatch, lambda _attempt: None)
@@ -379,12 +385,12 @@ def test_the_deploy_boot_serves_spaces_through_the_volume_store(
     monkeypatch.setattr(runtime, "init", MagicMock())
     monkeypatch.setattr(telemetry, "init", MagicMock())
 
-    exit_codes = request.getfixturevalue("boot_exit_codes")
     importlib.import_module(_APP_MODULE)
     boot = sys.modules[_APP_MODULE]
 
     assert exit_codes == []
     assert isinstance(boot.space_store, DatabricksVolumeSpaceStore)
+    assert boot.space_store._client is client, "the monitored client is the store's own"
     assert isinstance(boot.app, FastAPI)
     # The real create_app received the boot's store: the app's space access
     # resolves spaces through that very object.

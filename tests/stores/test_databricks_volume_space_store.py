@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -1558,7 +1559,7 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
     handle.delete_tree("docs")
     pointer = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
     files.write_raw(pointer, b"not a number")
-    with pytest.raises(CorruptData, match="not a number"):
+    with pytest.raises(CorruptData, match="not a positive number"):
         handle.read_json("docs/a.json")
     # A sibling outside the corrupted pointer's directory still reads.
     assert handle.read_json("top.json") == {"n": 2}
@@ -1570,6 +1571,16 @@ def test_a_malformed_pointer_fails_closed_for_reads_and_cleanup() -> None:
     assert removed == 0
     notes = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
     assert notes, "the note stays pending"
+    assert [p for p in files.tree() if "docs/a.json" in p and "/.p/" not in p]
+
+    # Zero and negative generations are the same corruption: the store
+    # writes pointers at one and above, so no valid tree sits under them.
+    for value in (b"0", b"-1"):
+        files.write_raw(pointer, value)
+        with pytest.raises(CorruptData, match="not a positive number"):
+            handle.read_json("docs/a.json")
+        assert store._drain_step() == 0, "the note stays for an invalid generation"
+    assert [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
     assert [p for p in files.tree() if "docs/a.json" in p and "/.p/" not in p]
 
 
@@ -1681,13 +1692,20 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
 
 
 def test_a_file_over_a_retired_directory_too_big_for_one_step_is_busy() -> None:
-    # A retired tree bigger than one cleanup step still occupies the file's
-    # physical slot: the create answers busy — never a collision — and the
-    # drain's steps and the client's retries finish clearing it.
+    # A retired tree bigger than the request's own cleanup allowance still
+    # occupies the file's physical slot: the create answers busy — never a
+    # collision — and the drain's steps and the client's retries finish
+    # clearing it. A tree within the allowance clears at once instead.
     store, files, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("small")
+    for number in range(volume_module._DRAIN_PIGGYBACK_REMOVALS - 1):
+        handle.create_json(f"small/{number:03d}.json", {"n": number})
+    handle.delete_tree("small")
+    handle.create_json("small", {"kind": "small-file"})
+    assert handle.read_json("small") == {"kind": "small-file"}
     handle.mkdirs("big")
-    for number in range(volume_module._DRAIN_REMOVALS_PER_STEP + 1):
+    for number in range(volume_module._DRAIN_PIGGYBACK_REMOVALS + 1):
         handle.create_json(f"big/{number:03d}.json", {"n": number})
     handle.delete_tree("big")
     with pytest.raises(Busy, match="still clearing"):
@@ -1737,7 +1755,6 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     # its validated fields name is corruption, not a work order: the drain
     # keeps it, logs it, and never touches the content it named. A shared
     # volume prefix is not enough — another space's files must stand.
-    import json
 
     store, files, _ = make_volume_space_store(maintain=False)
     victim = store.create(ALICE, "Victim")
@@ -1852,6 +1869,42 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     )
     assert victim_files.read_json("cards/x.json") == {"n": 1}
 
+    # A note rewritten to name the live generation of a re-created directory
+    # is rejected the same way: the doomed segment must sit at the declared
+    # generation, which the commit check already watched the pointer move
+    # past, so the fresh content can never be the target.
+    live = store.create("frank@example.com", "Live")
+    live_files = store.space_files(live.id)
+    live_files.mkdirs("data/old")
+    live_files.create_json("data/old/keep.json", {"n": 1})
+    before_live = trash_notes()
+    live_files.delete_tree("data/old")
+    live_files.mkdirs("data/old")  # re-created: the content lives at old.g1
+    live_files.create_json("data/old/fresh.json", {"n": 2})
+    assert live_files.read_json("data/old/fresh.json") == {"n": 2}
+    live_root = f"{VOLUME_ROOT}/spaces/{live.id}/files/data"
+    live_note = (trash_notes() - before_live).pop()
+    plan = json.loads(store._download(live_note))
+    assert plan["generation"] == 0, "the note dooms the generation-0 tree"
+    plan["doomed"] = f"{live_root}/old.g1"  # the live generation's tree
+    store._upload(live_note, json.dumps(plan).encode("utf-8"), overwrite=True)
+    # Generous steps walk past every retained note — the candidate window
+    # widens by what the cursor remembers — so the forged note is truly
+    # reached and rejected, not merely fenced out of a listing.
+    for _ in range(4):
+        store._drain_step(reads=4000)
+    assert live_files.read_json("data/old/fresh.json") == {"n": 2}, "the live tree stands"
+
+    # A same-length sibling name with a generation suffix is not the logical
+    # name either: every segment must match its part in full.
+    files.write_raw(f"{live_root}/olq.g1/x.json", b"{}")
+    plan["doomed"] = f"{live_root}/olq.g1"
+    store._upload(live_note, json.dumps(plan).encode("utf-8"), overwrite=True)
+    for _ in range(4):
+        store._drain_step(reads=4000)
+    assert f"{live_root}/olq.g1/x.json" in files.tree(), "the sibling content stands"
+    assert live_files.read_json("data/old/fresh.json") == {"n": 2}
+
 
 def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:
     # A branch deeper than one step's call budget: every step saves its
@@ -1892,10 +1945,7 @@ def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:
 
 
 def test_a_partway_create_failure_leaves_no_visible_space() -> None:
-    # The store's create fails between publishing the marker and the space's
-    # metadata: the marker is removed under the owner lock, so the space
-    # never appears in the owner's list (the 500 window on the real App was
-    # the listing bug, fixed separately; this pins the store's own boundary).
+    # A failed create removes its marker under the owner lock.
     store, files, _ = make_volume_space_store(maintain=False)
     real_upload = files.upload
 
@@ -1934,6 +1984,59 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
     listed = [space.name for space in store.list_owned_page(ALICE, limit=10)[0]]
     assert sorted(listed) == ["Backlog", "Board"]
     assert store.get(recovered.id) is not None
+
+
+def test_a_listing_charges_every_page_the_transport_makes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The real SDK's listing paginates on its own; the store now pages
+    # itself, one SDK request per page. Over the real WorkspaceClient with a
+    # faked transport, a directory served one entry per page costs as many
+    # transport requests as the budget charged — on the old auto-paginating
+    # call, three transport requests charged one unit.
+    import requests as requests_module
+    from databricks.sdk import WorkspaceClient
+
+    from tests.stores.fake_databricks_files import InProcessLocks
+
+    pages = {
+        None: (["note-a"], "t1"),
+        "t1": (["note-b"], "t2"),
+        "t2": (["note-c"], None),
+    }
+    transport: list[str] = []
+
+    def fake_request(session, method, url, **kwargs):  # type: ignore[no-untyped-def]
+        transport.append(url)
+        response = requests_module.Response()
+        response.status_code = 404
+        response.headers["Content-Type"] = "application/json"
+        response._content = b'{"error_code": "NOT_FOUND", "message": "nothing here"}'
+        token = (kwargs.get("params") or {}).get("page_token")
+        if "/api/2.0/fs/directories" in url and token in pages:
+            entries, next_token = pages[token]
+            body: dict = {"contents": [{"name": name, "is_directory": False} for name in entries]}
+            if next_token is not None:
+                body["next_page_token"] = next_token
+            response.status_code = 200
+            response._content = json.dumps(body).encode("utf-8")
+        return response
+
+    monkeypatch.setattr(requests_module.Session, "request", fake_request)
+    client = WorkspaceClient(host="http://127.0.0.1:1", token="fake")
+    store = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI, lock_coordinator=InProcessLocks(), workspace_client=client
+    )
+    budget = volume_module._CallBudget(10)
+    store._drain_budget.state = budget
+    try:
+        entries = store._list_directory(store._join(".trash"), bound=32)
+    finally:
+        store._drain_budget.state = None
+    assert [name for name, _, _ in entries] == ["note-a", "note-b", "note-c"]
+    listing_requests = [url for url in transport if "/api/2.0/fs/directories" in url]
+    assert len(listing_requests) == 3, listing_requests
+    assert 10 - budget.left == 3, "every page charged its own call"
 
 
 def test_a_drain_steps_whole_sdk_trace_stays_under_its_call_budget() -> None:
@@ -2232,6 +2335,28 @@ def test_a_pointer_is_read_once_per_probe_with_read_outcomes_intact() -> None:
     assert len(pointer_calls) == 2
     assert all(call.startswith("download:") for call in pointer_calls)
     assert handle.list_paths("docs") == ["a.json"]
+
+    # A missing path after an unrelated deletion: the wave's own answer for
+    # an address is the only directory probe that address gets — the
+    # record-create hot path probes up to 64 slots, so a repeated metadata
+    # read per slot would multiply.
+    handle.mkdirs("data")
+    handle.create_json("data/other.json", {"n": 3})
+    handle.mkdirs("data/old")
+    handle.create_json("data/old/x.json", {"n": 1})
+    handle.delete_tree("data/old")
+    files.reset_calls()
+    with pytest.raises(NotFound):
+        handle.read_json("data/missing.json")
+    metadata = [
+        call
+        for call in files.calls
+        if call.startswith("get_directory_metadata:") and "/.p" not in call
+    ]
+    assert len(metadata) == 1, metadata  # the file's own address, once
+    assert metadata == [
+        f"get_directory_metadata:{VOLUME_ROOT}/spaces/{space.id}/files/data/missing.json"
+    ]
 
 
 def test_a_listing_costs_no_more_with_a_long_deletion_history(

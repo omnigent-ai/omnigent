@@ -86,16 +86,6 @@ def _version(service: SpaceService, app: dict, record_id: str = "c1") -> str:
     )["version"]
 
 
-def test_a_create_moves_its_collection(spaces: Fixture) -> None:
-    owner = spaces.service(1)
-    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
-    start = changes(owner, app)["cursor"]
-
-    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-
-    assert advance(owner, app, start)["changed"] == ["catalog"]
-
-
 def test_a_replace_moves_its_collection(spaces: Fixture, clock: list[float]) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
@@ -312,11 +302,14 @@ def test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync(
 def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) -> None:
     writer = spaces.service(1)
     app = publish(writer, scopes={}, collections=CATALOG_PROGRESS)
+    start = changes(writer, app)["cursor"]
     second = SpaceService(spaces.second_store(), spaces.access, SpaceViewer(person(1)))
-    start = changes(second, app)["cursor"]
 
     call(writer, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
 
+    # The create's own change-log entry names the collection it moved.
+    assert advance(writer, app, start)["changed"] == ["catalog"]
+    # A second replica over the same storage sees the same write.
     assert advance(second, app, start)["changed"] == ["catalog"]
 
 
@@ -528,140 +521,39 @@ def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:
         files.list_paths("state/.changes")
 
 
-def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
-    spaces: Fixture,
-) -> None:
-    """A rebuild's retirement deletes a fixed window of four generations by
-    number, so a constrained write's work stays fixed however many pending
-    generations physically wait below the committed one."""
-    from tests.spaces.test_space_service import (
-        _RUN_CARD_RESTRICT,
-        card,
-        publish_ruled_board,
-        rpc,
-        ruled_revision,
-    )
-    from tests.stores.fake_databricks_files import VOLUME_ROOT
+def test_an_index_retirement_deletes_a_fixed_window_by_number(spaces: Fixture) -> None:
+    """The rebuild's own retirement, driven directly through the real guard
+    and store: the committed generation survives, exactly the four before it
+    go by number — older leftovers stay until the space's own deletion — and
+    nothing lists the index root."""
+    from omnigent.spaces.constraints import ConstraintGuard
 
-    service = spaces.service()
-    app = publish_ruled_board(service, [_RUN_CARD_RESTRICT])
+    app = spaces.service(1).create("Rules")
+    files = spaces.store.space_files(app["id"])
+    data = ImmutableDocumentStore(files, "data")
+    guard = ConstraintGuard(files, "data/_guard", data, rules=[], actor=person(1))
+    root = guard._index_root()
+    for number in range(7):
+        files.mkdirs(f"{root}/g{number}")
+        files.create_json(f"{root}/g{number}/entry.json", {"n": number})
 
-    def rule(number: int) -> dict:
-        return {**_RUN_CARD_RESTRICT, "name": f"restrict-{number}"}
-
-    def rebuild(number: int, warm: int = 3) -> dict:
-        """Publish a new digest and finish its rebuild, so it commits a generation."""
-        revision = ruled_revision(service, app["id"], [rule(number)])
-        app_ = service.publish(app["id"], {"revision_id": revision, "if_version": app["version"]})
-        for index in range(warm):
-            card_id = f"w{number}-{index}"
-            card(service, app_, card_id, "todo")
-            for run in range(2):
-                rpc(
-                    service,
-                    app_,
-                    "create",
-                    collection="runs",
-                    id=f"r{number}-{index}-{run}",
-                    value={"cardId": card_id, "state": "done"},
-                    operation_id=f"run-{card_id}-{run}",
-                )
-        return app_
-
-    prefix = f"spaces/{app['id']}/files/data/_guard/refs"
-
-    def pending() -> set[str]:
-        """The generation folders physically present, hidden or not."""
-        if spaces.layout.fake is not None:
-            root = f"{VOLUME_ROOT}/{prefix}/"
-            tree = spaces.layout.fake.tree()
-            return {path[len(root) :].split("/")[0] for path in tree if path.startswith(root)}
-        return {
-            path[len(prefix) + 1 :].split("/")[0]
-            for path in spaces.snapshot()
-            if path.startswith(prefix + "/")
-        }
-
-    def seed(number: int) -> None:
-        """A pending generation folder, as a stopped retirement leaves it."""
-        if spaces.layout.fake is not None:
-            root = f"{VOLUME_ROOT}/{prefix}/g{number}"
-            spaces.layout.fake.create_directory(root)
-            spaces.layout.fake.write_raw(f"{root}/entry", b"{}")
-        else:
-            spaces.write_bytes(f"{prefix}/g{number}/entry", b"{}")
-
-    def live_generation(rebuilt_number: int) -> None:
-        """The rebuild's own generation exists and reads: the enforced rule
-        holds after each rebuild, not only at the end."""
-        assert f"g{rebuilt_number + 1}" in pending(), rebuilt_number
-
-    def touched(before: set[str]) -> set[str]:
-        """The generations this retirement's own commits named.
-
-        On the volume store: a pointer upload hides a present window member
-        and an exact-path delete removes an absent one — neither the
-        rebuild's index writes (inside the committed generation) nor a
-        drain's calls match either shape. On the local store there is no
-        SDK, so the window shows itself in the index: the folders that left
-        the refs tree.
-        """
-        if spaces.layout.fake is None:
-            return before - pending()
-        names: set[str] = set()
-        for entry in spaces.layout.fake.calls:
-            kind, _, path = entry.partition(":")
-            if "/_guard/refs/" not in path:
-                continue
-            name, _, rest = path.split("/_guard/refs/", 1)[1].partition("/")
-            if not (name.startswith("g") and name[1:].isdigit()):
-                continue
-            if (kind == "upload" and rest == ".ptr") or (kind == "delete" and rest == ""):
-                names.add(name)
-        return names
-
-    # Real rebuilds advance the committed generation; their retirements run.
-    app = rebuild(0)
-    for number in (1, 2, 3, 4):
-        app = rebuild(number)
-    # Every live retirement swept its window: the volume's piggybacked
-    # cleanup may still hold a hidden tree, so only its floor is fixed.
-    assert {"g5"} <= pending()
-
-    # A backlog grows below the window; the next retirement still costs the
-    # same four deletes by number, and nothing lists the index root.
-    for number in (1, 2, 3, 4):
-        seed(number)
-    before = pending()
     if spaces.layout.fake is not None:
         spaces.layout.fake.reset_calls()
-    app = rebuild(5)
-    live_generation(5)
-    window = {"g2", "g3", "g4", "g5"}
-    assert touched(before) == (window if spaces.layout.fake is not None else window & before)
+    guard._retire_index_generations(6)
+
+    # The committed generation survives.
+    assert files.read_json(f"{root}/g6/entry.json") == {"n": 6}
+    # The window is exactly the four before it, each addressed by number.
+    for number in range(2, 6):
+        with pytest.raises(NotFound):
+            files.read_json(f"{root}/g{number}/entry.json")
+    # Older leftovers remain unread, not removed.
+    assert files.read_json(f"{root}/g0/entry.json") == {"n": 0}
+    assert files.read_json(f"{root}/g1/entry.json") == {"n": 1}
+    # No retirement lists the index root.
     if spaces.layout.fake is not None:
-        root_lists = [
+        assert not [
             call
             for call in spaces.layout.fake.calls
             if call.startswith("list:") and call.endswith("/refs")
         ]
-        assert root_lists == []
-    # The oldest seeded generation is below the window: not the retirement's
-    # to sweep. The local store keeps it as an inert file until the space's
-    # deletion removes the whole index; the volume store's own bounded
-    # cleanup drains the hidden tree.
-    if spaces.layout.fake is None:
-        assert "g1" in pending() and "g6" in pending()
-
-    # A growing backlog does not grow the work: one more seeded leftover, and
-    # the next retirement still costs the same four deletes by number.
-    seed(2)
-    before = pending()
-    if spaces.layout.fake is not None:
-        spaces.layout.fake.reset_calls()
-    app = rebuild(6)
-    live_generation(6)
-    later = {"g3", "g4", "g5", "g6"}
-    assert touched(before) == (later if spaces.layout.fake is not None else later & before)
-    if spaces.layout.fake is None:
-        assert "g1" in pending() and "g7" in pending()

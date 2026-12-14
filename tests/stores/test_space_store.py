@@ -43,7 +43,7 @@ def local_store(tmp_path: Path) -> LocalSpaceStore:
 
 
 @pytest.fixture(params=["local", "volume"])
-def case(request: pytest.FixtureRequest, tmp_path: Path, db_uri: str) -> Iterator[SpaceStoreCase]:
+def case(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[SpaceStoreCase]:
     """One store of each kind over its own storage, with the hooks its layout needs.
 
     The volume store coordinates through the in-process lock double, or
@@ -55,9 +55,10 @@ def case(request: pytest.FixtureRequest, tmp_path: Path, db_uri: str) -> Iterato
         store = LocalSpaceStore(str(tmp_path / "spaces"))
         yield SpaceStoreCase(kind="local", store=store, root=tmp_path / "spaces")
         return
-    # The Databricks extra is needed only for the volume cases; local
-    # cases collect and run without it.
+    # The Databricks extra and a test database are needed only for the volume
+    # cases; local cases collect and run without either.
     pytest.importorskip("databricks.sdk")
+    db_uri = request.getfixturevalue("db_uri")
     from sqlalchemy.engine import Engine
 
     store, files, coordinator = make_volume_space_store(db_uri=db_uri)

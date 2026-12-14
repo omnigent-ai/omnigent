@@ -117,6 +117,7 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -166,6 +167,21 @@ _LOG = logging.getLogger(__name__)
 _SPACE_ID = SPACE_ID_PATTERN
 _OWNER_CURSOR = re.compile(rf"(s[0-9]{{8}})/((?:{SPACE_ID_PATTERN.pattern})?)")
 _GENERATION_SUFFIX = re.compile(r"\.g(\d+)$")
+_POINTER_VALUE = re.compile(rb"[0-9]+")
+
+
+def _decode_pointer(raw: bytes) -> int:
+    """A pointer file's generation: a positive decimal number, as the store
+    itself writes. Anything else is corruption, so every reader — and the
+    drain's own validation — fails closed on it."""
+    if not _POINTER_VALUE.fullmatch(raw or b""):
+        raise CorruptData("A generation pointer is not a positive number")
+    value = int(raw)
+    if value < 1:
+        raise CorruptData("A generation pointer is not a positive number")
+    return value
+
+
 # How long any lock waits; past it a writer answers busy and exclusive() yields False.
 _LOCK_WAIT_S = 5
 # SQLSTATE of a lock_timeout expiry on an advisory lock request.
@@ -202,6 +218,9 @@ _DRAIN_READS_PER_STEP = 160
 # directory: generic paging costs the directory's size up to this bound and
 # answers CapacityExceeded beyond it, so no request scans without end.
 _LISTING_HARD_MAX = 50_000
+# The Files API serves at most 1,000 entries per page, so this is the widest
+# one page request can be.
+_LISTING_PAGE_MAX = 1000
 _DRAIN_LISTING_PAGE = 128
 # The piggybacked step's per-request budget: one cleanup runs per request,
 # after its outermost committed write, making at most this many Files API
@@ -239,6 +258,13 @@ def _lock_material(root: str, namespace: str, scope: str, name: str) -> str:
 
 def _valid_space_id(value: object) -> bool:
     return isinstance(value, str) and _SPACE_ID.fullmatch(value) is not None
+
+
+def _files_models():
+    """The SDK's files models, imported only when a listing runs."""
+    from databricks.sdk.service import files
+
+    return files
 
 
 def _errors():
@@ -759,30 +785,60 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             return False
         return True
 
+    def _list_page(
+        self, path: str, page_token: str | None, page_size: int
+    ) -> tuple[list, str | None]:
+        """One page of a directory listing, as its own SDK request — the same
+        request the SDK's own auto-paginating iterator would make, made here
+        so every page is a charged call."""
+        query: dict[str, object] = {"page_size": page_size}
+        if page_token is not None:
+            query["page_token"] = page_token
+        headers = {"Accept": "application/json"}
+        workspace_id = getattr(getattr(self._client, "config", None), "workspace_id", None)
+        if workspace_id:
+            headers["X-Databricks-Workspace-Id"] = workspace_id
+        page = self._client.api_client.do(
+            "GET",
+            f"/api/2.0/fs/directories{urllib.parse.quote(path)}",
+            query=query,
+            headers=headers,
+        )
+        assert isinstance(page, dict)  # The directories endpoint answers JSON.
+        contents = [
+            _files_models().DirectoryEntry.from_dict(item) for item in page.get("contents") or []
+        ]
+        return contents, page.get("next_page_token") or None
+
     def _list_directory(
         self, path: str, *, bound: int | None = None
     ) -> list[tuple[str, bool, int | None]]:
         """A directory's (name, is_directory, last_modified) entries.
 
         The Files API lists files before directories and not by name, so callers
-        sort what they need. *bound* caps how many entries one call returns;
+        sort what they need. *bound* caps how many entries the listing returns;
         without one, the hard maximum applies and a larger directory answers
-        ``CapacityExceeded`` rather than scanning without end.
+        ``CapacityExceeded`` rather than scanning without end. The listing is
+        paged here, one request per page, so every page spends one of the call
+        budget; retries the SDK itself makes inside one request are its own,
+        bounded by its retry timeout, and are not counted.
         """
-        self._spend_calls()
+        cap = _LISTING_HARD_MAX if bound is None else bound
+        page_size = min(cap, _LISTING_PAGE_MAX)
+        entries: list = []
+        page_token: str | None = None
         errors = _errors()
         try:
-            listing = iter(self._client.files.list_directory_contents(path))
-            entries: list = []
-            for entry in listing:
-                entries.append(entry)
-                cap = bound if bound is not None else _LISTING_HARD_MAX
-                if len(entries) >= cap:
-                    if bound is None and next(listing, None) is not None:
-                        raise CapacityExceeded("A space directory holds too much to list")
+            while True:
+                self._spend_calls()  # Every page is a request of its own.
+                page, page_token = self._list_page(path, page_token, page_size)
+                entries.extend(page)
+                if page_token is None or len(entries) >= cap:
                     break
         except errors.NotFound:
             raise NotFound("Space directory not found") from None
+        if bound is None and page_token is not None and len(entries) >= _LISTING_HARD_MAX:
+            raise CapacityExceeded("A space directory holds too much to list")
         return [
             (entry.name or "", bool(entry.is_directory), entry.last_modified) for entry in entries
         ]
@@ -896,12 +952,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             if raw is None:
                 generations[logical] = None
                 return
-            try:
-                generations[logical] = int(raw)
-            except ValueError:
-                # A present pointer that names no generation is
-                # corruption, not absence: fail closed for every reader.
-                raise CorruptData("A generation pointer is not a number") from None
+            generations[logical] = _decode_pointer(raw)
 
         calls.extend(lambda logical=logical: read(logical) for logical in paths)
         if liveness is not None:
@@ -1181,15 +1232,16 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """Clear a retired tree that still occupies a file's physical slot.
 
         The pointer already hid the tree from every reader, so this is the
-        deferred cleanup brought forward within one step's budgets; a tree
-        too big for one step answers busy, and the drain's own steps — and
-        the client's retries — finish it. Tolerates a concurrent drain of
-        the same tree: both only remove entries, and an emptied or vanished
-        directory ends the walk.
+        deferred cleanup brought forward, inside the same piggyback-sized
+        allowance a cleanup step after a committed write gets — a create
+        never pays more inline cleanup than that. A tree too big for it
+        answers busy, and the drain's own steps finish it. Tolerates a
+        concurrent drain of the same tree: both only remove entries, and an
+        emptied or vanished directory ends the walk.
         """
-        self._drain_budget.state = _CallBudget(_DRAIN_READS_PER_STEP)
+        self._drain_budget.state = _CallBudget(_DRAIN_PIGGYBACK_READS)
         try:
-            _, complete, _ = self._drain_subtree([directory], _DRAIN_REMOVALS_PER_STEP)
+            _, complete, _ = self._drain_subtree([directory], _DRAIN_PIGGYBACK_REMOVALS)
         finally:
             self._drain_budget.state = None
         if not complete:
@@ -1345,8 +1397,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         another instance holds is skipped, and the step's removal budget is
         shared across the notes it drains, so a wide note cannot starve the
         rest. Every Files API invocation the step makes spends one of its
-        call budget — retries and failed attempts included — so the
-        advertised ceiling is the whole step's cost, whatever the SDK does.
+        call budget — every listing page and every failed attempt included;
+        retries the SDK makes inside one request are its own, bounded by
+        its retry timeout, and are not counted.
         """
         remaining = _DRAIN_REMOVALS_PER_STEP if budget is None else budget
         note_cap = _DRAIN_NOTES_PER_STEP if notes is None else notes
@@ -1510,43 +1563,73 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             return self._join(scope), parts
         return None, None
 
-    def _resolved_under_scope(
-        self, physical: object, scope_root: str, parts: Sequence[str]
-    ) -> bool:
-        """*physical* is the scope root — plain, or with its own generation —
-        followed by each logical part, plain or with a generation suffix: the
-        one shape a resolution of those parts can name."""
-        if not isinstance(physical, str) or not physical.startswith(scope_root):
+    def _doomed_bound(self, plan: dict, scope_root: str, parts: list[str]) -> bool:
+        """The doomed root is exactly the shape the note's own recorded
+        deletion produced: each logical name in full, each generation the
+        resolution used, and the doomed segment at the declared generation —
+        never a sibling name, a shifted suffix, or the live generation.
+
+        An older note that carries no recorded generations is retained and
+        skipped: its shape cannot be proven, so nothing is acted on.
+        """
+        doomed = plan.get("doomed")
+        if not isinstance(doomed, str) or not doomed.startswith(scope_root):
             return False
-        rest = physical[len(scope_root) :]
-        if rest == "":
-            return not parts
-        root_suffix = _GENERATION_SUFFIX.fullmatch(rest)
-        if root_suffix is not None:
-            return not parts
-        if _GENERATION_SUFFIX.fullmatch(rest.split("/", 1)[0]) is not None:
-            rest = rest.split("/", 1)[1] if "/" in rest else ""
-        elif rest.startswith("/"):
-            rest = rest[1:]
+        rest = doomed[len(scope_root) :]
+        kind = plan.get("kind")
+        if kind == "space":
+            return rest == ""
+        declared = plan.get("generation")
+        if not isinstance(declared, int) or declared < 0:
+            return False
+        if kind == "user":
+            # The scope root itself: plain for a never-deleted scope, or its
+            # declared generation — which the commit check has already
+            # watched the live pointer move past.
+            if rest == "":
+                return declared == 0
+            suffix = _GENERATION_SUFFIX.fullmatch(rest)
+            return suffix is not None and int(suffix.group(1)) == declared
+        resolved = plan.get("resolved")
+        root = plan.get("root")
+        if not isinstance(resolved, list) or len(resolved) != len(parts):
+            return False  # An old note: its shape cannot be proven, so it stays.
+        if root is not None and not (isinstance(root, int) and root >= 1):
+            return False
+        for value in resolved:
+            if value is not None and not (isinstance(value, int) and value >= 1):
+                return False
+        if (resolved[-1] or 0) != declared:
+            return False  # The doomed segment is not the declared generation.
+        if root is None:
+            if not rest.startswith("/"):
+                return False
+            base = rest[1:]
         else:
-            return False
-        segments = rest.split("/") if rest else []
+            head, _, tail = rest.partition("/")
+            suffix = _GENERATION_SUFFIX.fullmatch(head)
+            if suffix is None or int(suffix.group(1)) != root:
+                return False
+            base = tail
+        segments = base.split("/") if base else []
         if len(segments) != len(parts):
             return False
-        return all(
-            _GENERATION_SUFFIX.fullmatch(segment[len(part) :]) is not None or segment == part
-            for segment, part in zip(segments, parts, strict=True)
-        )
+        for segment, part, generation in zip(segments, parts, resolved, strict=True):
+            expected = part if generation is None else f"{part}.g{generation}"
+            if segment != expected:
+                return False
+        return True
 
     def _note_paths_bound(self, plan: dict) -> bool:
         """The doomed root and every frontier path stay inside the note's own
-        validated scope, matching its logical parts one-to-one — a shared
-        volume prefix is not enough."""
+        validated scope, at exactly the recorded names and generations — a
+        shared volume prefix, a sibling name, or the live generation is not
+        enough."""
         scope_root, parts = self._note_scope_root(plan)
         if scope_root is None or parts is None:
             return False
         doomed = plan.get("doomed")
-        if not self._resolved_under_scope(doomed, scope_root, parts):
+        if not self._doomed_bound(plan, scope_root, parts):
             return False
         return all(
             isinstance(step, str) and (step == doomed or step.startswith(f"{doomed}/"))
@@ -1613,9 +1696,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         except NotFound:
             return False
         try:
-            generation = int(raw or b"")
-        except ValueError:
-            _LOG.warning("A generation pointer is not a number; its note stays", exc_info=True)
+            generation = _decode_pointer(raw or b"")
+        except CorruptData:
+            _LOG.warning("A generation pointer is not a positive number; its note stays")
             return None
         return generation > (doomed_generation if isinstance(doomed_generation, int) else 0)
 
@@ -1813,12 +1896,6 @@ class _VolumeSpaceFiles(SpaceFiles):
             physical = f"{physical}/{part}{suffix}"
         return physical, snapshot
 
-    def _target(
-        self, parts: Sequence[str], *, alive: bool
-    ) -> tuple[str, dict[str, int | None]] | None:
-        """The physical parent directory of a file path, with its snapshot."""
-        return self._resolve(parts, include_self=False, alive=alive)
-
     def _directory(
         self, parts: Sequence[str], *, alive: bool
     ) -> tuple[str, dict[str, int | None]] | None:
@@ -1894,12 +1971,28 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     # ── reads ───────────────────────────────────────────────
 
-    def _directory_at(self, parts: Sequence[str], target: str, snapshot: dict) -> bool:
-        """A directory at the logical path, plain or at its generation."""
-        if self._store._directory_exists(target):
+    def _directory_at(
+        self,
+        parts: Sequence[str],
+        target: str,
+        snapshot: dict,
+        *,
+        plain: bool | None = None,
+    ) -> bool:
+        """A directory at the logical path, plain or at its generation.
+
+        *plain* is the caller's own answer for the target address, when a
+        wave already read it; a resolution that lands on that same address
+        adds nothing, so it is not read again.
+        """
+        if plain is None:
+            plain = self._store._directory_exists(target)
+        if plain:
             return True
         directory = self._resolve(parts, include_self=True, snapshot=snapshot)
-        return directory is not None and self._store._directory_exists(directory[0])
+        if directory is None or directory[0] == target:
+            return False  # The same address the plain check covered.
+        return self._store._directory_exists(directory[0])
 
     def _read_outcome(
         self,
@@ -1958,9 +2051,10 @@ class _VolumeSpaceFiles(SpaceFiles):
                 raw, is_directory = optimistic  # resolution picked it already
                 reused = True
                 if raw is None and not is_directory:
-                    # A re-created directory lives at the generation
-                    # address, which the plain-path probe cannot see.
-                    is_directory = self._directory_at(parts, target, snapshot)
+                    # A re-created directory lives at the generation address,
+                    # which the wave's plain-path probe cannot see; the plain
+                    # answer itself is the wave's, not a second read.
+                    is_directory = self._directory_at(parts, target, snapshot, plain=is_directory)
             else:
                 raw = self._store._try_download(target)
                 is_directory = raw is None and self._directory_at(parts, target, snapshot)
@@ -2300,6 +2394,13 @@ class _VolumeSpaceFiles(SpaceFiles):
                         "scope": self._scope,
                         "parts": list(parts),
                         "generation": current or 0,
+                        # The generations the resolution itself used: the
+                        # scope root's own, then one per logical part.
+                        "root": snapshot.get("") if self._user_key else None,
+                        "resolved": [
+                            snapshot.get("/".join(parts[: index + 1]))
+                            for index in range(len(parts))
+                        ],
                         "doomed": directory,
                     }
                 )

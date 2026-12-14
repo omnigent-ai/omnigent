@@ -27,12 +27,17 @@ import io
 import os
 import threading
 import time
+import urllib.parse
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from omnigent.stores.space_store import SpaceStore, _user_key
+
+# How many entries one fake page serves, matching the Files API's own page.
+_FAKE_PAGE_SIZE = 1000
 
 
 def _sdk_errors():
@@ -272,6 +277,43 @@ class FakeDatabricksFiles:
             self._create_parents(directory_path)
             self._entries.setdefault(directory_path, _Entry(is_directory=True))
 
+    def list_page(
+        self,
+        directory_path: str,
+        *,
+        page_size: int | None = None,
+        page_token: str | None = None,
+    ) -> tuple[list[tuple[str, bool, int | None]], str | None]:
+        """One page of a directory listing: the entries, and the token the
+        next page continues from, as the Files API answers it."""
+        self._gated(directory_path)
+        self._calls.append(f"list:{directory_path}")
+        with self._lock:
+            found = self._get(directory_path)
+            if found is None or not found.is_directory:
+                raise _sdk_errors().NotFound(f"no directory at {directory_path}")
+            prefix = f"{directory_path}/"
+            children = [
+                (path, entry)
+                for path, entry in self._entries.items()
+                if path.startswith(prefix) and "/" not in path[len(prefix) :]
+            ]
+            files = [(path, entry) for path, entry in children if not entry.is_directory]
+            directories = [(path, entry) for path, entry in children if entry.is_directory]
+            listed = files + directories
+        offset = 0 if page_token is None else int(page_token)
+        width = page_size if page_size is not None else _FAKE_PAGE_SIZE
+        page = listed[offset : offset + max(1, width)]
+        self._listed_entries += len(page)
+        next_token = str(offset + len(page)) if offset + len(page) < len(listed) else None
+        return (
+            [
+                (path.rsplit("/", 1)[-1], entry.is_directory, entry.last_modified_ms)
+                for path, entry in page
+            ],
+            next_token,
+        )
+
     def list_directory_contents(
         self, directory_path: str, *, page_size: int | None = None, page_token: str | None = None
     ) -> Iterator[_DirectoryEntry]:
@@ -307,11 +349,45 @@ class FakeDatabricksFiles:
         return iterate()
 
 
+class FakeApiClient:
+    """The request seam the store's own listing pagination uses: the
+    directories endpoint, served a page at a time like the Files API."""
+
+    def __init__(self, files: FakeDatabricksFiles) -> None:
+        self._files = files
+
+    def do(
+        self,
+        method: str,
+        path: str | None = None,
+        url: str | None = None,
+        query: dict | None = None,
+        headers: dict | None = None,
+        **_kwargs: object,
+    ) -> dict:
+        assert method == "GET" and path is not None and path.startswith("/api/2.0/fs/directories")
+        directory = urllib.parse.unquote(path[len("/api/2.0/fs/directories") :]) or "/"
+        entries, next_token = self._files.list_page(
+            directory,
+            page_size=(query or {}).get("page_size"),
+            page_token=(query or {}).get("page_token"),
+        )
+        return {
+            "contents": [
+                {"name": name, "is_directory": is_directory, "last_modified": stamp}
+                for name, is_directory, stamp in entries
+            ],
+            "next_page_token": next_token,
+        }
+
+
 class FakeWorkspaceClient:
     """A ``WorkspaceClient`` whose ``files`` is a :class:`FakeDatabricksFiles`."""
 
     def __init__(self, files: FakeDatabricksFiles | None = None) -> None:
         self.files = files if files is not None else FakeDatabricksFiles()
+        self.api_client = FakeApiClient(self.files)
+        self.config = SimpleNamespace(workspace_id=None)
 
 
 class _InProcessLease:
