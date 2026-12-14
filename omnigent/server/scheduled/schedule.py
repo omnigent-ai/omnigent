@@ -325,6 +325,11 @@ def occurrence_host_id(task: ScheduledTask, trigger_key: str) -> str | None:
     return sandbox_host_id(task.id, task.workspace_id, trigger_key)
 
 
+def events_share_hosts(task: ScheduledTask) -> bool:
+    """Whether a task's event runs can share one host: all but a fresh sandbox per event."""
+    return not (task.execution_target == "managed_sandbox" and task.session_mode != "continue")
+
+
 def host_ownership_key(workspace_id: int, host_id: str | None) -> str:
     """Key a replica's ownership check by host, or by workspace for a task with no host."""
     return host_id if host_id is not None else str(workspace_id)

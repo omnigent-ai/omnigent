@@ -6,6 +6,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import mimetypes
 import os
 import posixpath
@@ -64,6 +65,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    RateLimitedError,
     WrongReplicaError,
     is_cancelled_rpc_error,
     is_permission_denied_rpc_error,
@@ -276,6 +278,25 @@ _logger = logging.getLogger(__name__)
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
+# The ``Retry-After`` a ``RATE_LIMITED`` error sends when the limit gave no hint, and
+# the most it sends: 60 s, matching its "try again in a minute".
+_RATE_LIMITED_RETRY_AFTER_S = 60
+
+
+def _rate_limited_retry_after_s(exc: OmnigentError) -> int:
+    """
+    Return the ``Retry-After`` a ``RATE_LIMITED`` error sends.
+
+    The limit's own hint, rounded up and kept to 1-60 s, so a caller like the CLI's
+    retry transport waits out a short limit instead of reporting it.
+
+    :param exc: The ``RATE_LIMITED`` error.
+    :returns: Whole seconds, e.g. ``2`` for a 1.2 s hint; 60 when it gave none.
+    """
+    hint = exc.retry_after_s if isinstance(exc, RateLimitedError) else None
+    if hint is None:
+        return _RATE_LIMITED_RETRY_AFTER_S
+    return max(1, min(_RATE_LIMITED_RETRY_AFTER_S, math.ceil(hint)))
 
 
 @dataclass(frozen=True)
@@ -3162,12 +3183,17 @@ def create_app(
                         else None
                     ),
                     trigger_poll=trigger_poll,
+                    groups_events=dispatch_hooks.groups_events,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
                     batch_size=dispatch_config.batch_size,
                     max_startups=dispatch_config.max_startups,
                     recovery_seconds=dispatch_config.recovery_seconds,
+                )
+                # Events recorded, or a continued session gone idle, start a poll at once.
+                session_triggers.install_scheduler_wake(
+                    scheduled_task_scheduler.wake, groups_events=dispatch_hooks.groups_events
                 )
             app_inst.state.scheduled_task_scheduler = None
 
@@ -3331,7 +3357,9 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
-            # Another app in this process must not record into this one's stores.
+            # Record the events the trigger worker still holds, briefly; then another app
+            # in this process must not record into this one's stores.
+            await asyncio.to_thread(session_triggers.flush)
             session_triggers.configure(None)
             await pull_request_refresher.aclose()
             if app.state.factory_retention_task is not None:
@@ -3874,6 +3902,7 @@ def create_app(
                 bind=not allow_unbound and transfer_from_host_id is None,
                 sandbox_provider=host.sandbox_provider if host is not None else None,
                 user_id=host.user_id if host is not None else None,
+                host=host,
             )
 
         host_registry.launch_authorizer = admit_profiled_launch
@@ -4166,7 +4195,15 @@ def create_app(
             if isinstance(exc, WrongReplicaError)
             else {"code": exc.code, "message": exc.message}
         )
-        return JSONResponse(status_code=exc.http_status, content={"error": error})
+        # A rate limit says when to retry, as the server's own 429s do. It relays a
+        # limit that work for this request hit, not a server budget, so it names no
+        # ``error.limit``.
+        headers = (
+            {"Retry-After": str(_rate_limited_retry_after_s(exc))}
+            if exc.code == ErrorCode.RATE_LIMITED
+            else None
+        )
+        return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(
@@ -4853,7 +4890,8 @@ def create_app(
         # boolean about whether setup is pending, not a secret.
         needs_setup = False
         if accounts_enabled and account_store is not None:
-            needs_setup = not any(u.has_password for u in account_store.list_users())
+            users = await asyncio.to_thread(account_store.list_users)
+            needs_setup = not any(u.has_password for u in users)
         # databricks_features gates the Databricks-only UI hints (the
         # "Databricks Lakebox" connect tab). True only when the lakebox launcher
         # module is present; otherwise the SPA shows the provider-agnostic hints.

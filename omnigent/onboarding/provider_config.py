@@ -56,7 +56,6 @@ from typing import Literal
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.spec.parser import check_unresolved_env_vars
 from omnigent.util.env_credentials import (
     _ENV_REF_RE,
     env_names_with_omnigent_prefix,
@@ -575,6 +574,9 @@ def resolve_secret(ref: str) -> str:
         # newline (e.g. ``export KEY=$(cat file)``) must not be forwarded
         # verbatim to a harness/SDK, where the padding fails auth.
         return value.strip()
+    # Local import: the spec parser stack is heavy and `omnigent --help` never reaches it.
+    from omnigent.spec.parser import check_unresolved_env_vars
+
     # Bare inline reference, e.g. "$ANTHROPIC_API_KEY" or a literal value.
     expanded = expand_envvars_with_omnigent_prefix(ref)
     check_unresolved_env_vars(ref, expanded)
@@ -657,6 +659,8 @@ def _expand(key: str, value: str) -> str:
     :returns: The expanded value, e.g. ``"sk-or-..."``.
     :raises OmnigentError: If a referenced variable is unset.
     """
+    from omnigent.spec.parser import check_unresolved_env_vars
+
     expanded = expand_envvars_with_omnigent_prefix(value)
     check_unresolved_env_vars(key, expanded)
     return expanded
