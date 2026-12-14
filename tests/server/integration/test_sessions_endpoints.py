@@ -2971,6 +2971,7 @@ async def test_external_subagent_start_conflicts_when_the_colliding_child_vanish
 
 async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Idempotency must page through all children, not just the newest 100.
@@ -2982,6 +2983,10 @@ async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     ones on top, then re-post the older payload and assert the same
     child id comes back (one row total for that id).
     """
+    # A store that reads label windows gets more than one window of newer children too.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_WINDOW", 50
+    )
     agent = await create_test_agent(client)
     parent = await _create_session(
         client,

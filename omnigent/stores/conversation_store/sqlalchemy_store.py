@@ -2300,9 +2300,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         after: str | None = None,
     ) -> PagedList[Conversation]:
-        """Examine the next window of the parent's children in one statement.
+        """Examine the next window of the parent's children and hydrate its matches.
 
-        Only the window's matches are hydrated. A subclass gets the listing-based
+        One window SELECT, plus a cursor lookup on later pages, then the matches'
+        hydration in batches. A subclass gets the listing-based
         default until it sets ``_CHILD_LABEL_WINDOW_READ = True`` in its own class
         body.
         """
@@ -2343,7 +2344,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Match labels over the next ``_CHILD_LABEL_WINDOW`` children of a parent.
 
-        One statement. The window is an index range on ``idx_conversations_parent``
+        One window SELECT, plus a cursor lookup on later pages; nothing is hydrated
+        here. The window is an index range on ``idx_conversations_parent``
         with no residual filter, so it examines at most the window's rows however
         many of them are archived; ``archived`` and the label probe (on the
         ``conversation_labels`` primary key) apply to the window's rows only.

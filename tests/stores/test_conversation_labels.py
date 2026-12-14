@@ -864,6 +864,10 @@ def test_sub_agent_label_pages_keep_listing_order_through_equal_creation_times(
             labels={"all": "x"} | ({"native.id": "shared"} if i in (0, 19) else {}),
         )
     monkeypatch.setattr(_WINDOW, 3)
+    # A window of three matches is hydrated in two batches.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_HYDRATE_BATCH_SIZE", 2
+    )
 
     for label_values, count in (({"all": ["x"]}, 20), ({"native.id": ["shared"]}, 2)):
         listed = _every_match(
