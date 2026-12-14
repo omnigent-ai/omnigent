@@ -78,7 +78,13 @@ def _app(
     features: str = "spaces",
     with_store: bool = True,
     space_access: object | None = None,
+    ownership: object | None = None,
+    single_process: bool = True,
+    auth: UnifiedAuthProvider | None = None,
 ) -> FastAPI:
+    """The app under test. *ownership* is the provider the owner cache asks (None: this process
+    owns every space), *single_process* attests to the default provider's write fence, and
+    *auth* replaces the header-mode provider (None: header mode)."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
         agent_store=SqlAlchemyAgentStore(stores.db_uri),
@@ -87,9 +93,13 @@ def _app(
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         permission_store=stores.permissions,
-        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        auth_provider=auth
+        if auth is not None
+        else UnifiedAuthProvider(source="header", local_single_user=False),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         space_store=stores.spaces if with_store else None,
+        space_ownership=ownership,
+        owner_cache_single_process=single_process,
         **({"space_access": space_access} if space_access is not None else {}),
     )
 
