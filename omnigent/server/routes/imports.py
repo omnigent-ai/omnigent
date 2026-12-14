@@ -23,7 +23,13 @@ from omnigent.db.utils import builtin_agent_id, generate_item_id, now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
-from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.errors import (
+    ErrorCode,
+    OmnigentError,
+    WrongReplicaError,
+    is_cancelled_rpc_error,
+    is_permission_denied_rpc_error,
+)
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
@@ -719,7 +725,11 @@ def _session_store_error(
     A store-classified error carries its own actionable message; anything else
     is :func:`_internal_session_error`.
     """
-    classified = _classify_store_error(conversation_store, exc)
+    return _store_failure(_classify_store_error(conversation_store, exc), exc)
+
+
+def _store_failure(classified: LocalImportError | None, exc: BaseException) -> LocalImportError:
+    """The store's classification of *exc*, logged with its cause, else ``internal``."""
     if classified is None:
         return _internal_session_error(exc)
     _logger.warning(
@@ -738,16 +748,22 @@ def _store_failures_classified(conversation_store: ConversationStore) -> Iterato
 
     An ``OmnigentError`` or ``HTTPException`` is already a deliberate response
     (an unknown project, the owner check, the host-ownership 403/404) and passes
-    through.
+    through, as does an upstream cancel or denial the store doesn't classify.
     """
     try:
         yield
     except (OmnigentError, HTTPException):
         raise
     except Exception as exc:
-        # A storage failure the backend recognizes gets its status and message;
-        # anything else is `internal` with the id of its log line.
-        failure = _session_store_error(conversation_store, exc)
+        # A storage failure the backend recognizes gets its status and message.
+        classified = _classify_store_error(conversation_store, exc)
+        if classified is None and (
+            is_cancelled_rpc_error(exc) or is_permission_denied_rpc_error(exc)
+        ):
+            # Not a storage fault: the server's handler answers these 499 and 403.
+            raise
+        # Anything else is `internal` with the id of its log line.
+        failure = _store_failure(classified, exc)
         error_id = failure.details.get("error_id")
         add_audit_attrs(
             import_code=failure.import_code,

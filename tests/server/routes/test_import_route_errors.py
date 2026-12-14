@@ -40,7 +40,7 @@ from pydantic import BaseModel
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.utils import clear_engine_cache
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, is_permission_denied_rpc_error
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as app_module
@@ -71,6 +71,7 @@ from tests._helpers.import_host_harness import (
     ndjson,
     patch_local_sessions,
 )
+from tests.test_errors import _make_rpc_error
 
 
 class _ResourceExhausted(Exception):
@@ -399,6 +400,24 @@ class ImportErrorBoundaryTest(ImportPatchTestCase):
         store.on_append = _raiser(RuntimeError("unrecognized"))
         assert asyncio.run(_post_cli(store)).status_code == 500
 
+    def test_cli_import_store_classification_wins_over_an_upstream_denial(self) -> None:
+        class _DenialClassifyingStore(ImportTestStore):
+            def classify_import_error(self, exc: BaseException) -> LocalImportError | None:
+                if not is_permission_denied_rpc_error(exc):
+                    return None
+                return LocalImportError(
+                    "Saving this session was denied.",
+                    import_code=ImportErrorCode.SESSION_SAVE_DENIED,
+                    code=ErrorCode.FORBIDDEN,
+                    http_status=403,
+                )
+
+        store = _DenialClassifyingStore(self.stores.uri)
+        store.on_append = _raiser(_make_rpc_error("PERMISSION_DENIED"))
+        response = asyncio.run(_post_cli(store))
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["import_code"] == ImportErrorCode.SESSION_SAVE_DENIED
+
 
 def _raiser(exc: BaseException) -> Any:
     def on_append(_conversation_id: str, _items: list[Any]) -> None:
@@ -526,6 +545,7 @@ class AuditRowTest(ImportPatchTestCase):
             auth_provider=UnifiedAuthProvider("header", local_single_user=False),
         )
         self.addCleanup(clear_engine_cache)
+        self.app = app
         self.audit: list[tuple[str, str, dict[str, str]]] = []
 
         def record(
@@ -539,13 +559,13 @@ class AuditRowTest(ImportPatchTestCase):
         )
 
     @contextlib.contextmanager
-    def _failing_reads_of(self, table: str) -> Iterator[None]:
-        """Fail every SELECT from ``table`` in the driver, as a lost database would."""
-        from_table = re.compile(rf"\bFROM {table}\b")
+    def _failing_statements(self, pattern: str, error: Exception | None = None) -> Iterator[None]:
+        """Fail statements matching ``pattern`` in the driver, by default as a lost database."""
+        matches = re.compile(pattern, re.DOTALL)
 
         def fail(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
-            if statement.lstrip().upper().startswith("SELECT") and from_table.search(statement):
-                raise sa.exc.OperationalError(
+            if matches.match(statement.lstrip()):
+                raise error or sa.exc.OperationalError(
                     statement, parameters, sqlite3.OperationalError(_DRIVER_ERROR)
                 )
 
@@ -641,7 +661,7 @@ class AuditRowTest(ImportPatchTestCase):
 
     def test_cli_import_whose_lookup_fails_is_classified_and_saves_nothing(self) -> None:
         with (
-            self._failing_reads_of("conversations"),
+            self._failing_statements(_reads_of("conversations")),
             self.assertLogs(imports_module.__name__, level=logging.ERROR) as logs,
         ):
             response = self.client.post("/v1/imports", json=_cli_body())
@@ -676,7 +696,7 @@ class AuditRowTest(ImportPatchTestCase):
             ("/v1/imports/local/stream", "import_local_sessions_stream"),
         ):
             with self.subTest(path):
-                with self._failing_reads_of("hosts"):
+                with self._failing_statements(_reads_of("hosts")):
                     response = self.client.post(path, json=_stream_body())
                 assert response.status_code == 500, response.text
                 error = response.json()["error"]
@@ -688,6 +708,35 @@ class AuditRowTest(ImportPatchTestCase):
                 assert error["error_id"].startswith("err_")
                 assert _DRIVER_ERROR not in response.text
                 assert self._final(operation)["error_id"] == error["error_id"]
+
+    def test_an_upstream_cancel_or_denial_keeps_the_servers_answer(self) -> None:
+        # Not storage faults, so not `internal`: answered as on any other route.
+        lenient = self.enterContext(
+            TestClient(
+                self.app,
+                raise_server_exceptions=False,
+                headers={"X-Forwarded-Email": "u@example.com"},
+            )
+        )
+        for step, pattern in (
+            ("lookup", _reads_of("conversations")),
+            ("save", r"INSERT INTO conversations\b"),
+        ):
+            for status_name, status, code in (
+                ("CANCELLED", 499, ErrorCode.UPSTREAM_CANCELLED),
+                ("PERMISSION_DENIED", 403, ErrorCode.UPSTREAM_PERMISSION_DENIED),
+            ):
+                with self.subTest(step=step, status=status_name):
+                    with self._failing_statements(pattern, _make_rpc_error(status_name)):
+                        response = lenient.post("/v1/imports", json=_cli_body())
+                    assert response.status_code == status, response.text
+                    error = response.json()["error"]
+                    assert error["code"] == code
+                    assert "import_code" not in error
+
+
+def _reads_of(table: str) -> str:
+    return rf"SELECT\b.*\bFROM {table}\b"
 
 
 # Driver text that can name a path, so must never reach a response.
