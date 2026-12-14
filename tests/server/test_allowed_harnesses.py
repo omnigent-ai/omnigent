@@ -3175,3 +3175,62 @@ async def test_tightened_policy_refuses_clear_before_forwarding(
     assert resp.status_code == 400, resp.text
     assert "not allowed on this server" in resp.text, resp.text
     assert forwarded == [], forwarded
+
+
+async def test_scheduled_create_with_permission_mode_reads_agent_no_more_than_unrestricted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scheduled run with a saved permission mode reads its agent once under a policy too."""
+    from omnigent.runtime import get_agent_cache, get_conversation_store
+    from omnigent.server.scheduled.fire import (
+        FireDeps,
+        _CannotLaunchScheduledFire,
+        _create_session_resources,
+    )
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"], scheduled=True)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        created = await client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "permission-mode run",
+                "prompt": "ping",
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+                "agent_id": agents["claude-native-ui"],
+                "permission_mode": "default",
+            },
+        )
+        assert created.status_code in (200, 201), created.text
+    task = app.state.scheduled_task_store.get(created.json()["id"])
+    assert task is not None and task.permission_mode == "default"
+    deps = FireDeps(
+        scheduled_task_store=app.state.scheduled_task_store,
+        agent_store=app.state.agent_store,
+        conversation_store=get_conversation_store(),
+        permission_store=None,
+        host_store=None,
+        host_registry=None,
+        agent_cache=get_agent_cache(),
+        app_state=app.state,
+    )
+
+    reads = _count_agent_reads(monkeypatch)
+
+    async def _agent_reads_for_one_run() -> int:
+        reads.clear()
+        conv = await _create_session_resources(deps, task, labels={}, workflow=None)
+        assert conv.terminal_launch_args == ["--permission-mode", "default"], conv
+        return reads.count(task.agent_id)
+
+    unrestricted = await _agent_reads_for_one_run()
+    state["allowed"] = ["claude-native"]
+    restricted = await _agent_reads_for_one_run()
+    assert restricted <= unrestricted, (unrestricted, restricted)
+
+    state["allowed"] = ["codex"]
+    with pytest.raises(_CannotLaunchScheduledFire) as refused:
+        await _create_session_resources(deps, task, labels={}, workflow=None)
+    assert refused.value.error_code == "harness_not_allowed"

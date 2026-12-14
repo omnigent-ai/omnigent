@@ -2354,15 +2354,21 @@ async def _resolve_default_workspace(deps: FireDeps, host_id: str) -> str:
 
 
 async def _permission_mode_launch_options(
-    deps: FireDeps, task: ScheduledTask
+    deps: FireDeps, task: ScheduledTask, *, agent: Any | None = None
 ) -> tuple[list[str] | None, dict[str, str]]:
-    """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
+    """Translate a saved mode, failing if its harness or launch options cannot be resolved.
+
+    *agent* is the task's agent row when the caller already read it.
+    """
+    if agent is not None and getattr(agent, "id", None) != task.agent_id:
+        agent = None
     if task.source_session_id is not None:
         source = await asyncio.to_thread(
             deps.conversation_store.get_conversation, task.source_session_id
         )
         if source is not None:
-            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+            if agent is None:
+                agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
             try:
                 role_options = await role_source_launch_options(
                     source, agent, task.permission_mode, deps.agent_cache
@@ -2375,7 +2381,8 @@ async def _permission_mode_launch_options(
                 return role_options
     if task.permission_mode is None:
         return None, {}
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    if agent is None:
+        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     harness = await scheduled_agent_harness(agent, deps.agent_cache)
     if harness is None:
         raise _CannotLaunchScheduledFire(
@@ -2627,12 +2634,13 @@ async def _require_scheduled_harness_allowed(
     harness_override: str | None = None,
     conversation: Any | None = None,
     agent_id: str | None = None,
-) -> None:
+) -> Any | None:
     """Reject a scheduled fire when the deployment's ``allowed_harnesses`` denies it.
 
     With no *agent*, *agent_id* is loaded only when an allowlist is active and the
     harness can't be read from *harness_override* or *conversation*, so an
-    unrestricted server does no extra store read.
+    unrestricted server does no extra store read. Returns the agent row it was
+    given or loaded (``None`` when none), so the caller can reuse it.
     """
     from omnigent.errors import OmnigentError
     from omnigent.server.routes._sessions.helpers import _resolve_harness
@@ -2644,7 +2652,7 @@ async def _require_scheduled_harness_allowed(
 
     allowed = resolve_allowed_harnesses_from_state(getattr(deps, "app_state", None))
     if allowed is None:
-        return
+        return agent
     effective_override = (
         getattr(conversation, "harness_override", None)
         if conversation is not None and harness_override is None
@@ -2687,6 +2695,7 @@ async def _require_scheduled_harness_allowed(
         require_harness_in_allowlist(allowed, resolved)
     except OmnigentError as exc:
         raise _CannotLaunchScheduledFire(exc.message, error_code="harness_not_allowed") from exc
+    return agent
 
 
 async def _create_session_resources(
@@ -2716,8 +2725,10 @@ async def _create_session_resources(
     # Source-session runs call copy_session(..., copy_model_settings=False), which
     # discards the source's harness_override, so every new run launches task.agent_id's
     # declared harness (harness_override=None).
-    await _require_scheduled_harness_allowed(deps, None, agent_id=task.agent_id)
-    launch_args, permission_labels = await _permission_mode_launch_options(deps, task)
+    task_agent = await _require_scheduled_harness_allowed(deps, None, agent_id=task.agent_id)
+    launch_args, permission_labels = await _permission_mode_launch_options(
+        deps, task, agent=task_agent
+    )
     workspace = task.workspace
     labels = {**labels, **permission_labels}
     worktree = None
