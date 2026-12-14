@@ -2683,7 +2683,6 @@ def create_app(
     from omnigent.server.server_config import (
         automation_trigger_check_max_skip_seconds,
         automation_trigger_poll_minutes,
-        automation_trigger_server_poll_seconds,
         load_branding_snapshot,
         load_picker_curation,
         load_server_config,
@@ -2699,7 +2698,6 @@ def create_app(
     from omnigent.server.scheduled.trigger_check import TriggerPollSettings
 
     trigger_poll_defaults = TriggerPollSettings(
-        poll_seconds=automation_trigger_server_poll_seconds(resolved_server_config),
         check_max_skip_seconds=automation_trigger_check_max_skip_seconds(resolved_server_config),
     )
     read_only_hosts = read_only_code_hosts(resolved_server_config)

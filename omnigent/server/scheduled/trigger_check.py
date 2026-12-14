@@ -48,9 +48,14 @@ TRIGGER_CHECK_MAX_HANDLED_PER_POLL = 10
 # A poll is sent when the last recorded poll is at least this old, so a quiet source never stalls.
 # These are the defaults; a deployment can change them, within the bounds below.
 TRIGGER_CHECK_MAX_SKIP_SECONDS = 60 * 60
-TRIGGER_POLL_DEFAULT_SECONDS = 120
-TRIGGER_POLL_MIN_SECONDS = 30
-TRIGGER_POLL_MAX_SECONDS = 3600
+# The base poll interval main already gives a due trigger; the safety net is
+# never shorter than it.
+TRIGGER_POLL_SECONDS = 2 * 60
+
+# A deployment's per-trigger check cadence, clamped: a check may run at most
+# this often, and no closer than this together.
+TRIGGER_CHECK_SECONDS_MIN = 30
+TRIGGER_CHECK_SECONDS_MAX = 600
 TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS = 300
 TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
 # Bounds the whole check: identity entry, its runner calls and the adapter, and identity exit.
@@ -682,9 +687,9 @@ def decide_check(
     return "new"
 
 
-def clamp_poll_seconds(value: int) -> int:
-    """A trigger poll interval within the allowed bounds."""
-    return min(max(value, TRIGGER_POLL_MIN_SECONDS), TRIGGER_POLL_MAX_SECONDS)
+def clamp_check_seconds(value: int) -> int:
+    """A per-trigger check cadence within its allowed bounds."""
+    return min(max(value, TRIGGER_CHECK_SECONDS_MIN), TRIGGER_CHECK_SECONDS_MAX)
 
 
 def clamp_check_max_skip_seconds(value: int) -> int:
@@ -703,18 +708,22 @@ class TriggerPollSettings:
     answering ``False`` for triggers not yet included.
     """
 
-    poll_seconds: int | None = None
     check_enabled: bool | None = None
     check_max_skip_seconds: int | None = None
+    check_seconds: int | None = None
 
 
 @dataclass(frozen=True)
 class ResolvedTriggerPoll:
-    """The clamped polling settings in force for one trigger at one time."""
+    """The clamped check settings in force for one trigger at one time.
 
-    poll_seconds: int
+    ``check_seconds`` is ``0`` when no cadence applies: the trigger keeps the
+    schedule's own due times, and the hook is not consulted for them.
+    """
+
     check_enabled: bool
     check_max_skip_seconds: int
+    check_seconds: int
 
 
 # A deployment's per-trigger settings. Called on every due trigger poll and on each
@@ -756,18 +765,15 @@ class TriggerPollResolver:
         self._failure_logged_at: int | None = None
         self._flag_failure_logged_at: int | None = None
 
-    def default_poll_seconds(self) -> int:
-        """The poll interval a trigger gets without a hook value, after clamping."""
-        configured = _as_int(self._defaults.poll_seconds)
-        return clamp_poll_seconds(
-            configured if configured is not None else TRIGGER_POLL_DEFAULT_SECONDS
-        )
-
     def resolve(self, task: ScheduledTask, now: int) -> ResolvedTriggerPoll:
-        """The polling in force for ``task`` at ``now``; cheap, with no I/O."""
-        # The feature flag is read first, and a provider that raises means the
-        # feature is off for this call: a due poll is never stopped, and a
-        # delivered prompt is never failed, by the flag's own provider.
+        """The check settings in force for ``task`` at ``now``; cheap, with no I/O.
+
+        The feature flag is read first, and a provider that raises means the
+        feature is off for this call: a due poll is never stopped, and a
+        delivered prompt is never failed, by the flag's own provider. With the
+        flag off the hook is never called and every field takes its inert
+        value, so nothing this feature adds changes the trigger's schedule.
+        """
         try:
             enabled = self._feature_enabled()
         except Exception:  # noqa: BLE001
@@ -778,47 +784,40 @@ class TriggerPollResolver:
                     "The trigger check feature provider raised; the feature is "
                     "off for this poll pass"
                 )
-        supplied = self._supplied(task, now)
-        poll = _as_int(supplied.poll_seconds)
-        if poll is None:
-            poll = _as_int(self._defaults.poll_seconds)
-        poll_seconds = clamp_poll_seconds(
-            poll if poll is not None else TRIGGER_POLL_DEFAULT_SECONDS
-        )
         if not enabled:
-            # Off: no check-related hook evaluation runs — the hook was called
-            # for its poll cadence only, which applies with the flag off by
-            # design — and the check fields take their inert values: the
-            # server default's safety net, never the hook's.
-            default_skip = _as_int(self._defaults.check_max_skip_seconds)
             return ResolvedTriggerPoll(
-                poll_seconds=poll_seconds,
                 check_enabled=False,
-                check_max_skip_seconds=max(
-                    clamp_check_max_skip_seconds(
-                        default_skip
-                        if default_skip is not None
-                        else TRIGGER_CHECK_MAX_SKIP_SECONDS
-                    ),
-                    poll_seconds,
-                ),
+                check_max_skip_seconds=TRIGGER_CHECK_MAX_SKIP_SECONDS,
+                check_seconds=0,
             )
+        supplied = self._supplied(task, now)
         # The feature flag is a prerequisite: a setting can opt a trigger out, never in.
         restriction = _as_bool(supplied.check_enabled)
         if restriction is None:
             restriction = _as_bool(self._defaults.check_enabled)
-        check_enabled = enabled and restriction is not False
+        if restriction is False:
+            return ResolvedTriggerPoll(
+                check_enabled=False,
+                check_max_skip_seconds=TRIGGER_CHECK_MAX_SKIP_SECONDS,
+                check_seconds=0,
+            )
+        check_enabled = True
         max_skip = _as_int(supplied.check_max_skip_seconds)
         if max_skip is None:
             max_skip = _as_int(self._defaults.check_max_skip_seconds)
         max_skip_seconds = clamp_check_max_skip_seconds(
             max_skip if max_skip is not None else TRIGGER_CHECK_MAX_SKIP_SECONDS
         )
-        # A safety net shorter than the poll interval would never be reached as a skip.
+        cadence = _as_int(supplied.check_seconds)
+        if cadence is None:
+            cadence = _as_int(self._defaults.check_seconds)
+        check_seconds = clamp_check_seconds(cadence) if cadence is not None else 0
+        # A safety net shorter than the trigger's own poll interval would never
+        # be reached as a skip.
         return ResolvedTriggerPoll(
-            poll_seconds=poll_seconds,
             check_enabled=check_enabled,
-            check_max_skip_seconds=max(max_skip_seconds, poll_seconds),
+            check_max_skip_seconds=max(max_skip_seconds, TRIGGER_POLL_SECONDS),
+            check_seconds=check_seconds,
         )
 
     def _supplied(self, task: ScheduledTask, now: int) -> TriggerPollSettings:

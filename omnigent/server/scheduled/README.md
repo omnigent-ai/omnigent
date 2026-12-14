@@ -468,6 +468,14 @@ calls open them again, and each closes — its stdio child reaped — before the
 returns, on errors, timeouts and cancellation too. Nothing persists between checks:
 turning the feature off leaves no connection, subprocess or background task behind,
 and each check pays for the starts it uses.
+A deployment's hook may also set a per-trigger check cadence, `check_seconds` (clamped
+to 30 through 600): while the trigger's checks can run at all, its next due time is that
+cadence after its last check or poll, so nothing-new checks can skip more often than the
+base interval. An undecided check never speeds full polls: it sends one only once the
+base interval has passed since the last actual poll, and otherwise just waits for the
+next check. The safety net still forces a poll at `check_max_skip_seconds`, which is
+never shorter than the base interval. With the feature off, or no cadence set, the
+schedule is exactly what it is without this feature, and the hook is not called.
 A check runs in the background and defers its
 poll, so a slow runner holds up no other task; at most 8 checks are awaited at once per
 server process, and a poll beyond that is sent without a check. A check that times out is

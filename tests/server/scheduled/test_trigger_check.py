@@ -52,7 +52,6 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_SKIP_SECONDS,
     TRIGGER_CHECK_OVERLAP,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
-    TRIGGER_POLL_DEFAULT_SECONDS,
     CheckResult,
     PlannedCall,
     ResolvedTriggerPoll,
@@ -1765,59 +1764,57 @@ _ANY_TASK = SimpleNamespace(id="any-task")
 
 
 def test_server_defaults_apply_when_the_hook_is_silent() -> None:
-    # Without server defaults, the built-in defaults keep today's behaviour.
+    # Without server defaults, the built-in defaults keep main's behaviour.
     assert _resolver(True).resolve(_ANY_TASK, NOW) == ResolvedTriggerPoll(
-        TRIGGER_POLL_DEFAULT_SECONDS, True, TRIGGER_CHECK_MAX_SKIP_SECONDS
+        True, TRIGGER_CHECK_MAX_SKIP_SECONDS, 0
     )
-    defaults = TriggerPollSettings(poll_seconds=300, check_max_skip_seconds=900)
+    defaults = TriggerPollSettings(check_max_skip_seconds=900, check_seconds=45)
 
     resolved = _resolver(False, defaults=defaults).resolve(_ANY_TASK, NOW)
 
-    assert resolved == ResolvedTriggerPoll(300, False, 900)
+    # With the flag off the hook is never called and every field is inert.
+    assert resolved == ResolvedTriggerPoll(False, TRIGGER_CHECK_MAX_SKIP_SECONDS, 0)
 
 
 def test_a_hook_value_overrides_the_server_default() -> None:
     def hook(task):
-        return TriggerPollSettings(poll_seconds=60, check_enabled=True)
+        return TriggerPollSettings(check_enabled=True, check_seconds=60)
 
-    defaults = TriggerPollSettings(poll_seconds=300, check_enabled=False)
+    defaults = TriggerPollSettings(check_enabled=False, check_seconds=45)
 
     resolved = _resolver(True, hook=hook, defaults=defaults).resolve(_ANY_TASK, NOW)
 
-    assert resolved == ResolvedTriggerPoll(60, True, 3600)
+    assert resolved == ResolvedTriggerPoll(True, TRIGGER_CHECK_MAX_SKIP_SECONDS, 60)
 
 
 @pytest.mark.parametrize(
     ("supplied", "expected"),
     [
-        pytest.param(TriggerPollSettings(poll_seconds=5), (30, True, 3600), id="poll-raised"),
+        pytest.param(TriggerPollSettings(check_seconds=5), (True, 3600, 30), id="cadence-raised"),
         pytest.param(
-            TriggerPollSettings(poll_seconds=99999), (3600, True, 3600), id="poll-capped"
+            TriggerPollSettings(check_seconds=99999), (True, 3600, 600), id="cadence-capped"
         ),
         pytest.param(
-            TriggerPollSettings(check_max_skip_seconds=10), (120, True, 300), id="skip-raised"
+            TriggerPollSettings(check_max_skip_seconds=10), (True, 300, 0), id="skip-raised"
         ),
         pytest.param(
             TriggerPollSettings(check_max_skip_seconds=10**6),
-            (120, True, 86400),
+            (True, 86400, 0),
             id="skip-capped",
         ),
         pytest.param(
-            TriggerPollSettings(poll_seconds=600, check_max_skip_seconds=300),
-            (600, True, 600),
-            id="skip-never-below-poll",
-        ),
-        pytest.param(
-            TriggerPollSettings(poll_seconds="60"), (120, True, 3600), id="wrong-type-is-unset"
+            TriggerPollSettings(check_seconds="60"), (True, 3600, 0), id="wrong-type-is-unset"
         ),
     ],
 )
 def test_the_bounds_hold_whatever_the_source(supplied, expected) -> None:
     resolved = _resolver(True, hook=lambda _task: supplied).resolve(_ANY_TASK, NOW)
 
-    assert (resolved.poll_seconds, resolved.check_enabled, resolved.check_max_skip_seconds) == (
-        expected
-    )
+    assert (
+        resolved.check_enabled,
+        resolved.check_max_skip_seconds,
+        resolved.check_seconds,
+    ) == expected
 
 
 def _settings_warnings(caplog) -> int:
@@ -1850,30 +1847,34 @@ async def test_the_hook_sets_when_the_safety_net_fires(store) -> None:
     assert store.get(task.id).next_run_at > task.next_run_at
 
 
-async def test_the_hook_sets_the_poll_interval_after_a_normal_poll(store) -> None:
+async def test_the_flag_off_keeps_main_poll_cadence(store) -> None:
+    # With the flag off the hook is never called and the cadence is main's:
+    # a normal poll sets the next due time a base interval later.
+    calls: list = []
+
+    def hook(task):
+        calls.append(task.id)
+        return TriggerPollSettings(check_seconds=30)
+
     task = _task(store, last_run_at=None)
-    scheduler, clock = _scheduler(
-        store,
-        trigger_check=AsyncMock(),
-        enabled=False,
-        hook=lambda _task: TriggerPollSettings(poll_seconds=300),
-    )
+    scheduler, clock = _scheduler(store, trigger_check=AsyncMock(), enabled=False, hook=hook)
     scheduler._on_fire = AsyncMock()
     clock["now"] = task.next_run_at
 
     await scheduler.poll_once()
     await _drain(scheduler)
 
-    assert store.get(task.id).next_run_at == task.next_run_at + 300
+    assert calls == [], "the hook is never called with the flag off"
+    assert store.get(task.id).next_run_at == task.next_run_at + 120
 
 
-async def test_the_hook_sets_the_poll_interval_after_a_skipped_check(store) -> None:
+async def test_the_hook_sets_the_check_cadence_after_a_skipped_check(store) -> None:
     register_trigger_check_adapter("fake", _FakeAdapter(False))
     task = _task(store)
     scheduler, clock = _scheduler(
         store,
         trigger_check=AsyncMock(return_value=True),
-        hook=lambda _task: TriggerPollSettings(poll_seconds=300),
+        hook=lambda _task: TriggerPollSettings(check_seconds=30),
     )
     fire = AsyncMock()
     scheduler._on_fire = fire
@@ -1885,10 +1886,11 @@ async def test_the_hook_sets_the_poll_interval_after_a_skipped_check(store) -> N
     await scheduler.poll_once()
     await _drain(scheduler)
 
-    # The skipped occurrence delivers nothing and records no run; only the schedule moves.
+    # The skipped occurrence delivers nothing and records no run; the next due
+    # time is one check cadence later, not the base interval.
     fire.assert_not_awaited()
     assert _occurrence_runs(store, task.id) == []
-    assert store.get(task.id).next_run_at == task.next_run_at + 300
+    assert store.get(task.id).next_run_at == task.next_run_at + 30
 
 
 class _SessionRouter:
@@ -2614,15 +2616,15 @@ def test_a_raising_or_invalid_hook_uses_the_defaults_and_logs_once_per_pass(
     def hook(task):
         if hook_behaviour == "raises":
             raise RuntimeError("settings unavailable")
-        return SimpleNamespace(poll_seconds=300, check_enabled=False)
+        return SimpleNamespace(check_enabled=False, check_seconds=45)
 
-    resolver = _resolver(True, hook=hook, defaults=TriggerPollSettings(poll_seconds=300))
+    resolver = _resolver(True, hook=hook, defaults=TriggerPollSettings(check_seconds=45))
     caplog.set_level(logging.WARNING)
 
-    assert resolver.resolve(_ANY_TASK, NOW).poll_seconds == 300
-    assert resolver.resolve(_ANY_TASK, NOW).poll_seconds == 300
+    assert resolver.resolve(_ANY_TASK, NOW).check_seconds == 45
+    assert resolver.resolve(_ANY_TASK, NOW).check_seconds == 45
     assert _settings_warnings(caplog) == 1
-    assert resolver.resolve(_ANY_TASK, NOW + 60).poll_seconds == 300
+    assert resolver.resolve(_ANY_TASK, NOW + 60).check_seconds == 45
     assert _settings_warnings(caplog) == 2
 
 
@@ -4751,3 +4753,65 @@ async def test_an_overflow_markers_owed_polls_survive_a_smaller_answer(
     replaced = marker_state()
     assert replaced is not None
     assert replaced[1] == {item_key_hash(f"{scope}#0") for scope in ("a", "b", "c", "d")}
+
+
+async def test_a_check_cadence_never_speeds_full_polls(store, monkeypatch) -> None:
+    # With a 30-second check cadence over a 120-second base: a nothing-new
+    # check skips every 30 seconds; a new item is polled at the first check
+    # that sees it; repeated undecided checks produce at most one poll per
+    # base interval — the undecided ones wait — and the safety net still
+    # forces a poll at its window.
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    # The clock is frozen at NOW, so the task's first due time is NOW + 600.
+    # A poll at NOW + 520 leaves the base interval unpassed when the
+    # undecided check looks at NOW + 630.
+    task = _task(store, last_run_at=NOW + 520)
+    outcomes: list[bool | BaseException] = []
+
+    async def check(task, now):
+        outcome = outcomes.pop(0) if outcomes else True
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    scheduler, clock = _scheduler(
+        store, trigger_check=check, hook=lambda _task: TriggerPollSettings(check_seconds=30)
+    )
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+    base = task.next_run_at
+    assert base == NOW + 600
+
+    # A nothing-new check at the first due time skips.
+    clock["now"] = base
+    outcomes.append(True)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    assert store.get(task.id).next_run_at == base + 30, "the cadence moved the due time"
+
+    # An undecided check within the base interval neither polls nor records.
+    clock["now"] = base + 30
+    outcomes.append(RuntimeError("source unreachable"))
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    assert store.get(task.id).next_run_at == base + 60
+
+    # A new item polls at the first check that sees it.
+    clock["now"] = base + 60
+    outcomes.append(False)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_awaited_once()
+    [run] = _occurrence_runs(store, task.id)
+    assert run.scheduled_at == base + 60

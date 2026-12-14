@@ -561,9 +561,7 @@ class PersistentTaskScheduler:
             if trigger_poll is not None
             else TriggerPollResolver(feature_enabled=lambda: False)
         )
-        store.configure_trigger_polling(
-            resolver.default_poll_seconds() if busy_until is not None else None
-        )
+        store.configure_trigger_polling(TRIGGER_POLL_SECONDS if busy_until is not None else None)
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
@@ -578,6 +576,9 @@ class PersistentTaskScheduler:
         self._trigger_checks: LRUCache[tuple[int, str], _TriggerCheckRun] = LRUCache(maxsize=4096)
         self._now = now
         self._poll_seconds = config.poll_seconds
+        # The last time each trigger's check answered or its poll went out;
+        # a check cadence counts from it.
+        self._last_check_at: dict[tuple[int, str], int] = {}
         self._renewal_seconds = config.renewal_seconds
         self._lease_seconds = config.lease_seconds
         self._batch_size = config.batch_size
@@ -819,12 +820,34 @@ class PersistentTaskScheduler:
         """The saved schedule's next occurrence, or sooner for a trigger the server can check.
 
         A trigger polls every ``TRIGGER_POLL_SECONDS`` but never past its saved schedule's
-        next occurrence, so a schedule that ends (``COUNT`` or ``UNTIL``) still ends it.
+        next occurrence, so a schedule that ends (``COUNT`` or ``UNTIL``) still ends it. A
+        deployment's check cadence may bring a due time closer still — ``check_seconds``
+        after the trigger's last check or poll — but only while its checks can run at all.
         """
         occurrence = await asyncio.to_thread(next_scheduled_time, task, now)
-        if occurrence is not None and self._busy_until is not None and is_trigger_automation(task):
-            return min(occurrence, now + self._trigger_poll.resolve(task, now).poll_seconds)
-        return occurrence
+        if occurrence is None or self._busy_until is None or not is_trigger_automation(task):
+            return occurrence
+        due = now + TRIGGER_POLL_SECONDS
+        cadence = self._check_seconds(task, now)
+        if cadence:
+            # The cadence counts from the last check or poll — or from
+            # this pass, which stamps one of them — so the next due time
+            # is the cadence away whenever a pass processes the trigger.
+            due = min(due, now + cadence)
+        return min(occurrence, due)
+
+    def _check_seconds(self, task: ScheduledTask, now: int) -> int:
+        """The check cadence in force for ``task``, or 0 when none applies."""
+        resolved = self._trigger_poll.resolve(task, now)
+        if not resolved.check_enabled or not resolved.check_seconds:
+            return 0
+        # A cadence applies only to a prompt the check would certify; anything
+        # else keeps the schedule's own due times.
+        from omnigent.server.scheduled.trigger_check import trigger_prompt_certifiable
+
+        if trigger_prompt_certifiable(task.prompt) is not None:
+            return 0
+        return resolved.check_seconds
 
     def _sweep_trigger_checks(self, now: int) -> None:
         """Cancel and forget every pending check whose trigger no longer has checks enabled."""
@@ -839,9 +862,30 @@ class PersistentTaskScheduler:
         if run is not None:
             run.check.cancel()
 
+    def _undecided(self, task: ScheduledTask, now: int) -> Literal["send", "wait"]:
+        """What an undecided check does at ``now``: poll, or wait for the next one.
+
+        With no check cadence in force, an undecided check sends its poll — the
+        trigger's due times are already its base interval apart. With one, the
+        poll goes out only once the base interval has passed since the last
+        actual poll (or the trigger never polled); otherwise nothing is sent
+        and nothing recorded, and the next cadence tick looks again.
+        """
+        self._last_check_at[(task.workspace_id, task.id)] = now
+        if not self._check_seconds(task, now):
+            return "send"
+        if task.last_run_at is None or now - task.last_run_at >= TRIGGER_POLL_SECONDS:
+            return "send"
+        # Neither a poll nor coverage: the occurrence moves one cadence on,
+        # with no run recorded, and the next check looks again.
+        cadence = self._check_seconds(task, now)
+        with workspace_scope(task.workspace_id):
+            self._store.skip_scheduled_occurrence(task, now=now, next_run_at=now + cadence)
+        return "wait"
+
     async def _trigger_check_outcome(
         self, task: ScheduledTask, *, now: int, next_run: int
-    ) -> Literal["send", "skip", "defer"]:
+    ) -> Literal["send", "skip", "defer", "wait"]:
         """Whether a due trigger poll is sent, skipped as unchanged, or deferred for its check.
 
         The check runs in the background, so a slow runner never holds up other tasks. The
@@ -865,7 +909,7 @@ class PersistentTaskScheduler:
                 self._trigger_checks.pop(key, None)
                 run.check.cancel()
             _check_inconclusive(task, reason)
-            return "send"
+            return self._undecided(task, now)
         if (
             run is None
             or run.occurrence != task.next_run_at
@@ -878,7 +922,7 @@ class PersistentTaskScheduler:
             in_flight = sum(not pending.check.done() for pending in self._trigger_checks.values())
             if in_flight >= TRIGGER_CHECK_MAX_IN_FLIGHT:
                 _check_inconclusive(task, "concurrency_limit")
-                return "send"
+                return self._undecided(task, now)
             check = asyncio.create_task(self._trigger_check(task, now))
             self._trigger_checks[key] = _TriggerCheckRun(
                 occurrence=task.next_run_at,
@@ -898,18 +942,19 @@ class PersistentTaskScheduler:
             self._trigger_checks.pop(key, None)
             run.check.cancel()
             _check_inconclusive(task, "timeout")
-            return "send"
+            return self._undecided(task, now)
         self._trigger_checks.pop(key, None)
         if run.check.cancelled():
             # Cancelled from outside the scheduler's own handling, so the check did not answer.
             _check_inconclusive(task, "error")
-            return "send"
+            return self._undecided(task, now)
         try:
             unchanged = run.check.result()
         except Exception:
             _logger.exception("Trigger check for task %s failed; sending its prompt", task.id)
-            return "send"
+            return self._undecided(task, now)
         if not unchanged:
+            self._last_check_at[(task.workspace_id, task.id)] = now
             return "send"
         with workspace_scope(task.workspace_id):
             advanced = await asyncio.to_thread(
@@ -932,6 +977,7 @@ class PersistentTaskScheduler:
             ),
         )
         # A task that changed since it was listed is re-read on the next poll.
+        self._last_check_at[(task.workspace_id, task.id)] = now
         return "skip"
 
     async def _skip_busy_occurrence(self, task: ScheduledTask, *, now: int, next_run: int) -> bool:
