@@ -92,6 +92,9 @@ async def test_scheduled_task_mutation_asks_without_guardrails(
         "sys_scheduled_task_create",
         "sys_scheduled_task_update",
         "sys_reminder_set",
+        # Guarded for native Claude Code and Codex, which run it without a prompt.
+        "sys_scheduled_task_delete",
+        "sys_session_update",
     ],
 )
 def test_no_policy_fast_path_keeps_mutation_gates(
@@ -111,7 +114,7 @@ def test_no_policy_fast_path_keeps_mutation_gates(
     )
 
 
-@pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list", "sys_scheduled_task_delete"])
+@pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list"])
 def test_no_policy_fast_path_skips_ungated_scheduled_task_tools(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,

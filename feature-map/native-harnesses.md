@@ -138,15 +138,22 @@ implements them separately, so a fix for one harness does not reach the others.
   approval waits from the five-minute execution budget. A pending approval
   stays pending past five minutes; rejection or expiry does not run the tool.
   Cancellation or a disconnected caller releases that call's pending approval.
-  Claude runs Omnigent's journal, timer and reminder tools, and scheduled-task
-  create and update, without its own prompt or auto-mode check; Omnigent's policies
-  still apply to them, and so do explicit ask and deny rules and hooks. Plan mode
-  still asks for the journal, timer and reminder tools on purpose: its prompt
-  reaches hooks exactly like one an explicit ask raised, so answering it could
-  override that ask. Codex pre-approves the same tools in every mode unless its
-  launch arguments, the user's Codex config or managed config set their
-  `approval_mode` to `prompt`. In a session a person started in auto or in a mode that skips
-  approval, the scheduled-task review allows some changes without asking (see
+  Claude runs the Omnigent tools in `omnigent/native/unprompted_tools.py`, and
+  scheduled-task create and update, without its own prompt or auto-mode check:
+  the journal, timer, reminder and workflow tools, reads, and changes to the
+  session's own work and the user's own listings and Inbox. Its memory hook does
+  the same for the session's own `memory_get`, `memory_list` and `memory_write`.
+  Omnigent's policies still apply to them, and so do explicit ask and deny rules
+  and hooks. Plan mode still asks for them on purpose: its prompt reaches hooks
+  exactly like one an explicit ask raised, so answering it could override that
+  ask. Codex pre-approves the same tools in every mode unless its launch
+  arguments, the user's Codex config or managed config set their `approval_mode`
+  to `prompt`; it reads memory without a card but asks before `memory_write`.
+  Deleting an automation other than the session's own reminder or timer, or
+  archiving or restoring another session, asks for approval unless a person
+  started the session in a full-access mode; Claude's `dontAsk` refuses them. In
+  a session a person started in auto or in a mode that skips approval, the
+  scheduled-task review allows some changes without asking (see
   `docs/AUTOMATIONS.md`).
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web

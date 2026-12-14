@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+from omnigent.entities.scheduled_task import ScheduledTask
 from omnigent.policies.builtins.safety import ask_on_os_tools, block_skills
 from omnigent.policies.schema import PolicyEvent
 from tests.policies.builtins.helpers import tool_call_event as tc
@@ -1633,3 +1634,147 @@ def test_block_skills_alias_matching_does_not_over_block() -> None:
     assert policy(tc("load_skill", {"name": "deployer"}))["result"] == "ALLOW"
     assert policy(tc("load_skill", {"name": "myplugin:other"}))["result"] == "ALLOW"
     assert policy(tc("load_skill", {"name": "otherplugin:deploy"}))["result"] == "ALLOW"
+
+
+# ── Calls that reach past the calling session ──────────────────────────────
+
+_GUARD_CALLER = "0123456789abcdef0123456789abcdef"
+_GUARD_OTHER = "fedcba9876543210fedcba9876543210"
+
+
+def _guarded_call(tool: str, arguments: dict[str, object]) -> PolicyEvent:
+    return {
+        "type": "tool_call",
+        "target": tool,
+        "data": {"name": tool, "arguments": arguments},
+        "context": {"conversation_id": _GUARD_CALLER},
+    }
+
+
+def _stored_task(
+    kind: str, session_id: str | None, session_mode: str = "continue"
+) -> ScheduledTask:
+    return ScheduledTask(
+        id="task1",
+        workspace_id=1,
+        name="nightly triage",
+        prompt="Triage.",
+        rrule="FREQ=DAILY",
+        user_id=None,
+        agent_id="agent",
+        timezone="UTC",
+        created_at=0,
+        kind=kind,
+        session_mode=session_mode,
+        session_id=session_id,
+    )
+
+
+@pytest.mark.parametrize(
+    ("stored", "result"),
+    [
+        (("reminder", _GUARD_CALLER), "ALLOW"),
+        (("timer", _GUARD_CALLER), "ALLOW"),
+        (("reminder", _GUARD_OTHER), "ASK"),
+        (("automation", _GUARD_CALLER), "ASK"),
+        (("reminder", _GUARD_CALLER, "new"), "ASK"),
+        (None, "ASK"),
+    ],
+    ids=["own-reminder", "own-timer", "other-reminder", "own-automation", "new-run", "missing"],
+)
+def test_deleting_anything_but_the_callers_own_wake_asks(
+    monkeypatch: pytest.MonkeyPatch, stored: tuple[str, ...] | None, result: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_another_sessions_work
+    from omnigent.server import session_live_state
+
+    task = _stored_task(*stored) if stored is not None else None
+    monkeypatch.setattr(session_live_state, "scheduled_task", lambda task_id: task)
+    verdict = ask_on_another_sessions_work(
+        _guarded_call("sys_scheduled_task_delete", {"scheduled_task_id": "task1"})
+    )
+    assert verdict["result"] == result
+    if result == "ASK":
+        assert "task1" in verdict["reason"]
+        assert ("nightly triage" in verdict["reason"]) == (task is not None)
+
+
+def test_the_review_names_only_the_callers_own_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from omnigent.policies.builtins.safety import ask_on_another_sessions_work
+    from omnigent.server import session_live_state
+
+    event = _guarded_call("sys_scheduled_task_delete", {"scheduled_task_id": "task1"})
+    event["context"] = {"conversation_id": _GUARD_CALLER, "actor": {"run_as": "alice@example.com"}}
+    for owner, named in (("alice@example.com", True), ("bob@example.com", False)):
+        task = replace(_stored_task("automation", _GUARD_CALLER), user_id=owner)
+        monkeypatch.setattr(session_live_state, "scheduled_task", lambda task_id, t=task: t)
+        reason = ask_on_another_sessions_work(event)["reason"]
+        assert ("nightly triage" in reason) == named
+        assert "task1" in reason
+
+
+def test_an_unreadable_task_is_treated_as_another_automation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_another_sessions_work
+    from omnigent.server import session_live_state
+
+    def unreadable(task_id: str) -> object:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(session_live_state, "scheduled_task", unreadable)
+    event = _guarded_call("sys_scheduled_task_delete", {"scheduled_task_id": "task1"})
+    assert ask_on_another_sessions_work(event)["result"] == "ASK"
+    no_caller = {**event, "context": {}}
+    monkeypatch.setattr(
+        session_live_state,
+        "scheduled_task",
+        lambda task_id: _stored_task("reminder", _GUARD_CALLER),
+    )
+    assert ask_on_another_sessions_work(no_caller)["result"] == "ASK"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "result"),
+    [
+        ({"session_id": _GUARD_OTHER, "project": "Ops"}, "ALLOW"),
+        ({"session_id": _GUARD_OTHER, "pinned": True}, "ALLOW"),
+        ({"session_id": _GUARD_OTHER, "title": "Renamed"}, "ALLOW"),
+        ({"session_id": _GUARD_CALLER, "archived": True}, "ALLOW"),
+        ({"session_id": _GUARD_CALLER, "archived": False}, "ALLOW"),
+        ({"session_id": _GUARD_OTHER, "archived": True}, "ASK"),
+        ({"session_id": _GUARD_OTHER, "archived": False}, "ASK"),
+        ({"archived": True}, "ASK"),
+    ],
+)
+def test_archiving_or_restoring_another_session_asks(
+    arguments: dict[str, object], result: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_another_sessions_work
+
+    verdict = ask_on_another_sessions_work(_guarded_call("sys_session_update", arguments))
+    assert verdict["result"] == result
+    if result == "ASK":
+        action = "unarchive" if arguments["archived"] is False else "archive"
+        assert f"Agent wants to {action} another session" in verdict["reason"]
+
+
+def test_dont_ask_refuses_what_the_guard_would_ask_about() -> None:
+    from omnigent.policies.builtins.safety import (
+        ask_on_another_sessions_work,
+        deny_another_sessions_work,
+    )
+
+    risky = _guarded_call("sys_session_update", {"session_id": _GUARD_OTHER, "archived": True})
+    refused = deny_another_sessions_work(risky)
+    assert refused["result"] == "DENY"
+    assert "archive another session" in refused["reason"]
+    own = _guarded_call("sys_session_update", {"session_id": _GUARD_CALLER, "archived": True})
+    assert deny_another_sessions_work(own) == {"result": "ALLOW"}
+    # Other tools and phases pass both guards untouched.
+    other_tool = _guarded_call("sys_session_rename", {"title": "x"})
+    for guard in (ask_on_another_sessions_work, deny_another_sessions_work):
+        assert guard(other_tool) == {"result": "ALLOW"}
+        assert guard({**risky, "type": "tool_result"}) == {"result": "ALLOW"}

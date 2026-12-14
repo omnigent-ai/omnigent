@@ -137,35 +137,62 @@ _DEVIN = "devin-native"
 _PI = "pi-native"
 
 
+_ASK_GUARD = "__ask_on_another_sessions_work"
+_DENY_GUARD = "__deny_another_sessions_work"
+
+
 @pytest.mark.parametrize(
-    ("harness", "labels", "launch_args", "reviewed"),
+    ("harness", "labels", "launch_args", "reviewed", "guard"),
     [
-        (_CLAUDE, {}, [], True),
-        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, [], True),
-        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
-        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
+        (_CLAUDE, {}, [], True, _ASK_GUARD),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, [], True, _ASK_GUARD),
+        (
+            _CLAUDE,
+            {_CLAUDE_MODE_LABEL: "auto"},
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+            False,
+            _ASK_GUARD,
+        ),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False, _ASK_GUARD),
         # A reported mode, which editors can write, can only keep the review.
-        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, [], True),
-        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], False),
-        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], False),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, [], True, _ASK_GUARD),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], False, None),
+        # Don't Ask refused the guarded calls before they ran without a prompt.
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], False, _DENY_GUARD),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["plan"], True, _ASK_GUARD),
         # A reported mode that skips approval counts only from the launch settings.
-        (_CLAUDE, {_CLAUDE_MODE_LABEL: "bypassPermissions"}, [], True),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "bypassPermissions"}, [], True, _ASK_GUARD),
         # A live mode that keeps approval wins over the launch flags it replaced.
-        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], True),
-        (_CODEX, {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, [], False),
-        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"], False),
+        (
+            _CLAUDE,
+            {_CLAUDE_MODE_LABEL: "default"},
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+            True,
+            _ASK_GUARD,
+        ),
+        (
+            _CLAUDE,
+            {_CLAUDE_MODE_LABEL: "default"},
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"],
+            True,
+            _ASK_GUARD,
+        ),
+        (_CODEX, {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, [], False, None),
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"], False, None),
         (
             _CODEX,
             {_CODEX_MODE_LABEL: "ask-for-approval"},
             PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
             True,
+            _ASK_GUARD,
         ),
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["read-only"], True, _ASK_GUARD),
         # An automatic mode: the harness's own reviewer decides, not a person.
-        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
-        (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False),
-        (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False, _ASK_GUARD),
+        (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False, None),
+        (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True, None),
         # Pi has no tool approval of its own.
-        (_PI, {}, [], False),
+        (_PI, {}, [], False, None),
         # A session another session or an automation started: the starting agent
         # picked its mode, so it keeps the review.
         (
@@ -176,19 +203,22 @@ _PI = "pi-native"
             },
             PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
             True,
+            _ASK_GUARD,
         ),
         (
             _CLAUDE,
             {_CLAUDE_MODE_LABEL: "auto", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1"},
             PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
             True,
+            _ASK_GUARD,
         ),
-        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True),
+        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True, None),
         (
             _CODEX,
             {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},
             PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
             True,
+            _ASK_GUARD,
         ),
     ],
 )
@@ -199,12 +229,15 @@ def test_scheduled_task_review_follows_the_session_mode(
     labels: dict[str, str],
     launch_args: list[str],
     reviewed: bool,
+    guard: str | None,
 ) -> None:
     """The scheduled-task review gives way to its check when the session's harness doesn't ask.
 
     That is a mode that skips approval, an automatic mode, or Pi, which has no tool
     approval of its own, in a session a person started; any other mode keeps the
-    review. Adding a policy always asks.
+    review. Adding a policy always asks. Native Claude Code and Codex sessions also
+    review calls that reach past the session, except in a full-access mode a person
+    picked; in Don't Ask they are refused.
     """
     agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
     conv = conversation_store.create_conversation(
@@ -218,7 +251,8 @@ def test_scheduled_task_review_follows_the_session_mode(
         conversation_store=conversation_store,
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    expected = ["__ask_on_add_policy", scheduled, *([guard] if guard else [])]
+    assert [p.spec.name for p in engine.policies] == expected
     if reviewed:
         # Both reviews share a name; native Claude Code and Codex skip it for a reminder.
         function = "ask_on_scheduled_task_change"
@@ -249,14 +283,18 @@ def test_a_wrapper_only_claude_session_follows_its_live_mode(
         conversation_store=conversation_store,
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    guards = [_ASK_GUARD] if wrapped else []
+    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled, *guards]
 
 
 def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """A sub-agent's mode was picked by its parent agent, so its scheduling still asks."""
+    """A sub-agent's mode was picked by its parent agent, so its scheduling still asks.
+
+    So do its calls that reach past it.
+    """
     agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
     parent = conversation_store.create_conversation()
     child = conversation_store.create_conversation(
@@ -273,6 +311,7 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
     assert [p.spec.name for p in engine.policies] == [
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
+        _ASK_GUARD,
     ]
 
 

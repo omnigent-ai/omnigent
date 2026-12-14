@@ -1,13 +1,14 @@
-"""Native Claude Code runs Omnigent's journal, timer and reminder tools without a default prompt.
+"""Native Claude Code runs Omnigent's unprompted tools without a default prompt.
 
 A real server and runner, Claude Code in tmux, the Omnigent MCP relay and Claude's
 permission hooks run unchanged; only the model is scripted. Each session calls every
-journal, timer and reminder tool once in one Claude permission mode, and must get each
-call's own result with no approval card. Plan mode asks on purpose: its prompt reaches
-Omnigent's hook exactly like one an explicit ask raised. Controls: a tool outside those
-families still prompts; an explicit ``permissions.ask`` rule or ``PreToolUse`` hook
-``ask`` in user or managed settings still prompts, and runs the tool once approved; and
-an explicit ``permissions.deny`` rule still refuses.
+journal, timer and reminder tool, or every newly unprompted tool, once in one Claude
+permission mode, and must get each call's own result with no approval card. Plan mode
+asks on purpose: its prompt reaches Omnigent's hooks exactly like one an explicit ask
+raised. Controls: a tool left prompting still prompts; deleting another session's
+reminder or archiving another session still asks; an explicit ``permissions.ask`` rule
+or ``PreToolUse`` hook ``ask`` in user or managed settings still prompts, and runs the
+tool once approved; and an explicit ``permissions.deny`` rule still refuses.
 
 The runner sees test-owned ``/etc`` Claude and Codex config (see
 ``tests/_helpers/system_config.py``), so a machine's managed settings neither leak in
@@ -44,13 +45,24 @@ from tests._helpers.system_config import (
 )
 from tests.e2e._native_tool_prompts import (
     FAMILY_CALLS,
+    MEMORY_BODY,
     NOTE_BODY,
     SERVER_FEATURES,
+    TOOL_GROUPS,
+    CallPlan,
+    SessionFixtures,
     ToolRun,
     assert_family_ran,
+    assert_unprompted_ran,
+    first_unreturned,
+    fixture_state,
+    guard_calls,
     observe_calls,
+    prepare_fixtures,
     process_env,
+    server_args,
     session_snapshot,
+    unprompted_calls,
     wait_for_tools,
 )
 from tests.e2e.conftest import configure_mock_llm, set_fallback_mock_llm
@@ -75,20 +87,44 @@ pytestmark = [
 
 _MODEL = "claude-sonnet-4-20250514"
 _PREFIX = "mcp__omnigent__"
-# Outside the families and not pre-approved, so Claude keeps prompting for it.
-_NEIGHBOUR_CALL = ("sys_session_rename", {"title": "Renamed by the control"})
-_ASKED = "sys_journal_write_note"
-_DENIED = "sys_journal_write_status"
-_HOOK_ASKED = "sys_journal_write_plan"
+# Claude Code's own permission dialog.
+_DIALOG = "Do you want to proceed"
+# Not pre-approved, so Claude keeps prompting for it.
+_NEIGHBOUR_CALL = ("sys_session_create", {"agent": "unprompted-control"})
+# Each explicit setting names a journal tool, a newly unprompted sys_ tool, another
+# Omnigent tool and a memory tool, which runs unprompted through a hook, not a rule.
+_DENIED_CALLS = (
+    ("sys_journal_write_status", {"step": "check", "status": "started"}),
+    ("sys_policy_registry", {}),
+    ("read_skill_file", {"skill_name": "workflow", "path": "SKILL.md"}),
+    ("memory_list", {}),
+)
+_ASKED_CALLS = (
+    ("sys_journal_write_note", {"step": "check", "body": NOTE_BODY}),
+    ("sys_session_list", {}),
+    ("load_skill", {"name": "workflow"}),
+    ("memory_get", {"path": "/unprompted/asked"}),
+)
+_HOOK_ASKED_CALLS = (
+    (
+        "sys_journal_write_plan",
+        {"name": "Unprompted tools", "steps": [{"id": "check", "name": "Check the tools"}]},
+    ),
+    ("sys_agent_list", {}),
+    ("memory_write", {"path": "/unprompted/hook-asked", "content": MEMORY_BODY}),
+)
 _HOOK_ASK_OUTPUT = json.dumps(
     {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
 )
 _EXPLICIT_RULES = {
-    "permissions": {"ask": [_PREFIX + _ASKED], "deny": [_PREFIX + _DENIED]},
+    "permissions": {
+        "ask": [_PREFIX + name for name, _ in _ASKED_CALLS],
+        "deny": [_PREFIX + name for name, _ in _DENIED_CALLS],
+    },
     "hooks": {
         "PreToolUse": [
             {
-                "matcher": _PREFIX + _HOOK_ASKED,
+                "matcher": f"^{_PREFIX}({'|'.join(name for name, _ in _HOOK_ASKED_CALLS)})$",
                 "hooks": [{"type": "command", "command": f"printf '%s' '{_HOOK_ASK_OUTPUT}'"}],
             }
         ]
@@ -122,7 +158,12 @@ class _ClaudeStack:
         )
         bootstrap = resources.enter_context(system_config_runner_bootstrap(system_files))
         self.stack: ServerRunner = resources.enter_context(
-            server_runner(root / "stack", base_env=process_env(), server_env=SERVER_FEATURES)
+            server_runner(
+                root / "stack",
+                base_env=process_env(),
+                server_env=SERVER_FEATURES,
+                server_args=server_args(root, mock_url),
+            )
         )
         (claude_config / ".claude.json").write_text(
             json.dumps(
@@ -156,25 +197,23 @@ class _ClaudeStack:
         )
 
     def run(
-        self, mode: str, calls: tuple[tuple[str, dict[str, Any]], ...], *, approve: bool = False
+        self,
+        mode: str,
+        calls: CallPlan,
+        *,
+        approve: bool = False,
     ) -> ToolRun:
         """Run *calls* in one new session in *mode*; stop at a prompt or once all return.
 
-        With *approve*, answer the prompt the way a person would and record in
-        ``extra["approved"]`` what the turn showed afterwards.
+        *calls* may be built from :class:`SessionFixtures` made for the session. With
+        *approve*, answer each prompt the way a person would, recording the tools asked
+        about in ``extra["prompted"]`` and what each prompt showed in ``extra["prompts"]``. With
+        fixtures, :func:`fixture_state` is recorded before each answer in
+        ``extra["while_prompted"]`` and before cleanup in ``extra["state"]``.
         """
         marker = f"UNPROMPTED_{uuid.uuid4().hex[:10]}"
-        session_id = str(
-            create_native_session(
-                self.client,
-                self.stack.base_url,
-                harness="claude",
-                metadata={
-                    "workspace": str(self.stack.workspace),
-                    "terminal_launch_args": PERMISSION_LAUNCH_ARGS["claude-native"][mode],
-                },
-            )["session_id"]
-        )
+        session_id = self._create(mode)
+        other_session_id: str | None = None
         try:
             bind_session_runner(
                 self.client.patch,
@@ -191,11 +230,18 @@ class _ClaudeStack:
                 f"PROBE_{marker}",
                 lambda requests: _PREFIX + "sys_journal_read" in json.dumps(requests),
             )
+            fixtures: SessionFixtures | None = None
+            if callable(calls):
+                other_session_id = self._create(mode)
+                fixtures = prepare_fixtures(
+                    self.client, session_id, other_session_id, self.stack.workspace, "claude"
+                )
+                calls = calls(fixtures, marker)
             call_ids = [f"toolu_{marker}_{index}" for index in range(len(calls))]
             search = {
                 "name": "ToolSearch",
                 "arguments": json.dumps(
-                    {"query": "select:" + ",".join(_PREFIX + name for name, _ in calls)}
+                    {"query": "select:" + ",".join(dict.fromkeys(_PREFIX + n for n, _ in calls))}
                 ),
                 "call_id": f"toolu_{marker}_search",
             }
@@ -218,9 +264,23 @@ class _ClaudeStack:
             send_user_text(self.client, session_id=session_id, text=f"Use the tools. {run_token}")
             run = observe_calls(self.client, self.mock_url, session_id, call_ids)
             run.pane = self._tmux(session_id, "capture-pane", "-p")
-            if approve:
-                if run.cards:
-                    elicitation_id = json.loads(run.cards[0])["elicitation_id"]
+            run.extra.update(calls=calls, fixtures=fixtures, marker=marker)
+            latest = run
+            prompted: list[str] = []
+            prompts: list[str] = []
+            seen: list[object] = []
+            while approve and len(prompted) < len(calls):
+                latest.extra["calls"] = calls
+                waiting = first_unreturned(latest)
+                # Calls run one at a time, so a prompt open now is the waiting call's.
+                if waiting is None or not (latest.cards or _DIALOG in latest.pane):
+                    break
+                prompted.append(waiting)
+                prompts.append(latest.cards[0] if latest.cards else latest.pane)
+                if fixtures is not None:
+                    seen.append(fixture_state(self.client, fixtures))
+                if latest.cards:
+                    elicitation_id = json.loads(latest.cards[0])["elicitation_id"]
                     self.client.post(
                         f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
                         json={"action": "accept"},
@@ -228,12 +288,32 @@ class _ClaudeStack:
                 else:
                     # Claude's own dialog, answered in the terminal: its first choice is Yes.
                     self._tmux(session_id, "send-keys", "Enter")
-                run.extra["approved"] = observe_calls(
-                    self.client, self.mock_url, session_id, call_ids
-                )
+                latest = observe_calls(self.client, self.mock_url, session_id, call_ids)
+                latest.pane = self._tmux(session_id, "capture-pane", "-p")
+            run.extra.update(
+                prompted=prompted, prompts=prompts, while_prompted=seen, approved=latest
+            )
+            if fixtures is not None:
+                run.extra["state"] = fixture_state(self.client, fixtures)
             return run
         finally:
             self.client.delete(f"/v1/sessions/{session_id}")
+            if other_session_id is not None:
+                self.client.delete(f"/v1/sessions/{other_session_id}")
+
+    def _create(self, mode: str) -> str:
+        return str(
+            create_native_session(
+                self.client,
+                self.stack.base_url,
+                harness="claude",
+                metadata={
+                    "workspace": str(self.stack.workspace),
+                    "terminal_launch_args": PERMISSION_LAUNCH_ARGS["claude-native"][mode],
+                },
+                tool_groups=TOOL_GROUPS,
+            )["session_id"]
+        )
 
     def _tmux(self, session_id: str, *command: str) -> str:
         """Run a tmux command on the session's Claude pane, as the person's terminal would."""
@@ -294,7 +374,7 @@ def _prompted_for(run: ToolRun, tool: str) -> bool:
     """A web approval card for *tool*, or Claude's own dialog for it, which the sidebar flags."""
     if any(_PREFIX + tool in card for card in run.cards):
         return True
-    return "Do you want to proceed" in run.pane and any(tool in why for why in run.blocked_on)
+    return _DIALOG in run.pane and any(tool in why for why in run.blocked_on)
 
 
 # The allow rules ship in the runner, and the reminder's exemption in the server.
@@ -307,26 +387,46 @@ def test_family_tools_run_without_a_prompt(
     run = stacks("plain").run(mode, FAMILY_CALLS)
     print(run.report())
     assert_family_ran(run, mode)
-    assert "Do you want to proceed" not in run.pane, f"{mode}: Claude's dialog is open"
+    assert _DIALOG not in run.pane, f"{mode}: Claude's dialog is open"
+
+
+# The allow rules and the memory hook ship in the runner, and the guards in the server.
+@pytest.mark.min_server_version("0.26.0")
+@pytest.mark.min_runner_version("0.26.0")
+@pytest.mark.parametrize("mode", _UNPROMPTED_MODES)
+def test_newly_unprompted_tools_run_without_a_prompt(
+    stacks: Callable[[str], _ClaudeStack], mode: str
+) -> None:
+    run = stacks("plain").run(mode, unprompted_calls)
+    print(run.report())
+    assert_unprompted_ran(run, mode)
+    assert _DIALOG not in run.pane, f"{mode}: Claude's dialog is open"
 
 
 @pytest.mark.min_server_version("0.26.0")
-def test_plan_mode_asks_for_a_family_tool_on_purpose(
+def test_plan_mode_asks_for_an_unprompted_tool_on_purpose(
     stacks: Callable[[str], _ClaudeStack],
 ) -> None:
-    """Plan mode's prompt is left to the person, and approving it runs the tool."""
+    """Plan mode's prompt is left to the person, memory tools included; approving runs each."""
     reminder = next(call for call in FAMILY_CALLS if call[0] == "sys_reminder_set")
-    run = stacks("plain").run("plan", (reminder,), approve=True)
+    calls = (
+        reminder,
+        ("sys_session_list", {}),
+        ("memory_write", {"path": "/unprompted/plan", "content": MEMORY_BODY}),
+    )
+    run = stacks("plain").run("plan", calls, approve=True)
     print(run.report())
-    assert _prompted_for(run, "sys_reminder_set"), run.report()
+    assert run.extra["prompted"] == [name for name, _ in calls], run.report()
     assert all(result is None for result in run.results.values()), run.report()
     approved: ToolRun = run.extra["approved"]
-    [after] = approved.results.values()
-    assert after is not None, f"the approved reminder never returned\n{approved.report()}"
-    assert '"scheduled_task_id": "' in after, approved.report()
+    after = list(approved.results.values())
+    assert all(result is not None for result in after), approved.report()
+    assert '"scheduled_task_id": "' in str(after[0]), approved.report()
+    assert '"sessions": [' in str(after[1]), approved.report()
+    assert '"path": "/unprompted/plan"' in str(after[2]), approved.report()
 
 
-def test_a_tool_outside_the_families_still_prompts(
+def test_a_tool_left_prompting_still_prompts(
     stacks: Callable[[str], _ClaudeStack],
 ) -> None:
     run = stacks("plain").run("default", (_NEIGHBOUR_CALL,))
@@ -335,32 +435,56 @@ def test_a_tool_outside_the_families_still_prompts(
     assert all(result is None for result in run.results.values()), run.report()
 
 
+def test_guarded_arguments_still_ask(stacks: Callable[[str], _ClaudeStack]) -> None:
+    """Deleting another session's reminder and archiving another session wait for a person."""
+    run = stacks("plain").run("default", guard_calls, approve=True)
+    report = run.report()
+    print(report)
+    assert run.extra["prompted"] == [name for name, _ in guard_calls(run.extra["fixtures"], "")]
+    untouched = {
+        "own_reminder_kept": True,
+        "other_reminder_kept": True,
+        "archived": False,
+        "other_archived": False,
+    }
+    assert run.extra["while_prompted"] == [
+        untouched,
+        {**untouched, "other_reminder_kept": False},
+    ], report
+    approved: ToolRun = run.extra["approved"]
+    assert all(result is not None for result in approved.results.values()), approved.report()
+    assert run.extra["state"] == {
+        **untouched,
+        "other_reminder_kept": False,
+        "other_archived": True,
+    }, approved.report()
+
+
 @pytest.mark.parametrize("profile", ["user-rules", "managed-rules"])
 @pytest.mark.parametrize("mode", ["default", "plan"])
 def test_explicit_rules_still_apply(
     stacks: Callable[[str], _ClaudeStack], profile: str, mode: str
 ) -> None:
-    """A deny rule still refuses its tool, and an ask rule still prompts for its own.
+    """Deny rules still refuse their tools, and ask rules still prompt for theirs.
 
-    The prompt is a real approval: answering it, on the web card or in Claude's own
+    Each prompt is a real approval: answering it, on the web card or in Claude's own
     dialog, runs the tool.
     """
-    denied = next(call for call in FAMILY_CALLS if call[0] == _DENIED)
-    asked = next(call for call in FAMILY_CALLS if call[0] == _ASKED)
-    run = stacks(profile).run(mode, (denied, asked), approve=True)
+    run = stacks(profile).run(mode, (*_DENIED_CALLS, *_ASKED_CALLS), approve=True)
     report = run.report()
     print(report)
-    denied_result, asked_result = run.results.values()
-    assert denied_result is not None, f"the denied call never returned\n{report}"
-    assert "no such tool" in denied_result.lower(), f"the deny rule did not refuse\n{report}"
-    assert _prompted_for(run, _ASKED), f"the ask rule did not prompt\n{report}"
-    assert asked_result is None, f"the asked tool ran without approval\n{report}"
+    results = list(run.results.values())
+    denied, asked = results[: len(_DENIED_CALLS)], results[len(_DENIED_CALLS) :]
+    for (name, _), result in zip(_DENIED_CALLS, denied, strict=True):
+        assert result is not None, f"the denied {name} never returned\n{report}"
+        assert "no such tool" in result.lower(), f"the deny rule did not refuse {name}\n{report}"
+    assert run.extra["prompted"] == [name for name, _ in _ASKED_CALLS], report
+    assert all(result is None for result in asked), f"an asked tool ran unapproved\n{report}"
     assert NOTE_BODY not in run.journal, f"the asked note was written\n{report}"
     assert '"started"' not in run.journal, f"the denied status was written\n{report}"
     approved: ToolRun = run.extra["approved"]
-    after = approved.results[list(approved.results)[1]]
-    assert after is not None, f"the approved call never returned\n{approved.report()}"
-    assert not after.startswith("is_error=True"), approved.report()
+    after = list(approved.results.values())[len(_DENIED_CALLS) :]
+    assert all(result is not None for result in after), approved.report()
     assert NOTE_BODY in approved.journal, f"the approved note is missing\n{approved.report()}"
 
 
@@ -370,15 +494,16 @@ def test_explicit_hook_asks_still_apply(
     stacks: Callable[[str], _ClaudeStack], profile: str, mode: str
 ) -> None:
     """A ``PreToolUse`` hook's ask still prompts, and approving it runs the tool."""
-    asked = next(call for call in FAMILY_CALLS if call[0] == _HOOK_ASKED)
-    run = stacks(profile).run(mode, (asked,), approve=True)
+    stack = stacks(profile)
+    run = stack.run(mode, _HOOK_ASKED_CALLS, approve=True)
     report = run.report()
     print(report)
-    assert _prompted_for(run, _HOOK_ASKED), f"the hook's ask did not prompt\n{report}"
+    assert run.extra["prompted"] == [name for name, _ in _HOOK_ASKED_CALLS], report
     assert all(result is None for result in run.results.values()), report
     assert "Unprompted tools" not in run.journal, f"the plan was written unapproved\n{report}"
     approved: ToolRun = run.extra["approved"]
-    [after] = approved.results.values()
-    assert after is not None, f"the approved call never returned\n{approved.report()}"
-    assert not after.startswith("is_error=True"), approved.report()
+    assert all(result is not None for result in approved.results.values()), approved.report()
+    assert not any(str(result).startswith("is_error=True") for result in approved.results.values())
     assert "Unprompted tools" in approved.journal, approved.report()
+    memory = stack.client.get("/v1/memory/entry", params={"path": "/unprompted/hook-asked"})
+    assert memory.status_code == 200 and memory.json()["content"] == MEMORY_BODY, memory.text

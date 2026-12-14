@@ -5091,8 +5091,8 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 
 
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
-# changes get Omnigent's human review, and a workflow run's journal, timer and reminder
-# calls happen unattended.
+# changes get Omnigent's human review, and the rest are called unattended or only read or
+# change the session's own work. Memory tools go through a hook instead.
 _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_session_compact",
     "mcp__omnigent__sys_scheduled_task_create",
@@ -5104,6 +5104,45 @@ _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_timer_set",
     "mcp__omnigent__sys_timer_cancel",
     "mcp__omnigent__sys_reminder_set",
+    "mcp__omnigent__sys_workflow_list",
+    "mcp__omnigent__sys_workflow_load",
+    "mcp__omnigent__sys_workflow_save",
+    "mcp__omnigent__sys_workflow_request_input",
+    "mcp__omnigent__sys_read_inbox",
+    "mcp__omnigent__sys_session_list",
+    "mcp__omnigent__sys_session_get_info",
+    "mcp__omnigent__sys_session_get_history",
+    "mcp__omnigent__sys_scheduled_task_list",
+    "mcp__omnigent__sys_list_models",
+    "mcp__omnigent__sys_advise_models",
+    "mcp__omnigent__sys_agent_list",
+    "mcp__omnigent__sys_agent_get",
+    "mcp__omnigent__sys_policy_registry",
+    "mcp__omnigent__sys_terminal_list",
+    "mcp__omnigent__sys_terminal_read",
+    "mcp__omnigent__sys_files_list",
+    "mcp__omnigent__sys_files_download",
+    "mcp__omnigent__sys_user_inbox_list",
+    "mcp__omnigent__load_skill",
+    "mcp__omnigent__read_skill_file",
+    "mcp__omnigent__list_comments",
+    "mcp__omnigent__sys_space_list",
+    "mcp__omnigent__sys_space_get",
+    "mcp__omnigent__sys_space_describe",
+    "mcp__omnigent__sys_space_action_list",
+    "mcp__omnigent__sys_space_comment_list",
+    "mcp__omnigent__sys_space_revision_get",
+    "mcp__omnigent__sys_session_rename",
+    "mcp__omnigent__sys_session_update",
+    "mcp__omnigent__sys_session_link_pr",
+    "mcp__omnigent__sys_project_update",
+    "mcp__omnigent__sys_scheduled_task_delete",
+    "mcp__omnigent__sys_trigger_subscription_update",
+    "mcp__omnigent__sys_cancel_task",
+    "mcp__omnigent__sys_cancel_async",
+    "mcp__omnigent__sys_user_inbox_post",
+    "mcp__omnigent__update_comment",
+    "mcp__omnigent__ui_open_file",
 )
 
 

@@ -306,7 +306,38 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     :param harness: The harness it runs, e.g. ``"claude-native"``.
     :returns: Whether the scheduled-task review gives way to its check.
     """
-    started_by_an_agent = session.parent_conversation_id is not None or any(
+    harness = canonicalize_harness(harness)
+    if harness is None or _started_by_an_agent(session):
+        return False
+    if harness in _HARNESSES_WITHOUT_APPROVAL:
+        return True
+    mode = _running_launch_mode(session, harness)
+    return mode is not None and (
+        mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+    )
+
+
+def person_picked_permission_concept(session: Conversation, harness: str | None) -> str | None:
+    """The concept of the permission mode a person started *session* in, e.g. ``"deny"``.
+
+    Read as :func:`session_skips_scheduled_task_review` reads the mode.
+
+    :param session: The calling session, freshly read.
+    :param harness: The harness it runs, e.g. ``"claude-native"``.
+    :returns: A :data:`PERMISSION_MODE_CONCEPTS` value, or ``None`` for a session another
+        session or an automation started, or one whose mode cannot be told.
+    """
+    harness = canonicalize_harness(harness)
+    if harness is None or _started_by_an_agent(session):
+        return None
+    mode = _running_launch_mode(session, harness)
+    return PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) if mode is not None else None
+
+
+def _started_by_an_agent(session: Conversation) -> bool:
+    """Whether another session or an automation started *session*, and so picked its mode."""
+    return session.parent_conversation_id is not None or any(
         key in session.labels
         for key in (
             CREATED_BY_SESSION_LABEL_KEY,
@@ -314,18 +345,14 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
             SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         )
     )
-    harness = canonicalize_harness(harness)
-    if started_by_an_agent or harness is None:
-        return False
-    if harness in _HARNESSES_WITHOUT_APPROVAL:
-        return True
+
+
+def _running_launch_mode(session: Conversation, harness: str) -> str | None:
+    """The mode *session* launched in, while :func:`session_permission_mode` still reads it."""
     mode = _launch_permission_mode(session, harness)
     if mode is None or session_permission_mode(session, harness) != mode:
-        return False
-    return (
-        mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
-    )
+        return None
+    return mode
 
 
 def creator_session_launch_options(

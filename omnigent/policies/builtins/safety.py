@@ -15,6 +15,7 @@ from typing import Literal
 
 from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
+    ScheduledTask,
     create_uses_default_automation_project,
 )
 from omnigent.native.permission_modes import (
@@ -778,6 +779,101 @@ def _scheduled_task_change_verdict(
         "result": "ASK",
         "reason": review,
     }
+
+
+# Native Claude Code and Codex run these without a prompt of their own. The builder adds a
+# guard for their calls that reach past the calling session, and never fast-paths them.
+NATIVE_GUARDED_TOOLS: frozenset[str] = frozenset(
+    {"sys_scheduled_task_delete", "sys_session_update"}
+)
+# A deleted task of these kinds only stops a wake the calling session set for itself.
+_OWN_CONTINUATION_KINDS = frozenset({"reminder", "timer"})
+
+
+def ask_on_another_sessions_work(event: PolicyEvent) -> PolicyResponse:
+    """ASK before an agent deletes another automation or archives another session.
+
+    Deleting a reminder or timer that continues the calling session, archiving or
+    restoring the calling session itself, and filing, pinning or renaming any session
+    go without asking.
+
+    :param event: Policy event dict.
+    :returns: ASK for a call that reaches past the calling session, ALLOW otherwise.
+    """
+    return _another_sessions_work_verdict(event, "ASK")
+
+
+def deny_another_sessions_work(event: PolicyEvent) -> PolicyResponse:
+    """:func:`ask_on_another_sessions_work`, refusing instead of asking.
+
+    The policy builder uses it for a Claude Code session in Don't Ask mode, which
+    refused these calls before they ran without a prompt.
+
+    :param event: Policy event dict.
+    :returns: DENY for a call that reaches past the calling session, ALLOW otherwise.
+    """
+    return _another_sessions_work_verdict(event, "DENY")
+
+
+def _another_sessions_work_verdict(
+    event: PolicyEvent, verdict: Literal["ASK", "DENY"]
+) -> PolicyResponse:
+    """*verdict* for a guarded call that reaches past the calling session, else ALLOW."""
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    tool = event.get("target")
+    if tool not in NATIVE_GUARDED_TOOLS:
+        return _ALLOW
+    data = event.get("data")
+    args = data.get("arguments") if isinstance(data, dict) else None
+    if not isinstance(args, dict):
+        args = {}
+    context = event.get("context")
+    caller = context.get("conversation_id") if isinstance(context, dict) else None
+    if tool == "sys_session_update":
+        archived = args.get("archived")
+        target = args.get("session_id")
+        if archived is None or (caller is not None and target == caller):
+            return _ALLOW
+        if archived is True:
+            what = f"archive another session ({_clip(str(target))}), which stops its runner"
+        else:
+            what = f"unarchive another session ({_clip(str(target))})"
+    else:
+        task_id = args.get("scheduled_task_id")
+        task = _scheduled_task(task_id)
+        if (
+            task is not None
+            and caller is not None
+            and task.kind in _OWN_CONTINUATION_KINDS
+            and task.session_mode == "continue"
+            and task.session_id == caller
+        ):
+            return _ALLOW
+        actor = context.get("actor") if isinstance(context, dict) else None
+        caller_user = actor.get("run_as") if isinstance(actor, dict) else None
+        # Name only the caller's own task, so a guessed ID can't read another user's.
+        shown = task is not None and task.user_id in (None, caller_user)
+        name = f'"{_clip(task.name)}" ' if shown and task is not None else ""
+        what = f"delete the automation {name}({_clip(str(task_id))})"
+    if verdict == "ASK":
+        return {"result": "ASK", "reason": f"Agent wants to {what}. Approve?"}
+    return {
+        "result": "DENY",
+        "reason": f"Cannot {what} without a person's approval, which Don't Ask mode never asks.",
+    }
+
+
+def _scheduled_task(task_id: object) -> ScheduledTask | None:
+    """The stored task *task_id* names, or ``None`` when there is none or it can't be read."""
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    from omnigent.server.session_live_state import scheduled_task
+
+    try:
+        return scheduled_task(task_id)
+    except Exception:  # noqa: BLE001 — an unreadable task is treated as another's
+        return None
 
 
 # ── Skill blocking ──────────────────────────────────────────────────────────
