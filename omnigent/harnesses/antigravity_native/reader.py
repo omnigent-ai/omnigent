@@ -271,6 +271,9 @@ _EXTERNAL_ELICITATION_RESOLVED = "external_elicitation_resolved"
 # re-discovering them (re-discovery could bind a recycled/foreign port). Args:
 # ``(cascade_id, port, pending)``.
 OnPendingInteraction = Callable[[str, int, PendingInteraction], Awaitable[None]]
+# Builds one sub-agent's interaction handler from ``(child_session_id,
+# fallback_session_id)``; the fallback hosts cards the child session rejects.
+SubagentInteractions = Callable[[str, str | None], OnPendingInteraction]
 StopPredicate = Callable[[], bool]
 
 # Elicitation hook long-poll budget (shared by the runner + CLI reader wiring).
@@ -1130,6 +1133,7 @@ async def supervise_reader(
     detect_rotation_interval_s: float = _DEFAULT_ROTATION_INTERVAL_S,
     skip_cascade_ids: frozenset[str] = frozenset(),
     committed_steps_out: list[int] | None = None,
+    subagent_interactions: SubagentInteractions | None = None,
 ) -> str | None:
     """
     Poll agy's RPC for trajectory steps and mirror them into the Omnigent session.
@@ -1194,6 +1198,8 @@ async def supervise_reader(
     :param skip_cascade_ids: Cascade ids a prior rotation attempt failed to bind;
         the rotation detector never re-signals them (prevents a hot
         detect/rotate-fail loop — the reader keeps the old binding instead).
+    :param subagent_interactions: Builds the interaction handler for each
+        mirrored sub-agent; ``None`` leaves their WAITING steps unanswered.
     :returns: The detected new cascade id when a ``/clear`` rotation was observed
         (the caller rotates + rebinds), or ``None`` when the reader body ended on
         its own (``stop`` fired / both paths exited).
@@ -1219,6 +1225,7 @@ async def supervise_reader(
         seen=set(),
         interacted=set(),
         port=port,
+        subagent_interactions=subagent_interactions,
     )
 
     # Task T-G: the rotation detector records the new cascade id here and the
@@ -1356,32 +1363,9 @@ async def supervise_reader(
             body_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await body_task
-        # Drain the bridge and any chained re-scan tasks. Yield once per pass so
-        # a normally-completed bridge's pending ``_clear_slot`` callback lands in
-        # ``interaction_rescans`` before the snapshot — otherwise it escapes the
-        # drain and runs post-teardown. Suppress all exceptions (including
-        # CancelledError) to avoid aborting the drain with orphaned tasks.
-        for _ in range(_INTERACTION_DRAIN_PASSES):
-            await asyncio.sleep(0)
-            inflight = [
-                pending
-                for pending in (
-                    state.interaction_task,
-                    *state.interaction_rescans,
-                    # Sub-agent mirrors poll until their parent step settles; a
-                    # reader teardown mid-flight must not leave them polling a
-                    # cascade whose agy is going away.
-                    *state.subagent_mirrors.values(),
-                )
-                if pending is not None and not pending.done()
-            ]
-            if not inflight:
-                break
-            for pending in inflight:
-                pending.cancel()
-            for pending in inflight:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await pending
+        # Sub-agent mirrors are drained too: a teardown mid-flight must not leave
+        # them polling a cascade whose agy is going away.
+        await _drain_reader_tasks(state)
 
     # Report how many committed steps (turns) this run mirrored for the bound
     # cascade. The caller uses a count of 0 to distinguish "first TUI-minted
@@ -1466,6 +1450,11 @@ class _ReaderState:
         held as a strong ref so it is not GC'd mid-run; cancelled on teardown.
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
+    :param subagent_interactions: Builds the interaction handler for each
+        sub-agent this run mirrors (inherited by nested ones), or ``None`` to
+        leave sub-agent interactions unanswered.
+    :param fallback_session_id: Session that hosts this cascade's cards when its
+        own session rejects them (a sub-agent's parent), or ``None``.
     """
 
     seen: set[_StepKey]
@@ -1484,6 +1473,40 @@ class _ReaderState:
     surfaced_elicitations: dict[_StepKey, str] = field(default_factory=dict)
     interaction_rescans: set[asyncio.Task[None]] = field(default_factory=set)
     subagent_mirrors: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    subagent_interactions: SubagentInteractions | None = None
+    fallback_session_id: str | None = None
+
+
+async def _drain_reader_tasks(state: _ReaderState) -> None:
+    """
+    Cancel and await the bridge, its re-scans and the sub-agent mirrors *state* owns.
+
+    Yields once per pass so a normally-completed bridge's pending ``_clear_slot``
+    callback lands in ``interaction_rescans`` before the snapshot — otherwise it
+    escapes the drain and runs post-teardown. Suppresses all exceptions
+    (including ``CancelledError``) so one failing task cannot orphan the rest.
+
+    :param state: The reader/child state whose tasks to drain.
+    :returns: None.
+    """
+    for _ in range(_INTERACTION_DRAIN_PASSES):
+        await asyncio.sleep(0)
+        inflight = [
+            task
+            for task in (
+                state.interaction_task,
+                *state.interaction_rescans,
+                *state.subagent_mirrors.values(),
+            )
+            if task is not None and not task.done()
+        ]
+        if not inflight:
+            return
+        for task in inflight:
+            task.cancel()
+        for task in inflight:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
 
 async def _poll_loop(
@@ -1937,6 +1960,8 @@ async def _mirror_subagent_cascade(
     child_cascade_id: str,
     client: httpx.AsyncClient,
     child_session_id: str,
+    parent_session_id: str | None = None,
+    subagent_interactions: SubagentInteractions | None = None,
 ) -> None:
     """
     Mirror one sub-agent cascade into its Omnigent child session until it ends.
@@ -1956,14 +1981,29 @@ async def _mirror_subagent_cascade(
     :param child_cascade_id: The sub-agent's agy conversation id.
     :param client: HTTP client for Omnigent event posts.
     :param child_session_id: The Omnigent child conversation to mirror into.
+    :param parent_session_id: The parent conversation, which hosts the child's
+        cards when the child session rejects them.
+    :param subagent_interactions: Builds the child's interaction handler, so its
+        WAITING steps get cards; ``None`` leaves them unanswered.
     :returns: None.
     """
 
     async def _no_interaction(_cascade: str, _port: int, _pending: PendingInteraction) -> None:
-        """Only the parent session has an interaction bridge."""
+        """No interaction bridge was wired for sub-agents."""
         return
 
-    child_state = _ReaderState(seen=set(), interacted=set(), port=port)
+    on_interaction = (
+        subagent_interactions(child_session_id, parent_session_id)
+        if subagent_interactions is not None
+        else _no_interaction
+    )
+    child_state = _ReaderState(
+        seen=set(),
+        interacted=set(),
+        port=port,
+        subagent_interactions=subagent_interactions,
+        fallback_session_id=parent_session_id,
+    )
     turn_opened = False
     quiet_polls = 0
     quiescent_window = _SUBAGENT_QUIESCENT_POLLS
@@ -1998,7 +2038,7 @@ async def _mirror_subagent_cascade(
                     session_id=child_session_id,
                     cascade_id=child_cascade_id,
                     state=child_state,
-                    on_pending_interaction=_no_interaction,
+                    on_pending_interaction=on_interaction,
                     close_on_reply=False,
                 )
                 if child_state.turn_active:
@@ -2034,26 +2074,8 @@ async def _mirror_subagent_cascade(
         # A child's steps run this same path, so a NESTED ``INVOKE_SUBAGENT``
         # registers its grandchild here rather than in the parent's tracker,
         # which the reader's teardown drain is the only thing that walks. Each
-        # mirror therefore takes its own descendants down with it.
-        await _cancel_subagent_mirrors(child_state)
-
-
-async def _cancel_subagent_mirrors(state: _ReaderState) -> None:
-    """
-    Cancel and await every sub-agent mirror *state* owns.
-
-    Suppresses all exceptions (including ``CancelledError``) so one failing
-    mirror cannot abort the drain and leave its siblings polling.
-
-    :param state: The reader/child state whose ``subagent_mirrors`` to drain.
-    :returns: None.
-    """
-    mirrors = [task for task in state.subagent_mirrors.values() if not task.done()]
-    for task in mirrors:
-        task.cancel()
-    for task in mirrors:
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
+        # mirror therefore takes its own descendants and parked cards down with it.
+        await _drain_reader_tasks(child_state)
 
 
 async def _maybe_mirror_subagents(
@@ -2108,6 +2130,8 @@ async def _maybe_mirror_subagents(
                 child_cascade_id=child_cascade_id,
                 client=client,
                 child_session_id=child_session_id,
+                parent_session_id=session_id,
+                subagent_interactions=state.subagent_interactions,
             )
         )
         state.subagent_mirrors[child_cascade_id] = task
@@ -2776,13 +2800,17 @@ async def _maybe_withdraw_interaction(
     # Left WAITING out-of-band (or the web verdict already advanced it): withdraw
     # the card exactly once.
     state.surfaced_elicitations.pop(key, None)
-    await _post_external_elicitation_resolved(client, session_id, elicitation_id)
+    await _post_external_elicitation_resolved(
+        client, session_id, elicitation_id, fallback_session_id=state.fallback_session_id
+    )
 
 
 async def _post_external_elicitation_resolved(
     client: httpx.AsyncClient,
     session_id: str,
     elicitation_id: str,
+    *,
+    fallback_session_id: str | None = None,
 ) -> None:
     """
     Tell the server a surfaced agy elicitation was resolved/withdrawn out-of-band.
@@ -2796,6 +2824,8 @@ async def _post_external_elicitation_resolved(
     :param client: HTTP client for Omnigent event posts (the reader's client).
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param elicitation_id: The deterministic agy elicitation id to withdraw.
+    :param fallback_session_id: Session that hosts the card when ``session_id``
+        rejected it (a sub-agent's parent); a 4xx here re-posts the withdraw there.
     :returns: None.
     """
     try:
@@ -2814,6 +2844,10 @@ async def _post_external_elicitation_resolved(
             elicitation_id,
             exc_info=True,
         )
+        return
+    if response.status_code >= 400 and fallback_session_id is not None:
+        # The card moved to the parent when the sub-agent session rejected it.
+        await _post_external_elicitation_resolved(client, fallback_session_id, elicitation_id)
         return
     if response.status_code >= 400:
         _logger.warning(
@@ -3087,6 +3121,7 @@ async def _request_agy_elicitation(
     *,
     elicitation_id: str,
     params: ElicitationRequestParams,
+    fallback_session_id: str | None = None,
 ) -> ElicitationResult | None:
     """
     Production ``request_elicitation`` for the agy interaction bridge.
@@ -3106,6 +3141,8 @@ async def _request_agy_elicitation(
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param elicitation_id: Deterministic agy elicitation id.
     :param params: The web-renderable elicitation params.
+    :param fallback_session_id: Session to host the card when ``session_id``
+        rejects it with a 4xx (a sub-agent's parent), or ``None``.
     :returns: The parsed :class:`ElicitationResult`, or ``None`` on
         timeout / rejection / malformed body.
     """
@@ -3117,6 +3154,17 @@ async def _request_agy_elicitation(
     )
     if response is None:
         return None
+    if response.status_code >= 400 and fallback_session_id is not None:
+        _logger.info(
+            "Antigravity sub-agent session rejected its card (status=%s); asking in "
+            "session %s instead: elicitation_id=%s",
+            response.status_code,
+            fallback_session_id,
+            elicitation_id,
+        )
+        return await _request_agy_elicitation(
+            client, fallback_session_id, elicitation_id=elicitation_id, params=params
+        )
     if response.status_code >= 400:
         _logger.warning(
             "Antigravity elicitation hook rejected request (likely a misconfigured "
@@ -3529,14 +3577,26 @@ async def run_reader_with_bridge(
         timeout=httpx.Timeout(_READER_CLIENT_TIMEOUT_SECONDS),
     ) as client:
 
-        async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> None:
+        async def _drive_bridge(
+            cascade_id: str,
+            port: int,
+            pending: PendingInteraction,
+            *,
+            session_id: str,
+            fallback_session_id: str | None,
+            inject_tui: Callable[[list[str]], Awaitable[None]] | None,
+        ) -> None:
             """Drive the interaction bridge for one WAITING interaction."""
 
             async def _request_elicitation(
                 eid: str, params: ElicitationRequestParams
             ) -> ElicitationResult | None:
                 return await _request_agy_elicitation(
-                    client, current["session_id"], elicitation_id=eid, params=params
+                    client,
+                    session_id,
+                    elicitation_id=eid,
+                    params=params,
+                    fallback_session_id=fallback_session_id,
                 )
 
             async def _get_steps() -> list[dict[str, object]]:
@@ -3548,12 +3608,40 @@ async def run_reader_with_bridge(
                 port=port,
                 get_steps=_get_steps,
                 request_elicitation=_request_elicitation,
+                inject_tui=inject_tui,
+            )
+
+        async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> None:
+            await _drive_bridge(
+                cascade_id,
+                port,
+                pending,
+                session_id=current["session_id"],
+                fallback_session_id=None,
                 # Bind the injector to THIS reader's bridge dir. The default
                 # resolves it from the harness spawn env, which the runner process
                 # hosting this reader does not carry — that failed every web
                 # approval and left agy's own prompt open in the pane.
                 inject_tui=tui_injector_for(bridge_dir),
             )
+
+        def _subagent_interactions(
+            child_session_id: str, fallback_session_id: str | None
+        ) -> OnPendingInteraction:
+            async def _on_child_pending(
+                cascade_id: str, port: int, pending: PendingInteraction
+            ) -> None:
+                # The only pane is the parent's, so a sub-agent is answered over RPC.
+                await _drive_bridge(
+                    cascade_id,
+                    port,
+                    pending,
+                    session_id=child_session_id,
+                    fallback_session_id=fallback_session_id,
+                    inject_tui=None,
+                )
+
+            return _on_child_pending
 
         # Cascades a prior rotation attempt failed to bind — the detector skips them
         # so a persistent rotation failure does not hot-loop detect→fail→detect.
@@ -3567,6 +3655,7 @@ async def run_reader_with_bridge(
                 on_pending_interaction=_on_pending,
                 skip_cascade_ids=frozenset(failed_rotations),
                 committed_steps_out=committed_steps_out,
+                subagent_interactions=_subagent_interactions,
             )
             if new_cascade_id is None:
                 # The reader body ended on its own (cancelled / bounded stop): done.
