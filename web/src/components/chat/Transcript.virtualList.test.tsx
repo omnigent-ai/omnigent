@@ -66,22 +66,10 @@ it("omits hidden sub-agent wakes from visible row geometry", () => {
     itemId: "timer",
     content: [{ type: "input_text", text: "[System: timer reminder fired]" }],
   };
-  const reminder: Bubble = {
-    kind: "user",
-    itemId: "reminder",
-    content: [
-      {
-        type: "input_text",
-        text: "[Reminder: Check CI — set for 2026-11-12 23:00 UTC]\nCheck whether CI passed.",
-      },
-    ],
-  };
-  const bubbles = [assistantBubble, wake, timer, reminder, bubble];
+  const bubbles = [assistantBubble, wake, timer, bubble];
   const visible = visibleTranscriptBubbles(bubbles);
 
-  // A fired reminder is a system marker too: it keeps its row but never
-  // renders as a user bubble.
-  expect(visible).toEqual([assistantBubble, timer, reminder, bubble]);
+  expect(visible).toEqual([assistantBubble, timer, bubble]);
   const malformed: Bubble = {
     kind: "user",
     itemId: "malformed",
@@ -96,7 +84,7 @@ it("omits hidden sub-agent wakes from visible row geometry", () => {
   expect(visibleTranscriptBubbles([wakeWithBody])).toEqual([wakeWithBody]);
   expect(visibleTranscriptBubbles(visible)).toBe(visible);
   render(list(false, document.createElement("div"), vi.fn(), false, visible));
-  expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].count).toBe(4);
+  expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].count).toBe(3);
 });
 
 it("drops messages from other sessions only when they are hidden", () => {

@@ -624,7 +624,7 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
         }
     from datetime import UTC, datetime
 
-    from omnigent.tools.builtins.scheduled_tasks import resolve_reminder_time
+    from omnigent.tools.builtins.scheduled_tasks import reminder_title, resolve_reminder_time
 
     # Resolve the time exactly as the tool will, so padding or a long fraction in
     # the raw argument can't hide the moment being approved.
@@ -637,12 +637,17 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
         when = f"at {resolved:%Y-%m-%d %H:%M} UTC"
     else:
         when = f"{args['delay_seconds']} seconds after approval, rounded up to the next minute"
+    # The title is normalized exactly as the tool will, so the approver sees the
+    # eventual headline rather than a raw argument that could read differently.
+    title = reminder_title(args.get("title"))
+    title_line = f"Title: {title}\n" if title else ""
     # Quote every line, so a multiline message can't pass for the prompt's own text.
     quoted = "\n".join(f"> {line}" for line in message.splitlines())
     return {
         "result": "ASK",
         "reason": (
             f"Agent wants to set a reminder for this session {when}.\n"
+            f"{title_line}"
             "When it fires, this message is sent into the session as a new turn, "
             "even if nobody is watching (each line quoted with '> '):\n"
             f"{quoted}\n"
