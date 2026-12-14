@@ -4797,6 +4797,21 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     stored = {s: conversations.get_conversation(s) for s in (plain, solo_role, hidden_role)}
     assert all(row is not None and row.project_id == project_id for row in stored.values())
 
+    # Deleting the project archives and unfiles each family in one request, a role's included.
+    writer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=ALICE, name="Writer", agent_id=IDENTITY_AGENT_ID
+    )
+    leaving_role = await _filed_session(on, project_id, project_identity_id=writer.id)
+    unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
+    deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
+    assert deleting.status_code == 200, deleting.text
+    left = conversations.get_conversation(leaving_role)
+    assert left is not None and left.archived and left.project_id is None
+    # Archiving a representative unfiles its family, so a live role sibling still holds it.
+    holding = await on.patch(f"/v1/sessions/{plain}", json=unfile, headers=HEADERS)
+    assert holding.status_code == 409, holding.text
+    assert {m.project_id for m in conversations.get_session_family(plain)} == {project_id}
+
     # With Factory off, the same moves succeed within the route's statement budget.
     off = client_for(Feature.SIBLING_SESSIONS.value)
     with recorded_statements(db_uri) as statements:

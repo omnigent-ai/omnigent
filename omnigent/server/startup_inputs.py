@@ -55,6 +55,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     ConversationStore,
     DeliveryClaim,
+    LabelChange,
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
@@ -113,6 +114,17 @@ def _unlinked_manager_input(app: Any, conv: Any) -> bool:
     # Factory switched off while the sandbox started: the prompt is failed, and the next poll
     # with Factory on replaces the session so its first start carries any saved record.
     return task is None or task.state == "deleted" or manager_factory(app.state, task) is None
+
+
+class _StartupStopped(Exception):
+    """A stop cancelled the session's startup, so it settles the claimed input itself."""
+
+
+def _unless_stopped(startup: str | None) -> str | None:
+    """Keep the startup label as it is; refuse, rolling back the requeue, once a stop wrote it."""
+    if startup == "cancelled":
+        raise _StartupStopped
+    return startup
 
 
 class PendingInputRetryResult(NamedTuple):
@@ -321,30 +333,55 @@ class StartupInputContext:
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = await self.factory_cap_enabled(store, session_id, conversation=conversation)
-        transition = partial(
-            store.transition_pending_input,
-            session_id,
-            self.input_id,
-            expected="in_progress",
-            status="incomplete",
-            created_at=self.input_created_at,
-        )
-        if capped and self.factory_level_cap is not None:
+        claimed: list[bool] = []
+
+        def transition(**changes: Any) -> bool:
+            won = store.transition_pending_input(
+                session_id,
+                self.input_id,
+                expected="in_progress",
+                status="incomplete",
+                created_at=self.input_created_at,
+                **changes,
+            )
+            claimed[:] = [won]
+            return won
+
+        try:
+            if capped and self.factory_level_cap is not None:
+                try:
+                    won = await write_with_input_cap(
+                        store,
+                        session_id,
+                        self.input_id,
+                        self.factory_level_cap,
+                        transition,
+                    )
+                except OmnigentError as error:
+                    if error.code != ErrorCode.FACTORY_ROUTER_UNAVAILABLE:
+                        raise
+                    self.deferred = True
+                    return False
+            else:
+                won = await to_thread_joined(transition)
+        except BaseException:
+            # A cancel can land after this claim committed: put back only the input it won,
+            # unless a stop cancelled the session's startup, which settles that input itself.
+            won_claim = bool(claimed) and claimed[-1]
             try:
-                won = await write_with_input_cap(
-                    store,
-                    session_id,
+                if won_claim:
+                    await self._requeue_unless_stopped(store, session_id)
+            except _StartupStopped:
+                pass  # The stop that cancelled startup settles this input.
+            except Exception:
+                # The original cancel or error still propagates; this input expires as before.
+                _logger.warning(
+                    "Could not requeue input %s for session %s",
                     self.input_id,
-                    self.factory_level_cap,
-                    transition,
+                    session_id,
+                    exc_info=True,
                 )
-            except OmnigentError as error:
-                if error.code != ErrorCode.FACTORY_ROUTER_UNAVAILABLE:
-                    raise
-                self.deferred = True
-                return False
-        else:
-            won = await to_thread_joined(transition)
+            raise
         if won and self.factory_level_cap is not None and not capped:
             # Caps were switched off while the capped input waited, so it fails, not runs uncapped.
             await self._unclaim(store, session_id)
@@ -374,6 +411,18 @@ class StartupInputContext:
         if self.submitted:
             start_fire_stage("prompt_send", session_id=session_id)
         return self.submitted
+
+    async def _requeue_unless_stopped(self, store: ConversationStore, session_id: str) -> None:
+        """Put the input back unless a stop cancelled startup, in one conversation-locked write."""
+        await to_thread_joined(
+            store.transition_pending_input,
+            session_id,
+            self.input_id,
+            expected="incomplete",
+            status="in_progress",
+            created_at=self.input_created_at,
+            label_change=LabelChange(STARTUP_LABEL, _unless_stopped),
+        )
 
     async def _unclaim(self, store: ConversationStore, session_id: str) -> None:
         """Put the unsent input back in the queue, so it fails or waits as if never claimed."""

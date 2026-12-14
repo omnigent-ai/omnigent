@@ -49,6 +49,9 @@ from tests.e2e.conftest import (
 )
 from tests.e2e.helpers import final_assistant_text
 
+# The runner-compat CI pins an older runner; this needs 0.26.0's waits on rate-limited sends.
+pytestmark = pytest.mark.min_runner_version("0.26.0")
+
 # How long the write stays rate limited, counted from the first refused request.
 _LIMIT_WINDOW_S = 20.0
 _RETRY_AFTER_S = 3

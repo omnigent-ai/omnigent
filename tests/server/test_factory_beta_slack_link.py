@@ -1043,6 +1043,81 @@ async def test_failed_unlink_holds_its_claim_until_retry(make: Any) -> None:
     assert app.state.scheduled_task_store.get(task.id) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheduler_running", [True, False])
+async def test_unlink_leaves_a_long_run_history_to_a_running_scheduler(
+    make: Any, db_uri: str, scheduler_running: bool
+) -> None:
+    """With the persistent scheduler running, its purge clears a watcher's history, not Unlink."""
+    from unittest.mock import Mock
+
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    app, client, project, binding, task = await _manager(make)
+    if scheduler_running:
+        app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
+    tasks = app.state.scheduled_task_store
+    runs = 500
+    for index in range(runs):
+        tasks.create_run(uuid.uuid4().hex, task.id, "succeeded", index)
+    page = tasks._deleted_task_purge_batch_size
+    with recorded_statements(db_uri) as statements:
+        unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert unlinked.status_code == 200, unlinked.text
+    assert _claim(app) is None
+    run_deletes = [
+        sql
+        for sql in statements
+        if is_write_statement(sql)
+        and sql.lstrip().upper().startswith("DELETE FROM SCHEDULED_TASK_RUNS")
+    ]
+    if not scheduler_running:
+        # Nothing would purge it later, so Unlink drains the history itself, as before.
+        assert len(run_deletes) == runs // page
+        assert tasks.get(task.id) is None
+        return
+    # One purge page, one batched delete; on main the request purged every page.
+    assert len(run_deletes) == 1
+    assert tasks.get(task.id).state == "deleted"
+    assert len(tasks.list_runs(task.id, limit=runs)[0]) == runs - page
+
+    # The scheduler's existing deleted-task purge finishes the history, a page per pass.
+    cursor = None
+    for _ in range(runs // page + 2):
+        cursor = tasks.purge_deleted_tasks(after=cursor)
+        if tasks.get(task.id) is None:
+            break
+    assert tasks.get(task.id) is None
+    assert tasks.list_runs(task.id, limit=runs)[0] == []
+
+
+@pytest.mark.asyncio
+async def test_unlink_deferring_history_keeps_its_grant_cleanup_outcome(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leaving history to the scheduler doesn't turn a grant cleanup failure into a 409."""
+    from unittest.mock import Mock
+
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+
+    app, client, project, binding, _task = await _manager(make)
+    app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("permission store unavailable")
+
+    # The permission store is down for every grant cleanup path.
+    permissions = app.state.factory.slack_manager_permissions
+    for method in ("delete_for_scheduled_task", "list_for_scheduled_task"):
+        monkeypatch.setattr(permissions, method, refuse)
+    unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert unlinked.status_code == 200, unlinked.text
+    assert _claim(app) is None
+    audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+    assert "manager_removed_grant_cleanup_failed" in [event["action"] for event in audit]
+
+
 def _features(app: FastAPI, features: str) -> None:
     from omnigent.server.feature_flags import resolve_feature_flags
 

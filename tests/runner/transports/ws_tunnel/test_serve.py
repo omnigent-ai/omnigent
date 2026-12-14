@@ -346,7 +346,7 @@ def _upgrade_429(retry_after: str | None = None) -> InvalidStatus:
 
 
 async def _reconnect_sleeps(
-    monkeypatch: pytest.MonkeyPatch, outcomes: list[object]
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[object], **serve_kwargs: Any
 ) -> list[float]:
     """Run the reconnect loop over *outcomes* and return each reconnect wait."""
     sleeps: list[float] = []
@@ -365,6 +365,7 @@ async def _reconnect_sleeps(
             server_url="http://127.0.0.1:8000",
             runner_id="runner_scripted",
             runner_version="0.1.0",
+            **serve_kwargs,
         )
     return sleeps
 
@@ -443,6 +444,47 @@ async def test_serve_tunnel_backs_off_past_a_repeated_short_rate_limit_hint(
     sleeps = await _reconnect_sleeps(monkeypatch, [_upgrade_429("1")] * 5)
     # The larger of the 1 s hint and half the doubling step (1, 2, 4, 8, 16 s).
     assert sleeps == [1.0, 1.0, 2.0, 4.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_keeps_hinted_redials_near_the_hint_during_a_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While a turn is in flight a hinted backoff stops doubling at 10 s.
+
+    The server holds a turn for its lost runner only through its grace, so the
+    runner comes back soon after a long limit lifts. Out of a turn, or without a
+    hint, the backoff still doubles toward a minute.
+    """
+    hinted = [_upgrade_429("1")] * 7
+    in_turn = await _reconnect_sleeps(monkeypatch, hinted, turn_in_flight=lambda: True)
+    out_of_turn = await _reconnect_sleeps(monkeypatch, hinted, turn_in_flight=lambda: False)
+    unhinted = await _reconnect_sleeps(
+        monkeypatch, [_upgrade_429()] * 7, turn_in_flight=lambda: True
+    )
+    # Half the doubling step (1, 2, 4, 8, then 10 s in a turn or 16, 32, 60 s out of one),
+    # never under the 1 s hint.
+    assert in_turn == [1.0, 1.0, 2.0, 4.0, 5.0, 5.0, 5.0]
+    assert out_of_turn == [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    assert unhinted == [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_keeps_hinted_redials_near_the_hint_while_events_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Events still waiting to reach the server count as a turn in flight."""
+
+    class _Dispatcher:
+        has_pending = True
+
+    sleeps = await _reconnect_sleeps(
+        monkeypatch,
+        [_upgrade_429("1")] * 7,
+        event_dispatcher=_Dispatcher(),
+        turn_in_flight=lambda: False,
+    )
+    assert sleeps[-1] == 5.0
 
 
 @pytest.mark.asyncio
