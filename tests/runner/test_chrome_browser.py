@@ -2862,6 +2862,8 @@ async def test_a_hit_test_runs_the_desktops_script_in_an_isolated_world_of_the_s
     built = [expression for _context, expression in _evaluations(chrome)[1:]]
     assert built[0] == "__omnigentDesignScripts.hitTest(12.0, 34.5)"
     assert {context for context, _expression in _evaluations(chrome)} == {101}
+    # Chrome itself stops a script still running at the deadline.
+    assert {call["timeout"] for call in chrome.sent("Runtime.evaluate")} == {2000}
     await _finish(viewer, task)
 
 

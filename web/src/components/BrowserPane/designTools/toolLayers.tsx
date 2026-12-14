@@ -198,11 +198,15 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
     }
   };
   // The wheel moved the page under a pointer that stayed put: once it rests, the outline
-  // follows what's under the pointer now.
+  // follows what's under the pointer now. A move meanwhile asks for itself, so the wait ends.
   const settleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stopSettling = () => {
+    if (settleRef.current !== null) clearTimeout(settleRef.current);
+    settleRef.current = null;
+  };
   const hoverAfterWheel = (event: { clientX: number; clientY: number }) => {
     const point = { clientX: event.clientX, clientY: event.clientY };
-    if (settleRef.current !== null) clearTimeout(settleRef.current);
+    stopSettling();
     settleRef.current = setTimeout(() => {
       settleRef.current = null;
       void updateHoverRef.current(point);
@@ -267,7 +271,10 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
         data-testid="annotate-layer"
         className={cn(LAYER_Z, "fixed", picked ? "cursor-default" : "cursor-crosshair")}
         style={{ left: rect.left, top: rect.top, width: rect.width, height: rect.height }}
-        onPointerMove={(event) => void updateHover(event)}
+        onPointerMove={(event) => {
+          stopSettling();
+          void updateHover(event);
+        }}
         onClick={pick}
         onWheel={(event) => {
           if (picked || !session) return;

@@ -71,8 +71,11 @@ export function componentsScript(key) {
  * For the page's own world, where React keeps an element's fiber (`__reactFiber$…`, or
  * `__reactInternalInstance$…` before React 17) on the node: answers each component question
  * with the names of the components round its target, the nearest first, as a JSON string (an
- * object wouldn't cross to the tools' world). Run once per document, the first time Annotate
- * asks there. ES5, and nothing kept but its listener.
+ * object wouldn't cross to the tools' world). Only a development build is named, as the
+ * desktop's bridge does: its fibers carry `_debugOwner`, and a production build's names are
+ * mangled ("Xe"), which would mislead the agent. The target is the event's first node, inside
+ * any open shadow root, not the host it's retargeted to. Run once per document, the first time
+ * Annotate asks there. ES5, and nothing kept but its listener.
  */
 export const COMPONENT_PROBE_JS =
   "(function () { if (window.__omnigentComponentProbe) return; " +
@@ -88,8 +91,10 @@ export const COMPONENT_PROBE_JS =
   "if (typeof type === 'object') return type.displayName || nameOf(type.render, depth + 1) || nameOf(type.type, depth + 1); " +
   "return null; } " +
   `window.addEventListener(${JSON.stringify(QUERY_EVENT)}, function (event) { var names = []; ` +
-  "try { var node = event.target; var fiber = null; " +
-  "for (var step = 0; node && step < 25 && !fiber; step++, node = node.parentNode) fiber = fiberOf(node); " +
+  "try { var path = typeof event.composedPath === 'function' ? event.composedPath() : []; " +
+  "var node = path[0] || event.target; var fiber = null; " +
+  "for (var step = 0; node && step < 25 && !fiber; step++, node = node.parentNode || node.host) fiber = fiberOf(node); " +
+  "if (fiber && !('_debugOwner' in fiber)) fiber = null; " +
   `for (var hop = 0; fiber && hop < 400 && names.length < ${NAMES_MAX}; hop++, fiber = fiber['return']) { ` +
   "var name = nameOf(fiber.type, 0); " +
   "if (typeof name === 'string' && named.test(name) && !skip.test(name) && names.indexOf(name) < 0) names.push(name); } " +

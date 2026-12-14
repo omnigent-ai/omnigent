@@ -604,6 +604,33 @@ describe("ChromeBrowserDesignTools Annotate", () => {
     );
   });
 
+  it("drops the wait for the wheel to rest once the pointer moves on", async () => {
+    const { design } = fakeHost();
+    render(<Pane design={design} />);
+    await openAnnotate();
+    await hover(130, 82);
+    expect(await screen.findByText(/button "Save"/)).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.wheel(screen.getByTestId("annotate-layer"), {
+        clientX: 130,
+        clientY: 82,
+        deltaY: 10,
+      });
+    });
+    // Moved off the button before the wheel rests: what's under the pointer now is nothing.
+    await hover(600, 380);
+    expect(screen.queryByText(/button "Save"/)).toBeNull();
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, WHEEL_SETTLE_MS + 50);
+      });
+    });
+
+    // The point the wheel turned at isn't asked about again over the newer one.
+    expect(screen.queryByText(/button "Save"/)).toBeNull();
+  });
+
   it("follows the page under a still pointer once the wheel rests", async () => {
     const { design, asked, page } = fakeHost();
     render(<Pane design={design} />);

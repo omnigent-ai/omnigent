@@ -89,19 +89,32 @@ _OPENER_PAGE = (
     "</script></body></html>"
 )
 _EMPTY_MARKUP = "<html><head></head><body></body></html>"
-# A button with its words in a span, rendered by components as React keeps them: a fiber
-# on the node, its `return` chain through a forwardRef, a context provider and a minified one.
+# Buttons rendered by components as React keeps them: a fiber on the node and its `return`
+# chain. Save's is a development build's (`_debugOwner` on each fiber), through a forwardRef,
+# a context provider and a minified name, with its words in a span. Pay's is a production
+# build's, whose mangled names mean nothing. Share's is inside an open shadow root.
 _ANNOTATE_PAGE = (
     '<html><head><title>Annotate</title></head><body style="margin: 0">'
     '<button id=save data-testid=save-order style="position: absolute; left: 100px; '
     'top: 100px; width: 200px; height: 50px"><span>Save</span></button>'
+    '<button id=pay style="position: absolute; left: 100px; top: 200px; width: 200px; '
+    'height: 50px">Pay</button>'
+    '<div id=widget style="position: absolute; left: 100px; top: 300px; width: 200px; '
+    'height: 50px"></div>'
     "<script>"
-    "function Toolbar() {} function a() {} function SaveButton() {}"
-    "var toolbar = { type: Toolbar, return: null };"
-    "var minified = { type: a, return: toolbar };"
-    "var provider = { type: { $$typeof: 1, _context: {} }, return: minified };"
-    "var field = { type: { $$typeof: 2, render: SaveButton }, return: provider };"
-    "document.getElementById('save')['__reactFiber$test'] = { type: 'button', return: field };"
+    "function dev(type, parent) { return { type: type, return: parent, _debugOwner: null }; }"
+    "function Toolbar() {} function a() {} function SaveButton() {} function ShareButton() {}"
+    "var toolbar = dev(Toolbar, null);"
+    "var provider = dev({ $$typeof: 1, _context: {} }, dev(a, toolbar));"
+    "var field = dev({ $$typeof: 2, render: SaveButton }, provider);"
+    "document.getElementById('save')['__reactFiber$test'] = dev('button', field);"
+    "function Xe() {} function Qt() {}"
+    "document.getElementById('pay')['__reactFiber$test'] = "
+    "{ type: 'button', return: { type: Xe, return: { type: Qt, return: null } } };"
+    "var shadow = document.getElementById('widget').attachShadow({ mode: 'open' });"
+    "shadow.innerHTML = '<button style=\"width: 100%; height: 100%\">Share</button>';"
+    "shadow.querySelector('button')['__reactFiber$test'] = "
+    "dev('button', dev(ShareButton, null));"
     "</script></body></html>"
 )
 
@@ -490,6 +503,23 @@ async def test_real_chrome_answers_annotate_from_an_isolated_world_and_the_pages
     # minified name.
     assert answer("d3") == {"components": ["SaveButton", "Toolbar"]}
     assert await _evaluate_in(real_chrome, tab_id, probe) == "boolean undefined"
+
+    async def components_at(x: int, y: int, request: str) -> object:
+        viewer.say(type="design", id=f"{request}-hit", op="hit_test", x=x, y=y)
+        await poll_until_async(lambda: answer(f"{request}-hit") is not None, timeout_s=10)
+        hit = answer(f"{request}-hit")
+        assert isinstance(hit, dict)
+        viewer.say(type="design", id=request, op="react", key=hit["key"])
+        await poll_until_async(
+            lambda: any(message["id"] == request for message in viewer.of_type("design_result")),
+            timeout_s=10,
+        )
+        return answer(request)
+
+    # A production build's mangled names aren't components the agent could look for.
+    assert await components_at(150, 225, "d4") is None
+    # Inside an open shadow root, the element picked, not the host it's retargeted to.
+    assert await components_at(150, 325, "d5") == {"components": ["ShareButton"]}
 
     viewer.disconnect()
     await asyncio.wait_for(bridge, timeout=10)

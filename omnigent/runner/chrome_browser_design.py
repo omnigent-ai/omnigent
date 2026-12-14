@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 # The operations a runner answers, named in ``ready`` so a viewer offers only those.
 DESIGN_OPS: Final[tuple[str, ...]] = ("hit_test", "react")
+# Longer than a page script takes, unless the page is stuck (paused in DevTools, or busy).
+DESIGN_DEADLINE_S: Final[float] = 2.0
 
 _DESIGN_WORLD: Final[str] = "omnigent-design-tools"
 _DESIGN_GLOBAL: Final[str] = "__omnigentDesignScripts"
@@ -173,7 +175,12 @@ class DesignWorld:
             return context_id, self._documents
 
     async def _evaluate(self, session_id: str, context_id: int | None, expression: str) -> object:
-        params: dict[str, Any] = {"expression": expression, "returnByValue": True}
+        # Chrome stops the script at the deadline too, rather than leaving it running unheard.
+        params: dict[str, Any] = {
+            "expression": expression,
+            "returnByValue": True,
+            "timeout": int(DESIGN_DEADLINE_S * 1000),
+        }
         if context_id is not None:
             params["contextId"] = context_id
         result = await self._cdp.command("Runtime.evaluate", params, session_id=session_id)

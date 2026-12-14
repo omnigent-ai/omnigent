@@ -73,6 +73,7 @@ import httpx
 from fastapi import FastAPI, Query, WebSocket
 
 from omnigent.runner.chrome_browser_design import (
+    DESIGN_DEADLINE_S,
     DESIGN_OPS,
     DesignOpError,
     DesignWorld,
@@ -177,8 +178,7 @@ _AGENT_BUSY_NOTICE: Final[str] = "The agent is using this tab; your input was ig
 _AGENT_BUSY_NOTICE_INTERVAL_S: Final[float] = 3.0
 # Design requests a viewer may have running at once; it asks one at a time per kind.
 _MAX_DESIGN_REQUESTS: Final[int] = 4
-# Longer than a page script takes, unless the page is stuck (paused in DevTools, or busy).
-_DESIGN_DEADLINE_S: Final[float] = 2.0
+_DESIGN_DEADLINE_S: Final[float] = DESIGN_DEADLINE_S
 
 # Per session, the tab its viewer shows now, so the agent acts where the user looks.
 _shown_tabs: dict[str, str] = {}
