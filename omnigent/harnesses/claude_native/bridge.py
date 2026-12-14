@@ -121,7 +121,7 @@ from omnigent.inner.terminal_lifecycle import (
     TERMINAL_LAUNCH_ID_ENV,
     TERMINAL_LAUNCH_SESSION_ID_ENV,
 )
-from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native import bridge_labels, native_bridge_common, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
@@ -141,7 +141,7 @@ _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
 BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
 REQUEST_SESSION_ID_ENV_VAR = "HARNESS_CLAUDE_NATIVE_REQUEST_SESSION_ID"
-BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
+BRIDGE_ID_LABEL_KEY = bridge_labels.CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
 
 

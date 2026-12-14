@@ -545,6 +545,9 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
+    # Smart Routing creates start in automatic review, and the create field
+    # ``automatic_approval`` opts one out; absent on older servers, which ignore it.
+    smart_routing_automatic_approval: bool = True
     admin_view: bool = False
     # Session comments accept and preserve immutable PR coordinates.
     comment_anchor_metadata: bool = True
