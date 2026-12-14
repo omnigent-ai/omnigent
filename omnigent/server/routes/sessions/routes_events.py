@@ -3897,6 +3897,7 @@ def register_events_routes(
             conv = conv_after_wake
             _runner_needs_session_init = True
         runner_client = await _get_runner_client(session_id, runner_router, conversation=conv)
+        dispatch_conv = conv if runner_client is not None else None
         if runner_client is None:
             await refuse_forwarding_unavailable()
         # Managed-launch rendezvous: a ``host_type="managed"`` create
@@ -4464,10 +4465,13 @@ def register_events_routes(
                 "No runner bound for session",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
-        refreshed_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if refreshed_conv is None:
+        if dispatch_conv is None:
+            dispatch_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+        if dispatch_conv is None:
             raise _session_not_found()
-        conv = refreshed_conv
+        conv = dispatch_conv
         if human_input:
             await _end_run_pull_request_turn(request.app, session_id, conv.labels)
         # A human's next turn ends attribution from an earlier continuation.

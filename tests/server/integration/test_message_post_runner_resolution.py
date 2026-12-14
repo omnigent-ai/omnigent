@@ -23,11 +23,13 @@ pytestmark = pytest.mark.asyncio
 _RUNNER_ID = "runner_0123456789abcdef0123456789abcdef"
 
 
+@pytest.mark.parametrize("initially_missing", [False, True])
 async def test_message_post_resolves_runner_without_rereading_session(
     client: httpx.AsyncClient,
     app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    initially_missing: bool,
 ) -> None:
     """The runner resolution gets the handler's row, so it runs no session read of its own.
 
@@ -51,8 +53,20 @@ async def test_message_post_resolves_runner_without_rereading_session(
     statements_per_resolution: list[int] = []
     resolver_kwargs: list[dict[str, Any]] = []
     statements: list[str] = []
+    timeline: list[str] = []
+    original_read = SqlAlchemyConversationStore.get_conversation
+
+    def record_read(self: SqlAlchemyConversationStore, conversation_id: str, **kwargs: Any) -> Any:
+        if conversation_id == conversation.id:
+            timeline.append("read")
+        return original_read(self, conversation_id, **kwargs)
+
+    def forward(_request: httpx.Request) -> httpx.Response:
+        timeline.append("forward")
+        return httpx.Response(202, json={})
+
     fake_runner = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={})),
+        transport=httpx.MockTransport(forward),
         base_url="http://runner",
     )
 
@@ -61,11 +75,15 @@ async def test_message_post_resolves_runner_without_rereading_session(
         routed = await _get_runner_client_impl(session_id, runner_router, **kwargs)
         statements_per_resolution.append(len(statements) - before)
         resolver_kwargs.append(kwargs)
+        timeline.append("route")
+        if initially_missing and len(resolver_kwargs) == 1:
+            return None
         return fake_runner if routed is not None else None
 
     def _count_statement(*event_args: Any) -> None:
         statements.append(event_args[2])
 
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", record_read)
     monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
     monkeypatch.setattr(sessions_module, "_get_runner_client", _resolve)
     event.listen(store._engine, "before_cursor_execute", _count_statement)
@@ -86,3 +104,13 @@ async def test_message_post_resolves_runner_without_rereading_session(
         kwargs.get("conversation") is not None for kwargs in resolver_kwargs
     )
     assert statements_per_resolution == [0] * len(statements_per_resolution)
+
+    first_route = timeline.index("route")
+    first_forward = timeline.index("forward")
+    if initially_missing:
+        # Recovery can rebind the session and must refresh the dispatch row.
+        last_route = max(index for index, item in enumerate(timeline) if item == "route")
+        assert "read" in timeline[last_route:first_forward]
+    else:
+        # Dispatch reuses the row that successfully resolved the runner.
+        assert "read" not in timeline[first_route:first_forward]
