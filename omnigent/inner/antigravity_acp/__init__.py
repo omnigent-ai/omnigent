@@ -101,6 +101,8 @@ ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
     system_prompt_meta=antigravity_system_prompt_meta,
     delegate_fs_writes=False,
     turn_error_text=antigravity_turn_error,
+    # agy rejects unknown model ids; answering on its default would mislabel the turn.
+    strict_model_selection=True,
 )
 
 __all__ = ["ANTIGRAVITY_ACP_EXTENSION"]
