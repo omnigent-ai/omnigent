@@ -232,6 +232,23 @@ def _row_to_host(row: SqlHost) -> Host:
     )
 
 
+# Columns :func:`_row_to_host` reads, for Core selects that skip ORM hydration.
+_HOST_ENTITY_COLUMNS = (
+    SqlHost.host_id,
+    SqlHost.name,
+    SqlHost.user_id,
+    SqlHost.status,
+    SqlHost.created_at,
+    SqlHost.updated_at,
+    SqlHost.sandbox_provider,
+    SqlHost.sandbox_id,
+    SqlHost.terminating_sandbox_id,
+    SqlHost.deleted_at,
+    SqlHost.account_generation,
+    SqlHost.configured_harnesses,
+)
+
+
 def hash_host_launch_token(token: str) -> str:
     """
     Digest a managed-host launch token for storage / lookup.
@@ -941,29 +958,86 @@ class HostStore:
             if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
         }
 
-    def list_hosts(self, user_id: str) -> list[Host]:
+    def list_hosts(self, user_id: str, *, online_since: int | None = None) -> list[Host]:
         """
-        List all hosts owned by a specific user.
+        List the hosts owned by a specific user.
 
         Returns both online and offline hosts, ordered by
         ``updated_at`` descending (most recently active first).
 
+        Reads the entity columns with a Core select rather than hydrating
+        ORM instances: a user can accumulate tens of thousands of stored
+        host rows, and ORM identity-map hydration dominated this call.
+
         :param user_id: User ID to filter by, e.g.
             ``"corey.zumar@databricks.com"``.
+        :param online_since: When set, return only rows whose stored
+            status is ``"online"`` and whose ``updated_at`` is at or after
+            this Unix epoch second, e.g. ``now - HOST_LIVENESS_TTL_S``.
+            ``None`` (default) returns every non-deleted row.
         :returns: List of :class:`Host` entities.
         """
-        with self._session("list_hosts") as session:
-            rows = (
-                session.query(SqlHost)
-                .filter(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.user_id == user_id,
-                    SqlHost.deleted_at.is_(None),
-                )
-                .order_by(SqlHost.updated_at.desc())
-                .all()
+        stmt = (
+            select(*_HOST_ENTITY_COLUMNS)
+            .with_hint(
+                SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", dialect_name="mysql"
             )
-            return [_row_to_host(row) for row in rows]
+            .where(
+                SqlHost.workspace_id == current_workspace_id(),
+                SqlHost.user_id == user_id,
+                SqlHost.deleted_at.is_(None),
+            )
+            .order_by(SqlHost.updated_at.desc())
+        )
+        if online_since is not None:
+            stmt = stmt.where(
+                SqlHost.status == encode_host_status("online"),
+                SqlHost.updated_at >= online_since,
+            )
+        with self._session("list_hosts") as session:
+            # Core execution on the session's connection: no ORM result processing.
+            rows = session.connection().execute(stmt).all()
+        harness_cache: dict[str, dict[str, HarnessAvailability] | None] = {}
+        hosts: list[Host] = []
+        for (
+            host_id,
+            name,
+            owner,
+            status,
+            created_at,
+            updated_at,
+            sandbox_provider,
+            sandbox_id,
+            terminating_sandbox_id,
+            deleted_at,
+            account_generation,
+            raw_harnesses,
+        ) in rows:
+            if raw_harnesses is None:
+                harnesses = None
+            else:
+                if raw_harnesses not in harness_cache:
+                    harness_cache[raw_harnesses] = _parse_configured_harnesses(raw_harnesses)
+                cached = harness_cache[raw_harnesses]
+                # Copy so no two returned hosts share one mutable map.
+                harnesses = None if cached is None else dict(cached)
+            hosts.append(
+                Host(
+                    host_id=host_id,
+                    name=name,
+                    user_id=owner,
+                    status=decode_host_status(status),
+                    created_at=created_at,
+                    updated_at=updated_at,
+                    sandbox_provider=sandbox_provider,
+                    sandbox_id=sandbox_id,
+                    terminating_sandbox_id=terminating_sandbox_id,
+                    deleted_at=deleted_at,
+                    account_generation=account_generation,
+                    configured_harnesses=harnesses,
+                )
+            )
+        return hosts
 
     def list_current_managed_sandbox_hosts_page(
         self,

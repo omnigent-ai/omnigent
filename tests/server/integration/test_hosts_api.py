@@ -295,6 +295,37 @@ async def test_list_hosts_reports_sandbox_provider_for_managed_host(
     assert hosts[0]["sandbox_provider"] == "modal"
 
 
+async def test_list_hosts_status_online_omits_offline_hosts(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """``?status=online`` lists only the connected host; the default lists both.
+
+    The stored offline row stands in for the long-dead hosts a heavy user
+    accumulates. An unknown status value is rejected rather than ignored.
+    """
+    app, registry, host_store, _cs = host_api_app
+    _comm = await _connect_host(app, registry)
+    host_store.upsert_on_connect("2f0c1d9e8b7a46c5a3e1f0d9c8b7a6e5", "old-laptop", "local")
+    host_store.set_offline("2f0c1d9e8b7a46c5a3e1f0d9c8b7a6e5")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        online = await client.get("/v1/hosts", params={"status": "online"})
+        every = await client.get("/v1/hosts")
+        bad = await client.get("/v1/hosts", params={"status": "offline"})
+
+    assert online.status_code == 200, online.text
+    assert [(h["host_id"], h["status"]) for h in online.json()["hosts"]] == [(_HOST_ID, "online")]
+    assert every.status_code == 200, every.text
+    assert {(h["host_id"], h["status"]) for h in every.json()["hosts"]} == {
+        (_HOST_ID, "online"),
+        ("2f0c1d9e8b7a46c5a3e1f0d9c8b7a6e5", "offline"),
+    }
+    # The filtered row is the same entry the default list returns for it.
+    (connected,) = [h for h in every.json()["hosts"] if h["host_id"] == _HOST_ID]
+    assert online.json()["hosts"][0] == connected
+    assert bad.status_code == 422, bad.text
+
+
 async def test_get_host_returns_details(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
 ) -> None:
