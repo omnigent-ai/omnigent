@@ -1,6 +1,7 @@
 import type * as ToastModule from "@/components/ui/toast";
 import type * as ClipboardModule from "@/lib/clipboard";
 import { projectHomePath } from "@/projectHome/projectHomeNavigation";
+import { supersededWriteError } from "@/lib/supersededWrite";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { conversationPage, setConversationMutedMock } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
@@ -803,6 +804,20 @@ describe("project folder inline rename", () => {
       ),
     );
     expect(folderHeader()).toBeInTheDocument();
+  });
+
+  it("says nothing when a newer rename replaced this one while it waited out a rate limit", async () => {
+    mocks.renameProject.mutateAsync.mockRejectedValueOnce(supersededWriteError());
+    renderSidebar();
+
+    fireEvent.doubleClick(folderHeader());
+    fireEvent.change(inlineInput(), { target: { value: "Sprint 43" } });
+    fireEvent.keyDown(inlineInput(), { key: "Enter" });
+
+    await waitFor(() => expect(mocks.renameProject.mutateAsync).toHaveBeenCalled());
+    // The header shows the committed name again while the newer rename owns the outcome.
+    await waitFor(() => expect(folderHeader()).toBeInTheDocument());
+    expect(mocks.showToast).not.toHaveBeenCalled();
   });
 
   it("leaves the chevron's double-click to the collapse toggle", () => {

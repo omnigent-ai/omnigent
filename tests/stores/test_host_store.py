@@ -23,13 +23,16 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import (
     HOST_LIVENESS_TTL_S,
     Host,
+    HostNameConflictError,
     HostStore,
     host_is_live,
 )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["ordinary", "subtree", "legacy-store", "cancel-notify"])
+@pytest.mark.parametrize(
+    "scenario", ["ordinary", "subtree", "legacy-store", "cancel-notify", "cancel-delete"]
+)
 async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_uri, scenario):
     # Real deletion pins SQL parity and cancellation after commits across database dialects.
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -66,6 +69,36 @@ async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_
             resume.set()
             await asyncio.gather(task, return_exceptions=True)
         return
+    if scenario == "cancel-delete":
+        # Cancelled while the worker is still deleting: the delete completes and
+        # its hooks run, and the caller gets the delete's result.
+        started, resume = threading.Event(), threading.Event()
+        notified = []
+        store.on_delete(notified.extend)
+        root = store.create_conversation(labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32})
+        delete_journals = store._delete_session_journals
+
+        def blocked_journal_delete(conversation_ids):
+            started.set()
+            assert resume.wait(15)
+            delete_journals(conversation_ids)
+
+        store._delete_session_journals = blocked_journal_delete
+        task = asyncio.create_task(store.delete_conversation(root.id))
+        try:
+            assert await asyncio.to_thread(started.wait, 15)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert notified == []
+            resume.set()
+            assert await task is True
+            assert store.get_conversation(root.id) is None
+            assert [item.id for item in notified] == [root.id]
+        finally:
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+        return
     statements = []
     notified = []
     for hooked in (False, True):
@@ -73,12 +106,9 @@ async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_
         if scenario == "subtree":
             store.create_conversation(parent_conversation_id=root.id)
         unregister = store.on_delete(notified.extend) if hooked else lambda: None
-        scheduled = []
-        asyncio.get_running_loop().call_soon(scheduled.append, "rescheduled")
         try:
             with recorded_statements(engines=[store._engine, store._conv_engine]) as sql:
                 assert await store.delete_conversation(root.id)
-            assert scheduled == [], "ordinary deletion added an awaited thread hop"
         finally:
             unregister()
         statements.append(sql)
@@ -510,6 +540,50 @@ def test_upsert_updates_existing_host_on_reconnect(
 
     assert updated.host_id == "ebfb0eac338c147444dc6dbf3f0503fc"
     assert updated.status == "online"
+
+
+def test_known_host_rename_rejects_live_name_and_keeps_existing_row(host_store: HostStore) -> None:
+    first_id, second_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(first_id, "desk", "alice@example.test")
+    original = host_store.upsert_on_connect(second_id, "laptop", "alice@example.test")
+
+    with pytest.raises(HostNameConflictError, match="already used by another host"):
+        host_store.upsert_on_connect(second_id, "desk", "alice@example.test")
+
+    assert host_store.get_host(second_id) == original
+    assert host_store.get_host(first_id).name == "desk"
+    renamed = host_store.upsert_on_connect(second_id, "tablet", "alice@example.test")
+    assert renamed.name == "tablet"
+    assert host_store.get_host(second_id).name == "tablet"
+
+
+def test_known_host_reown_rejects_name_held_by_new_owner(host_store: HostStore) -> None:
+    first_id, second_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(first_id, "desk", "alice@example.test")
+    original = host_store.upsert_on_connect(second_id, "tablet", "bob@example.test")
+
+    with pytest.raises(HostNameConflictError, match="already used by another host"):
+        host_store.upsert_on_connect(
+            second_id, "desk", "alice@example.test", allow_host_id_reown=True
+        )
+
+    assert host_store.get_host(second_id) == original
+
+
+def test_new_host_rejects_name_held_by_tombstone(host_store: HostStore, db_uri: str) -> None:
+    old_id, new_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(old_id, "retired", "alice@example.test")
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost).where(SqlHost.host_id == old_id).values(deleted_at=now_epoch())
+        )
+        session.commit()
+
+    with pytest.raises(HostNameConflictError, match="host being deleted"):
+        host_store.upsert_on_connect(new_id, "retired", "alice@example.test")
+
+    assert host_store.get_host(new_id) is None
+    assert host_store.get_host(old_id, include_deleted=True).deleted_at is not None
 
 
 def test_upsert_persists_configured_harnesses(host_store: HostStore) -> None:

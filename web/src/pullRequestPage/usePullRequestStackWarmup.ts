@@ -165,6 +165,61 @@ async function heldOnFailure<T>(
   }
 }
 
+/** Read `options` ahead through `holdKey`'s host, which a failure holds. */
+function sendAhead<Data, Key extends QueryKey>(
+  queryClient: QueryClient,
+  holdKey: string,
+  options: QueryObserverOptions<Data, Error, Data, Data, Key> & { queryKey: Key },
+): Promise<Data> {
+  return heldOnFailure(queryClient, holdKey, options.queryKey, () =>
+    readAhead(queryClient, options.queryKey, () => queryClient.fetchQuery(options)),
+  );
+}
+
+/**
+ * The reads ahead of what `member`'s Changes shows at `revision`, its changed files and its
+ * patch, read through `holdKey`'s host under the keys its own view reads.
+ */
+export function changesReadsAhead(
+  queryClient: QueryClient,
+  {
+    member,
+    rank,
+    holdKey,
+    readSession,
+    revision,
+    admit,
+  }: {
+    member: string;
+    /** Its place among the reads ahead, nearest first. */
+    rank: number;
+    holdKey: string;
+    /** The session its view reads through. */
+    readSession: string;
+    revision: ReturnType<typeof pullRequestPatchRevision>;
+    /** Whether it may still be read, asked as each read starts. */
+    admit?: () => boolean;
+  },
+): StackWarmupRead[] {
+  const changesRead = <Data, Key extends QueryKey>(
+    changes: QueryObserverOptions<Data, Error, Data, Data, Key> & { queryKey: Key },
+  ): StackWarmupRead => ({
+    member,
+    phase: STACK_WARMUP_CHANGES_PHASE,
+    rank,
+    ...(admit ? { admit } : {}),
+    settled: () => fresh(queryClient, changes),
+    run: async () => {
+      await sendAhead(queryClient, holdKey, changes);
+      return [];
+    },
+  });
+  return [
+    changesRead(pullRequestChangedFilesQueryOptions(readSession, member, revision)),
+    changesRead(pullRequestDiffQueryOptions(readSession, member, revision)),
+  ];
+}
+
 /** The session `url`'s reads go through: in a session-free view, the session that links it. */
 export function stackWarmupHostOf(context: PullRequestQueryContext, url: string): string {
   return (
@@ -205,27 +260,7 @@ export function stackWarmupReads(
       sessionFree: context.sessionFree,
     });
     const holdKey = stackWarmupHostOf(context, url);
-    const admit = admits ? { admit: () => admits(url) } : {};
-    const send = <Data, Key extends QueryKey>(
-      options: QueryObserverOptions<Data, Error, Data, Data, Key> & { queryKey: Key },
-    ) =>
-      heldOnFailure(queryClient, holdKey, options.queryKey, () =>
-        readAhead(queryClient, options.queryKey, () => queryClient.fetchQuery(options)),
-      );
-    /** One read of what a member's Changes shows, its files or its patch, once it has details. */
-    const changesRead = <Data, Key extends QueryKey>(
-      changes: QueryObserverOptions<Data, Error, Data, Data, Key> & { queryKey: Key },
-    ): StackWarmupRead => ({
-      member: url,
-      phase: STACK_WARMUP_CHANGES_PHASE,
-      rank,
-      ...admit,
-      settled: () => fresh(queryClient, changes),
-      run: async () => {
-        await send(changes);
-        return [];
-      },
-    });
+    const admit = admits ? () => admits(url) : undefined;
     const options = pullRequestInfoQueryOptions(context, { prUrl: url });
     // The details read's recovery episode belongs to the member's own view.
     const recoveryKey = hashKey(options.queryKey);
@@ -235,14 +270,14 @@ export function stackWarmupReads(
       member: url,
       phase: STACK_WARMUP_DETAILS_PHASE,
       rank,
-      ...admit,
+      ...(admit ? { admit } : {}),
       settled: () => leftToItsView() || fresh(queryClient, options),
       run: async () => {
         if (leftToItsView()) return [];
         let answer: PullRequestInfo;
         try {
           // One attempt: the host's hold paces any read ahead again.
-          answer = await send({ ...options, retry: false });
+          answer = await sendAhead(queryClient, holdKey, { ...options, retry: false });
         } catch (error) {
           // A failure only this read counted leaves the view's episode unstarted.
           if (isHostTransportError(error) && hostTransportFailures(recoveryKey) === 1) {
@@ -252,11 +287,14 @@ export function stackWarmupReads(
         }
         const { pr } = answer;
         if (!pr || !readSession) return [];
-        const revision = pullRequestPatchRevision(pr);
-        return [
-          changesRead(pullRequestChangedFilesQueryOptions(readSession, url, revision)),
-          changesRead(pullRequestDiffQueryOptions(readSession, url, revision)),
-        ];
+        return changesReadsAhead(queryClient, {
+          member: url,
+          rank,
+          holdKey,
+          readSession,
+          revision: pullRequestPatchRevision(pr),
+          admit,
+        });
       },
     };
   };

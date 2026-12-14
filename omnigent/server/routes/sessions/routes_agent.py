@@ -201,13 +201,17 @@ def register_agent_routes(
             and host_registry is not None
             and native_coding_agent_for_agent_name(agent.name) is not None
         ):
-            normalized = host_interactive_shells_for_request(
+            # A host on another replica is detected from the host store, a DB read.
+            normalized = await asyncio.to_thread(
+                host_interactive_shells_for_request,
                 conv.host_id,
                 host_registry=host_registry,
                 runner_router=runner_router or get_server_runner_router(),
             )
             terminals_override = normalized or None
-        result = _to_agent_object(
+        # On a cache miss the spec load reads the bundle from the artifact store.
+        result = await asyncio.to_thread(
+            _to_agent_object,
             agent,
             agent_cache,
             terminals_override=terminals_override,
@@ -541,10 +545,13 @@ def register_agent_routes(
             uses_tcp_egress,
         )
 
-        require_runtime_support(
+        routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+        # The wrong-replica check reads the host store; keep it off the event loop.
+        await asyncio.to_thread(
+            require_runtime_support,
             registry_services(selected_mcp_spec(spec, conv.labels)),
             tcp_egress_required=uses_tcp_egress(spec),
-            host_id=await asyncio.to_thread(routing_host_id, conv, conversation_store),
+            host_id=routed_host_id,
             runner_id=conv.runner_id,
             host_registry=getattr(request.app.state, "host_registry", None),
             tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
@@ -554,7 +561,8 @@ def register_agent_routes(
 
         # Idempotency: same bundle content = no-op
         if new_loc == agent.bundle_location:
-            return _to_agent_object(
+            return await asyncio.to_thread(
+                _to_agent_object,
                 agent,
                 agent_cache,
                 mcp_servers_editable=True,
@@ -567,7 +575,7 @@ def register_agent_routes(
                 "Artifact store not configured",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        artifact_store.put(new_loc, bundle_bytes)
+        await asyncio.to_thread(artifact_store.put, new_loc, bundle_bytes)
         if agent_store.supports_config_edit:
             updated = await asyncio.to_thread(
                 agent_store.update, agent.id, new_loc, user_id, description=spec.description
@@ -587,7 +595,8 @@ def register_agent_routes(
                 agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
             )
 
-        return _to_agent_object(
+        return await asyncio.to_thread(
+            _to_agent_object,
             updated,
             agent_cache,
             mcp_servers_editable=True,

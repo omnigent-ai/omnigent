@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from omnigent.runner import chrome_browser_profile
 from omnigent.runner.chrome_browser_profile import (
@@ -16,6 +17,7 @@ from omnigent.runner.chrome_browser_profile import (
     ChromeBrowserProfileSetup,
     ProfileStateReader,
     ProfileStatus,
+    address_prefix_matches,
     configured_profile_setup,
     parse_profile_setup,
     profile_status,
@@ -65,6 +67,92 @@ def test_first_setup_patterns_apply_only_until_setup_has_completed() -> None:
     assert (
         _SETTING.needs_setup("https://sso.example.com.evil.test/", setup_completed=False) is False
     )
+
+
+@pytest.mark.parametrize(
+    ("prefix", "url", "matches"),
+    [
+        ("https://sso.example.com/signin", "https://sso.example.com/signin?next=%2F", True),
+        ("https://sso.example.com/signin", "https://sso.example.com/signin/mfa", True),
+        ("https://sso.example.com/signin", "https://sso.example.com/settings", False),
+        # A bare origin ends at its host, so a look-alike host never matches.
+        ("https://sso.example.com", "https://sso.example.com/any", True),
+        ("https://sso.example.com", "https://sso.example.com?x=1", True),
+        ("https://sso.example.com", "https://sso.example.com", True),
+        ("https://sso.example.com", "https://sso.example.com.evil.test/", False),
+        ("https://sso.example.com", "https://sso.example.com:8443/", False),
+        ("https://sso.example.com/", "https://evil.test/?next=https://sso.example.com/", False),
+        # Plain addresses aren't patterns: regex characters match only themselves.
+        ("https://app.example.com/a.b", "https://app.example.com/aXb", False),
+        ("  ", "https://example.com/", False),
+        # A hand-built prefix that doesn't parse never matches, instead of raising.
+        ("https://[::1", "https://[::1]/", False),
+    ],
+)
+def test_address_prefixes_match_from_the_start_and_respect_the_host(
+    prefix: str, url: str, matches: bool
+) -> None:
+    assert address_prefix_matches(prefix, url) is matches
+
+
+def test_each_pattern_field_can_hold_plain_address_prefixes_instead_of_regexes() -> None:
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        setup_done_pattern="https://app.example.com/home",
+        setup_done_match="prefix",
+        needs_setup_patterns=["https://sso.example.com/signin", "https://sso.example.com/mfa("],
+        needs_setup_match="prefix",
+        first_setup_patterns=[r"https://idp\.example\.com/.*"],
+    )
+
+    assert setting.is_done_page("https://app.example.com/home?tab=1")
+    assert not setting.is_done_page("https://app.example.com/other")
+    assert setting.needs_setup("https://sso.example.com/mfa(1)", setup_completed=True)
+    assert not setting.needs_setup(
+        "https://sso.example.com.evil.test/signin", setup_completed=True
+    )
+    # Fields left as regexes keep full-match regex semantics.
+    assert setting.needs_setup("https://idp.example.com/x", setup_completed=False)
+    assert _SETTING.is_done_page("https://docs.example.com/home")
+    assert not _SETTING.is_done_page("https://docs.example.com/home/x")
+
+
+def test_a_bad_regex_is_rejected_only_where_the_field_is_a_regex() -> None:
+    with pytest.raises(ValidationError, match="setup_done_pattern isn't a valid regular"):
+        ChromeBrowserProfileSetup(setup_start_url="https://a.example.com/", setup_done_pattern="(")
+    # A prefix that would match every page, or none, is refused.
+    for bad in (
+        " ",
+        "h",
+        "https://",
+        "sso.example.com",
+        "ftp://files.example.com",
+        "https://[::1",
+    ):
+        with pytest.raises(ValidationError, match="needs http:// or https:// addresses"):
+            ChromeBrowserProfileSetup(
+                setup_start_url="https://a.example.com/",
+                needs_setup_patterns=[bad],
+                needs_setup_match="prefix",
+            )
+    with pytest.raises(ValidationError):
+        ChromeBrowserProfileSetup(
+            setup_start_url="https://a.example.com/", needs_setup_match="glob"
+        )
+
+
+def test_the_json_form_leaves_out_matching_still_at_its_regex_default() -> None:
+    assert _SETTING.to_json_object() == {
+        "setup_start_url": "https://accounts.example.com/signin",
+        "setup_done_pattern": r"https://docs\.example\.com/home",
+        "needs_setup_patterns": [r"https://accounts\.example\.com/(signin|remediate).*"],
+        "first_setup_patterns": [r"https://sso\.example\.com/.*"],
+    }
+    prefixed = ChromeBrowserProfileSetup(
+        setup_start_url="https://a.example.com/", needs_setup_match="prefix"
+    )
+    assert prefixed.to_json_object()["needs_setup_match"] == "prefix"
+    assert parse_profile_setup(json.dumps(prefixed.to_json_object())) == prefixed
 
 
 def test_setting_round_trips_through_its_environment_variable() -> None:
@@ -193,6 +281,13 @@ def test_unknown_setting_keys_are_logged_once_without_values(
             ProfileStatus("setting_up", message="Finish signing in.", started_by_session="conv_1"),
         ),
         (
+            "https://example.com/",
+            ChromeBrowserState(
+                setup=ChromeBrowserSetup(state=SETUP_RUNNING, close_when_done=True)
+            ),
+            ProfileStatus("setting_up", close_when_done=True),
+        ),
+        (
             "https://sso.example.com/x",
             ChromeBrowserState(setup=ChromeBrowserSetup(state=SETUP_FAILED, message="Timed out.")),
             ProfileStatus("setup_failed", message="Timed out."),
@@ -209,6 +304,7 @@ def test_unknown_setting_keys_are_logged_once_without_values(
         "first-setup-page-after-setup",
         "needs-setup-page-after-setup",
         "setup-running-wins",
+        "setup-running-finishes-on-close",
         "setup-failed-on-a-setup-page",
         "setup-failed-on-a-usable-page",
     ],
@@ -226,6 +322,11 @@ def test_profile_status_message_omits_empty_fields() -> None:
         "status": "setting_up",
         "message": "Wait.",
         "started_by_session": "conv_1",
+    }
+    assert ProfileStatus("setting_up", close_when_done=True).to_message() == {
+        "type": "profile",
+        "status": "setting_up",
+        "close_when_done": True,
     }
 
 
@@ -282,3 +383,118 @@ def test_state_reader_reads_a_file_that_isnt_utf8_as_empty(tmp_path: Path) -> No
 
 def test_state_reader_without_a_file_reads_as_empty() -> None:
     assert ProfileStateReader(None).read() == (ChromeBrowserState(), False)
+
+
+def test_prefix_addresses_are_stored_with_a_lower_case_scheme_and_host() -> None:
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://a.example.com/",
+        setup_done_pattern=" HTTPS://App.Example.com/Home ",
+        setup_done_match="prefix",
+        needs_setup_patterns=["https://user@SSO.example.com/SignIn"],
+        needs_setup_match="prefix",
+    )
+
+    # Chrome shows hosts in lower case; paths keep their case.
+    assert setting.setup_done_pattern == "https://app.example.com/Home"
+    assert setting.needs_setup_patterns == ["https://user@sso.example.com/SignIn"]
+    assert setting.is_done_page("https://app.example.com/Home?x=1")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://sso.example.com",
+        "https://sso.example.com/",
+        "https://sso.example.com?x=1",
+        "https://sso.example.com.evil.test/",
+        "https://sso.example.com:8443/",
+        "https://ssoXexampleYcom/signin",
+        "https://sso.example.com/signin",
+        "https://sso.example.com/signin?next=%2F",
+        "https://sso.example.com/signin(1)",
+        "https://sso.example.com/other",
+    ],
+)
+def test_the_regex_form_for_older_hosts_matches_what_the_prefix_does(url: str) -> None:
+    prefixed = ChromeBrowserProfileSetup(
+        setup_start_url="https://a.example.com/",
+        setup_done_pattern="https://sso.example.com",
+        setup_done_match="prefix",
+        needs_setup_patterns=["https://sso.example.com/signin", "https://sso.example.com/signin("],
+        needs_setup_match="prefix",
+    )
+    legacy = prefixed.regex_only()
+
+    assert "needs_setup_match" not in legacy.to_json_object()
+    # An older host ignores `*_match` and full-matches every pattern as a regex.
+    old_reader = ChromeBrowserProfileSetup.model_validate(legacy.to_json_object())
+    assert old_reader.is_done_page(url) is prefixed.is_done_page(url)
+    for completed in (False, True):
+        assert old_reader.needs_setup(url, setup_completed=completed) is prefixed.needs_setup(
+            url, setup_completed=completed
+        )
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        (" Example.COM ", "example.com"),
+        ("sub.example.com", "sub.example.com"),
+        ("localhost", "localhost"),
+        ("bücher.example", "xn--bcher-kva.example"),
+        # As Chrome stores it (UTS #46), not IDNA 2003's "fass.de".
+        ("faß.de", "xn--fa-hia.de"),
+        ("10.0.0.1", "10.0.0.1"),
+    ],
+)
+def test_copy_sign_in_domains_are_bare_lowercase_domains(given: str, expected: str) -> None:
+    setting = ChromeBrowserProfileSetup(copy_sign_in_domains=[given, expected])
+
+    assert setting.copy_sign_in_domains == [expected]
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "https://example.com",
+        "example.com/path",
+        "*.example.com",
+        "example.com:443",
+        "user@example.com",
+        "com",
+        "",
+        "-bad.example.com",
+        "exa mple.com",
+        ".example.com",
+        # A fragment of an address would match other addresses that end with it.
+        "1.1",
+        "300.0.0.1",
+        # Shared by unrelated sites, so copying it would take all of them.
+        "co.uk",
+        "github.io",
+    ],
+)
+def test_copy_sign_in_domains_refuse_anything_but_a_bare_domain(domain: str) -> None:
+    with pytest.raises(ValidationError, match="copy_sign_in_domains"):
+        ChromeBrowserProfileSetup(copy_sign_in_domains=[domain])
+
+
+def test_a_setting_with_only_copy_domains_covers_no_page() -> None:
+    setting = ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])
+
+    assert not setting.guides_sign_in
+    payload = setting.to_json_object()
+    assert payload["copy_sign_in_domains"] == ["example.com"]
+    assert "setup_start_url" not in payload
+    assert profile_status(
+        "chrome://managed-user-profile-notice", setting, ChromeBrowserState()
+    ) == ProfileStatus("ready")
+    assert parse_profile_setup(json.dumps({"copy_sign_in_domains": ["example.com"]})) == setting
+    with pytest.raises(ValidationError, match="setup_start_url"):
+        ChromeBrowserProfileSetup()
+
+
+def test_copy_domains_stay_out_of_the_json_until_set() -> None:
+    assert "copy_sign_in_domains" not in _SETTING.to_json_object()
+    with_domains = _SETTING.model_copy(update={"copy_sign_in_domains": ["example.com"]})
+    assert with_domains.to_json_object()["copy_sign_in_domains"] == ["example.com"]

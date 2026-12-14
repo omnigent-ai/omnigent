@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
+import omnigent.util.http_retry as http_retry
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
@@ -100,6 +101,81 @@ async def test_subagent_watcher_registers_a_task_named_spawn(
     assert start_paths == {"a-worker": "/v1/sessions/conv_root/events"}
     assert state.subagents["a-worker"].child_conversation_id == "conv_a-worker"
     assert state.subagents["a-worker"].parent_subagent_id is None
+
+
+async def test_a_rate_limited_registration_holds_back_its_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 429 on one sub-agent's registration holds back the siblings found in the same poll.
+
+    They stay unregistered and register on a later poll, once the shared gate opens.
+    """
+    monkeypatch.setattr(http_retry.random, "random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    for index in range(3):
+        _seed_subagent_on_disk(
+            transcript_path=transcript_path,
+            subagent_id=f"w{index}",
+            agent_type="Explore",
+            description=f"sibling {index}",
+            tool_use_id=f"toolu_w{index}",
+        )
+    registrations: list[str] = []
+    rate_limited = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") != "external_subagent_start":
+            return httpx.Response(202, json={})
+        subagent_id = body["data"]["subagent_id"]
+        registrations.append(subagent_id)
+        if rate_limited:
+            return httpx.Response(429, json={})
+        return httpx.Response(
+            202, json={"queued": False, "child_session_id": f"conv_{subagent_id}"}
+        )
+
+    # A millisecond step keeps the per-registration retry short in real time; the gate's
+    # own clock is pinned, so it stays closed until the test advances it.
+    gate = http_retry.RateLimitGate(base_s=0.001)
+    start_retries = forwarder._PostRetryTracker(base_delay_s=0.0, rate_limit_gate=gate)
+    state = forwarder.SubagentForwardState(subagents={})
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+
+        async def poll() -> None:
+            nonlocal state
+            state = await forwarder._forward_available_subagents(
+                client=client,
+                parent_session_id="conv_root",
+                bridge_dir=bridge_dir,
+                transcript_path=transcript_path,
+                state=state,
+                agent_name="claude-native-ui",
+                start_retry_tracker=start_retries,
+                item_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+                status_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+            )
+
+        await poll()
+        assert registrations == ["w0"]
+        assert state.subagents == {}
+        rate_limited = False
+        now[0] += 1.0
+        await asyncio.sleep(0.01)
+        await poll()
+
+    assert sorted(registrations[1:]) == ["w0", "w1", "w2"]
+    assert {sid: entry.child_conversation_id for sid, entry in state.subagents.items()} == {
+        "w0": "conv_w0",
+        "w1": "conv_w1",
+        "w2": "conv_w2",
+    }
 
 
 async def test_subagent_watcher_posts_external_subagent_start_for_new_meta(

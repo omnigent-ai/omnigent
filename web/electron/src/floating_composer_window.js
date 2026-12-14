@@ -46,34 +46,26 @@ function floatingComposerAppPagePath(pagePath) {
 /** The most a launch's attachments may total; the panel checks the same cap before reading them. */
 const FLOATING_LAUNCH_MAX_BYTES = 25 * 1024 * 1024;
 
+/** A launch's note id: the 32-hex stable id the panel posts its message under. */
+const LAUNCH_STABLE_ID = /^[0-9a-f]{32}$/;
+
 /**
- * The first message a panel launch hands to a main window, rebuilt from its checked fields, or
- * null. A skill launch carries no attachments, as the panel's own delivery sends none.
+ * A panel launch's note rebuilt from its checked fields, or null: it must name the session the
+ * window routes to, carry a stable id, and have something to show within the shared size cap.
  *
- * @param {unknown} message
- * @returns {{ text: string, skill: { name: string, args: string } | null, files: { name: string, type: string, bytes: Uint8Array }[] } | null}
+ * @param {unknown} note
+ * @param {string} sessionId The session the window's route opens.
+ * @returns {{ sessionId: string, stableId: string, text: string, files: { name: string, type: string, bytes: Uint8Array }[] } | null}
  */
-function floatingComposerLaunchMessage(message) {
-  if (!message || typeof message !== "object") return null;
-  const { text } = message;
-  const skill = message.skill ?? null;
-  if (typeof text !== "string") return null;
-  if (skill !== null) {
-    if (
-      typeof skill !== "object" ||
-      typeof skill.name !== "string" ||
-      typeof skill.args !== "string"
-    ) {
-      return null;
-    }
-    // The page's store drops a blank prompt, so a blank skill launch can't be sent.
-    if (text.trim() === "") return null;
-    return { text, skill: { name: skill.name, args: skill.args }, files: [] };
-  }
-  if (!Array.isArray(message.files)) return null;
+function floatingComposerLaunchNote(note, sessionId) {
+  if (!note || typeof note !== "object") return null;
+  const { text, stableId } = note;
+  if (note.sessionId !== sessionId || typeof text !== "string") return null;
+  if (typeof stableId !== "string" || !LAUNCH_STABLE_ID.test(stableId)) return null;
+  if (!Array.isArray(note.files)) return null;
   const files = [];
   let totalBytes = 0;
-  for (const file of message.files) {
+  for (const file of note.files) {
     if (
       !file ||
       typeof file.name !== "string" ||
@@ -87,7 +79,7 @@ function floatingComposerLaunchMessage(message) {
     files.push({ name: file.name, type: file.type, bytes: file.bytes });
   }
   if (text.trim() === "" && files.length === 0) return null;
-  return { text, skill: null, files };
+  return { sessionId, stableId, text, files };
 }
 
 /** How long the panel takes to fade in when it opens; closing is instant. */
@@ -629,7 +621,7 @@ module.exports = {
   createFloatingComposerPreloader,
   fadeInFloatingComposer,
   floatingComposerAppPagePath,
-  floatingComposerLaunchMessage,
+  floatingComposerLaunchNote,
   floatingComposerSessionPath,
   floatingComposerWindowOptions,
 };

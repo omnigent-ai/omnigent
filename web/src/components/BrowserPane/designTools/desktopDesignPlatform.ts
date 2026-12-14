@@ -1,6 +1,6 @@
-// The desktop app's design-tool platform (core/designPlatform.ts), one for each Browser view
-// while its toolbar is mounted. Each page operation is a request to main, which builds and
-// runs the page's script itself; screenshots are main's captures of the page alone.
+// The desktop app's design-tool platform (core/designPlatform.ts), one per Browser view while
+// its toolbar is mounted. Each page operation (React's with the bridge the app ships) is a
+// request to main; screenshots are main's captures of the page alone.
 import type { DesignPage, DesignPlatform } from "./core/designPlatform";
 import type { CssRect, Shape } from "./core/designToolsStore";
 import { drawingScreenshot, elementScreenshot } from "./desktopCapture";
@@ -14,6 +14,16 @@ export function desktopDesignPlatform(overlay: DesignOverlay): DesignPlatform {
     hitTest: (x, y) => result("hitTest", { x, y }),
     scroll: (x, y, dx, dy, modifiers = []) =>
       result("scroll", { x, y, dx, dy, ...(modifiers.length > 0 ? { modifiers } : {}) }),
+    // A main that doesn't know these (an older app) refuses them: then there's no React.
+    react: async (target, options) => {
+      try {
+        return await result("react", { target, ...(options?.brief ? { brief: true } : {}) });
+      } catch {
+        return "null";
+      }
+    },
+    reactParent: (key) => result("reactParent", { key }).catch(() => "null"),
+    elementRect: (key) => result("elementRect", { key }).catch(() => "null"),
   };
   return {
     page: async () => page,

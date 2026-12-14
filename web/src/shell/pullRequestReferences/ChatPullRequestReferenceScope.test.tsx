@@ -44,6 +44,11 @@ vi.mock("@/lib/identity", async (importOriginal) => {
   };
 });
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => host.pullRequestsV2 }));
+// The app mounts the sidebar's data above every chat; this test doesn't, so the session owns its PRs.
+vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useCanChangePullRequests: () => true,
+}));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   usePullRequestMethodServed: (_session: string, method: string) =>

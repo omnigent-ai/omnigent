@@ -20,11 +20,21 @@ export interface TicketUpdateComment {
   title: string;
 }
 
+/** A ticket handed to this session, the Reviewer, as it entered the review stage. */
+export interface TicketUpdateReview {
+  /** The stage's name as the turn quotes it. */
+  stage: string;
+  /** The ticket title the turn quotes, which the card names the ticket by. */
+  title: string;
+}
+
 export interface TicketUpdateMessage {
   events: TicketUpdateEvent[];
   ticketIds: string[];
   /** Set when the message is one routed comment rather than a router batch. */
   comment?: TicketUpdateComment;
+  /** Set when the message hands one ticket entering review to the Reviewer. */
+  review?: TicketUpdateReview;
 }
 
 const HEADING =
@@ -60,11 +70,24 @@ const COMMENT_TURN = new RegExp(
     `\\[Ticket comment from \\k<author>\\. ${escapeRegExp(UNTRUSTED)}\\]\n${COMMENT_FENCE}\n\n` +
     `${escapeRegExp(COMMENT_REPLY)}$`,
 );
-// `relay_turn`: an agent's comment on a ticket in review, passed to the other side.
+// `relay_turn`: an agent's comment on a ticket in review, passed to the other side. Deployments
+// can plug in their own session ids (`omnigent/factory/session_ids.py`), so any id without spaces
+// of up to 128 characters fits.
 const RELAY_TURN = new RegExp(
-  `^Session \`(?<session>[0-9a-f]{32})\`, (?<role>${anyOf(Object.keys(RELAY_THEN))}), commented on ticket \`(?<ticketId>[0-9a-f]{32})\`, which is in review\\.\n\n` +
+  `^Session \`(?<session>\\S{1,128})\`, (?<role>${anyOf(Object.keys(RELAY_THEN))}), commented on ticket \`(?<ticketId>[0-9a-f]{32})\`, which is in review\\.\n\n` +
     `\\[Ticket comment from session \\k<session>\\. ${escapeRegExp(UNTRUSTED)}\\]\n${COMMENT_FENCE}\n\n` +
     `(?<then>${anyOf(Object.values(RELAY_THEN))}) Reply with omnigent_factory__ticket_comment\\.$`,
+);
+const REVIEW_THEN =
+  "Read it and its activity with omnigent_factory__ticket_get and omnigent_factory__ticket_events, review the work it hands over, and post your findings as one comment with omnigent_factory__ticket_comment.";
+// `review_turn`: a ticket entering the review stage, handed to the Reviewer. The stage name and
+// the title each take one line; the format can't mark where a title with a blank line ends, so
+// such a title reads as its first line.
+const REVIEW_TURN = new RegExp(
+  "^Ticket `(?<ticketId>[0-9a-f]{32})` entered the review stage, so it's yours to review\\.\n\n" +
+    `\\[The stage name as people wrote it\\. ${escapeRegExp(UNTRUSTED)}\\]\n<<<STAGE\n(?<stage>[^\n]*)\nSTAGE>>>\n\n` +
+    `\\[The ticket as people wrote it\\. ${escapeRegExp(UNTRUSTED)}\\]\n<<<TICKET\nTicket title: (?<title>[^\n]*)\n\n(?<text>[\\s\\S]*)\nTICKET>>>\n\n` +
+    `${escapeRegExp(REVIEW_THEN)}$`,
 );
 // The server cuts a long snapshot to fit the batch and marks the cut.
 const TRUNCATED = "… [truncated]";
@@ -82,6 +105,19 @@ function parseCommentTurn(text: string): TicketUpdateMessage | null {
     events: [{ ticketId, kind: "comment", payload: { text: groups.text! } }],
     ticketIds: [ticketId],
     comment: { author, title: groups.title! },
+  };
+}
+
+function parseReviewTurn(text: string): TicketUpdateMessage | null {
+  const groups = REVIEW_TURN.exec(text)?.groups;
+  // As with comments, an intact delimiter in quoted text means two turns ran together.
+  const quoted = [groups?.stage, groups?.title, groups?.text].join("\n");
+  if (!groups || /<<<(?:STAGE|TICKET)|(?:STAGE|TICKET)>>>/.test(quoted)) return null;
+  const ticketId = groups.ticketId!;
+  return {
+    events: [{ ticketId, kind: "review", payload: { stage: groups.stage! } }],
+    ticketIds: [ticketId],
+    review: { stage: groups.stage!, title: groups.title! },
   };
 }
 
@@ -131,7 +167,7 @@ function snapshotPayload(snapshot: string): { payload: unknown; cutFields?: stri
 }
 
 export function parseTicketUpdateMessage(text: string): TicketUpdateMessage | null {
-  if (!text.startsWith(HEADING)) return parseCommentTurn(text);
+  if (!text.startsWith(HEADING)) return parseCommentTurn(text) ?? parseReviewTurn(text);
   let remaining = text.slice(HEADING.length);
   const events: TicketUpdateEvent[] = [];
   while (remaining.length > 0) {
@@ -156,6 +192,7 @@ export function ticketUpdateSnippet(event: TicketUpdateEvent): string {
   if (typeof payload.text === "string") return payload.text;
   if (typeof payload.question === "string") return payload.question;
   if (event.kind === "created") return "New ticket";
+  if (event.kind === "review") return "Ready for review";
   if (event.kind === "output") return "Added a file or link";
   const changes = payload.changes;
   if (typeof changes === "object" && changes !== null && !Array.isArray(changes)) {

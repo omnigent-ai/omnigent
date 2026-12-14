@@ -1,6 +1,7 @@
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   BookOpenIcon,
   BotIcon,
@@ -13,8 +14,13 @@ import {
 } from "lucide-react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type ChildSessionInfo, useChildSessions } from "@/hooks/useChildSessions";
+import {
+  type ChildSessionInfo,
+  childSessionsQueryKey,
+  useChildSessions,
+} from "@/hooks/useChildSessions";
 import { useSession } from "@/hooks/useSession";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
 import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
 import type { AgentCosts } from "@/hooks/useAgentCosts";
@@ -34,7 +40,9 @@ vi.mock("@/hooks/useAgentCosts", async (importOriginal) => ({
   ...(await importOriginal<typeof UseAgentCostsModule>()),
   useAgentCosts: () => ({ data: agentCosts.current }),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(),
 }));
 
@@ -172,6 +180,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  setOmnigentHostConfig({});
 });
 
 function CurrentPath() {
@@ -793,6 +802,43 @@ describe("SubagentsPanel", () => {
 
     expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root");
     expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root", expect.any(Number));
+  });
+
+  it("polls every child list at a host-supplied interval", async () => {
+    // A host value is the only way the tree polls, so its next poll shows a
+    // grandchild whose push was missed.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    setOmnigentHostConfig({ pollIntervals: { childSessions: 30 } });
+    const actual = await vi.importActual<typeof UseChildSessionsModule>("@/hooks/useChildSessions");
+    useChildSessionsMock.mockImplementation(actual.useChildSessions);
+    const client = new QueryClient();
+    client.setQueryData(childSessionsQueryKey("conv_root"), [childInfo({ id: "c1" })]);
+    client.setQueryData(childSessionsQueryKey("c1"), []);
+    client.setQueryData(childSessionsQueryKey("g1"), []);
+    // Each list's next poll answers with the server's current children.
+    const lists: Record<string, string[]> = { conv_root: ["c1"], c1: ["g1"] };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const data = (lists[url.split("/")[3]] ?? []).map((id) => ({ id, busy: false }));
+      return new Response(JSON.stringify({ object: "list", data }));
+    });
+    try {
+      const { container } = render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <SubagentsPanel conversationId="conv_root" rootSessionId="conv_root" />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => childRow(container, "c1"));
+      expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root", 30_000);
+      expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root");
+
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      await waitFor(() => childRow(container, "g1"));
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 
   it("highlights the main row when conversationId === rootSessionId (on the parent)", () => {

@@ -1,6 +1,7 @@
 """Pending startup messages reuse item status, ordering, encryption and deletion."""
 
 import base64
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -8,16 +9,19 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import event, select, text
+from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlConversationItem, workspace_scope
+from omnigent.db.db_models import SqlConversationItem, SqlConversationLabel, workspace_scope
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.errors import OmnigentError
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     STARTUP_LABEL,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 
 
 def _input(message="saved prompt", **kwargs):
@@ -199,6 +203,93 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
     assert "ix_conversation_items_response_id" in str(plan)
 
 
+def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    pending = store.append(session.id, [_input()])[0]
+    history = store.append(
+        session.id,
+        [NewConversationItem(type="message", response_id="turn", data=pending.data)],
+    )[0]
+
+    def no_decode(_stored):
+        raise AssertionError("a transition must not decode item payloads")
+
+    monkeypatch.setattr(store, "_decode_item_data_batch", no_decode)
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        assert store.transition_pending_input(
+            session.id, pending.id, expected="in_progress", status="incomplete"
+        )
+    item_statements = [sql for sql in statements if "conversation_items" in sql.lower()]
+    assert len(item_statements) == 1
+    assert item_statements[0].lstrip().upper().startswith("UPDATE")
+    # The loser of a race, a missing row and committed history all change nothing.
+    assert not store.transition_pending_input(
+        session.id, pending.id, expected="in_progress", status="failed"
+    )
+    assert not store.transition_pending_input(
+        session.id, uuid4().hex, expected="in_progress", status="incomplete"
+    )
+    assert not store.transition_pending_input(
+        session.id, history.id, expected=history.status, status=None
+    )
+    assert store.transition_pending_input(
+        session.id, pending.id, expected="incomplete", status=None
+    )
+    monkeypatch.undo()
+    assert store.get_item(session.id, pending.id) is None
+    assert store.list_items(session.id).data == [history]
+
+
+def test_discard_with_expiry_count_commits_drop_and_ledger_together(db_uri):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    dropped, kept = store.append(session.id, [_input(), _input()])
+
+    def fail_ledger_write(flushing, _context, _instances):
+        if any(
+            isinstance(row, SqlConversationLabel) and row.key == EXPIRED_AUTOMATIC_LABEL
+            for row in [*flushing.new, *flushing.dirty]
+        ):
+            raise RuntimeError("ledger storage failure")
+
+    with pytest.raises(ValueError, match="Only a discard"):
+        store.transition_pending_input(
+            session.id,
+            dropped.id,
+            expected="in_progress",
+            status="failed",
+            expired_since=dropped.created_at,
+        )
+    event.listen(Session, "before_flush", fail_ledger_write)
+    try:
+        with pytest.raises(RuntimeError, match="ledger storage failure"):
+            store.transition_pending_input(
+                session.id,
+                dropped.id,
+                expected="in_progress",
+                status=None,
+                expired_since=dropped.created_at,
+            )
+    finally:
+        event.remove(Session, "before_flush", fail_ledger_write)
+    # A failed count rolls the discard back, so the input is still there to be retried.
+    assert store.get_item(session.id, dropped.id).status == "in_progress"
+    assert store.get_automatic_expiry(session.id) is None
+
+    assert store.transition_pending_input(
+        session.id,
+        dropped.id,
+        expected="in_progress",
+        status=None,
+        expired_since=dropped.created_at,
+    )
+    assert store.get_item(session.id, dropped.id) is None
+    assert store.list_pending_inputs(session.id) == [kept]
+    ledger = parse_automatic_expiry(store.get_automatic_expiry(session.id))
+    assert (ledger.count, ledger.since) == (1, dropped.created_at)
+
+
 def test_host_pagination_and_workspace_isolation(db_uri):
     store = SqlAlchemyConversationStore(db_uri)
     host_id = uuid4().hex
@@ -229,6 +320,230 @@ def test_host_pagination_and_workspace_isolation(db_uri):
             {"host": bytes.fromhex(host_id), "after": bytes.fromhex(ids[0])},
         ).all()
     assert "ix_conversation_metadata_host_id" in str(plan)
+
+
+@pytest.fixture()
+def conversation_db_uri(request: pytest.FixtureRequest, tmp_path) -> str | None:
+    """The conversation database; ``separate`` keeps it apart from the metadata database."""
+    if getattr(request, "param", "shared") == "shared":
+        return None
+    return f"sqlite:///{tmp_path / 'conversations.db'}"
+
+
+_REAL_RUNNER = object()
+
+
+def _host_session(store, host_id, index, *, runner=_REAL_RUNNER, labels=None):
+    """Bind a session with a fixed id, so its place in the host's id order is known."""
+    session_id = f"{index:032x}"
+    store.create_conversation(
+        conversation_id=session_id,
+        agent_id=uuid4().hex,
+        runner_id=uuid4().hex if runner is _REAL_RUNNER else runner,
+        host_id=host_id,
+        workspace="/repo",
+    )
+    if labels:
+        store.set_labels(session_id, labels)
+    return session_id
+
+
+def _with_input(store, session_id, status="in_progress"):
+    item = store.append(session_id, [_input()])[0]
+    if status != "in_progress":
+        assert store.transition_pending_input(
+            session_id, item.id, expected="in_progress", status=status
+        )
+    return session_id
+
+
+@pytest.mark.parametrize("conversation_db_uri", ["shared", "separate"], indirect=True)
+def test_host_startup_work_page_lists_only_sessions_with_startup_work(db_uri, conversation_db_uri):
+    """A page examines the next bound ids and returns those startup recovery may act on."""
+    from omnigent.server.managed_hosts import MOVE_CLAIM_RUNNER_ID_PREFIX, new_move_claim
+    from omnigent.stores.automatic_updates import record_expired_automatic
+
+    store = SqlAlchemyConversationStore(db_uri, conversation_storage_location=conversation_db_uri)
+    host_id = uuid4().hex
+    index = iter(range(1, 1000))
+
+    def bind(**kwargs):
+        return _host_session(store, host_id, next(index), **kwargs)
+
+    # The first window of three holds no work, so an empty page must still advance.
+    idle = [bind() for _ in range(3)]
+    unreported = bind()
+    record_expired_automatic(store, unreported, trigger=uuid4().hex, since=1000)
+    reported = bind()
+    assert store.replace_automatic_expiry(reported, expected=None, value=uuid4().hex)
+    listed = {
+        "saved input": _with_input(store, bind()),
+        "submitted input": _with_input(store, bind(), "incomplete"),
+        "launch to start": bind(runner=None, labels={STARTUP_LABEL: "pending"}),
+        "startup to finish": bind(labels={STARTUP_LABEL: "ready"}),
+        "cancelled startup": bind(labels={STARTUP_LABEL: "cancelled"}),
+        "withdrawn startup": bind(labels={STARTUP_LABEL: "withdrawn"}),
+        "move claim": bind(runner=new_move_claim()),
+        "failed under a move claim": _with_input(
+            store, bind(runner=new_move_claim(), labels={STARTUP_LABEL: "failed"})
+        ),
+        "expired move claim": bind(runner=f"{MOVE_CLAIM_RUNNER_ID_PREFIX}{0:012x}{'ab' * 16}"),
+        "unreported expiry": unreported,
+    }
+    skipped = {
+        "refused input only": _with_input(store, bind(), "failed"),
+        "failed startup": _with_input(store, bind(labels={STARTUP_LABEL: "failed"})),
+        "reported expiry": reported,
+        # A LIKE pattern would read these underscores as wildcards.
+        "lookalike runner": bind(runner=f"runnerXtokenXmoveX{0:012x}{'ab' * 16}"),
+    }
+    # Work bound elsewhere stays out of this host's pages.
+    _with_input(store, _host_session(store, uuid4().hex, 900))
+    with workspace_scope(17):
+        elsewhere = _with_input(store, _host_session(store, host_id, 901))
+        assert store.list_host_startup_work_page(host_id) == ([elsewhere], None)
+
+    assert store.list_host_startup_work_page(host_id) == (sorted(listed.values()), None)
+    bound = sorted([*idle, *listed.values(), *skipped.values()])
+    after = None
+    paged: list[str] = []
+    while True:
+        ids, next_after = store.list_host_startup_work_page(host_id, after=after, limit=3)
+        window = [session_id for session_id in bound if after is None or session_id > after][:3]
+        assert ids == [session_id for session_id in window if session_id in listed.values()]
+        # The cursor is the last id the page examined, matched or not.
+        assert next_after == (window[-1] if len(window) == 3 else None)
+        paged.extend(ids)
+        if next_after is None:
+            break
+        after = next_after
+    assert paged == sorted(listed.values())
+
+
+def test_host_startup_work_page_reads_are_bounded_by_the_page(db_uri):
+    """Each read seeks an index for the page's window; none walks the host's history."""
+    if not db_uri.startswith("sqlite"):
+        pytest.skip("The plan check uses SQLite's EXPLAIN syntax")
+    import sqlalchemy as sa
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid4().hex
+    for index in range(1, 41):
+        _host_session(store, host_id, index)
+    _with_input(store, _host_session(store, host_id, 41))
+    executed: list[tuple[str, object]] = []
+
+    def record(_conn, _cursor, statement, parameters, *_args):
+        # Connection setup isn't a read of the host's sessions.
+        if not statement.lstrip().upper().startswith("PRAGMA"):
+            executed.append((statement, parameters))
+
+    event.listen(sa.Engine, "before_cursor_execute", record)
+    try:
+        assert store.list_host_startup_work_page(host_id, limit=10) == ([], f"{10:032x}")
+    finally:
+        event.remove(sa.Engine, "before_cursor_execute", record)
+    # One window read, then one read per startup signal over that window's ids.
+    assert len(executed) == 3, executed
+    expected_index = {
+        "omnigent_conversation_metadata": "ix_conversation_metadata_host_id",
+        "conversation_items": "ix_conversation_items_response_id",
+        "conversation_labels": "sqlite_autoindex_conversation_labels_1",
+    }
+    read_tables = set()
+    with store._engine.connect() as connection:
+        for statement, parameters in executed:
+            details = [
+                str(row[-1])
+                for row in connection.exec_driver_sql(
+                    "EXPLAIN QUERY PLAN " + statement, parameters
+                ).all()
+            ]
+            assert not any(detail.startswith("SCAN") for detail in details), (statement, details)
+            [table] = [name for name in expected_index if f"FROM {name}" in statement]
+            read_tables.add(table)
+            assert any(
+                detail.startswith(f"SEARCH {table} USING") and expected_index[table] in detail
+                for detail in details
+            ), (statement, details)
+    assert read_tables == set(expected_index)
+
+
+@pytest.mark.parametrize("replacement", ["subclass", "class", "instance", "mock"])
+def test_host_startup_work_page_keeps_a_replaced_host_listing(db_uri, monkeypatch, replacement):
+    """A store whose host listing is replaced keeps today's unfiltered 32-id pages through it."""
+    from unittest.mock import Mock
+
+    original = SqlAlchemyConversationStore.list_host_conversation_ids
+    calls: list[tuple[tuple[str], dict[str, object]]] = []
+
+    def translated(store, host_id, **kwargs):
+        calls.append(((host_id,), kwargs))
+        return [f"db:{session_id}" for session_id in original(store, host_id, **kwargs)]
+
+    class TranslatingStore(SqlAlchemyConversationStore):
+        def list_host_conversation_ids(self, host_id, **kwargs):
+            return translated(self, host_id, **kwargs)
+
+    store = (TranslatingStore if replacement == "subclass" else SqlAlchemyConversationStore)(
+        db_uri
+    )
+    host_id = uuid4().hex
+    bound = [_host_session(store, host_id, index) for index in range(1, 41)]
+    _with_input(store, bound[0])
+    if replacement == "class":
+        monkeypatch.setattr(
+            SqlAlchemyConversationStore,
+            "list_host_conversation_ids",
+            lambda self, host_id, **kwargs: translated(self, host_id, **kwargs),
+        )
+    elif replacement == "instance":
+        monkeypatch.setattr(
+            store,
+            "list_host_conversation_ids",
+            lambda host_id, **kwargs: translated(store, host_id, **kwargs),
+        )
+    elif replacement == "mock":
+        monkeypatch.setattr(
+            store,
+            "list_host_conversation_ids",
+            Mock(side_effect=lambda host_id, **kwargs: translated(store, host_id, **kwargs)),
+        )
+
+    first = [f"db:{session_id}" for session_id in bound[:32]]
+    assert store.list_host_startup_work_page(host_id) == (first, first[-1])
+    rest = [f"db:{session_id}" for session_id in bound[32:]]
+    assert store.list_host_startup_work_page(host_id, after=bound[31]) == (rest, None)
+    # Exactly the call the host worker made before its pages were filtered.
+    assert calls == [((host_id,), {"after": None}), ((host_id,), {"after": bound[31]})]
+
+
+def test_host_startup_work_page_override_may_build_on_the_filtered_page(db_uri):
+    """A subclass that replaces both reads can translate the filtered page through super()."""
+
+    class TranslatingStore(SqlAlchemyConversationStore):
+        def list_host_conversation_ids(self, host_id, **kwargs):
+            raise AssertionError("the filtered page must not fall back to the full listing")
+
+        def list_host_startup_work_page(self, host_id, *, after=None, limit=500):
+            ids, next_after = super().list_host_startup_work_page(
+                host_id, after=after and after.removeprefix("db:"), limit=limit
+            )
+            return [f"db:{session_id}" for session_id in ids], next_after and f"db:{next_after}"
+
+    store = TranslatingStore(db_uri)
+    host_id = uuid4().hex
+    bound = [_host_session(store, host_id, index) for index in range(1, 6)]
+    _with_input(store, bound[1])
+    _with_input(store, bound[4])
+    assert store.list_host_startup_work_page(host_id, limit=3) == (
+        [f"db:{bound[1]}"],
+        f"db:{bound[2]}",
+    )
+    assert store.list_host_startup_work_page(host_id, after=f"db:{bound[2]}", limit=3) == (
+        [f"db:{bound[4]}"],
+        None,
+    )
 
 
 @pytest.mark.asyncio
@@ -315,3 +630,50 @@ def test_pending_input_pages_continue_in_submission_order(db_uri):
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
         item.id for item in saved
     ]
+
+
+def _item_write_predicate(statements: list[str]) -> str:
+    """Return the WHERE clause of the one statement that wrote conversation_items."""
+    [statement] = [
+        statement
+        for statement in statements
+        if re.match(r"\s*(UPDATE|DELETE FROM) conversation_items\s", statement)
+    ]
+    return re.split(r"\sWHERE\s", statement, maxsplit=1)[1]
+
+
+@pytest.mark.parametrize("known_created_at", [False, True], ids=["id_only", "full_key"])
+def test_transition_with_known_created_at_matches_and_writes_by_full_key(db_uri, known_created_at):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    item = store.append(session.id, [_input()])[0]
+    created_at = {"created_at": item.created_at} if known_created_at else {}
+
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        claimed = store.transition_pending_input(
+            session.id, item.id, expected="in_progress", status="incomplete", **created_at
+        )
+    stale = store.transition_pending_input(
+        session.id, item.id, expected="in_progress", status="failed", **created_at
+    )
+    unclaimed = store.transition_pending_input(
+        session.id, item.id, expected="incomplete", status="in_progress", **created_at
+    )
+    assert (claimed, stale, unclaimed) == (True, False, True)
+    assert [pending.status for pending in store.list_pending_inputs(session.id)] == ["in_progress"]
+
+    predicate = _item_write_predicate(statements)
+    key_columns = ("workspace_id", "conversation_id", "id")
+    assert all(f"conversation_items.{column} = " in predicate for column in key_columns)
+    # With created_at the write names the whole primary key, so a partition is pruned.
+    assert ("conversation_items.created_at = " in predicate) is known_created_at
+
+    # A created_at that is not the row's addresses no row and changes nothing.
+    assert not store.transition_pending_input(
+        session.id,
+        item.id,
+        expected="in_progress",
+        status=None,
+        created_at=item.created_at + 1,
+    )
+    assert [pending.id for pending in store.list_pending_inputs(session.id)] == [item.id]
