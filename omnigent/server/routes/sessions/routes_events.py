@@ -4331,13 +4331,13 @@ def register_events_routes(
                 conv.kind != "sub_agent" or await native_terminal(conv)
             )
         if runner_client is None:
+            await refuse_forwarding_unavailable()
             # A native terminal-session message must NOT be silently dropped
             # when no runner is reachable. Persist a definitive runner failure
             # with the input so it survives reload. A confirmed-offline host is
             # different: no launch verdict exists, so refuse without recording
             # the input and let the caller retry it after reconnect.
             if body.type == "message" and await native_terminal(conv):
-                await refuse_forwarding_unavailable()
                 exit_cause = (
                     runner_exit_reports.get(conv.runner_id)
                     if runner_exit_reports is not None and conv.runner_id is not None
@@ -4611,15 +4611,20 @@ def register_events_routes(
             # Idle reconnects defer initialization until the next interaction.
             # The initializer coalesces completed handshakes for this generation.
             # Input is already persisted; only this forward should start its turn.
-            native_terminal_ready = await _ensure_runner_session_initialized(
-                session_id,
-                conv,
-                runner_client,
-                conversation_store,
-                initializer=initializer,
-                suppress_recovery_turn=True,
-                trigger="web_message",
-            )
+            try:
+                native_terminal_ready = await _ensure_runner_session_initialized(
+                    session_id,
+                    conv,
+                    runner_client,
+                    conversation_store,
+                    initializer=initializer,
+                    suppress_recovery_turn=True,
+                    trigger="web_message",
+                )
+            except OmnigentError as error:
+                if error.code == ErrorCode.RUNNER_UNAVAILABLE:
+                    await refuse_forwarding_unavailable()
+                raise
         await _ensure_runner_relay_ready(
             session_id,
             conv.runner_id,
