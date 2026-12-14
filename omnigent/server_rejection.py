@@ -22,7 +22,13 @@ from typing import Any
 import click
 import httpx
 
-from omnigent.util.http_retry import bounded_retry_after_seconds, jittered_retry_delay
+from omnigent.util.http_retry import (
+    bounded_retry_after_seconds,
+    jittered_retry_delay,
+    transient_failure,
+    transient_retries_enabled,
+    transient_wait_reason,
+)
 
 BAN_DETAIL = "Execution is temporarily disabled by an administrator."
 BAN_ERROR_CODE = "user_blocked"
@@ -199,10 +205,11 @@ class _RateLimitPacer:
         self._deadline = time.monotonic() + RATE_LIMIT_RETRY_BUDGET_S
         self._backoff_s = _RATE_LIMIT_INITIAL_BACKOFF_S
 
-    def next_delay(self, response: httpx.Response) -> float | None:
+    def next_delay(self, response: httpx.Response | None) -> float | None:
         """Return how long to wait before re-sending after *response*, telling the user.
 
-        :param response: The 429 response.
+        :param response: The 429 (or, with ``transient_error_retries``, the 502/503/504)
+            response, or ``None`` after a transport failure.
         :returns: The wait in seconds, or ``None`` when it would end past the budget.
         """
         delay = jittered_retry_delay(
@@ -210,7 +217,8 @@ class _RateLimitPacer:
         )
         self._backoff_s *= 2
         if delay is not None:
-            click.echo(f"Rate limited by the server; retrying in {math.ceil(delay)} s.", err=True)
+            reason = transient_wait_reason(response)
+            click.echo(f"{reason}; retrying in {math.ceil(delay)} s.", err=True)
         return delay
 
 
@@ -219,6 +227,7 @@ def send_waiting_out_rate_limits(
     *,
     resendable: Callable[[httpx.Response], bool] = lambda response: response.status_code == 429,
     stop: threading.Event | None = None,
+    method: str | None = None,
 ) -> httpx.Response:
     """Send with *send*, and again after each 429 while the retry budget lasts.
 
@@ -227,31 +236,65 @@ def send_waiting_out_rate_limits(
         default.
     :param stop: Once set, e.g. when the user interrupts a batch, the wait ends at once and
         the last 429 is returned, closed, instead of being sent again.
+    :param method: The request's HTTP method, e.g. ``"GET"``. With the
+        ``transient_error_retries`` feature on, a failure
+        :func:`~omnigent.util.http_retry.transient_failure` allows for *method* (a 502,
+        503 or 504, a reset or a read timeout on a read) is waited out the same way.
     :returns: The first response that is not a re-sendable 429, else the last 429.
+    :raises httpx.TransportError: The last transport failure, once the budget is spent.
     """
+
+    def transient(**failure: Any) -> bool:
+        # Read at each failure, so the feature applies from the moment it is turned on.
+        return (
+            method is not None
+            and transient_failure(method, **failure)
+            and transient_retries_enabled()
+        )
+
     pacer: _RateLimitPacer | None = None
     while True:
-        response = send()
-        if not resendable(response) or (stop is not None and stop.is_set()):
-            return response
+        response: httpx.Response | None = None
+        try:
+            response = send()
+        except httpx.TransportError as error:
+            if not transient(error=error):
+                raise
+            failure: httpx.TransportError | None = error
+        else:
+            failure = None
+            if (stop is not None and stop.is_set()) or not (
+                resendable(response) or transient(status=response.status_code)
+            ):
+                return response
         pacer = pacer or _RateLimitPacer()
         delay = pacer.next_delay(response)
         if delay is None:
+            if response is None:
+                assert failure is not None
+                raise failure
             return response
-        response.close()
+        if response is not None:
+            response.close()
         if stop is None:
             time.sleep(delay)
         elif stop.wait(delay):
+            if response is None:
+                assert failure is not None
+                raise failure
             return response
 
 
 def _resendable_rate_limit(request: httpx.Request, response: httpx.Response) -> bool:
-    """Whether *response* is a 429 for a request whose body can be sent again.
+    """Whether *response* is a 429 for a request whose body can be sent again."""
+    return response.status_code == 429 and _rereadable(request)
+
+
+def _rereadable(request: httpx.Request) -> bool:
+    """Whether *request*'s body can be sent again.
 
     In-memory bodies can, and so can multipart uploads whose files httpx re-reads.
     """
-    if response.status_code != 429:
-        return False
     from omnigent.session_host import _resends_from_its_files
 
     return isinstance(request.stream, httpx.ByteStream) or _resends_from_its_files(request.stream)
@@ -274,7 +317,14 @@ class RateLimitRetryingClient(httpx.Client):
         :returns: The first response that is not a re-sendable 429, else the last 429.
         """
         send_once = super().send
+        follow = kwargs.get("follow_redirects")
+        if not isinstance(follow, bool):  # unset, or httpx.USE_CLIENT_DEFAULT
+            follow = self.follow_redirects
+        # A failure after a redirect doesn't say whether the original request was taken,
+        # so only an unredirected request rides out transient failures.
+        transient_method = None if follow or not _rereadable(request) else request.method
         return send_waiting_out_rate_limits(
             lambda: send_once(request, **kwargs),
             resendable=lambda response: _resendable_rate_limit(request, response),
+            method=transient_method,
         )
