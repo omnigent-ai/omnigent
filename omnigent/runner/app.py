@@ -12002,8 +12002,13 @@ def _build_spawn_env_from_spec(
     except ImportError:
         return None
 
-    # The session's own mode (set at create) outranks the spec's permission_mode.
-    if env is not None and acp_permission_mode and harness in ACP_PERMISSION_MODES:
+    # The session's own mode (set at create) outranks the spec's permission_mode; a value
+    # the harness doesn't offer keeps the spec's.
+    if (
+        env is not None
+        and acp_permission_mode is not None
+        and acp_permission_mode in ACP_PERMISSION_MODES.get(harness, ())
+    ):
         env["HARNESS_ACP_PERMISSION_MODE"] = acp_permission_mode
 
     if env is not None:

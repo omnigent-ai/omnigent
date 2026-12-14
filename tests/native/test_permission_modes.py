@@ -210,6 +210,25 @@ def test_acp_mode_that_skips_approval_is_refused() -> None:
         created_session_launch_args("antigravity-acp", "bypassPermissions")
 
 
+def test_a_persons_top_level_acp_session_may_skip_approval() -> None:
+    """New Chat's Skip permissions rides the label, the way a native CLI's rides its args."""
+    assert (
+        created_session_launch_args("antigravity-acp", "bypassPermissions", person_top_level=True)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("harness", "mode"), [("claude-native", "bypassPermissions"), ("codex-native", "full-access")]
+)
+def test_a_native_mode_that_skips_approval_stays_refused_for_a_person(
+    harness: str, mode: str
+) -> None:
+    """A native CLI's person-picked bypass arrives as launch args, never as a mode name."""
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args(harness, mode, person_top_level=True)
+
+
 def test_acp_refusal_names_the_acp_choices() -> None:
     with pytest.raises(ValueError) as error:
         created_session_launch_args("antigravity-acp", "auto")
@@ -222,14 +241,15 @@ def test_acp_refusal_names_the_acp_choices() -> None:
 @pytest.mark.parametrize(
     ("labels", "expected"),
     [
-        ({ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}, {"acp_permission_mode": "acceptEdits"}),
-        ({ACP_PERMISSION_MODE_LABEL_KEY: ""}, {}),
-        ({"omnigent.other": "acceptEdits"}, {}),
-        (None, {}),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}, "acceptEdits"),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: ""}, None),
+        ({"omnigent.other": "acceptEdits"}, None),
+        (None, None),
     ],
     ids=["set", "empty", "other-label", "no-labels"],
 )
-def test_acp_turn_flag_carries_only_a_set_mode(
-    labels: dict[str, str] | None, expected: dict[str, str]
+def test_acp_turn_flag_always_carries_the_labels_mode(
+    labels: dict[str, str] | None, expected: str | None
 ) -> None:
-    assert acp_permission_turn_flag(labels) == expected
+    """The key is always present, so a client's event data spread before it can't set it."""
+    assert acp_permission_turn_flag(labels) == {"acp_permission_mode": expected}
