@@ -451,7 +451,7 @@ async def test_overlapping_bulk_requests_apply_in_arrival_order(
             _bulk(auth_client, [{"session_id": s, "archived": False} for s in ids], user=OWNER)
         )
         target = base + 2
-        await _wait_until(lambda: len(arrivals) >= target)
+        await _wait_until(lambda n=target: len(arrivals) >= n)
         archive_hold.gate.set()
         first_resp, second_resp = await asyncio.gather(first, second)
         assert all(r["status"] == 200 for r in first_resp.json()["results"])
