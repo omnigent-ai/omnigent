@@ -19,11 +19,12 @@ import logging
 import time
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import omnigent.server.routes.sessions as sessions_routes
 from omnigent.db.utils import get_or_create_engine
@@ -1254,3 +1255,22 @@ def test_projects_changed_event_forwards_to_client(
         sessions_routes.user_session_stream.publish(ALICE, {"type": "projects_changed"})
         frame = _recv_until(ws, {"projects_changed"})
         assert frame["type"] == "projects_changed"
+
+
+def test_updates_disconnect_does_not_close_a_socket_the_client_left(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pre-handshake client disconnect can leave the protocol without its data task.
+    close = AsyncMock(
+        side_effect=AttributeError(
+            "'WebSocketProtocol' object has no attribute 'transfer_data_task'"
+        )
+    )
+    monkeypatch.setattr(WebSocket, "close", close)
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as socket:
+            socket.send_json({"type": "watch", "session_ids": []})
+            assert socket.receive_json()["type"] == "snapshot"
+    close.assert_not_awaited()
