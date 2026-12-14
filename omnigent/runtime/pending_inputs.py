@@ -646,6 +646,16 @@ def mark_delivery_held(
         return entry.pending_id
 
 
+def renew_queued(conversation_id: str) -> None:
+    """Renew every live queued input's lease while its session's running turn heartbeats."""
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+            if not entry.interrupted:
+                entry.created_at = now
+
+
 def seconds_since_delivery_held(conversation_id: str, pending_id: str) -> float | None:
     """How long ago the runner last reported holding this input, or ``None`` if it never did."""
     with _lock:
