@@ -578,15 +578,17 @@ class _SpaceRoute(APIRoute):
                     # left, and releases its count. Repeated cancellation cannot skip any of these.
                     release = getattr(request.state, "space_release", None)
                     work = getattr(request.state, "space_work", None)
+                    admission = getattr(request.state, "space_admission", None)
+                    request.state.space_admission = None  # handed to the finish below
                     watched = decision.watched
                     settle = (work is not None and not work.done()) or (
                         watched is not None
                         and space_id is not None
                         and watched.holds_or_filling(space_id)
                     )
-                    if settle or release is not None:
+                    if settle or release is not None or admission is not None:
                         finish = asyncio.ensure_future(
-                            _finish_request(work, watched, space_id, settle, release)
+                            _finish_request(work, watched, space_id, settle, release, admission)
                         )
                         await asyncio.shield(finish)
             except _SPACE_ERRORS as exc:
@@ -604,6 +606,12 @@ class _SpaceRoute(APIRoute):
                         exc.status_code,
                     )
                 )
+            finally:
+                # Refused or cancelled before the handler ran: no worker was started.
+                admission = getattr(request.state, "space_admission", None)
+                if admission is not None:
+                    request.state.space_admission = None
+                    admission()
             response.headers.update(_NO_STORE)
             return response
 
@@ -629,14 +637,20 @@ async def _finish_request(
     space_id: str | None,
     settle: bool,
     release: Callable[[], Awaitable[None]] | None,
+    admission: Callable[[], None] | None = None,
 ) -> None:
-    """Settle what an uncached or watched request left, then release its count."""
+    """Settle what an uncached or watched request left, then release its counts: the admission
+    last, once no worker of the request can still reach its fence."""
     try:
         if settle:
             await _settle_then_drop(work, watched, space_id)
     finally:
-        if release is not None:
-            await release()
+        try:
+            if release is not None:
+                await release()
+        finally:
+            if admission is not None:
+                admission()
 
 
 def _space_route_class(owner_gate: Callable[[Request, str | None], _OwnerDecision]) -> type:
@@ -912,6 +926,8 @@ def create_spaces_router(
     # yet. Stamps come from one counter and never repeat; an applied loss removes its own.
     ownership_stamps: dict[str, int] = {}
     stamps = itertools.count(1)
+    # Fenced requests in flight per space (see _admitted). Only the event loop touches this.
+    fenced_requests: dict[str, int] = {}
     catching_up: dict[str, int] = {}
     generations = itertools.count(1)
     inbox = _OwnershipInbox()
@@ -1088,7 +1104,7 @@ def create_spaces_router(
             cache=owner_cache,
             catch_up=lambda sid, gen=generation: _start_catch_up(sid, gen),
             fallback_track=_track_uncached,
-            fallback_generation=_readmit,
+            fallback_generation=_admit,
         )
 
     def _admit(space_id: str) -> tuple[int | None, int]:
@@ -1104,18 +1120,26 @@ def create_spaces_router(
             _apply(change)
         return held_generation.get(space_id), stamp
 
-    def _held_for_admission(space_id: str) -> int:
-        """The generation a write admitted now holds. A space owned without an acquisition
-        notice (owned from the start) gets one here, so a loss applied later still retires it:
-        the write's fence never sees the state it was admitted in come back. On the loop."""
-        generation = held_generation.get(space_id)
-        if generation is None:
-            generation = held_generation[space_id] = next(generations)
-        return generation
+    def _admitted(space_id: str) -> Callable[[], None]:
+        """Count a fenced request on *space_id* until the returned release runs, once the
+        request and any worker it started have ended. On the loop.
 
-    def _readmit(space_id: str) -> tuple[int | None, int]:
-        _, stamp = _admit(space_id)
-        return _held_for_admission(space_id), stamp
+        While one is counted, a loss keeps the space's stamp: a request admitted before the
+        loss holds an older stamp, so its fence refuses it even if the loss also ended the
+        generation it held. Counts are per request in flight, so they stay bounded."""
+        fenced_requests[space_id] = fenced_requests.get(space_id, 0) + 1
+
+        def release() -> None:
+            remaining = fenced_requests.get(space_id, 0) - 1
+            if remaining > 0:
+                fenced_requests[space_id] = remaining
+                return
+            fenced_requests.pop(space_id, None)
+            if space_id not in held_generation:
+                # Not held, and no request is left to compare a stamp with.
+                ownership_stamps.pop(space_id, None)
+
+        return release
 
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
         _bind_loop()
@@ -1130,14 +1154,9 @@ def create_spaces_router(
         if space_id is not None:
             # A write's deadline and ownership are those of its admission, not its worker's start.
             request.state.admitted_at = write_clock_now()
-            generation, stamp = admitted
-            if (
-                request.state.write_fenced
-                and decision.routing_key is None
-                and not decision.unknown
-            ):
-                generation = _held_for_admission(space_id)
-            request.state.admitted_generation, request.state.admitted_stamp = generation, stamp
+            request.state.admitted_generation, request.state.admitted_stamp = admitted
+            if request.state.write_fenced and is_space_id(space_id):
+                request.state.space_admission = _admitted(space_id)
         # Counted even with the feature off: a write still running when the feature turns on must
         # bar cached serving until it ends. The count is an in-memory dictionary entry.
         if decision.cache is None and decision.routing_key is None and space_id:
@@ -1191,9 +1210,13 @@ def create_spaces_router(
         elif kind == "lost":
             acquired_at.pop(change[1], None)
             held_generation.pop(change[1], None)
-            if len(change) > 2 and ownership_stamps.get(change[1]) == change[2]:
-                # Nothing was notified since this loss: writes admitted before it hold another
-                # stamp or a generation now gone, so the entry is not needed to refuse them.
+            if (
+                len(change) > 2
+                and ownership_stamps.get(change[1]) == change[2]
+                and not fenced_requests.get(change[1])
+            ):
+                # Nothing was notified since this loss and no fenced request is in flight to
+                # compare its stamp with, so the entry is not needed to refuse anything.
                 del ownership_stamps[change[1]]
         else:  # "caught_up": the reservation and the acquisition marker retire in one step
             _, space_id, generation, done, error = change

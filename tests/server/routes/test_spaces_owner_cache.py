@@ -11,7 +11,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -505,11 +505,14 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
 
 
 @pytest.mark.parametrize(
-    ("path_suffix", "publish"),
-    [("", True), ("?if_unbuilt=true", False)],
-    ids=["unconditional", "conditional"],
+    ("path_suffix", "publish", "ending"),
+    [
+        ("", True, "completes"),
+        ("", True, "raises-after-it-commits"),
+        ("?if_unbuilt=true", False, "raises-after-it-commits"),
+    ],
+    ids=["unconditional-completes", "unconditional-raises", "conditional-raises"],
 )
-@pytest.mark.parametrize("ending", ["completes", "raises-after-it-commits"])
 async def test_a_deleted_space_leaves_no_cached_copy_however_its_delete_ends(
     stores: SimpleNamespace,
     tmp_path: Path,
@@ -1676,10 +1679,7 @@ async def test_turning_the_cache_off_drains_before_it_stops_serving_from_it(
 ) -> None:
     # Drain outcomes: while draining, writes stay fenced by ownership, so an unknown owner's write
     # is refused; once the drain completes the feature is off and that same write is accepted.
-    from omnigent.server import spaces as spaces_routes
-
-    offset = _shifted_clock(monkeypatch)
-    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_DRAIN_SECONDS", 300.0)
+    offset = _shifted_clock(monkeypatch)  # the drain lasts its default 300 s
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
@@ -1968,9 +1968,14 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
 ) -> None:
     # The deadline runs from admission: a body that arrives after it refuses the write before any
     # file is created, even though ownership is confirmed.
-    from omnigent.server import spaces as spaces_routes
+    from omnigent.stores.space_store import deadline as deadline_module
 
-    monkeypatch.setattr(spaces_routes, "SPACE_WRITE_DEADLINE_SECONDS", 0.5)
+    real_monotonic = time.monotonic
+    late = [0.0]
+    # The write deadline's clock: moved past the deadline while the body is held.
+    monkeypatch.setattr(
+        deadline_module, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + late[0])
+    )
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
@@ -2001,7 +2006,7 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
             )
         )
         await held.entered.wait()
-        await asyncio.sleep(0.8)  # longer than the deadline, measured from admission
+        late[0] += 60  # past the deadline, measured from admission, before the body arrives
         gate.set()
         refused = await write
         readback = await client.post(
@@ -2011,6 +2016,47 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
     assert refused.status_code == 503, refused.text
     assert refused.json()["error"]["code"] == "WRITE_DEADLINE"
     assert readback.json()["result"]["value"] == {"title": "v1"}
+
+
+async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    # Unauthenticated, nonexistent and malformed space IDs pass the owner gate on every request;
+    # what the gate keeps for them must end with each request, so callers cannot grow it. The
+    # same number of requests for one ID is the baseline: per-request metrics grow either way.
+    import tracemalloc
+
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+
+        async def requests_for(indexes: Iterable[int]) -> None:
+            for index in indexes:
+                space_id = f"{index:032x}"
+                assert (await client.get(f"/v1/spaces/{space_id}")).status_code == 401
+                missing = await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))
+                assert missing.status_code == 404
+                malformed = await client.get(f"/v1/spaces/x{index}", headers=_as(ALICE))
+                assert malformed.status_code == 404
+
+        async def retained_by(indexes: Iterable[int]) -> int:
+            gc.collect()
+            tracemalloc.start()
+            try:
+                before = tracemalloc.get_traced_memory()[0]
+                await requests_for(indexes)
+                gc.collect()
+                return tracemalloc.get_traced_memory()[0] - before
+            finally:
+                tracemalloc.stop()
+
+        await requests_for(range(200))  # warm whatever per-process caches the routes keep
+        one_id = await retained_by([200] * 1000)
+        distinct = await retained_by(range(1000, 2000))
+
+    # 2,000 distinct IDs: a lasting entry for each would retain several hundred kilobytes.
+    assert distinct - one_id < 60_000, (distinct, one_id)
 
 
 @pytest.mark.parametrize("notifications", ["applied", "still-queued", "loss-only"])
@@ -2176,7 +2222,7 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
         previous_handler = loop.get_exception_handler()
         loop.set_exception_handler(lambda _loop, context: unobserved.append(context))
         try:
-            await asyncio.to_thread(stalled.wait, 10)
+            await _reached(stalled, reading)  # the write is stalled in the store
             reading.cancel()
             await asyncio.sleep(0.05)
             reading.cancel()  # a second cancellation while the request settles

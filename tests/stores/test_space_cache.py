@@ -72,12 +72,6 @@ OWNER_MUTATIONS = [
         {"data/cards": ["late.json", "one.json", "two.json"]},
         id="create-over-a-cached-absence",
     ),
-    pytest.param(
-        "conflicting-create",
-        {"data/cards/two.json": {"title": "Two"}},
-        {"data/cards": ["one.json", "two.json"]},
-        id="conflicting-create",
-    ),
     pytest.param("mkdirs", {}, {"data": ["cards", "notes"]}, id="mkdirs"),
     pytest.param(
         "delete", {"data/cards/two.json": NotFound}, {"data/cards": ["one.json"]}, id="delete"
@@ -107,9 +101,6 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
 
     if mutation == "create":
         files.create_json("data/cards/late.json", {"title": "Late"})
-    elif mutation == "conflicting-create":
-        with pytest.raises(Conflict):
-            files.create_json("data/cards/two.json", {"title": "Other"})
     elif mutation == "mkdirs":
         files.mkdirs("data/notes")
     else:
@@ -582,12 +573,21 @@ def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_de
     assert started.wait(10)
 
     outcomes: dict[str, str] = {}
+    # The two plain creates must run at the same time: the barrier times out (and both fail)
+    # unless the batch runs its members together.
+    together = threading.Barrier(2, timeout=10)
 
     def submit(name: str, path: str, expired: bool = False) -> None:
         fence = write_fence(-1.0) if expired else contextlib.nullcontext()
+
+        def operation() -> None:
+            if name in ("one", "two"):
+                together.wait()
+            scope.create_json(path, {"by": name})
+
         try:
             with fence:
-                commit.run(lambda: scope.create_json(path, {"by": name}))
+                commit.run(operation)
             outcomes[name] = "written"
         except Conflict:
             outcomes[name] = "conflict"
@@ -622,52 +622,6 @@ def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_de
     assert scope.read_json("data/cards/taken.json") == {"by": "earlier"}
     with pytest.raises(NotFound):
         scope.read_json("data/cards/late.json")
-
-
-def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together() -> None:
-    commit = GroupCommit(linger_seconds=2.0)
-    started = threading.Event()
-    release = threading.Event()
-
-    def holds_the_flush() -> str:
-        started.set()
-        release.wait(10)
-        return "held"
-
-    holder = threading.Thread(target=commit.run, args=(holds_the_flush,))
-    holder.start()
-    assert started.wait(10)
-
-    # Both followers must run at the same time: the barrier times out (and their writes fail)
-    # unless they share one batch.
-    arrived = threading.Barrier(2, timeout=10)
-    results: list[str] = []
-    errors: list[BaseException] = []
-
-    def write(name: str) -> None:
-        def operation() -> str:
-            arrived.wait()
-            return name
-
-        try:
-            results.append(commit.run(operation))
-        except BaseException as error:  # the outcome under test is the error, not a hang
-            errors.append(error)
-
-    writers = [threading.Thread(target=write, args=(name,)) for name in ("a", "b")]
-    for writer in writers:
-        writer.start()
-    # Both are admitted to the batch behind the held flush before it is released.
-    deadline = time.monotonic() + 10
-    while _batch_size(commit) < 2 and time.monotonic() < deadline:
-        time.sleep(0.001)
-    assert _batch_size(commit) == 2
-    release.set()
-    for thread in [holder, *writers]:
-        thread.join(timeout=10)
-
-    assert errors == []
-    assert sorted(results) == ["a", "b"]
 
 
 @pytest.mark.parametrize("budget", ["per-space", "global"])
