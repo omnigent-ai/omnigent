@@ -2985,31 +2985,32 @@ def test_a_socket_s_snapshot_waits_only_for_a_write_that_cannot_push_its_change(
         # Admitted, and held right before its record commit.
         assert entered.wait(10)
         client.app.state.feature_flags = on
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            if publishing:
-                from tests._helpers.websocket import receive_json_before
+        from tests._helpers.websocket import receive_json_before
 
-                # The snapshot does not wait for the held write, and its change follows.
-                before = receive_json_before(socket, time.monotonic() + 10)
-                resume_commit.set()
-                resume_after.set()
-                pushed = receive_json_before(socket, time.monotonic() + 10)
-                while pushed["type"] == "heartbeat":
+        try:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(space))
+                if publishing:
+                    # The snapshot does not wait for the held write, and its change follows.
+                    before = receive_json_before(socket, time.monotonic() + 10)
+                    resume_commit.set()
+                    resume_after.set()
                     pushed = receive_json_before(socket, time.monotonic() + 10)
-            else:
-                resume_commit.set()
-            if not publishing:
-                assert committed.wait(10)
-                # While the request is still held after its commit, no snapshot may arrive:
-                # the barrier waits for the request to end, not only its commit.
-                from tests._helpers.websocket import receive_json_before
-
-                with pytest.raises(TimeoutError):
-                    receive_json_before(socket, time.monotonic() + 0.5)
-                resume_after.set()
-                snapshot = socket.receive_json()
-        writer.join(10)
+                    while pushed["type"] == "heartbeat":
+                        pushed = receive_json_before(socket, time.monotonic() + 10)
+                else:
+                    resume_commit.set()
+                    assert committed.wait(10)
+                    # While the request is still held after its commit, no snapshot may arrive:
+                    # the barrier waits for the request to end, not only its commit.
+                    with pytest.raises(TimeoutError):
+                        receive_json_before(socket, time.monotonic() + 0.5)
+                    resume_after.set()
+                    snapshot = socket.receive_json()
+        finally:
+            resume_commit.set()
+            resume_after.set()
+            writer.join(10)
         written["response"].raise_for_status()
 
     replaced = written["response"].json()["result"]

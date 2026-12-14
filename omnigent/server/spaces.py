@@ -1002,6 +1002,9 @@ def create_spaces_router(
     clock = time.monotonic
     # Spaces with an uncached request in flight. Only the event loop reads or changes this count.
     uncached_requests: dict[str, int] = {}
+    # Of those, the writes admitted with the feature off: they carry no commit publisher, so a
+    # socket's snapshot waits for them (see _until_warm). Only the event loop touches this.
+    unpublished_requests: dict[str, int] = {}
     # What a socket waiting for its space to be ready sleeps on (see _until_warm).
     readiness = _SpaceSignals()
 
@@ -1233,10 +1236,35 @@ def create_spaces_router(
         # Counted even with the feature off: a write still running when the feature turns on must
         # bar cached serving until it ends. The count is an in-memory dictionary entry, taken
         # here, in the step that admits the request, before it awaits anything.
+        # Whether its writes push their commits is decided here too, not when its worker starts.
+        request.state.space_pushing = enabled
         if decision.cache is None and decision.routing_key is None and space_id:
             decision = replace(decision, track=_track_uncached)
             _reserve(request, decision.track, space_id)
+            if not enabled:
+                _hold_snapshots(request, space_id)
         return decision
+
+    def _hold_snapshots(request: Request, space_id: str) -> None:
+        """Count a write admitted with no commit publisher until it ends: its change is never
+        pushed, so a socket's snapshot waits for it rather than miss it. On the loop."""
+        release = getattr(request.state, "space_release", None)
+        if release is None:
+            return
+        unpublished_requests[space_id] = unpublished_requests.get(space_id, 0) + 1
+
+        async def released(dropping: bool = True) -> None:
+            try:
+                await release(dropping)
+            finally:
+                remaining = unpublished_requests.get(space_id, 0) - 1
+                if remaining > 0:
+                    unpublished_requests[space_id] = remaining
+                else:
+                    unpublished_requests.pop(space_id, None)
+                    readiness.signal(space_id)  # a socket waiting on it may go on
+
+        request.state.space_release = released
 
     def _bind_loop() -> None:
         """Record the serving loop at its first request, and drain anything queued before it."""
@@ -1528,7 +1556,11 @@ def create_spaces_router(
         cache: SpaceCache | None = (
             getattr(request.state, "space_owner_cache", None) if app_id is not None else None
         )
-        pushing = space_owner_cache_enabled(request.app.state)
+        # Decided at admission: a write admitted with the feature off is the one a socket's
+        # snapshot waits for, as it carries no publisher.
+        pushing = getattr(
+            request.state, "space_pushing", space_owner_cache_enabled(request.app.state)
+        )
 
         def call() -> Any:
             viewer = _viewer(user_id)
@@ -2264,10 +2296,10 @@ def create_spaces_router(
                 # A former owner's write may still commit; a snapshot taken now could miss it.
                 await until_changed(acquired[1] + owner_grace_seconds)
                 continue
-            if uncached_requests.get(app_id):
-                # An admitted write may still commit without a publisher — one admitted
-                # before the feature turned on carries none — whatever this provider's
-                # cache eligibility: a snapshot beside it would miss it.
+            if unpublished_requests.get(app_id):
+                # A write admitted before the feature turned on carries no publisher, whatever
+                # this provider's cache eligibility: a snapshot beside it would miss its commit.
+                # A write with a publisher pushes its commit after the snapshot's cursor instead.
                 await until_changed()
                 continue
             decision = _decide(True, app_id)
