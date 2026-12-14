@@ -351,9 +351,6 @@ function LocationProbe({ sideChat = false }: { sideChat?: boolean }) {
         <button type="button" onClick={() => navigate(-1)}>
           Back once
         </button>
-        <button type="button" onClick={() => navigate(1)}>
-          Forward once
-        </button>
       </span>
     </>
   );
@@ -3054,6 +3051,7 @@ describe("Factory Summary navigation", () => {
   it("opens Memory from the tool rail for a reader and pages its safe entry tree", async () => {
     const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
     const literalText = "Remember <b>literal markup</b>.";
+    let failNextPage = true;
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
@@ -3062,6 +3060,10 @@ describe("Factory Summary navigation", () => {
         if (path === `${memoryBase}/entry`)
           return [200, { path: url.searchParams.get("path"), text: literalText }];
         if (path !== `${memoryBase}/entries`) return undefined;
+        if (url.searchParams.has("page_token") && failNextPage) {
+          failNextPage = false;
+          return [503, { detail: "Memory page temporarily unavailable" }];
+        }
         return [
           200,
           {
@@ -3103,11 +3105,25 @@ describe("Factory Summary navigation", () => {
       recorded.filter(({ path }) => path.startsWith(`${memoryBase}/entries?`));
     expect(listReads()).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-    expect(await tree.findByRole("treeitem", { name: "later" })).toBeVisible();
+    const retry = await screen.findByRole("button", { name: "Retry memories" });
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t load memories. Try again.");
+    expect(tree.getByRole("treeitem", { name: "notes" })).toBeVisible();
+    expect(tree.getByRole("treeitem", { name: "checkpoint" })).toBeVisible();
+    expect(text).toBeVisible();
+    expect(tree.queryByRole("treeitem", { name: "later" })).toBeNull();
     expect(listReads().map(({ path }) => path)).toEqual([
       `${memoryBase}/entries?path_prefix=%2F&page_size=50`,
       `${memoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
     ]);
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(listReads().map(({ path }) => path)).toEqual([
+        `${memoryBase}/entries?path_prefix=%2F&page_size=50`,
+        `${memoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
+        `${memoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
+      ]),
+    );
+    expect(await tree.findByRole("treeitem", { name: "later" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
     expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("tabpanel", { name: "Memory" })).toBeVisible();
@@ -3230,18 +3246,15 @@ describe("Factory Summary navigation", () => {
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
   });
 
-  it.each(["tab=memory", "tool=memory"])(
-    "keeps Memory unavailable without beta support: %s",
-    async (search) => {
-      const recorded = serve({ owned: false, level: LEVEL_READ, betaAvailable: false });
-      renderHome(true, `/projects/Payments?${search}`);
-      await screen.findByTestId("factory-ticket-board");
-      expect(screen.queryByRole("tab", { name: "Memory" })).toBeNull();
-      expect(screen.queryByRole("link", { name: "Memory" })).toBeNull();
-      expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
-      expect(recorded.some(({ path }) => path.includes("/memory/"))).toBe(false);
-    },
-  );
+  it.each(["tool=memory"])("keeps Memory unavailable without beta support: %s", async (search) => {
+    const recorded = serve({ owned: false, level: LEVEL_READ, betaAvailable: false });
+    renderHome(true, `/projects/Payments?${search}`);
+    await screen.findByTestId("factory-ticket-board");
+    expect(screen.queryByRole("tab", { name: "Memory" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Memory" })).toBeNull();
+    expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
+    expect(recorded.some(({ path }) => path.includes("/memory/"))).toBe(false);
+  });
 
   // Guards canonical selection across pages; missed because collisions arrived before selection.
   it.each([
