@@ -15,9 +15,17 @@ Covers:
 
 from __future__ import annotations
 
+import random
+import re
+import time
+
 import pytest
 
-from omnigent.policies.builtins.safety import deny_pii_in_llm_request
+from omnigent.policies.builtins.safety import (
+    _PII_CATEGORY_PATTERNS,
+    _EmailMatcher,
+    deny_pii_in_llm_request,
+)
 from tests.policies.builtins.helpers import llm_request_event, tool_call_event
 
 # ── Default patterns ─────────────────────────────────────────────────────────
@@ -363,3 +371,110 @@ def test_allows_clean_request_dict() -> None:
         [{"filename": "notes.txt", "content_type": "text/plain", "text": "no pii here"}],
     )
     assert policy(event)["result"] == "ALLOW"
+
+
+# ── Email matcher: same matches as the regex it replaced ─────────────────────
+
+# The email regex the policy searched with before its linear-time matcher, kept as
+# the reference the matcher must agree with on every input.
+_REFERENCE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
+
+# Hand-picked shapes around the regex's quirks: "|" counts as a TLD character, a match
+# can't start right after a Unicode letter (no word boundary there), a TLD followed by
+# a word character backtracks, and runs hold several dots, dashes or "@"s.
+_EMAIL_QUIRK_CASES = [
+    "",
+    "alice@example.com",
+    "Contact alice@example.com, or bob.smith+tag@mail.example.co.uk.",
+    "a@b.c|m",
+    "a@b.||",
+    "x@a.|a|a|a",
+    "éa.b@x.co",
+    "éa@x.co",
+    "ßalice@example.com",
+    "_x@y.zz",
+    "a@b.cc1",
+    "a@b.cc_",
+    "a@b.ccé",
+    "a@b.c",
+    "a@@b.co",
+    "a@b@c.co",
+    "a.b.c@d.e.f.gh",
+    "-.-@-.-.ab",
+    "%+@x.ab",
+    "..@..ab",
+    "a@b.cd@e.fg",
+    "a-a@a.a-a-a@a.aa",
+    "user@sub.domain.example",
+    "a@" * 50,
+    "a-" * 200 + "@x.co",
+    "trailing at@",
+    "@leading.com",
+    "a\n@b.co",
+    "a@b.co\nc@d.ef",
+]
+
+
+def _email_corpus() -> list[str]:
+    """The quirk cases plus seeded random strings over email-ish alphabets."""
+    rng = random.Random(2385)
+    alphabets = [
+        "abcXYZ019._%+-@|é_ \n\t-.é²ß@@..",
+        "a.-@|bZ",
+        "a@.co-_é",
+        "ab.@ |x9",
+    ]
+    corpus = list(_EMAIL_QUIRK_CASES)
+    for i in range(40_000):
+        alphabet = alphabets[i % len(alphabets)]
+        corpus.append("".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60))))
+    return corpus
+
+
+def test_email_matcher_matches_reference_regex_on_corpus() -> None:
+    """The email matcher finds exactly the reference regex's matches.
+
+    The policy's reason quotes the matched text, so a different start or end would
+    change what users see, and a missed match would let an address through.
+    """
+    matcher = _PII_CATEGORY_PATTERNS["email"]
+    assert isinstance(matcher, _EmailMatcher)
+    mismatches = []
+    for text in _email_corpus():
+        expected = [(m.span(), m.group()) for m in _REFERENCE_EMAIL.finditer(text)]
+        actual = [(m.span(), m.group()) for m in matcher.finditer(text)]
+        first = _REFERENCE_EMAIL.search(text)
+        found = matcher.search(text)
+        if actual != expected or (found and found.span()) != (first and first.span()):
+            mismatches.append((text, expected, actual))
+    assert not mismatches, f"{len(mismatches)} inputs differ, e.g. {mismatches[:3]}"
+
+
+def test_email_reason_quotes_the_same_text_as_before() -> None:
+    """The DENY reason quotes the first 20 characters of the reference regex's match."""
+    text = "notes: éa.b-c@example.com and more"
+    expected = _REFERENCE_EMAIL.search(text)
+    assert expected is not None
+    result = deny_pii_in_llm_request(pii_types=["email"])(
+        llm_request_event(system_prompt_preview=text)
+    )
+    assert result["result"] == "DENY"
+    assert result["reason"] == f"PII detected (Email Address): '{expected.group()[:20]}...'"
+
+
+def test_email_scan_of_long_token_runs_stays_fast() -> None:
+    """100 KB of dash-joined tokens with no "@" is scanned in well under a second.
+
+    The reference regex retries the local part from every word boundary in such a run,
+    so its work grows with the square of the length: about 2.5 s of CPU for this input,
+    all in one C call that holds the GIL. The matcher costs well under a millisecond, so
+    the 1 s bound on this thread's CPU time leaves a wide margin on slow hosts.
+    """
+    text = "-".join(["abc123"] * 14_630)  # ~100 KB, no "@"
+    policy = deny_pii_in_llm_request(pii_types=["email"])
+    event = llm_request_event(system_prompt_preview=text)
+    started = time.thread_time()
+    result = policy(event)
+    cpu_s = time.thread_time() - started
+    assert result == {"result": "ALLOW"}
+    assert cpu_s < 1.0, f"email scan of 100 KB took {cpu_s:.2f} s of CPU"
