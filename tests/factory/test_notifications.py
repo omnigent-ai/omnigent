@@ -842,6 +842,64 @@ async def test_indented_list_mentions_reach_the_named_role(board: _Board) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_name", "overlapping_role"),
+    [
+        ("Product Manager", None),
+        ("PM-2.1+beta", None),
+        ("Ops `Lead`", None),
+        # The default router is the Lead; "Lead Wake" is a longer name that starts with it.
+        ("Lead", "Lead Wake"),
+    ],
+    ids=["spaced", "punctuated", "backtick", "lead-overlap"],
+)
+async def test_wake_comment_reaches_a_custom_router_by_name(
+    board: _Board, router_name: str, overlapping_role: str | None
+) -> None:
+    """A Wake comment reaches its router by name, and a backtick name never does."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    if router_name == "Lead":
+        router_session = board.lead(project)
+    else:
+        router = board.role(project, router_name)
+        router_session = router.active_session_id
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+        )
+    if overlapping_role is not None:
+        board.role(project, overlapping_role)
+    builder = board.role(project, "Builder")
+    # The card's Wake text: the router's name alone on its line, then the note.
+    wake = (
+        f"@{router_name}\nWake from the board: this ticket has had no one on it for 2h. "
+        "Please find out why and get it moving."
+    )
+    ticket = tickets.create_ticket(
+        board.factory,
+        board.person(project),
+        title="Stalled work",
+        labels=[{"key": "assignee", "value": identity_assignee(builder.id)}],
+    )["id"]
+    for event in board.factory.tickets.list_events(project.id, ticket).items:
+        board.factory.tickets.set_notification_state(event, NOTIFICATION_QUEUED)
+    board.comment(project, ticket, wake)
+
+    await board.worker.run_pass()
+
+    if "`" in router_name:
+        # The mention resolves to no role, so the assignee gets the comment and it awaits them.
+        assert board.sent.to() == [builder.active_session_id]
+        assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
+    else:
+        assert board.sent.to() == [router_session]
+        assert MENTIONED in board.sent.turns[0].text
+        assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
 async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:

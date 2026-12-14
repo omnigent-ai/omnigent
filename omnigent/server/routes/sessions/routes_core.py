@@ -81,6 +81,7 @@ from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -1357,8 +1358,21 @@ def register_core_routes(
         # API callers). Resolve the provider the launch will actually use.
         if len(workspaces) > 1:
             resolved = sandbox_provider or sandbox_config.default.provider
-            caps = sandbox_config.provider_ui_capabilities().get(resolved or "", {})
-            if not caps.get("multi_repo", False):
+            if sandbox_config.factory_allowed_providers is None:
+                caps = sandbox_config.provider_ui_capabilities().get(resolved or "", {})
+                multi_repo = caps.get("multi_repo", False)
+            else:
+                # Build only the resolved launcher; another allowed provider may fail to load.
+                target = sandbox_config.for_provider(resolved)
+                try:
+                    multi_repo = (
+                        target is not None and target.launcher_factory().capabilities.multi_repo
+                    )
+                except SandboxRegistryError:
+                    raise OmnigentError(
+                        "Sandbox provider is unavailable", code=ErrorCode.INVALID_INPUT
+                    ) from None
+            if not multi_repo:
                 raise OmnigentError(
                     f"sandbox provider '{resolved}' clones only one repository; "
                     "select a single repository or choose a provider that supports several",
@@ -2764,6 +2778,8 @@ def register_core_routes(
             parsed_metadata,
             user_id=user_id,
             inherited_session_id=parsed_metadata.parent_session_id,
+            inherits_runner=inherited_runner_id is not None,
+            project=project_resolution.project,
         )
         if sandbox_profile is not None and parsed_metadata.host_type == "managed":
             parsed_metadata = parsed_metadata.model_copy(
@@ -6099,12 +6115,15 @@ def register_core_routes(
             )
         continuation_cap = continuation_level_cap(source) if continue_source else None
 
-        sandbox_profile = await prepare_profile(
-            request, body, user_id=user_id, inherited_session_id=source_id
-        )
-        if sandbox_profile is not None and body.host_type == "managed":
-            body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
-
+        deployment = getattr(request.app.state, "sandbox_config", None)
+        factory_admission = getattr(deployment, "factory_allowed_providers", None) is not None
+        sandbox_profile = None
+        if not factory_admission:
+            sandbox_profile = await prepare_profile(
+                request, body, user_id=user_id, inherited_session_id=source_id
+            )
+            if sandbox_profile is not None and body.host_type == "managed":
+                body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
         from omnigent.server.routes.sandbox_inference import (
             actual_harness,
             configured_snapshot,
@@ -6576,6 +6595,7 @@ def register_core_routes(
         # semantics. A shared source's foreign project retains the historical
         # terminal behavior: silently leave the fork unfiled.
         fork_project_id = None
+        fork_project = None
         from omnigent.server.routes._session_create_validation import (
             resolve_project_session_create,
         )
@@ -6620,6 +6640,31 @@ def register_core_routes(
                 raise
         else:
             fork_project_id = fork_resolution.project_id
+            fork_project = fork_resolution.project
+
+        from omnigent.server.managed_hosts import read_managed_repo_workspaces
+
+        # Explicit workspaces, else workspace, else every repository recorded on the source.
+        fork_workspaces: list[str] = []
+        if body.host_type == "managed":
+            if "workspaces" in fields_set:
+                fork_workspaces = list(body.workspaces or [])
+            elif workspace_set:
+                fork_workspaces = [body.workspace] if body.workspace is not None else []
+            else:
+                fork_workspaces = read_managed_repo_workspaces(source.labels)
+
+        if factory_admission:
+            sandbox_profile = await prepare_profile(
+                request,
+                body,
+                user_id=user_id,
+                inherited_session_id=source_id,
+                project=fork_project,
+                workspaces=fork_workspaces,
+            )
+            if sandbox_profile is not None and body.host_type == "managed":
+                body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
 
         # The deep-copied items reference the source's session-scoped file
         # resources by raw file_id (attachment blocks are persisted
@@ -6820,18 +6865,9 @@ def register_core_routes(
         if permission_store is not None and user_id is not None and not continue_source:
             await asyncio.to_thread(permission_store.ensure_user, user_id)
             await asyncio.to_thread(permission_store.grant, user_id, new_conv.id, LEVEL_OWNER)
-        from omnigent.server.managed_hosts import read_managed_repo_workspaces
-
-        # Provision in the background with the caller's credentials. Use explicit
-        # workspaces, else workspace, else every repository recorded on the source.
+        # Provision in the background with the caller's credentials.
         try:
             if body.host_type == "managed":
-                if "workspaces" in fields_set:
-                    fork_workspaces = list(body.workspaces or [])
-                elif workspace_set:
-                    fork_workspaces = [body.workspace] if body.workspace is not None else []
-                else:
-                    fork_workspaces = read_managed_repo_workspaces(source.labels)
                 await _schedule_managed_launch(
                     request,
                     session_id=new_conv.id,
@@ -6995,6 +7031,20 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
         sandbox_config = getattr(request.app.state, "sandbox_config", None)
+        if (
+            not attach
+            and sandbox_config is not None
+            and sandbox_config.factory_allowed_providers is not None
+        ):
+            from omnigent.server.auth import RESERVED_USER_LOCAL
+
+            body.sandbox_provider, _ = await asyncio.to_thread(
+                sandbox_config.factory_provider,
+                body.sandbox_provider,
+                user_id or RESERVED_USER_LOCAL,
+                conv.project_id,
+                moving=True,
+            )
         if attach:
             # The launch resolves the provider's default profile for a session
             # with none; a saved profile is immutable, so the provider must match it.
@@ -7004,6 +7054,15 @@ def register_core_routes(
                 if profile_catalog is not None
                 else None
             )
+            factory_active = None
+            if sandbox_config is not None and sandbox_config.factory_allowed_providers is not None:
+                factory_active = sandbox_config.factory_project_enabled is not None and (
+                    await asyncio.to_thread(
+                        sandbox_config.factory_project_enabled, conv.project_id
+                    )
+                )
+            if body.sandbox_provider is None and saved_profile is not None and factory_active:
+                body.sandbox_provider = saved_profile["provider"]
             requested_provider = body.sandbox_provider or (
                 sandbox_config.default.provider if sandbox_config is not None else None
             )
@@ -7012,6 +7071,17 @@ def register_core_routes(
                     f"This session already has a sandbox profile for "
                     f"'{saved_profile['provider']}'; attach a sandbox from that provider.",
                     code=ErrorCode.INVALID_INPUT,
+                )
+            if sandbox_config is not None and factory_active is not None:
+                from omnigent.server.auth import RESERVED_USER_LOCAL
+
+                body.sandbox_provider, _ = await asyncio.to_thread(
+                    sandbox_config.factory_provider,
+                    body.sandbox_provider,
+                    user_id or RESERVED_USER_LOCAL,
+                    conv.project_id,
+                    factory_active=factory_active,
+                    catalog=profile_catalog,
                 )
         elif (
             sandbox_config is not None

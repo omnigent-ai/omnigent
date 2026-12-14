@@ -545,6 +545,9 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
+    # Smart Routing creates start in automatic review, and the create field
+    # ``automatic_approval`` opts one out; absent on older servers, which ignore it.
+    smart_routing_automatic_approval: bool = True
     admin_view: bool = False
     # Session comments accept and preserve immutable PR coordinates.
     comment_anchor_metadata: bool = True
@@ -1823,6 +1826,7 @@ def _ensure_default_agents(
         | _ensure_default_acp_agents(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_debby_agent(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_polly_agent(agent_store, artifact_store, agent_cache, allowlist)
+        | _ensure_default_genie_agent(agent_store, artifact_store, agent_cache, allowlist)
     )
     extras = _ensure_extra_builtin_agents(agent_store, artifact_store, agent_cache)
     # Outside the allowlist: only hidden tasks run it, and GET /v1/agents never lists it.
@@ -2394,6 +2398,51 @@ def _freeze_startup_heap() -> bool:
     gc.collect()
     gc.freeze()
     return True
+
+
+def _ensure_default_genie_agent(
+    agent_store: AgentStore,
+    artifact_store: ArtifactStore,
+    agent_cache: Any,
+    allowlist: frozenset[str] | None = None,
+) -> frozenset[str]:
+    """
+    Register the headless Genie agent.
+
+    Genie is the headless Databricks Genie Code CLI harness.
+    Seeding it lets the Web UI's new-session picker offer Genie as a
+    host-launchable card next to Claude Code and Codex. Unlike polly and debby,
+    Genie's spec is materialized on-the-fly since it's a built-in harness with
+    no external bundle.
+
+    :param agent_store: Store for agent metadata.
+    :param artifact_store: Store for agent bundles.
+    :param agent_cache: Cache for loaded agent specs.
+    :param allowlist: Packaged names to seed, or ``None`` to seed all.
+    :returns: ``{"genie"}`` — the packaged name this helper owns.
+    """
+    import tempfile
+
+    from omnigent.inner.genie_harness import _materialize_genie_agent_spec
+
+    owned = frozenset({"genie"})
+    if not seeded_agent_allowed("genie", allowlist):
+        return owned
+    from omnigent.spec import materialize_bundle
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        spec_path = _materialize_genie_agent_spec(Path(tmpdir))
+        bundle_dir = materialize_bundle(spec_path, Path(tmpdir) / "bundle")
+        bundle_bytes = _tar_gz_dir(bundle_dir)
+
+    _ensure_builtin_agent(
+        agent_store,
+        artifact_store,
+        agent_cache,
+        name="genie",
+        bundle_bytes=bundle_bytes,
+    )
+    return owned
 
 
 def create_app(
@@ -3808,6 +3857,18 @@ def create_app(
             if _provider.owner_identity_resolver is not None
             and getattr(app.state, f"{_provider.name}_store", None) is not None
         }
+
+        def factory_project_enabled(project_id: str | None) -> bool:
+            factory = app.state.factory
+            if factory is None or project_id is None or not factory.may_be_enabled():
+                return False
+            project = factory.project(project_id, refresh_gate=False)
+            return project is not None and factory.project_active(project)
+
+        if app.state.factory is not None:
+            sandbox_config = _dc_replace(
+                sandbox_config, factory_project_enabled=factory_project_enabled
+            )
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
         if "daytona" in sandbox_config.launchable_providers():

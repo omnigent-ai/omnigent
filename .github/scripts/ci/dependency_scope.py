@@ -72,6 +72,8 @@ DATABASE_FILES = {
     "tests/server/test_plane_processes.py",
     # The PostgreSQL lane also runs these ticket journeys and their query budgets.
     "tests/factory/test_ticket_journeys.py",
+    # The PostgreSQL lane also runs the forwarded-input claim rows and their PostgreSQL race.
+    "tests/server/test_forwarded_turn_caps.py",
     "omnigent/server/accounts_store.py",
     "omnigent/server/device_grant_store.py",
     # tests/stores calls these writers directly.

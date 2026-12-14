@@ -6555,6 +6555,38 @@ async def _only_executor_error(executor, fake_sdk):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    ("result", "errors", "subtype", "expected"),
+    [
+        (
+            None,
+            ["Reached maximum number of turns (1)"],
+            "error_max_turns",
+            "Reached maximum number of turns (1)",
+        ),
+        (
+            "fallback",
+            ["First error", "Second error"],
+            "error_during_execution",
+            "First error; Second error",
+        ),
+        ("failure details", [], "error_during_execution", "failure details"),
+        (None, ["", "  "], "error_max_turns", "error_max_turns"),
+        (None, None, "success", "claude-sdk harness error"),
+    ],
+)
+async def test_result_error_preserves_cli_diagnostics(result, errors, subtype, expected):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    fake_sdk = _failed_result_sdk(result)
+    fake_sdk.messages[0].errors = errors
+    fake_sdk.messages[0].subtype = subtype
+    error = await _only_executor_error(ClaudeSDKExecutor(), fake_sdk)
+    assert error.message == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
     [
