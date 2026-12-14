@@ -385,13 +385,26 @@ def test_permission_mode_threads_into_env_var(_isolate_config: Path) -> None:
         ("bypassPermissions", None, "bypassPermissions"),
         (None, "plan", "plan"),
         (None, None, None),
+        ("plan", "yolo", "plan"),
+        (None, "auto", None),
     ],
-    ids=["session-overrides-spec", "spec-fallback", "session-only", "neither"],
+    ids=[
+        "session-overrides-spec",
+        "spec-fallback",
+        "session-only",
+        "neither",
+        "unknown-session-mode",
+        "mode-antigravity-acp-lacks",
+    ],
 )
 def test_session_permission_mode_overrides_the_spec(
     _isolate_config: Path, spec_mode: str | None, session_mode: str | None, expected: str | None
 ) -> None:
-    """A mode chosen at create reaches the antigravity-acp child; the spec is the fallback."""
+    """A mode chosen at create reaches the antigravity-acp child; the spec is the fallback.
+
+    A turn's mode outside the harness's own modes falls back too, so a stray turn field
+    can't pick one.
+    """
     from omnigent.runner.app import _build_spawn_env_from_spec
 
     _write_acp_config(_isolate_config)
