@@ -177,17 +177,17 @@ def _build_usage_report(
         )
         listed = [conv for conv in page.data if conv.agent_id is not None]
         # One batched read for the page's trees instead of a tree listing per session.
-        trees = load_spawn_tree_usages(
-            [conv.root_conversation_id for conv in listed], conversation_store
+        # The page details' harness roll-up needs full tree rows, so it keeps its own.
+        trees = (
+            {}
+            if include_page_details
+            else load_spawn_tree_usages(
+                [conv.root_conversation_id for conv in listed], conversation_store
+            )
         )
         for conv in listed:
             batched = trees.get(conv.root_conversation_id)
-            if (
-                batched is not None
-                and any(member.id == conv.id for member in batched)
-                # The harness roll-up needs sub-agents' full rows.
-                and not (include_page_details and len(batched) > 1)
-            ):
+            if batched is not None and any(member.id == conv.id for member in batched):
                 usage, tree = sum_spawn_tree_usage(batched, conv.id), []
             else:
                 # Sums and rows come from ONE tree load: the harness roll-up below

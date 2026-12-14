@@ -31,6 +31,7 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    union_all,
     update,
 )
 from sqlalchemy.engine import CursorResult
@@ -207,6 +208,9 @@ _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
 # Ids per IN list when the usage report reads many spawn trees at once.
 _TREE_USAGE_BATCH_IDS = 1000
+# Roots per member-discovery read: one UNION ALL branch each, under SQLite's
+# compound-select limit (500).
+_TREE_USAGE_BATCH_ROOTS = 200
 # Rows per member read in that batch; a tree this large is left to its own tree listing.
 _TREE_USAGE_BATCH_ROWS = SPAWN_TREE_READ_CAP
 # Runners show agents only the first 200 characters of an error body; this fits.
@@ -5793,55 +5797,32 @@ class SqlAlchemyConversationStore(ConversationStore):
         return trees
 
     def _spawn_tree_member_ids(self, stored_roots: list[str]) -> dict[str, list[str]]:
-        """Each root's member ids, from reads of at most ``_TREE_USAGE_BATCH_ROWS`` rows.
+        """Each root's member ids, read by an exact index range per root.
 
-        The reads walk the root index in ``(root, id)`` order, each continuing after
-        the last row the previous one returned, so no read scans more than its limit.
-        A tree of ``_TREE_USAGE_BATCH_ROWS`` members or more is left out (its caller
-        reads it on its own), and the reads skip the rest of it. A root with no members
-        in this workspace maps to no ids.
+        Each root gets its own ``UNION ALL`` branch, limited to
+        ``_TREE_USAGE_BATCH_ROWS + 1`` rows of the root index, so a read examines only
+        the rows it returns. A tree of ``_TREE_USAGE_BATCH_ROWS`` members or more is
+        left out (its caller reads it on its own). A root with no members in this
+        workspace maps to no ids.
         """
         ids_by_root: dict[str, list[str]] = {root: [] for root in stored_roots}
         with self._conv_session("list_spawn_tree_usage_for_roots") as session:
-            for start in range(0, len(stored_roots), _TREE_USAGE_BATCH_IDS):
-                pending = stored_roots[start : start + _TREE_USAGE_BATCH_IDS]
-                after: tuple[str, str] | None = None
-                while pending or after is not None:
-                    conditions: list[ColumnElement[bool]] = []
-                    if pending:
-                        conditions.append(SqlConversation.root_conversation_id.in_(pending))
-                    if after is not None:
-                        conditions.append(
-                            and_(
-                                SqlConversation.root_conversation_id == after[0],
-                                SqlConversation.id > after[1],
-                            )
-                        )
-                    rows = session.execute(
+            for start in range(0, len(stored_roots), _TREE_USAGE_BATCH_ROOTS):
+                branches = []
+                for root in stored_roots[start : start + _TREE_USAGE_BATCH_ROOTS]:
+                    branch = (
                         select(SqlConversation.root_conversation_id, SqlConversation.id)
                         .where(
                             SqlConversation.workspace_id == current_workspace_id(),
-                            or_(*conditions),
+                            SqlConversation.root_conversation_id == root,
                         )
-                        .order_by(SqlConversation.root_conversation_id, SqlConversation.id)
+                        .order_by(SqlConversation.id)
                         .limit(_TREE_USAGE_BATCH_ROWS + 1)
-                    ).all()
-                    complete = len(rows) <= _TREE_USAGE_BATCH_ROWS
-                    rows = rows[:_TREE_USAGE_BATCH_ROWS]
-                    for row in rows:
-                        ids_by_root[str(row.root_conversation_id)].append(str(row.id))
-                    if complete:
-                        break
-                    # Rows come in root order, so every root but the last one read is
-                    # complete, and roots not read yet sort after it.
-                    last_root, last_id = str(rows[-1].root_conversation_id), str(rows[-1].id)
-                    seen = {str(row.root_conversation_id) for row in rows}
-                    if after is not None:
-                        seen.add(after[0])
-                    pending = [root for root in pending if root not in seen]
-                    # A tree already at the cap is left out, so skip the rest of it.
-                    big = len(ids_by_root[last_root]) >= _TREE_USAGE_BATCH_ROWS
-                    after = None if big else (last_root, last_id)
+                        .subquery()
+                    )
+                    branches.append(select(branch.c.root_conversation_id, branch.c.id))
+                for row in session.execute(union_all(*branches)).all():
+                    ids_by_root[str(row.root_conversation_id)].append(str(row.id))
         return {
             root: ids for root, ids in ids_by_root.items() if len(ids) < _TREE_USAGE_BATCH_ROWS
         }

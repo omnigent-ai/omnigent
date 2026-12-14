@@ -11151,10 +11151,9 @@ def test_spawn_tree_usage_for_roots_matches_each_tree_listing(
 def test_spawn_tree_usage_for_roots_reads_in_bounded_pages_and_leaves_out_large_trees(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No member read returns more than its limit; a tree at the limit is left out.
+    """A tree at the limit is left out; the others keep their listing order.
 
-    Trees just under the limit span reads and keep their listing order; the large
-    tree's rest is skipped rather than read.
+    Trees just under the limit come back whole, and the large tree's rest is never read.
     """
     from omnigent.stores.conversation_store import sqlalchemy_store
 
@@ -11185,10 +11184,13 @@ def test_spawn_tree_usage_for_roots_reads_in_bounded_pages_and_leaves_out_large_
         ]
 
 
-def test_spawn_tree_usage_for_roots_member_reads_never_exceed_their_limit(
+def test_spawn_tree_usage_for_roots_member_reads_seek_each_root(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each member read asks for at most the limit plus one probe row, however large a tree is."""
+    """One member read seeks each root's own index range, at most the limit plus one row.
+
+    Other trees' rows are never examined, however many the workspace holds.
+    """
     from sqlalchemy import event as sa_event
 
     from omnigent.stores.conversation_store import sqlalchemy_store
@@ -11199,11 +11201,13 @@ def test_spawn_tree_usage_for_roots_member_reads_never_exceed_their_limit(
         conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=big.id)
     small = conversation_store.create_conversation(title="small")
     conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=small.id)
-    limits: list[Any] = []
+    for _ in range(20):
+        conversation_store.create_conversation(title="unrequested")
+    reads: list[tuple[str, Any]] = []
 
     def record(conn, cursor, statement, parameters, context, executemany):
         if " LIMIT " in statement and "root_conversation_id" in statement:
-            limits.append(statement)
+            reads.append((statement, parameters))
 
     sa_event.listen(conversation_store._conv_engine, "before_cursor_execute", record)
     try:
@@ -11213,8 +11217,22 @@ def test_spawn_tree_usage_for_roots_member_reads_never_exceed_their_limit(
 
     assert trees is not None and set(trees) == {small.id}
     assert len(trees[small.id]) == 2
-    # The big tree's first read fills the limit, so its other 7 members are never read.
-    assert 1 <= len(limits) <= 2, limits
+    # One read for both roots; the big tree's other 7 members are never read.
+    assert len(reads) == 1, reads
+    assert reads[0][0].count(" LIMIT ") == 2, reads
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        with conversation_store._conv_engine.connect() as conn:
+            plan = [
+                str(row[-1])
+                for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + reads[0][0], reads[0][1])
+            ]
+        searches = [step for step in plan if step.startswith("SEARCH")]
+        assert len(searches) == 2, plan
+        assert all(
+            "ix_conversations_root_conversation_id" in step and "root_conversation_id=?" in step
+            for step in searches
+        ), plan
+        assert not any(step.startswith("SCAN conversations") for step in plan), plan
 
 
 def test_spawn_tree_usage_for_roots_follows_subclass_listing(

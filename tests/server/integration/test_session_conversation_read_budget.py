@@ -392,8 +392,7 @@ async def test_usage_report_loads_each_session_tree_once(
     the tree's rows (to roll up which harnesses ran in it). Asking for the
     sums and then re-loading the tree paged every listed session's tree
     twice — no extra point read, so the counter above stays satisfied while
-    the scan count doubles with the page size. Trees without sub-agents need
-    no rows, so they come from the page's one batched read instead.
+    the scan count doubles with the page size.
 
     The page-details branch is gated on a release feature resolved when the
     router is built, so this mounts its own usage router with the feature on
@@ -410,10 +409,6 @@ async def test_usage_report_loads_each_session_tree_once(
     agent = await create_test_agent(client)
     sessions = [await _create_session(client, agent["id"]) for _ in range(3)]
     assert len({s["id"] for s in sessions}) == 3
-    store = SqlAlchemyConversationStore(db_uri)
-    store.create_conversation(
-        kind="sub_agent", parent_conversation_id=sessions[0]["id"], agent_id=agent["id"]
-    )
 
     detailed = FastAPI()
     detailed.include_router(
@@ -435,25 +430,11 @@ async def test_usage_report_loads_each_session_tree_once(
     assert resp.status_code == 200, resp.text
     # Count against what the report listed, not what this test created: the
     # report is user-scoped and the workspace may hold other rows.
-    listed = [row["id"] for row in resp.json()["sessions"]]
-    assert len(listed) >= len(sessions)
-    with_sub_agents = sum(
-        1
-        for session_id in listed
-        if store.list_conversations(limit=1, kind=None, parent_conversation_id=session_id).data
-    )
-    assert with_sub_agents >= 1
+    listed = len(resp.json()["sessions"])
+    assert listed >= len(sessions)
     scans = _conversation_tree_scans(statements)
-    assert len(scans) == with_sub_agents, (
-        f"usage report issued {len(scans)} tree scans for {with_sub_agents} listed sessions "
-        f"with sub-agents (expected one each); the harness roll-up should reuse the tree "
-        f"the sums were computed from. statements={scans}"
+    assert len(scans) == listed, (
+        f"usage report issued {len(scans)} tree scans for {listed} listed sessions "
+        f"(expected one each); the harness roll-up should reuse the tree the sums "
+        f"were computed from. statements={scans}"
     )
-    # The page's other trees come from one bounded batched read of the root index.
-    batched = [
-        s
-        for s in (" ".join(raw.split()) for raw in statements)
-        if "FROM conversations" in s and "root_conversation_id IN" in s.split(" WHERE ", 1)[-1]
-    ]
-    assert len(batched) == 1, batched
-    assert " LIMIT " in batched[0], batched
