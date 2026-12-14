@@ -640,3 +640,9 @@ class SpaceStore(ABC):
     @abstractmethod
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
         """Delete every file in one user's scope, as when their account is deleted."""
+
+    def close(self) -> None:  # noqa: B027 — optional hook; the default opens nothing
+        """Release what the store opened, such as pools or worker threads, at shutdown.
+
+        The default opens nothing, so there is nothing to release.
+        """

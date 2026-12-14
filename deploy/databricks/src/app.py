@@ -251,10 +251,7 @@ try:
     host_store = HostStore(DB_URI)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(DB_URI)
 
-    # Spaces live in a dedicated folder of the artifact volume, coordinated by
-    # Lakebase advisory locks; construction is lazy, connecting and calling
-    # nothing while the feature is off. Use the serving app's live Spaces
-    # predicate for deferred cleanup.
+    # Keep Spaces in the artifact volume; defer cleanup through the app's live gate.
     spaces_serving: list[Callable[[], bool]] = []
     space_store = DatabricksVolumeSpaceStore(
         SPACES_URI,

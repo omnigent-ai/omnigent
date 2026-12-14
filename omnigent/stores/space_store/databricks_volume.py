@@ -109,7 +109,8 @@ _LOG = logging.getLogger(__name__)
 # Any store's ID form is read; this store creates 32 hex digits.
 _SPACE_ID = SPACE_ID_PATTERN
 _OWNER_CURSOR = re.compile(rf"(s[0-9]{{8}})/((?:{SPACE_ID_PATTERN.pattern})?)")
-_GENERATION_SUFFIX = re.compile(r"\.g(\d+)$")
+# A directory at a generation, <name>.g<generation>; ASCII digits only.
+_GENERATION_SUFFIX = re.compile(r"\.g([0-9]+)$")
 _POINTER_VALUE = re.compile(r"[0-9]+")
 _USER_KEY = re.compile(r"[0-9a-f]{32}")
 _SPACE_FILES_SCOPE = re.compile(r"spaces/([^/]+)/files")
@@ -300,8 +301,6 @@ _POINTER_TREE = ".p"
 # The pointer file inside a directory's slot of the mirror tree. It is a
 # reserved name, so no accepted child directory can take an ancestor's slot.
 _POINTER_LEAF = ".ptr"
-# A live detached directory: <name>.g<generation>.
-_GEN_SUFFIX = re.compile(r"\.g[0-9]+$")
 
 _T = TypeVar("_T")
 
@@ -331,7 +330,9 @@ def _errors():
 
 def _reserved_segment(segment: str) -> bool:
     """Whether a logical name collides with the store's internal encoding."""
-    return segment in (_POINTER_TREE, _POINTER_LEAF) or _GEN_SUFFIX.search(segment) is not None
+    return (
+        segment in (_POINTER_TREE, _POINTER_LEAF) or _GENERATION_SUFFIX.search(segment) is not None
+    )
 
 
 def _validate_segments(path: str) -> tuple[str, ...]:
@@ -554,6 +555,25 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         self._cleanup_depth = threading.local()
         # This thread's active drain call budget, if a step is running.
         self._drain_budget = threading.local()
+        # A lock engine this store built from ``db_uri`` is its own to dispose.
+        self._owns_engine = engine is None
+
+    def close(self) -> None:
+        """Stop the read-wave threads and dispose the lock engine the store built.
+
+        An engine or lock coordinator the caller passed in stays the caller's.
+        """
+        with self._executor_lock:
+            executor, self._executor = self._executor, None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        with self._bind_lock:
+            engine = self._engine if self._owns_engine else None
+            if engine is not None:
+                self._engine = None
+                self._coordinator = None
+        if engine is not None:
+            engine.dispose()
 
     def _lock_source(self) -> AdvisoryLocks:
         if self._coordinator is not None:
@@ -2219,12 +2239,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         return self._listed(_validate_segments(path))
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
-        # The provider is unsorted, so a page costs a whole listing whatever
-        # its limit: ceil(n / 1,000) listing calls for n entries (at most
-        # 50,000) plus a four-call probe and re-check. Once a directory in the
-        # scope was deleted, add one pointer read per child directory and two
-        # per path segment, and a read that sees a pointer move repeats once.
-        # Calls run eight at a time.
+        # Each page reads the directory; see the deployment README for costs.
         names = self._listed(_validate_segments(path))
         start = 0 if after is None else bisect.bisect_right(names, after)
         page = names[start : start + limit]
@@ -2334,7 +2349,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         for name, is_dir, _ in entries:
             if not is_dir:
                 continue
-            match = _GEN_SUFFIX.search(name)
+            match = _GENERATION_SUFFIX.search(name)
             wanted.add(name[: match.start()] if match is not None else name)
         pointer_paths = {
             name: self._store._pointer_path(self._pointer_root, (*parts, name)) for name in wanted
@@ -2359,11 +2374,11 @@ class _VolumeSpaceFiles(SpaceFiles):
                 # scope root's mirror tree, never in an inner directory.
                 names.append(name)
                 continue
-            match = _GEN_SUFFIX.search(name)
+            match = _GENERATION_SUFFIX.search(name)
             if match is not None:
                 plain = name[: match.start()]
                 live = detached.get(plain)
-                if live is None or name[match.start() + 2 :] != str(live):
+                if live is None or match.group(1) != str(live):
                     continue  # A stale generation: doomed, hidden.
                 names.append(plain)
                 continue
@@ -2562,16 +2577,11 @@ class _VolumeSpaceFiles(SpaceFiles):
                 )
 
     def _resolve_parent(self, parts: Sequence[str], snapshot: dict[str, int | None]) -> str:
-        """The file target's parent from an existing snapshot."""
-        physical = self._store._join(self._scope)
-        root_generation = snapshot.get("") if self._user_key else None
-        if self._user_key and root_generation is not None:
-            physical = self._store._join(f"{self._scope}.g{root_generation}")
-        for index, part in enumerate(parts[:-1]):
-            generation = snapshot.get("/".join(parts[: index + 1]))
-            suffix = f".g{generation}" if generation is not None else ""
-            physical = f"{physical}/{part}{suffix}"
-        return physical
+        """The file target's parent from an existing snapshot, with no further call."""
+        resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
+        if resolved is None:
+            raise NotFound("Space not found")
+        return resolved[0]
 
     # ── batched reads ───────────────────────────────────────
 

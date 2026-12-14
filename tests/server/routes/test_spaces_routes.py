@@ -178,6 +178,25 @@ async def test_a_disabled_server_hides_every_route_before_reading_the_body(
     assert not list((stores.root / "spaces").glob("*"))
 
 
+class _ClosingStore(LocalSpaceStore):
+    """A local store that records the server closing it."""
+
+    closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+async def test_the_server_closes_its_space_store_at_shutdown(
+    runtime_init: None, stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    store = _ClosingStore(str(tmp_path / "closing"))
+    app = _app(SimpleNamespace(**{**vars(stores), "spaces": store}), tmp_path)
+    async with app.router.lifespan_context(app):
+        assert store.closed == 0
+    assert store.closed == 1
+
+
 async def test_a_volume_store_does_no_work_while_spaces_is_off(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:

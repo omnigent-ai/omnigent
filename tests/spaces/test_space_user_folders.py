@@ -142,6 +142,7 @@ def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
     )
     draft(owner, app, "<main>pending</main>")
     assert user_folder(spaces, 2, app)
+    assert spaces.stored_user_folder(person(1), app) and spaces.stored_user_folder(person(2), app)
 
     owner.delete(app["id"])
     # The deleter's own folder goes with the space; the viewer's stays until they ask.
@@ -151,22 +152,15 @@ def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
         viewer.content(app["id"])
     assert not user_folder(spaces, 2, app)
     if spaces.layout.fake is not None:
-        # The deferred cleanup removes the folders physically, not just
-        # from the logical view — through the bounded drain helper, so a
-        # stalled cleanup fails rather than hanging.
+        # The volume removes the bytes in deferred steps, through the bounded
+        # drain helper, so a stalled cleanup fails rather than hanging.
         from tests.stores.fake_databricks_files import SpaceStoreCase
 
         SpaceStoreCase(
             kind="volume", store=spaces.store, fake=spaces.layout.fake
         ).drain_to_completion()
-        from tests.spaces.conftest import _user_key
-
-        key = _user_key(person(2), None)
-        assert not [
-            path
-            for path, entry in spaces.layout.fake.tree().items()
-            if not entry.is_directory and f"/users/{key}/spaces/{app['id']}/" in path
-        ]
+    assert not spaces.stored_user_folder(person(1), app)
+    assert not spaces.stored_user_folder(person(2), app)
 
 
 def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
@@ -191,7 +185,7 @@ def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
     assert user_folder(spaces, 2, app)
 
     assert viewer.shared()["items"] == []
-    assert not user_folder(spaces, 2, app)
+    assert not spaces.stored_user_folder(person(2), app)
 
 
 def test_the_permission_store_checks_grant_levels_against_a_mode(

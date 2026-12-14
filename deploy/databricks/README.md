@@ -275,14 +275,15 @@ Measured on a deployed App, an uncached deep read pays one probe wave (about
 entry. A directory listing costs the same whatever page it asks for: the
 store reads the whole directory, 1,000 entries per call and at most 50,000,
 and once a directory in that space or user folder has been deleted, it
-also reads one pointer per child directory, eight calls at a time. A collection
-of 1,000 records then takes about 125 rounds of calls per listing. The
-document layer's capacity probes (64 create-only slot reads per record) make a
-write request take 15–40 s end to end; that cost sits above this store.
+also reads one pointer per child directory and two per path segment, eight
+calls at a time, repeating once if a deletion lands during the read. A
+collection of 1,000 records then takes about 125 rounds of calls per listing.
+The document layer's capacity probes (64 create-only slot reads per record)
+make a write request take 15–40 s end to end; that cost sits above this store.
 
 With `spaces` on, the store opens its own lazy pool of at most 16 Lakebase
 connections per app instance, with no overflow, beside the app's own pool, so
-R replicas hold at most 16 × R of them. A record create makes about 76 short
+R replicas hold at most 16 × R of them; the server closes it at shutdown. A record create makes about 76 short
 lock statements (each file or directory operation inside it takes its locks
 in a savepoint and releases them when it ends) and keeps one connection for
 its whole write, about 320 Files API calls. Concurrent writes, not request

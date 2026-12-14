@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable
 
 import pytest
 
@@ -86,11 +87,6 @@ def _holder(
 # ── Construction ───────────────────────────────────────────
 
 
-def make_volume_space_store_with_flag(maintain):  # type: ignore[no-untyped-def]
-    """A volume store whose maintenance reads a live flag, passed to its constructor."""
-    return make_volume_space_store(maintain=maintain)
-
-
 def _real_lock_stores(db_uri: str, *, count: int = 1, maintain: bool = True):  # type: ignore[no-untyped-def]
     """Stores over real advisory locks, one Files API fake shared; the
     caller disposes the returned engine. Skips without Postgres."""
@@ -148,6 +144,54 @@ def test_construction_touches_no_storage() -> None:
     )
     assert quiet.calls == []
     assert db_store._engine is None and db_store._coordinator is None
+
+
+def test_close_stops_the_wave_threads_and_disposes_only_an_engine_it_built(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import create_engine
+
+    import omnigent.db.utils as db_utils
+
+    # The wave threads stop, and a store still in use after close starts them again.
+    store, _, _ = make_volume_space_store(maintain=False)
+    first, second = store.create(ALICE, "Board"), store.create(ALICE, "Report")
+    assert store.get_many([first.id, second.id]).keys() == {first.id, second.id}
+    executor = store._executor
+    assert executor is not None
+    store.close()
+    assert store._executor is None and executor._shutdown
+    assert store.get(first.id) == first
+
+    # An engine the store built from its database URI is disposed with it.
+    built = create_engine("sqlite://")
+    disposed: list[str] = []
+    monkeypatch.setattr(built, "dispose", lambda: disposed.append("built"))
+    monkeypatch.setattr(db_utils, "create_small_pool_engine", lambda *_a, **_k: built)
+    own = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI,
+        db_uri="postgresql+psycopg://user:pass@example.invalid/omnigent",
+        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
+        maintain=False,
+    )
+    own._lock_source()
+    own.close()
+    assert disposed == ["built"]
+    assert own._engine is None and own._coordinator is None
+
+    # An engine the caller passed in stays open for the caller.
+    given = create_engine("postgresql+psycopg://user:pass@example.invalid/omnigent")
+    monkeypatch.setattr(given, "dispose", lambda: disposed.append("given"))
+    borrowed = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI,
+        engine=given,
+        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
+        maintain=False,
+    )
+    borrowed._lock_source()
+    borrowed.close()
+    assert disposed == ["built"]
+    assert borrowed._engine is given
 
 
 # ── Files API collisions ───────────────────────────────────
@@ -400,11 +444,13 @@ def test_a_page_of_owned_spaces_lists_at_most_two_segments(
     assert len(segment_listings()) <= 2 and cursor is not None
     seen = []
     cursor = None
-    while True:
+    for _ in range(20):
         page, cursor = store.list_owned_page(ALICE, limit=2, after=cursor)
         seen.extend(space.id for space in page)
         if cursor is None:
             break
+    else:
+        raise AssertionError("the owner pages never ended")
     assert sorted(seen) == sorted([*made[:3], made[9]])
     # The emptied segments are gone, so later pages don't list them again.
     assert children() == ["head.json", "s00000000", "s00000003"]
@@ -437,13 +483,15 @@ def test_retiring_a_first_segment_probes_a_bounded_number_of_missing_ones(
     seen: list[str] = []
     most = 0
     cursor = None
-    while True:
+    for _ in range(50):
         files.reset_calls()
         page, cursor = store.list_owned_page(ALICE, limit=10, after=cursor)
         most = max(most, probes())
         seen.extend(space.id for space in page)
         if cursor is None:
             break
+    else:
+        raise AssertionError("the owner pages never ended")
     assert seen == [kept]
     assert most <= volume_module._HEAD_PROBES_PER_CALL
 
@@ -1031,13 +1079,8 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(
         assert list(mapped) == [None] * volume_module._LOCK_POOL_SIZE
         assert len(files.list_paths("data")) == volume_module._LOCK_POOL_SIZE + 1
 
-        # The backlog finishes: a step may legitimately remove nothing while
-        # it completes already-empty trees, so the loop runs on the notes.
-        while [p for p, e in files_api.tree().items() if "/.trash/" in p and not e.is_directory]:
-            store._drain_step()
-        assert not [
-            p for p, e in files_api.tree().items() if "/.trash/" in p and not e.is_directory
-        ]
+        # The backlog finishes, bounded: a stalled cleanup fails here.
+        _drain_all(store)
 
         # Nested record-lock-plus-writes work rides one connection per
         # thread, however deep the nesting inside it: the lease the outer
@@ -1423,11 +1466,7 @@ def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> Non
     assert paused.wait(10)
     files.list_page = real_list_page  # type: ignore[method-assign]
     assert store.delete(space.id) is True
-    guard = 0
-    while [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
-        store._drain_step()
-        guard += 1
-        assert guard < 100
+    _drain_all(store)
     assert not [p for p, e in files.tree().items() if f"/spaces/{space.id}/" in p]
     proceed.set()
     thread.join(10)
@@ -1482,11 +1521,7 @@ def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone(db_
         space_thread.join(10)
         files.upload = real_upload
         assert outcome["deleted"] is True
-        guard = 0
-        while [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
-            store._drain_step()
-            guard += 1
-            assert guard < 100
+        _drain_all(store)
         # No physical storage for the space survives, pointer mirror included.
         assert not [p for p, e in files.tree().items() if f"/spaces/{space.id}/" in p]
     finally:
@@ -2139,203 +2174,261 @@ def test_a_directory_larger_than_the_listing_maximum_answers_capacity(
     assert not retired()
 
 
-def test_a_note_naming_another_scopes_content_is_kept_and_skipped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A note whose plan names content its own validated fields cannot prove
-    # is corruption, not a work order: the drain moves it aside, bytes intact,
-    # and never touches what it named. The field and path rules themselves
-    # are the validation grid below; this follows each kind of rejection end
-    # to end, then one fairness journey behind a long multi-page prefix.
-    store, files, _ = make_volume_space_store(maintain=False)
-    victim = store.create(ALICE, "Victim")
-    victim_files = store.space_files(victim.id)
-    victim_files.mkdirs("docs")
-    victim_files.create_json("docs/keep.json", {"kept": True})
-    other_root = f"{VOLUME_ROOT}/spaces/{victim.id}/files/docs"
+class _KeptNoteScene:
+    """A victim space beside a queue of cleanup notes, some of them forged."""
 
-    def trash_notes() -> set[str]:
+    def __init__(self) -> None:
+        self.store, self.files, _ = make_volume_space_store(maintain=False)
+        victim = self.store.create(ALICE, "Victim")
+        self.victim_id = victim.id
+        self.victim_files = self.store.space_files(victim.id)
+        self.victim_files.mkdirs("docs")
+        self.victim_files.create_json("docs/keep.json", {"kept": True})
+        self.other_root = f"{VOLUME_ROOT}/spaces/{victim.id}/files/docs"
+
+    def trash_notes(self) -> set[str]:
         return {
             path
-            for path, entry in files.tree().items()
+            for path, entry in self.files.tree().items()
             if "/.trash/" in path and not entry.is_directory
         }
 
-    def kept(note_path: str) -> bool:
-        return note_path.rsplit("/", 1)[-1] in _kept_notes(files)
+    def kept(self, note_path: str) -> bool:
+        return note_path.rsplit("/", 1)[-1] in _kept_notes(self.files)
 
-    def victim_stands() -> None:
-        assert victim_files.read_json("docs/keep.json") == {"kept": True}
+    def kept_bytes(self, name: str) -> bytes:
+        return self.files.tree()[f"{VOLUME_ROOT}/.trash-kept/{name}"].content
 
-    def forge(handle: volume_module.SpaceFiles, path: str, **fields: object) -> str:
-        """Delete *path*, rewrite its fresh note's *fields*, and name the note."""
-        before = trash_notes()
+    def victim_stands(self) -> None:
+        assert self.victim_files.read_json("docs/keep.json") == {"kept": True}
+
+    def space_with(self, owner: str, path: str) -> tuple[volume_module.SpaceFiles, str]:
+        """A new space holding one file under *path*, and the space's ID."""
+        space = self.store.create(owner, "Scene")
+        handle = self.store.space_files(space.id)
+        handle.mkdirs(path)
+        handle.create_json(f"{path}/x.json", {"n": 1})
+        return handle, space.id
+
+    def delete_and_note(self, handle: volume_module.SpaceFiles, path: str) -> str:
+        """Delete *path* and name the cleanup note the deletion wrote."""
+        before = self.trash_notes()
         handle.delete_tree(path)
-        (note_path,) = trash_notes() - before
-        plan = json.loads(store._download(note_path))
-        plan.update(fields)
-        store._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
+        (note_path,) = self.trash_notes() - before
         return note_path
 
-    # Another scope's tree as the doomed root and frontier: the victim's
-    # files and the deletion's own doomed tree both stand.
-    doomed = store.create("bob@example.com", "Doomed")
-    handle = store.space_files(doomed.id)
-    handle.mkdirs("docs")
-    handle.create_json("docs/a.json", {"n": 1})
-    note = forge(handle, "docs", doomed=other_root, frontier=[other_root])
-    assert store._drain_step() == 0
-    assert kept(note), "the note is kept aside"
-    victim_stands()
-    assert [p for p in files.tree() if f"/spaces/{doomed.id}/files/docs" in p]
+    def rewrite(self, note_path: str, **fields: object) -> None:
+        plan = json.loads(self.store._download(note_path))
+        plan.update(fields)
+        self.store._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
 
-    # The live generation of a re-created directory as the doomed root: the
-    # doomed segment must sit at the declared generation, which the commit
-    # check watched the pointer move past, so fresh content is never a target.
-    live = store.create("frank@example.com", "Live")
-    live_files = store.space_files(live.id)
-    live_files.mkdirs("data/old")
-    live_files.create_json("data/old/keep.json", {"n": 1})
-    before = trash_notes()
-    live_files.delete_tree("data/old")
-    (live_note,) = trash_notes() - before
-    live_files.mkdirs("data/old")  # re-created: the content lives at old.g1
-    live_files.create_json("data/old/fresh.json", {"n": 2})
-    plan = json.loads(store._download(live_note))
-    plan["doomed"] = f"{VOLUME_ROOT}/spaces/{live.id}/files/data/old.g1"
-    store._upload(live_note, json.dumps(plan).encode("utf-8"), overwrite=True)
-    store._drain_step()
-    assert kept(live_note), "the forged note was reached and rejected"
-    assert live_files.read_json("data/old/fresh.json") == {"n": 2}, "the live tree stands"
 
-    # A frontier escaping the retired tree through `..`, which the transport
-    # normalizes: refused before any call, and the live sibling survives.
-    escape = store.create("grace@example.com", "Escape")
-    escape_files = store.space_files(escape.id)
-    escape_files.mkdirs("data/keep")
-    escape_files.create_json("data/keep/live.json", {"n": 2})
-    escape_files.mkdirs("data/old")
-    escape_files.create_json("data/old/x.json", {"n": 1})
-    before = trash_notes()
-    escape_files.delete_tree("data/old")
-    (escape_note,) = trash_notes() - before
-    plan = json.loads(store._download(escape_note))
-    plan["frontier"] = [plan["doomed"] + "/../keep"]
-    store._upload(escape_note, json.dumps(plan).encode("utf-8"), overwrite=True)
-    store._drain_step()
-    assert kept(escape_note)
-    assert escape_files.read_json("data/keep/live.json") == {"n": 2}
-    assert escape_files.list_paths("data") == ["keep"]
+def _note_naming_another_scope(scene: _KeptNoteScene) -> Callable[[], None]:
+    # Another scope's tree as the doomed root and frontier: the deletion's
+    # own doomed tree stands too, since the note no longer proves it.
+    handle, space_id = scene.space_with("bob@example.com", "docs")
+    note = scene.delete_and_note(handle, "docs")
+    scene.rewrite(note, doomed=scene.other_root, frontier=[scene.other_root])
+    assert scene.store._drain_step() == 0
 
-    # A note the reader cannot decode, and one whose fields have the wrong
-    # types, are kept aside with their bytes intact, never deleted.
-    files.write_raw(f"{VOLUME_ROOT}/.trash/unreadable", b"{not json")
-    shaped = {"kind": "dir", "scope": "x", "parts": 7, "doomed": other_root}
-    files.write_raw(f"{VOLUME_ROOT}/.trash/ill-shaped", json.dumps(shaped).encode("utf-8"))
-    store._drain_step()
-    assert files.tree()[f"{VOLUME_ROOT}/.trash-kept/unreadable"].content == b"{not json"
-    kept_shape = files.tree()[f"{VOLUME_ROOT}/.trash-kept/ill-shaped"].content
-    assert json.loads(kept_shape) == shaped
-    victim_stands()
+    def check() -> None:
+        assert scene.kept(note)
+        assert [p for p in scene.files.tree() if f"/spaces/{space_id}/files/docs" in p]
 
-    # A note past the size limit is read only up to it, so its whole body is
-    # streamed into the kept folder, every byte intact, within the step's
-    # call budget, and the valid deletion queued behind it drains.
-    from omnigent.stores.space_store import MAX_FILE_BYTES
+    return check
 
-    oversized = b"{" + b"x" * (MAX_FILE_BYTES + 4096)
-    files.write_raw(f"{VOLUME_ROOT}/.trash/oversized", oversized)
-    after = store.create("mia@example.com", "After")
-    after_files = store.space_files(after.id)
-    after_files.mkdirs("cards")
-    after_files.create_json("cards/x.json", {"n": 1})
-    after_files.delete_tree("cards")
+
+def _note_naming_the_live_generation(scene: _KeptNoteScene) -> Callable[[], None]:
+    # The doomed segment must sit at the declared generation, which the
+    # commit check watched the pointer move past, so fresh content is never
+    # a target.
+    handle, space_id = scene.space_with("frank@example.com", "data/old")
+    note = scene.delete_and_note(handle, "data/old")
+    handle.mkdirs("data/old")  # re-created: the content lives at old.g1
+    handle.create_json("data/old/fresh.json", {"n": 2})
+    scene.rewrite(note, doomed=f"{VOLUME_ROOT}/spaces/{space_id}/files/data/old.g1")
+
+    def check() -> None:
+        assert scene.kept(note)
+        assert handle.read_json("data/old/fresh.json") == {"n": 2}
+
+    return check
+
+
+def _frontier_escaping_through_a_parent(scene: _KeptNoteScene) -> Callable[[], None]:
+    # The transport would normalize `..`, so the path is refused before any
+    # call, and the live sibling survives.
+    handle, _ = scene.space_with("grace@example.com", "data/old")
+    handle.mkdirs("data/keep")
+    handle.create_json("data/keep/live.json", {"n": 2})
+    note = scene.delete_and_note(handle, "data/old")
+    plan = json.loads(scene.store._download(note))
+    scene.rewrite(note, frontier=[plan["doomed"] + "/../keep"])
+
+    def check() -> None:
+        assert scene.kept(note)
+        assert handle.read_json("data/keep/live.json") == {"n": 2}
+        assert handle.list_paths("data") == ["keep"]
+
+    return check
+
+
+def _raw_note(
+    name: str, body: Callable[[_KeptNoteScene], bytes]
+) -> Callable[[_KeptNoteScene], Callable[[], None]]:
+    """A note written straight into the queue; it is kept with its bytes intact."""
+
+    def place(scene: _KeptNoteScene) -> Callable[[], None]:
+        content = body(scene)
+        scene.files.write_raw(f"{VOLUME_ROOT}/.trash/{name}", content)
+        return lambda: _assert_kept_intact(scene, name, content)
+
+    return place
+
+
+def _assert_kept_intact(scene: _KeptNoteScene, name: str, content: bytes) -> None:
+    assert scene.kept_bytes(name) == content
+
+
+def _json(plan: Callable[[_KeptNoteScene], dict]) -> Callable[[_KeptNoteScene], bytes]:
+    return lambda scene: json.dumps(plan(scene)).encode("utf-8")
+
+
+# A note whose plan names content its own validated fields cannot prove is
+# corruption, not a work order: the drain moves it aside, bytes intact, never
+# touches what it named, and a valid deletion queued behind it still drains.
+@pytest.mark.parametrize(
+    "place",
+    [
+        _note_naming_another_scope,
+        _note_naming_the_live_generation,
+        _frontier_escaping_through_a_parent,
+        _raw_note("unreadable", lambda _scene: b"{not json"),
+        _raw_note(
+            "ill-shaped",
+            _json(
+                lambda scene: {"kind": "dir", "scope": "x", "parts": 7, "doomed": scene.other_root}
+            ),
+        ),
+        # Past the size limit it is read only up to the limit, so its whole
+        # body is streamed into the kept folder within the step's budget.
+        _raw_note("oversized", lambda _scene: b"{" + b"x" * (volume_module.MAX_FILE_BYTES + 4096)),
+        # Identities that would build a path out of their scope are refused
+        # before their commit record is read, so they never fail a step.
+        _raw_note(
+            "traversing-part",
+            _json(
+                lambda scene: {
+                    "kind": "dir",
+                    "scope": f"spaces/{scene.victim_id}/files",
+                    "parts": [".."],
+                    "generation": 0,
+                    "doomed": scene.other_root,
+                }
+            ),
+        ),
+        _raw_note(
+            "traversing-key",
+            _json(
+                lambda scene: {
+                    "kind": "user",
+                    "key": "../x",
+                    "generation": 0,
+                    "doomed": scene.other_root,
+                }
+            ),
+        ),
+    ],
+    ids=[
+        "another-scopes-tree",
+        "live-generation",
+        "frontier-escaping-through-parent",
+        "undecodable",
+        "ill-shaped",
+        "oversized",
+        "traversing-part",
+        "traversing-key",
+    ],
+)
+def test_a_note_naming_another_scopes_content_is_kept_and_skipped(
+    place: Callable[[_KeptNoteScene], Callable[[], None]],
+) -> None:
+    scene = _KeptNoteScene()
+    check = place(scene)
+    behind, behind_id = scene.space_with("judy@example.com", "cards")
+    scene.delete_and_note(behind, "cards")
     for _ in range(10):
-        if not trash_notes():
+        if not scene.trash_notes():
             break
-        files.reset_calls()
-        store._drain_step()
-        assert len(files.calls) <= volume_module._DRAIN_READS_PER_STEP
-    assert files.tree()[f"{VOLUME_ROOT}/.trash-kept/oversized"].content == oversized
-    assert not trash_notes()
-    assert not [path for path in files.tree() if f"/spaces/{after.id}/files/cards" in path]
+        scene.files.reset_calls()
+        scene.store._drain_step()
+        assert len(scene.files.calls) <= volume_module._DRAIN_READS_PER_STEP
+    assert not scene.trash_notes(), "the queue emptied"
+    assert not [p for p in scene.files.tree() if f"/spaces/{behind_id}/files/cards" in p]
+    check()
+    scene.victim_stands()
 
-    # Notes whose identity would build a path out of their scope — a `..`
-    # part, a user key that is no key — are refused before their commit
-    # record is read, so they never fail a step, and a valid deletion
-    # queued behind them drains.
-    traversing = {
-        "traversing-part": {
-            "kind": "dir",
-            "scope": f"spaces/{victim.id}/files",
-            "parts": [".."],
-            "generation": 0,
-            "doomed": other_root,
-        },
-        "traversing-key": {"kind": "user", "key": "../x", "generation": 0, "doomed": other_root},
-    }
-    for name, plan in traversing.items():
-        files.write_raw(f"{VOLUME_ROOT}/.trash/{name}", json.dumps(plan).encode("utf-8"))
-    tail = store.create("lee@example.com", "Tail")
-    tail_files = store.space_files(tail.id)
-    tail_files.mkdirs("cards")
-    tail_files.create_json("cards/x.json", {"n": 1})
-    tail_files.delete_tree("cards")
-    for _ in range(10):
-        if not trash_notes():
-            break
-        store._drain_step()
-    for name, plan in traversing.items():
-        assert json.loads(files.tree()[f"{VOLUME_ROOT}/.trash-kept/{name}"].content) == plan
-    assert not [path for path in files.tree() if f"/spaces/{tail.id}/files/cards" in path]
-    victim_stands()
 
-    # Fairness: a rejected prefix spanning many listing pages, under a small
-    # call budget. Each step moves aside what it reaches, so the queue
-    # shrinks and a valid deletion behind the prefix still drains.
+def test_a_long_rejected_prefix_never_starves_the_deletion_behind_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A rejected prefix spanning many listing pages, under a small call
+    # budget: each step moves aside what it reaches, so the queue shrinks
+    # and a valid deletion behind the prefix still drains.
+    scene = _KeptNoteScene()
     monkeypatch.setattr(volume_module, "_LISTING_PAGE_MAX", 4)
-    kept_before = len(_kept_notes(files))
     for number in range(24):
-        filler = store.space_files(store.create(f"ivan{number}@example.com", "Filler").id)
-        filler.mkdirs("cards")
-        filler.create_json("cards/x.json", {"n": number})
-        forge(filler, "cards", doomed=other_root)
-    behind = store.create("judy@example.com", "Behind")
-    behind_files = store.space_files(behind.id)
-    behind_files.mkdirs("cards")
-    behind_files.create_json("cards/x.json", {"n": 1})
-    behind_files.delete_tree("cards")
+        filler, _ = scene.space_with(f"ivan{number}@example.com", "cards")
+        scene.rewrite(scene.delete_and_note(filler, "cards"), doomed=scene.other_root)
+    behind, behind_id = scene.space_with("judy@example.com", "cards")
+    behind.delete_tree("cards")
     for _ in range(80):
-        if not trash_notes():
+        if not scene.trash_notes():
             break
-        store._drain_step(reads=6)
-    assert not trash_notes(), "the queue emptied under the small budget"
-    assert not [path for path in files.tree() if f"/spaces/{behind.id}/files/cards" in path]
-    assert len(_kept_notes(files)) - kept_before == 24
-    victim_stands()
+        scene.store._drain_step(reads=6)
+    assert not scene.trash_notes(), "the queue emptied under the small budget"
+    assert not [p for p in scene.files.tree() if f"/spaces/{behind_id}/files/cards" in p]
+    assert len(_kept_notes(scene.files)) == 24
+    scene.victim_stands()
 
 
-def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched() -> None:
-    # The validation grid: a note's field types are checked before any field
-    # is used, and its doomed root and frontier must be exactly the shape its
-    # own deletion recorded — each logical name in full, the doomed segment at
-    # the declared generation, every frontier path canonical and inside.
-    store, files, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    handle = store.space_files(space.id)
-    handle.mkdirs("data/old")
-    handle.create_json("data/old/x.json", {"n": 1})
-    handle.delete_tree("data/old")
-    (note,) = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
-    genuine = json.loads(store._download(note))
-    doomed = genuine["doomed"]
-    data = doomed.rsplit("/", 1)[0]
-    elsewhere = f"{VOLUME_ROOT}/spaces/{store.create(ALICE, 'Other').id}/files/data/old"
-    assert volume_module._plan_well_formed(genuine)
-    assert store._note_paths_bound(genuine)
-    assert store._note_paths_bound({**genuine, "frontier": [f"{doomed}/sub"]})
+class _GenuineNote:
+    """A real deletion's cleanup note and the paths the validators compare it with."""
 
-    shapes = [
+    def __init__(self) -> None:
+        self.store, files, _ = make_volume_space_store(maintain=False)
+        space = self.store.create(ALICE, "Board")
+        handle = self.store.space_files(space.id)
+        handle.mkdirs("data/old")
+        handle.create_json("data/old/x.json", {"n": 1})
+        handle.delete_tree("data/old")
+        (note,) = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+        self.plan = json.loads(self.store._download(note))
+        self.doomed = self.plan["doomed"]
+        self.data = self.doomed.rsplit("/", 1)[0]
+        other = self.store.create(ALICE, "Other").id
+        self.elsewhere = f"{VOLUME_ROOT}/spaces/{other}/files/data/old"
+
+
+@pytest.fixture
+def genuine_note() -> _GenuineNote:
+    return _GenuineNote()
+
+
+def test_a_genuine_cleanup_note_passes_both_checks(genuine_note: _GenuineNote) -> None:
+    note = genuine_note
+    assert volume_module._plan_well_formed(note.plan)
+    assert note.store._note_paths_bound(note.plan)
+    assert note.store._note_paths_bound({**note.plan, "frontier": [f"{note.doomed}/sub"]})
+    user_note = {"kind": "user", "key": "0" * 32, "generation": 0, "doomed": note.doomed}
+    assert volume_module._plan_well_formed(user_note)
+
+
+# A note's field types are checked before any field is used, and its
+# identity before its commit record is read.
+@pytest.mark.parametrize(
+    "change",
+    [
         {"parts": 7},
         {"parts": [1]},
         {"frontier": 7},
@@ -2347,34 +2440,84 @@ def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched() -> None
         {"kind": "other"},
         {"doomed": None},
         {"scope": 1},
-        {"parts": [".."]},  # a parent component, before any commit-record I/O
-        {"parts": ["data", ".p"]},  # a reserved segment
-        {"parts": ["data/old"]},  # a separator inside one part
+        {"parts": [".."]},
+        {"parts": ["data", ".p"]},
+        {"parts": ["data/old"]},
         {"parts": []},
         {"scope": "spaces/../files"},
         {"scope": "../x"},
         {"scope": "users/not-a-key"},
-    ]
-    for change in shapes:
-        assert not volume_module._plan_well_formed({**genuine, **change}), change
-    user_note = {"kind": "user", "key": "0" * 32, "generation": 0, "doomed": doomed}
-    assert volume_module._plan_well_formed(user_note)
-    for key in ("../x", "A" * 32, "0" * 31, 7):
-        assert not volume_module._plan_well_formed({**user_note, "key": key}), key
+    ],
+    ids=[
+        "parts-not-a-list",
+        "part-not-a-string",
+        "frontier-not-a-list",
+        "frontier-entry-not-a-string",
+        "generation-a-string",
+        "generation-a-bool",
+        "resolved-not-generations",
+        "root-not-a-generation",
+        "unknown-kind",
+        "no-doomed-path",
+        "scope-not-a-string",
+        "parent-part",
+        "reserved-part",
+        "separator-in-a-part",
+        "no-parts",
+        "scope-escaping-through-parent",
+        "scope-a-relative-escape",
+        "user-scope-with-a-malformed-key",
+    ],
+)
+def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched(
+    genuine_note: _GenuineNote, change: dict
+) -> None:
+    assert not volume_module._plan_well_formed({**genuine_note.plan, **change})
 
-    targets = [
-        {"doomed": elsewhere},  # another scope's tree
-        {"doomed": f"{data}/olx"},  # a same-length sibling name
-        {"doomed": f"{data}/old.g1"},  # the live generation, not the declared one
-        {"doomed": f"{data}/older"},  # a longer name sharing the prefix
-        {"frontier": [elsewhere]},
-        {"frontier": [f"{doomed}/../keep"]},  # escapes through `..`
-        {"frontier": [f"{doomed}//x"]},  # an empty component
-        {"frontier": [f"{doomed}/./x"]},  # a `.` component
-        {"frontier": [f"{doomed}x"]},  # a sibling sharing the text prefix
-    ]
-    for change in targets:
-        assert not store._note_paths_bound({**genuine, **change}), change
+
+@pytest.mark.parametrize(
+    "key", ["../x", "A" * 32, "0" * 31, 7], ids=["path", "uppercase", "short", "not-a-string"]
+)
+def test_a_user_cleanup_note_with_a_malformed_key_is_refused(
+    genuine_note: _GenuineNote, key: object
+) -> None:
+    user_note = {"kind": "user", "key": key, "generation": 0, "doomed": genuine_note.doomed}
+    assert not volume_module._plan_well_formed(user_note)
+
+
+# The doomed root and frontier must be exactly what the note's own deletion
+# recorded: each logical name in full, the doomed segment at the declared
+# generation, every frontier path canonical and inside.
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda n: {"doomed": n.elsewhere},
+        lambda n: {"doomed": f"{n.data}/olx"},
+        lambda n: {"doomed": f"{n.data}/old.g1"},
+        lambda n: {"doomed": f"{n.data}/older"},
+        lambda n: {"frontier": [n.elsewhere]},
+        lambda n: {"frontier": [f"{n.doomed}/../keep"]},
+        lambda n: {"frontier": [f"{n.doomed}//x"]},
+        lambda n: {"frontier": [f"{n.doomed}/./x"]},
+        lambda n: {"frontier": [f"{n.doomed}x"]},
+    ],
+    ids=[
+        "another-scopes-tree",
+        "same-length-sibling",
+        "live-generation",
+        "longer-name-sharing-the-prefix",
+        "frontier-in-another-scope",
+        "frontier-escaping-through-parent",
+        "frontier-empty-component",
+        "frontier-dot-component",
+        "frontier-sibling-sharing-the-text-prefix",
+    ],
+)
+def test_a_cleanup_note_naming_anything_but_its_own_tree_is_refused(
+    genuine_note: _GenuineNote, change: Callable[[_GenuineNote], dict]
+) -> None:
+    note = genuine_note
+    assert not note.store._note_paths_bound({**note.plan, **change(note)})
 
 
 def test_a_partway_create_failure_leaves_no_visible_space() -> None:
@@ -2682,7 +2825,7 @@ def test_maintenance_follows_the_off_and_on_of_its_live_flag() -> None:
     outermost record lock's exit), not only an explicit drain.
     """
     serving = {"on": False}
-    store, files, _ = make_volume_space_store_with_flag(lambda: serving["on"])
+    store, files, _ = make_volume_space_store(maintain=lambda: serving["on"])
     space = store.create(ALICE, "Board")
     handle = store.space_files(space.id)
     handle.mkdirs("data/old")

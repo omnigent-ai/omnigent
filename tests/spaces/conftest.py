@@ -12,6 +12,7 @@ keeps it.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -368,6 +369,13 @@ class Fixture:
         """Every file a user keeps for one space, read through the user's
         own public handle: the live logical paths, nothing resolved here."""
         return sorted(_public_tree(self.store.user_files(user), f"spaces/{app['id']}"))
+
+    def stored_user_folder(self, user: str, app: dict) -> list[str]:
+        """Every stored file of one user's folder for a space, by raw path —
+        live or retired, at any generation — for asserting its bytes are gone."""
+        key = _user_key(user, None)
+        folder = re.compile(rf"users/{key}(\.g\d+)?/spaces/{app['id']}(\.g\d+)?/")
+        return sorted(path for path in self.layout.snapshot() if folder.match(path))
 
     def second_store(self) -> SpaceStore:
         """Another store over the same storage and locks, as another replica."""
