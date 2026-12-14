@@ -42,6 +42,8 @@ interface NetworkOptions {
   identityFailures?: number;
   /** Comment posts that fail before the first success. */
   commentFailures?: number;
+  /** Whether identities reads fail after the first success, as a failed refresh does. */
+  identitiesThenFail?: boolean;
 }
 
 /** Answers the card's two requests and records each comment it posts. */
@@ -49,6 +51,7 @@ function stubNetwork({
   router = { id: LEAD_IDENTITY_ID, name: "Lead" },
   identityFailures = 0,
   commentFailures = 0,
+  identitiesThenFail = false,
 }: NetworkOptions = {}) {
   const comments: { url: string; text: string }[] = [];
   let identityReads = identityFailures;
@@ -58,7 +61,7 @@ function stubNetwork({
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/identities")) {
-        if (identityReads-- > 0)
+        if (identityReads-- > 0 || (identitiesThenFail && identityReads < -1))
           return Response.json({ error: { message: "busy" } }, { status: 500 });
         return Response.json({
           data: [{ id: router.id, name: router.name, router: true }],
@@ -78,8 +81,13 @@ function stubNetwork({
   return comments;
 }
 
-function renderCard(ticket: Ticket, { canEdit = true }: { canEdit?: boolean } = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderCard(
+  ticket: Ticket,
+  {
+    canEdit = true,
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  }: { canEdit?: boolean; client?: QueryClient } = {},
+) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -136,6 +144,21 @@ describe("ticket card stall note", () => {
     fireEvent.click(wake);
     await waitFor(() => expect(comments).toHaveLength(1));
     expect(comments[0].text).toBe(`@Product Manager\n${WAKE_TEXT}`);
+  });
+
+  it("turns Wake off when a later router read fails, though an older router is cached", async () => {
+    const comments = stubNetwork({ identitiesThenFail: true });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }), { client });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Wake the Lead" })).toBeEnabled(),
+    );
+    // The project's router may have changed; the cached one can't be trusted now.
+    await client.refetchQueries();
+    const wake = await screen.findByRole("button", { name: "Wake" });
+    expect(wake).toBeDisabled();
+    fireEvent.click(wake);
+    expect(comments).toHaveLength(0);
   });
 
   it("lets Wake be sent again after a rejected comment", async () => {
@@ -207,12 +230,11 @@ describe("ticket card stall note", () => {
     }
   });
 
-  it("disables Wake, with a reason, when the router's name has a backtick", async () => {
-    const comments = stubNetwork({ router: { id: "ops-role", name: "Ops `Lead`" } });
+  // The server blanks inline code and case-folds names, so neither of these resolves.
+  it.each(["Ops `Lead`", "Straße"])("disables Wake, with a reason, for router %s", async (name) => {
+    const comments = stubNetwork({ router: { id: "ops-role", name } });
     renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
-    expect(
-      await screen.findByText(/can't @-mention a router whose name has a backtick/),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/can't @-mention this router's name/)).toBeInTheDocument();
     const wake = screen.getByRole("button", { name: "Wake" });
     expect(wake).toBeDisabled();
     fireEvent.click(wake);

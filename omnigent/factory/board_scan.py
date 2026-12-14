@@ -214,6 +214,8 @@ class BoardScan:
                 return
             raw = project.config.get("reliability")
             settings = raw if isinstance(raw, dict) else {}
+            if settings.get("enabled") is False:
+                return  # Before opening the sealed settings, as reminders are off.
             configured = await asyncio.to_thread(factory_settings, project.config)
             stage_list = project_stages(configured)
             board = stage_list.stages

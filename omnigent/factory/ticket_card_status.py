@@ -21,7 +21,6 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
 from omnigent.factory.stall import (
-    assignee_role,
     genuine_activity,
     stall_rules,
     stall_watched,
@@ -277,7 +276,7 @@ def _stored_labels(labels: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any
 
 
 # Sessions in these states may still be working, or the card can't tell that they aren't.
-_WORKING_OR_UNKNOWN = frozenset({"running", "waiting for approval", "unknown"})
+_WORKING_OR_UNKNOWN = frozenset({"running", "waiting", "waiting for approval", "unknown"})
 
 
 def _stall_claimable(
@@ -315,12 +314,13 @@ def _stall_clocks(
     labels_of = {row["id"]: _stored_labels(row["labels"]) for row in watched}
     if not rules.enabled or not watched:
         return {}
-    # Names only: a card read must never decrypt a role's private instructions.
-    roles = (
-        factory.identities.identity_names(caller.project.id)
-        if any(assignee_role(labels_of[row["id"]]) for row in watched)
-        else {}
-    )
+    # The page already read its roles: a shown assignee names its role unless it was removed.
+    roles = {
+        label["identity_id"]: label["value"]
+        for row in watched
+        for label in row["labels"]
+        if label.get("key") == "assignee" and label.get("identity_id") and not label.get("removed")
+    }
     candidates = [
         row
         for row in watched

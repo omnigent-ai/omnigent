@@ -186,10 +186,11 @@ export function stalledFor(
 
 /**
  * Whether a router name can be @-mentioned: the ticket notification resolver blanks inline
- * code, so a name with a backtick (or a line break) never resolves to its role.
+ * code, so a name with a backtick (or a line break) never resolves to its role, and it
+ * case-folds names, so one whose letters change when folded (such as "ß") never matches.
  */
 export function routerMentionable(name: string): boolean {
-  return !/[`\r\n]/.test(name);
+  return !/[`\r\n]/.test(name) && name.toUpperCase().toLowerCase() === name.toLowerCase();
 }
 
 /** The card's stall note and Wake the Lead; shown only while the card reads as stalled. */
@@ -226,8 +227,10 @@ function StalledNote({
   const sent = useRef(false);
   const routerId = defaultAssigneeRoleId(identities.data?.router_identity_id);
   // A comment @mentions the router by its role name, so Wake waits for that name to load.
-  const routerName =
-    identities.data?.data.find((identity) => identity.id === routerId)?.name ?? null;
+  // A failed refresh may leave an old router cached, so Wake stays off until a read works.
+  const routerName = identities.isError
+    ? null
+    : (identities.data?.data.find((identity) => identity.id === routerId)?.name ?? null);
   const who = routerName === null ? "" : routerName === "Lead" ? "the Lead" : routerName;
   const mentionable = routerName !== null && routerMentionable(routerName);
   const wake = useMutation({
@@ -266,7 +269,7 @@ function StalledNote({
                 ? "Loading the project's router"
                 : mentionable
                   ? `Ask ${who} to find out why and get this moving`
-                  : "This router's name has a backtick, so a comment can't mention it"
+                  : "This router's name can't be mentioned in a comment"
           }
           onClick={(event) => {
             // The card is a link; the button must not also open the ticket.
@@ -298,7 +301,7 @@ function StalledNote({
       )}
       {routerName !== null && !mentionable && (
         <span className="w-full text-muted-foreground">
-          Wake is unavailable: a comment can't @-mention a router whose name has a backtick.
+          Wake is unavailable: a comment can't @-mention this router's name.
         </span>
       )}
       {wake.isError && (

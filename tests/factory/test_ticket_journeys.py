@@ -1479,9 +1479,9 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
             }
 
 
-@pytest.mark.parametrize("scenario", ["quiet", "moving", "reminded", "waiting"])
+@pytest.mark.parametrize("scenario", ["quiet", "moving", "reminded", "waiting", "subagents"])
 async def test_list_card_stall_clock_follows_the_scanner(
-    board: Any, monkeypatch: pytest.MonkeyPatch, scenario: str
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
     """Guards the card's stall clock: the scanner's activity signal, skipping its own reminders."""
     from omnigent.factory.assignees import identity_assignee
@@ -1508,6 +1508,21 @@ async def test_list_card_stall_clock_follows_the_scanner(
     monkeypatch.setattr(ticket_store, "now_epoch", real_now)
     if scenario == "moving":
         await board.request("POST", f"/{ticket.id}/comments", text="Still on it")
+    if scenario == "subagents":
+        from omnigent.db.utils import now_epoch
+        from omnigent.stores.conversation_store.sqlalchemy_store import (
+            SqlAlchemyConversationStore,
+        )
+        from tests.server.test_project_access_provider import _seed_session
+
+        # The one linked session is waiting on its sub-agents, so work is still going on.
+        sessions = SqlAlchemyConversationStore(db_uri)
+        session_id = _seed_session(db_uri, ALICE)
+        sessions.set_conversation_project(session_id, board.project)
+        sessions.set_runner_id(session_id, "busy-runner")
+        sessions.set_session_live_status(session_id, "waiting")
+        sessions.touch_runner_liveness(["busy-runner"], now_epoch())
+        await board.request("PUT", f"/{ticket.id}/sessions/{session_id}")
     if scenario == "reminded":
         board.factory.tickets.append_scan_reminder(
             ticket,
@@ -1517,7 +1532,7 @@ async def test_list_card_stall_clock_follows_the_scanner(
         )
     listed = (await board.request("GET"))["data"][0]
     stall = listed["card_status"]["stall"]
-    if scenario == "waiting":
+    if scenario in ("waiting", "subagents"):
         assert stall is None
     elif scenario == "quiet" or scenario == "reminded":
         assert stall == {"idle_since": long_ago, "after_s": 1800}
@@ -1557,6 +1572,8 @@ async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_
     file_stalled_cards(99)
     hundred_cards = await selects()
     assert len(hundred_cards) == len(one_card), hundred_cards
+    # The page's own role reads; the stall check reuses them instead of adding a fourth.
+    assert sum("project_identities" in sql for sql in one_card) == 3, one_card
 
 
 @pytest.mark.parametrize("count", [1, 100])
