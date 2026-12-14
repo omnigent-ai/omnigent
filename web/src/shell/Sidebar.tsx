@@ -74,7 +74,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import {
   AppWindowIcon,
   ArchiveIcon,
@@ -7687,12 +7687,10 @@ function ConversationRowImpl({
           }
         }}
         onKeyDown={(event) => {
-          if (narrowActions && event.key === "ArrowRight") {
-            const action = rowActionsRef.current?.querySelector<HTMLButtonElement>("button");
-            if (action) {
-              event.preventDefault();
-              action.focus();
-            }
+          if (narrowActions && !isProvisionalRow && event.key === "ArrowRight") {
+            event.preventDefault();
+            flushSync(() => setActionsPanelOpen(true));
+            rowActionsRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
           }
         }}
         onClick={(e) => {

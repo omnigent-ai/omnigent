@@ -1671,9 +1671,14 @@ describe("narrow session action panel", () => {
     fireEvent.keyDown(pin, { key: "ArrowRight" });
     expect(archive).toHaveFocus();
     fireEvent.keyDown(archive, { key: "Escape" });
-    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(151));
     expect(link).toHaveFocus();
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+
+    fireEvent.keyDown(link, { key: "ArrowRight" });
+    const reopened = screen.getByTestId("session-actions-panel");
+    expect(within(reopened).getByTestId("quick-pin-conversation")).toHaveFocus();
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
   });
 
   it.each(["mobile", "touch", "editing"])("does not leave a panel open for %s", (mode) => {
