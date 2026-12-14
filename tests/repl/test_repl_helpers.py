@@ -139,21 +139,13 @@ async def test_resolve_elsewhere_ignores_other_elicitations() -> None:
     # An earlier card answered on the approval page or an abandoned prompt
     # expiring is not an answer to the card in front of the user.
     assert state.resolve_elsewhere("elicit_earlier") is False
-    assert state.resolve_elsewhere("elicit_earlier") is False
-    assert state.resolve_elsewhere("elicit_earlier") is False
     assert state.resolve_elsewhere("") is False
 
     assert state.pending is True
     assert not future.done()
 
 
-@pytest.mark.parametrize(
-    ("action", "approved"),
-    [("accept", True), ("decline", False), ("cancel", False), (None, False)],
-)
-async def test_resolve_elsewhere_applies_the_carried_verdict(
-    action: str | None, approved: bool
-) -> None:
+async def test_resolve_elsewhere_does_not_return_a_local_verdict() -> None:
     state = _ApprovalState()
     future = state.begin("policy_a", "request", elicitation_id="elicit_current")
 
