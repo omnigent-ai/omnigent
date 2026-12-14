@@ -19,10 +19,11 @@ Waiters are woken in chunks of :data:`WAKE_CHUNK` per loop turn, with at most on
 pass per log. Closing or revoking a space's sockets is chunked the same way, so no callback
 touches every socket of a popular space at once.
 
-While push is on, a connected socket costs one in-memory readiness re-check every 250 ms
-while it waits, one feature-flag read per second, a heartbeat every 30 s and a reconnect
-with a fresh snapshot at its lifetime bound (ten minutes by default). While the feature is
-off no socket is accepted, so none of this runs.
+While push is on, a connected socket costs a heartbeat every 30 s, which also re-reads the
+feature flag, and a reconnect with a fresh snapshot at its lifetime bound (ten minutes by
+default). A socket waiting for its space to be ready polls nothing: it wakes on a change for
+the space, a known deadline or its heartbeat. A revoke re-checks each distinct viewer watching
+the space once. While the feature is off no socket is accepted, so none of this runs.
 """
 
 from __future__ import annotations

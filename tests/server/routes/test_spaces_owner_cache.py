@@ -4136,6 +4136,107 @@ def test_a_replaced_subscription_during_an_overflow_keeps_the_socket_working(
                     break
 
 
+def test_a_shared_overflow_re_read_keeps_the_revision_its_batch_was_taken_under(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two sockets of one viewer share an overflowing collection's re-read. Before the re-read's
+    # worker runs, the socket that started it resubscribes to an earlier revision: the re-read
+    # still runs under the revision both batches were taken under, so the other socket, whose
+    # subscription never changed, gets its snapshot instead of being closed.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from starlette.websockets import WebSocket
+
+    pool = ThreadPoolExecutor()
+    real_submit = pool.submit
+    job_held, job_release = threading.Event(), threading.Event()
+
+    def holding_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
+        inner = fn.args[0] if not hasattr(fn, "__name__") and fn.args else fn
+        if getattr(inner, "__name__", "") == "current_records_of" and not job_held.is_set():
+            job_held.set()
+
+            def held() -> Any:
+                job_release.wait(30)
+                return fn(*args, **keywords)
+
+            return real_submit(held)
+        return real_submit(fn, *args, **keywords)
+
+    pool.submit = holding_submit  # type: ignore[method-assign]
+    from omnigent.server import spaces as spaces_routes
+
+    # A window long enough for the whole burst below to land in each socket's first batch.
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_COALESCE_SECONDS", 3.0)
+    original_send = WebSocket.send
+    leader: list[str] = []
+
+    async def ordered_send(self: WebSocket, message: dict) -> None:
+        # The first socket to send its overflow frame starts the shared re-read; the other one
+        # is held until that re-read's job is held, so it joins it.
+        text = message.get("text", "").replace(" ", "")
+        if message.get("type") == "websocket.send" and '"resync":true' in text:
+            label = dict(self.scope["headers"]).get(b"x-test-socket", b"").decode()
+            if not leader:
+                leader.append(label)
+            elif label != leader[0]:
+                await asyncio.to_thread(job_held.wait, 30)
+        await original_send(self, message)
+
+    monkeypatch.setattr(WebSocket, "send", ordered_send)
+    try:
+        with _one_loop_client(
+            stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+        ) as client:
+            client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(pool))
+            earlier = _published_sync(client)
+            revision = client.post(
+                f"/v1/spaces/{earlier['id']}/revisions",
+                json={
+                    "html": "<main>Board 2</main>",
+                    "sdk_version": 1,
+                    "capabilities": ["data.read", "data.write"],
+                    "collections": _CARDS_SCHEMA,
+                    "actions": [],
+                },
+                headers=_as(ALICE),
+            )
+            space = client.post(
+                f"/v1/spaces/{earlier['id']}/publish",
+                json={"revision_id": revision.json()["id"], "if_version": earlier["version"]},
+                headers=_as(ALICE),
+            ).json()
+            sockets = {}
+            with contextlib.ExitStack() as stack:
+                for label in ("a", "b"):
+                    socket = stack.enter_context(
+                        client.websocket_connect(
+                            _socket_path(space), headers={**_as(ALICE), "X-Test-Socket": label}
+                        )
+                    )
+                    socket.send_json(_subscribe(space))
+                    assert socket.receive_json()["type"] == "snapshot"
+                    sockets[label] = socket
+                for number in range(SPACE_UPDATES_MAX_IDS_PER_COLLECTION + 10):
+                    _create(client, space, f"Card {number}", f"c{number}")
+                assert job_held.wait(30)
+                # The leader resubscribes to the earlier revision before the re-read runs.
+                sockets[leader[0]].send_json(_subscribe(earlier))
+                # custom-lint: disable=sleep-then-assert -- the reader acknowledges nothing
+                time.sleep(0.3)
+                job_release.set()
+                other = sockets["b" if leader[0] == "a" else "a"]
+                deadline = time.monotonic() + 10
+                frame = receive_json_before(other, deadline)
+                while frame["type"] != "snapshot":
+                    frame = receive_json_before(other, deadline)
+    finally:
+        job_release.set()
+        pool.shutdown(wait=True)
+
+    assert len(frame["collections"]["cards"]) == 10
+
+
 @pytest.mark.parametrize("revoke", ["through-the-route", "in-the-store-only"])
 def test_a_viewer_revoked_during_an_overflow_re_read_receives_no_snapshot(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revoke: str
@@ -4388,12 +4489,15 @@ def test_the_per_space_socket_bound_is_configurable_and_closes_with_4429(
                 assert refused.value.code == 4429
 
 
-def test_a_delete_its_fence_refuses_leaves_the_space_and_its_sockets(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("ending", ["refused-by-its-fence", "fails-before-the-move"])
+def test_a_delete_that_leaves_the_space_keeps_its_owner_and_revokes_its_former_readers(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
-    # The write deadline passes as the delete reads the space's metadata, before it moves
-    # anything: the delete is refused as retryable, the space is intact, and its push socket
-    # keeps receiving changes.
+    # The delete removes the space's grants, then stops before the directory moves: refused as
+    # its write deadline passes while it reads the metadata, or failing at the filesystem as it
+    # moves the directory to the trash. The space is intact, so it is not reported gone: the
+    # owner's socket keeps receiving changes. The grants are gone, so the former reader's socket
+    # is revoked and receives no change metadata.
     from omnigent.stores.space_store import deadline as deadline_module
 
     late = {"armed": False, "offset": 0.0}
@@ -4403,33 +4507,59 @@ def test_a_delete_its_fence_refuses_leaves_the_space_and_its_sockets(
         "time",
         SimpleNamespace(monotonic=lambda: real_monotonic() + late["offset"]),
     )
-    real_open = io.open
+    real_open, real_replace = io.open, os.replace
 
     def late_at_the_metadata_read(file: Any, *args: Any, **kwargs: Any) -> Any:
-        if late["armed"] and str(file).endswith("space.json"):
+        if late["armed"] and ending == "refused-by-its-fence" and str(file).endswith("space.json"):
             late["armed"] = False
             late["offset"] = 3600.0  # the check made under the store's lock now refuses
         return real_open(file, *args, **kwargs)
 
+    def failing_move_to_the_trash(source: Any, target: Any, *args: Any, **kwargs: Any) -> None:
+        if late["armed"] and ending == "fails-before-the-move" and "/.trash/" in str(target):
+            late["armed"] = False
+            raise OSError("synthetic failure moving the space to the trash")
+        real_replace(source, target, *args, **kwargs)
+
     monkeypatch.setattr(io, "open", late_at_the_metadata_read)
+    monkeypatch.setattr(os, "replace", failing_move_to_the_trash)
+    grants = SpaceGrantStore(stores.db_uri)
+    granted = SimpleNamespace(**{**vars(stores), "permissions": grants})
     with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+        granted, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         space = _published_sync(client)
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            assert socket.receive_json()["type"] == "snapshot"
+        _grant_read(client, space, BOB)
+        with (
+            client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner,
+            client.websocket_connect(_socket_path(space), headers=_as(BOB)) as reader,
+        ):
+            for socket in (owner, reader):
+                socket.send_json(_subscribe(space))
+                assert socket.receive_json()["type"] == "snapshot"
             late["armed"] = True
-            refused = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+            if ending == "refused-by-its-fence":
+                refused = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+                assert refused.status_code == 503, refused.text
+                assert refused.json()["error"]["details"]["retryable"] is True
+            else:
+                with pytest.raises(OSError):
+                    client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
             late["offset"] = 0.0
-            created = _create(client, space, "After", "c1")
-            frame = socket.receive_json()
+            deadline = time.monotonic() + 10
+            frame = receive_json_before(reader, deadline)
             while frame["type"] == "heartbeat":
-                frame = socket.receive_json()
+                frame = receive_json_before(reader, deadline)
+            assert frame["type"] == "revoked"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                receive_json_before(reader, deadline)
+            assert closed.value.code == 4403
+            created = _create(client, space, "After", "c1")
+            frame = receive_json_before(owner, deadline)
+            while frame["type"] == "heartbeat":
+                frame = receive_json_before(owner, deadline)
         still = client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
 
-    assert refused.status_code == 503, refused.text
-    assert refused.json()["error"]["details"]["retryable"] is True
     assert still.status_code == 200
     assert frame["type"] == "changed"
     assert frame["changed"]["cards"] == [

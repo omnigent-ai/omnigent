@@ -1403,13 +1403,16 @@ def create_spaces_router(
             for user_id in hub.watching_users(space_id):
                 hub.revoke_user(space_id, user_id)
             return
-        for user_id in hub.watching_users(space_id):
-            if not still_enabled():
-                # The feature went off while the pass ran: its sockets are closed or
-                # closing, so the remaining checks are only database work.
-                return
-            if not _still_reads(space, user_id):
-                hub.revoke_user(space_id, user_id)
+        # One registration read per user for the pass: the owner's is read once, not once per
+        # viewer. Each pass starts afresh, so it sees access as it is now.
+        with one_registration_read():
+            for user_id in hub.watching_users(space_id):
+                if not still_enabled():
+                    # The feature went off while the pass ran: its sockets are closed or
+                    # closing, so the remaining checks are only database work.
+                    return
+                if not _still_reads(space, user_id):
+                    hub.revoke_user(space_id, user_id)
 
     access_checks: set[asyncio.Task[None]] = set()
     # One pass per space at a time; True when a revoke arrived while it ran, so the pass runs
@@ -1450,6 +1453,15 @@ def create_spaces_router(
             return
         access_passes[space_id] = False
         _start_access_pass(space_id, lambda: space_owner_cache_enabled(request.app.state))
+
+    def _access_lost_elsewhere(request: Request, space_id: str) -> None:
+        """:func:`_access_revoked` for a space whose grants a request's worker removed: handed
+        to the event loop, where the access passes live. Any thread."""
+        loop = loop_box[0]
+        if loop is None:
+            return  # no socket has been served: none can hold the access
+        with contextlib.suppress(RuntimeError):  # the loop closed: its sockets are gone
+            loop.call_soon_threadsafe(_access_revoked, request, space_id)
 
     def _user_gone(user_id: str) -> None:
         # A deleted account or a revoked session on this process: the account's sockets are
@@ -1535,6 +1547,7 @@ def create_spaces_router(
                 on_repair=owner_cache.drop_space,
                 on_commit=owner_cache.drop_space,
                 on_gone=_space_gone,
+                on_access_lost=lambda space_id: _access_lost_elsewhere(request, space_id),
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature fully off: no deadline and no fence, as before the
@@ -2443,9 +2456,11 @@ def create_spaces_router(
                 await send({"type": "revoked"})
                 raise _Close(4403)
 
-        def current_records_of(name: str, limit: int) -> dict[str, list[dict[str, Any]]]:
-            """The collection's current first *limit* records, as a snapshot frame's collections
-            field.
+        def current_records_of(
+            revision_id: str, name: str, limit: int
+        ) -> dict[str, list[dict[str, Any]]]:
+            """The collection's current first *limit* records under *revision_id*, as a snapshot
+            frame's collections field.
 
             Too much history answers an empty field: every watch of the collection then sees
             a state unlike its own and reads it itself. Runs off the event loop."""
@@ -2455,7 +2470,7 @@ def create_spaces_router(
             try:
                 return {
                     name: _collection_records(
-                        service, app_id, state["revision_id"], name, limit, feature_on
+                        service, app_id, revision_id, name, limit, feature_on
                     )
                 }
             except (CapacityExceeded, InvalidInput):
@@ -2608,6 +2623,9 @@ def create_spaces_router(
                 # lands during the awaits below retires the batch instead of indexing the
                 # new set with the old collection names.
                 batch_generation = state["generation"]
+                # Taken with the batch: a shared re-read below runs under it, whatever later
+                # replace the socket that started the re-read makes.
+                batch_revision = state["revision_id"]
                 frames, overflowed = await asyncio.to_thread(
                     _frames_for, batch, state["names"], cursor.space.incarnation
                 )
@@ -2630,13 +2648,16 @@ def create_spaces_router(
                     limit = wanted[name]
 
                     def reload(
-                        bound_name: str = name, bound_limit: int = limit, bound_head: int = head
+                        bound_name: str = name,
+                        bound_limit: int = limit,
+                        bound_head: int = head,
+                        bound_revision: str = batch_revision,
                     ) -> Any:
                         async def run() -> tuple[dict[str, list[dict[str, Any]]], int]:
                             frontier = bound_head
                             return (
                                 await asyncio.to_thread(
-                                    current_records_of, bound_name, bound_limit
+                                    current_records_of, bound_revision, bound_name, bound_limit
                                 ),
                                 frontier,
                             )
@@ -2652,7 +2673,7 @@ def create_spaces_router(
                             asyncio.shield(
                                 _single_flight(
                                     inflight_overflows,
-                                    (app_id, state["revision_id"], name, limit, viewer.key),
+                                    (app_id, batch_revision, name, limit, viewer.key),
                                     reload,
                                 )
                             )

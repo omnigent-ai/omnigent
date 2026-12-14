@@ -100,7 +100,7 @@ from omnigent.stores.space_store import (
     is_space_id,
 )
 from omnigent.stores.space_store.cache import SpaceCache
-from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, unfenced
+from omnigent.stores.space_store.deadline import unfenced
 
 _log = logging.getLogger(__name__)
 
@@ -842,6 +842,7 @@ class SpaceService:
         on_repair: Callable[[str], None] | None = None,
         on_commit: Callable[[str], None] | None = None,
         on_gone: Callable[[str], None] | None = None,
+        on_access_lost: Callable[[str], None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -874,6 +875,9 @@ class SpaceService:
         self._on_commit = on_commit
         # Called with a space ID when this request deletes it, so its cached state is dropped.
         self._on_gone = on_gone
+        # Called with a space ID whose grants this request removed while the space stayed (a
+        # delete that did not finish), so the viewers watching it are checked again.
+        self._on_access_lost = on_access_lost
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -945,16 +949,21 @@ class SpaceService:
         return self._cached(space, self.store.space_files(space.id), "shared")
 
     def _delete_store(self, space_id: str) -> None:
-        """Delete the space from the store. A delete can commit and then raise, so the owner
-        cache forgets the space either way. A delete its write fence refused moved nothing (the
-        fence is checked before the commit): the space is intact, so it is not reported gone."""
+        """Delete the space from the store, once its grants are removed. A delete can commit and
+        then raise, so the owner cache forgets the space either way, but it is reported gone only
+        once it is no longer found. A delete that left the space (refused by its write fence, or
+        failed before it moved) keeps its sockets; its grants are gone, so their holders'
+        access is checked again."""
         try:
             self.store.delete(space_id)
-        except WriteDeadlineExceeded:
-            self._forget_deleted(space_id, gone=False)
-            raise
         except BaseException:
-            self._forget_deleted(space_id)
+            try:
+                intact = self.store.get(space_id) is not None
+            except Exception:  # noqa: BLE001 - absence is not established: not reported gone
+                intact = True
+            self._forget_deleted(space_id, gone=not intact)
+            if intact and self._on_access_lost is not None:
+                self._on_access_lost(space_id)
             raise
         self._forget_deleted(space_id)
 
