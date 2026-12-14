@@ -309,6 +309,57 @@ async def _old_watcher(
     return app, client, project, binding, watcher
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("misbound", [False, True])
+async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
+    make: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    misbound: bool,
+) -> None:
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.auth import LEVEL_MANAGE
+    from tests.server.test_factory_beta import ALICE, BOB
+    from tests.server.test_factory_beta_slack_link import BOB_HEADERS
+
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    factory = app.state.factory
+    SqlProjectShareProvider(db_uri).grant(factory.project(project), BOB, LEVEL_MANAGE, actor=ALICE)
+    if misbound:
+        from tests.server.helpers import create_test_session
+
+        unrelated = await create_test_session(client)
+        watcher = app.state.scheduled_task_store.update(watcher.id, session_id=unrelated["id"])
+    _seed_record(app, watcher.session_id)
+    began = int(time.time()) - 20 * 60
+    app.state.scheduled_task_store.create_run(
+        uuid.uuid4().hex, watcher.id, "running", began, conversation_id=watcher.session_id
+    )
+    factory.conversation_store.set_session_live_status(watcher.session_id, "running")
+    stopped = []
+
+    async def stop(_request: Any, session_id: str, owner: str) -> None:
+        stopped.append((session_id, owner))
+        factory.conversation_store.set_session_live_status(session_id, "idle")
+
+    monkeypatch.setattr(app.state, "role_session_stop", stop, raising=False)
+    response = await client.post(f"{_links(project)}/{binding['id']}/repair", headers=BOB_HEADERS)
+    assert response.status_code == 200, response.text
+    assert stopped == ([] if misbound else [(watcher.session_id, ALICE)])
+    if misbound:
+        assert (
+            factory.conversation_store.get_conversation(watcher.session_id).live_status
+            == "running"
+        )
+        assert not (await _shown(client, project, binding["id"]))["manager_recovery"]["complete"]
+    assert "manager_task_id" not in response.json() and "manager_recovery" not in response.json()
+    shown = await _shown(client, project, binding["id"])
+    replacement = app.state.scheduled_task_store.get(shown["manager_task_id"])
+    assert replacement.user_id == ALICE and replacement.execution_target == "managed_sandbox"
+    assert app.state.scheduled_task_store.get(watcher.id).state == "deleted"
+
+
 def _crash_once(monkeypatch: Any, owner: Any, name: str, error: Exception) -> None:
     """*owner.name* raises *error* once, as a server stopping there would, then works again."""
     original = getattr(owner, name)

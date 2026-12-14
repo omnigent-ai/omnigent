@@ -29,12 +29,13 @@ from omnigent.db.account_authority import (
     target_account_scope,
 )
 from omnigent.debug_logging import add_audit_attrs
-from omnigent.entities import ScheduledTask
+from omnigent.entities import Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import (
+    LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_LOCAL,
@@ -65,6 +66,56 @@ from omnigent.stores.permission_store import (
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
+
+
+class ProjectIntakeUnavailable(RuntimeError):
+    """A shared intake's live gate is temporarily closed, without changing its data."""
+
+
+def scheduled_task_project(
+    project_store: Any,
+    factory: Any,
+    project_id: str,
+    owner: str | None,
+    *,
+    prompt: str = "",
+    session_mode: str = "new",
+    raise_when_unavailable: bool = False,
+) -> Project | None:
+    """An owned project or a live Factory project the task's owner manages.
+
+    Project access never changes who owns the task or supplies its accounts.
+    """
+    project = project_store.get(project_id, user_id=owner)
+    if project is not None:
+        return project
+    if not is_project_intake(prompt, session_mode):
+        return None
+    if factory is None or not factory.may_be_enabled():
+        if raise_when_unavailable:
+            raise ProjectIntakeUnavailable(
+                "Factory is unavailable; intake will retry when enabled"
+            )
+        return None
+    project = factory.project(project_id)
+    if project is None:
+        return None
+    if not factory.project_active(project):
+        if raise_when_unavailable:
+            raise ProjectIntakeUnavailable(
+                "Factory is unavailable; intake will retry when enabled"
+            )
+        return None
+    level = factory.access_provider.level(project, owner)
+    return project if level is not None and level >= LEVEL_MANAGE else None
+
+
+def is_project_intake(prompt: str, session_mode: str) -> bool:
+    """The source automation shape shared project management authorizes."""
+    from omnigent.server.scheduled.schedule import PROJECT_INTAKE_SOURCES, trigger_service_name
+
+    return session_mode == "continue" and trigger_service_name(prompt) in PROJECT_INTAKE_SOURCES
+
 
 # Fields that decide where an automation's runs happen, and so what its grantees see.
 _TARGET_FIELDS = ("session_id", "host_id", "workspace", "execution_target")

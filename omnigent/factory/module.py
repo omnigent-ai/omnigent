@@ -56,7 +56,7 @@ from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 SHARED_PROJECTS_PAGE = 100
 CONNECTION_TASK_PAGE = 100
 CONNECTION_TASK_SCAN_MAX = 200
-CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "PagerDuty"}
+CONNECTION_MEMBER_SCAN_MAX = 10
 SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
@@ -205,37 +205,64 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:
         """Sanitized connection metadata for anyone who can read the project."""
         from omnigent.factory.beta.slack_link import list_links
-        from omnigent.server.scheduled.schedule import trigger_service_name
+        from omnigent.server.scheduled.schedule import PROJECT_INTAKE_SOURCES, trigger_service_name
 
         factory = factory_for(request, caller.project.user_id)
         tasks = getattr(request.app.state, "scheduled_task_store", None)
         counts: dict[str, int] = {}
         states: dict[str, set[str]] = {}
-        cursor = None
+        scan_complete = True
         examined = 0
         if tasks is not None:
-            while examined < CONNECTION_TASK_SCAN_MAX:
-                page, cursor, page_examined = await asyncio.to_thread(
-                    tasks.list_owner_page,
-                    scheduled_task_owner_id(caller.project.user_id),
-                    after=cursor,
-                    limit=min(CONNECTION_TASK_PAGE, CONNECTION_TASK_SCAN_MAX - examined),
-                    kinds=("automation",),
+            members, scan_complete = await asyncio.to_thread(
+                factory.project_members_with_completeness,
+                caller.project,
+                limit=CONNECTION_MEMBER_SCAN_MAX,
+            )
+            owners = list(
+                dict.fromkeys(
+                    [
+                        scheduled_task_owner_id(caller.project.user_id),
+                        *(
+                            scheduled_task_owner_id(user)
+                            for user, level in members.items()
+                            if level >= LEVEL_MANAGE
+                        ),
+                    ]
                 )
-                examined += page_examined
-                for task in page:
-                    service = trigger_service_name(task.prompt)
-                    if (
-                        task.project_id != caller.project.id
-                        or task.session_mode != "continue"
-                        or service is None
-                        or service not in CONNECTION_SOURCES
-                    ):
-                        continue
-                    counts[service] = counts.get(service, 0) + 1
-                    states.setdefault(service, set()).add(task.state)
-                if cursor is None:
-                    break
+            )
+            for index, task_owner in enumerate(owners):
+                cursor = None
+                # Share the physical-row budget across owners; empty pages also cost a call.
+                budget = (CONNECTION_TASK_SCAN_MAX - examined) // (len(owners) - index)
+                if budget <= 0:
+                    scan_complete = False
+                    continue
+                owner_examined = 0
+                while owner_examined < budget:
+                    page, cursor, page_examined = await asyncio.to_thread(
+                        tasks.list_owner_page,
+                        task_owner,
+                        after=cursor,
+                        limit=min(CONNECTION_TASK_PAGE, budget - owner_examined),
+                        kinds=("automation",),
+                    )
+                    examined += page_examined
+                    owner_examined += page_examined
+                    for task in page:
+                        service = trigger_service_name(task.prompt)
+                        if (
+                            task.project_id != caller.project.id
+                            or task.session_mode != "continue"
+                            or service is None
+                            or service not in PROJECT_INTAKE_SOURCES
+                        ):
+                            continue
+                        counts[service] = counts.get(service, 0) + 1
+                        states.setdefault(service, set()).add(task.state)
+                    if cursor is None:
+                        break
+                scan_complete = scan_complete and cursor is None
 
         slack_count = 0
         slack_more = False
@@ -255,12 +282,12 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             if service in counts
         ]
         count = sum(counts.values()) + slack_count
-        more = cursor is not None or slack_more
+        more = not scan_complete or slack_more
         return {
             "object": "project.connections",
             "configured_count": count,
             "configured_count_more": more,
-            "source_scan_complete": cursor is None,
+            "source_scan_complete": scan_complete,
             "sources": sources,
             "slack_count": slack_count,
             "slack_count_more": slack_more,

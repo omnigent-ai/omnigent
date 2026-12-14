@@ -3138,6 +3138,70 @@ async def test_continue_sends_the_prompt_into_the_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lost", "started"),
+    [("editor", True), ("revoked", True), ("factory-off", True), ("factory-off", False)],
+)
+async def test_continued_project_intake_stops_after_manager_access_is_lost(
+    lost: str, started: bool
+) -> None:
+    from omnigent.server.auth import LEVEL_MANAGE
+
+    access = {"level": LEVEL_MANAGE, "on": True}
+    project = SimpleNamespace(id="shared-project", user_id="bob")
+    factory = SimpleNamespace(
+        may_be_enabled=lambda: access["on"],
+        project=lambda _: project,
+        project_active=lambda _: access["on"],
+        access_provider=SimpleNamespace(level=lambda _project, _user: access["level"]),
+        slack_manager_clear_checkpoint=None,
+    )
+    task = (
+        _continuing_task if started else lambda **kwargs: _task(session_mode="continue", **kwargs)
+    )(
+        user_id="alice@example.com",
+        project_id=project.id,
+        prompt="This automation watches Jira and starts one Omnigent session per matching issue.",
+    )
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    conv_store = (
+        _ExistingConversationStore(_continued_session(project_id=project.id))
+        if started
+        else FakeConversationStore()
+    )
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", "alice@example.com")}),
+        project_store=FakeProjectStore({(project.id, "bob")}),
+        app_state=SimpleNamespace(factory=factory),
+    )
+    if started:
+        assert [conv.id for conv in await _fire_once(deps)] == ["conv_prev"]
+    access.update(level=None if lost == "revoked" else 2, on=lost != "factory-off")
+    assert await _fire_once(deps) == []
+    if lost == "factory-off":
+        assert [run["status"] for run in store.runs] == (["succeeded"] if started else []) + [
+            "skipped"
+        ]
+        assert not any(
+            update.get("state") == "paused" or update.get("project_id", "unset") is None
+            for update in store.updates
+        )
+        access.update(level=LEVEL_MANAGE, on=True)
+        assert len(await _fire_once(deps)) == 1
+        if not started:
+            assert conv_store.created[0]["project_id"] == project.id
+        return
+    assert [run["status"] for run in store.runs] == ["succeeded", "failed"]
+    assert store.runs[-1]["error_code"] == "project_access_lost"
+    assert any(
+        update.get("state") == "paused" and update.get("project_id", "unset") is None
+        for update in store.updates
+    )
+
+
+@pytest.mark.asyncio
 async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task(session_mode="continue")})

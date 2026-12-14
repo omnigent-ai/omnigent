@@ -38,7 +38,9 @@ import secrets
 import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Generic, TypeVar, cast
@@ -59,7 +61,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
-from omnigent.db.account_authority import require_active_account
+from omnigent.db.account_authority import current_account_user, require_active_account
 from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_KEY_MAX_BYTES,
     BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
@@ -114,6 +116,18 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
+_account_write_guard: ContextVar[bool] = ContextVar("beta_account_write_guard", default=False)
+
+
+@contextmanager
+def account_write_authority(*, enabled: bool = True) -> Iterator[None]:
+    """Check captured actor and target generations before each delegated beta write."""
+    token = _account_write_guard.set(enabled)
+    try:
+        yield
+    finally:
+        _account_write_guard.reset(token)
+
 
 #: Maximum admitted requests from one source project to one target in a rolling hour.
 TICKET_INTAKES_PER_HOUR = 10
@@ -3024,9 +3038,17 @@ class SqlAlchemyBetaFactoryStore:
 
     def _write(self, operation: str, callback: Callable[[Session], _T]) -> _T:
         """Run a write transaction, replaying once a lost race to insert the same new key."""
+        guarded = callback
+        if _account_write_guard.get():
+
+            def authorize(session: Session) -> _T:
+                require_active_account(session, current_account_user())
+                return callback(session)
+
+            guarded = authorize
         for attempt in (0, 1):
             try:
-                return run_write_transaction(self._session_immediate, operation, callback)
+                return run_write_transaction(self._session_immediate, operation, guarded)
             except (IntegrityError, _KpiHeadAdvanced):
                 if attempt:
                     raise

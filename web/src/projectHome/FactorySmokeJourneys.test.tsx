@@ -687,6 +687,9 @@ function mountBoard() {
 // Permission and visibility boundaries must not become a background task inventory.
 it.each([
   "owner",
+  "manager",
+  "manager-factory-off",
+  "manager-details-unavailable",
   "shared",
   "factory-off",
   "automations-off",
@@ -703,8 +706,9 @@ it.each([
   "no-stages",
 ])("gates Connections requests for %s and leaves a closed menu idle", async (mode) => {
   const server = serve();
+  const manager = mode.startsWith("manager");
   const sharedCapabilitiesOff = mode.startsWith("shared-capabilities-off");
-  if (mode.startsWith("shared")) {
+  if (mode.startsWith("shared") || manager) {
     server.connections = {
       object: "project.connections",
       configured_count: 2,
@@ -729,7 +733,7 @@ it.each([
     ];
   }
   server.refuseTasks = mode === "unavailable";
-  server.missingLinks = mode === "shared-details-unavailable";
+  server.missingLinks = mode.endsWith("details-unavailable");
   if (mode === "shared-unsupported") server.connectionsError = "unsupported";
   if (mode === "shared-resource-missing") server.connectionsError = "resource";
   if (mode === "no-stages") {
@@ -739,7 +743,7 @@ it.each([
     ...CONNECTIONS_INFO,
     features: {
       ...CONNECTIONS_INFO.features,
-      factory: !["factory-off", "shared-factory-off"].includes(mode),
+      factory: !["factory-off", "shared-factory-off", "manager-factory-off"].includes(mode),
       session_orchestration: !mode.endsWith("orchestration-off") && !sharedCapabilitiesOff,
     },
     automations_enabled: !mode.endsWith("automations-off") && !sharedCapabilitiesOff,
@@ -747,16 +751,19 @@ it.each([
     scheduled_task_session_modes: !mode.endsWith("modes-off") && !sharedCapabilitiesOff,
   };
   const view = mount(
-    <FactoryConnectionsMenu
-      projectId={PROJECT_ID}
-      projectName="Payments"
-      initialStage={mode === "no-stages" ? undefined : STAGES[0]}
-      owner={!mode.startsWith("shared")}
-      slackAvailable={
-        (mode.endsWith("off") || mode.startsWith("shared")) &&
-        mode !== "shared-capabilities-off-no-slack"
-      }
-    />,
+    <SidebarDataProvider identityReady={false}>
+      <FactoryConnectionsMenu
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        initialStage={mode === "no-stages" ? undefined : STAGES[0]}
+        owner={!mode.startsWith("shared") && !manager}
+        canManage={!mode.startsWith("shared")}
+        slackAvailable={
+          (mode.endsWith("off") || mode.startsWith("shared") || manager) &&
+          mode !== "shared-capabilities-off-no-slack"
+        }
+      />
+    </SidebarDataProvider>,
     undefined,
     info,
   );
@@ -824,6 +831,37 @@ it.each([
     expect(within(details).queryByRole("button", { name: "Link channel" })).toBeNull();
     expect(within(details).queryByRole("link", { name: "Open watcher" })).toBeNull();
     expect(screen.queryByText("private-watcher-task")).toBeNull();
+    return;
+  }
+  if (manager) {
+    expect(await screen.findByText("Project: 1 configured · active")).toBeVisible();
+    expect(await screen.findByText("Your automations · Runs use your accounts.")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Set up automation" })).toHaveLength(4);
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Jira" })).getByRole("button", {
+        name: "Set up automation",
+      }),
+    );
+    const setup = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(within(setup).getByTestId("task-trigger-type")).toHaveTextContent("Jira"),
+    );
+    fireEvent.keyDown(setup, { key: "Escape" });
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
+    const details = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
+    if (mode === "manager-details-unavailable") {
+      expect(await within(details).findByRole("alert")).toHaveTextContent("Project not found");
+      server.missingLinks = false;
+      fireEvent.click(within(details).getByRole("button", { name: "Try again" }));
+    }
+    expect(await within(details).findByText("#project-updates")).toBeVisible();
+    expect(within(details).getByRole("button", { name: "Pause #project-updates" })).toBeVisible();
+    expect(within(details).getByText(/watcher uses the project owner’s setup/)).toBeVisible();
+    expect(within(details).getByRole("button", { name: "Unlink #project-updates" })).toBeVisible();
+    expect(within(details).getByRole("button", { name: "Link channel" })).toBeVisible();
+    expect(within(details).queryByRole("link", { name: "Open watcher" })).toBeNull();
+    expect(within(details).queryByText("private-watcher-task")).toBeNull();
     return;
   }
   if (mode.endsWith("off")) {

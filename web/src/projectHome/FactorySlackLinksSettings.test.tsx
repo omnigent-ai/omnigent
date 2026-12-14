@@ -51,7 +51,7 @@ function renderSettings() {
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { factory: true } }}>
         <MemoryRouter>
-          <FactorySlackLinksSettings projectId="project-1" canManage />
+          <FactorySlackLinksSettings projectId="project-1" canManage owner />
         </MemoryRouter>
       </CapabilitiesProvider>
     </QueryClientProvider>,

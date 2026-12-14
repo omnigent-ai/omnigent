@@ -4,6 +4,9 @@ import { useScheduleEscape } from "./useScheduleEscape";
 // host, and workspace pickers where the backend can persist those fields.
 
 import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import { ApiError } from "@/lib/sessionsApi";
 import {
   BoxIcon,
   CalendarOffIcon,
@@ -917,8 +920,24 @@ function ScheduledTaskDialogContent({
   ]);
 
   const savedProjectId = editingTask?.projectId ?? null;
+  const sharedProjectLookup =
+    open &&
+    projectsSupported &&
+    projectsLoaded &&
+    savedProjectId !== null &&
+    info.factory_available === true &&
+    !projects.some((project) => project.id === savedProjectId);
+  const sharedProject = useQuery({
+    queryKey: projectByIdKey(savedProjectId),
+    queryFn: ({ signal }) => getProject(savedProjectId!, signal),
+    enabled: sharedProjectLookup,
+    retry: false,
+    staleTime: 30_000,
+  });
   const savedProjectName =
-    savedProjectId !== null ? projects.find((p) => p.id === savedProjectId)?.name : "";
+    savedProjectId !== null
+      ? (projects.find((p) => p.id === savedProjectId)?.name ?? sharedProject.data?.name)
+      : "";
   // A picked project is shown by its id, so a rename elsewhere shows the new name.
   const pickedProject =
     pickedProjectId !== null ? projects.find((p) => p.id === pickedProjectId) : undefined;
@@ -927,14 +946,18 @@ function ScheduledTaskDialogContent({
   const projectName = pickedProject?.name ?? effectiveProjectChoice ?? savedProjectName ?? "";
   const projectIcon = (pickedProject ?? projects.find((p) => p.name === projectName))?.icon;
   // The saved project has no name while the list loads, if it fails to load,
-  // or once the project is deleted. Only a loaded list proves it is deleted,
-  // and a deleted one reads as "No project": runs already file nothing there.
+  // or once the project is deleted. Shared projects need their authorized point
+  // lookup: their absence from the caller's own list does not prove deletion.
   const savedProjectUnresolved = projectChoice === null && savedProjectName === undefined;
-  const savedProjectDeleted = savedProjectUnresolved && projectsLoaded;
+  const savedProjectDeleted =
+    savedProjectUnresolved &&
+    projectsLoaded &&
+    (!sharedProjectLookup ||
+      (sharedProject.error instanceof ApiError && sharedProject.error.status === 404));
   const unresolvedProjectLabel = unresolvedProjectText(
     savedProjectUnresolved,
     savedProjectDeleted,
-    projectsFailed,
+    projectsFailed || (sharedProjectLookup && sharedProject.isError),
   );
 
   const hostOptions = hosts ?? [];

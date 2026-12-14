@@ -2687,6 +2687,112 @@ async def test_create_files_runs_into_an_owned_project(
     assert got.json()["project_id"] == mine
 
 
+@pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
+async def test_manager_source_uses_own_accounts_and_rechecks_project_access(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, level: int | None
+) -> None:
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.scheduled.fire import FireDeps, _fire_project_id
+
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    _make_user(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    project_id = await _make_project(auth_client, "Shared intake", owner="bob@example.com")
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id="bob@example.com", changes={"enabled": True}
+    )
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id="bob@example.com")
+    shares = SqlProjectShareProvider(db_uri)
+    if level is not None:
+        shares.grant(project, "alice@example.com", level, actor="bob@example.com")
+    body = _create_body(
+        project_id=project_id,
+        session_mode="continue",
+        prompt="This automation watches Jira and starts one Omnigent session per matching issue.",
+    )
+    response = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+    if level is None or level < LEVEL_MANAGE:
+        assert response.status_code == 404, response.text
+        own = await auth_client.post(
+            "/v1/scheduled-tasks", json={**body, "project_id": None}, headers=_headers()
+        )
+        assert own.status_code == 200, own.text
+        denied = await auth_client.patch(
+            f"/v1/scheduled-tasks/{own.json()['id']}",
+            json={"project_id": project_id},
+            headers=_headers(),
+        )
+        assert denied.status_code == 404, denied.text
+        assert auth_app.state.scheduled_task_store.get(own.json()["id"]).project_id is None
+        return
+    assert response.status_code == 200, response.text
+    task_id = response.json()["id"]
+    store = auth_app.state.scheduled_task_store
+    task = store.get(task_id)
+    assert task.user_id == "alice@example.com" and task.host_id == body["host_id"]
+    for change in ({"prompt": "Ordinary scheduled work"}, {"session_mode": "new"}):
+        invalid = await auth_client.post(
+            "/v1/scheduled-tasks", json={**body, **change}, headers=_headers()
+        )
+        assert invalid.status_code == 404, invalid.text
+    path = f"/v1/scheduled-tasks/{task_id}"
+    owner_host = uuid.uuid4().hex
+    _register_host(auth_app, owner_host, "bob@example.com")
+    refused = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={**body, "host_id": owner_host, "workspace": None},
+        headers=_headers(),
+    )
+    assert refused.status_code == 403, refused.text
+    refused = await auth_client.patch(path, json={"host_id": owner_host}, headers=_headers())
+    assert refused.status_code == 403, refused.text
+    assert store.get(task_id).host_id == body["host_id"]
+    assert (await auth_client.get(path, headers=_headers("bob@example.com"))).status_code == 404
+    edited = await auth_client.patch(
+        path, json={"name": "Updated intake", "project_id": project_id}, headers=_headers()
+    )
+    assert edited.status_code == 200 and edited.json()["project_id"] == project_id
+    for change in ({"prompt": "Ordinary scheduled work"}, {"session_mode": "new"}):
+        invalid = await auth_client.patch(path, json=change, headers=_headers())
+        assert invalid.status_code == 404, invalid.text
+    summary = await auth_client.get(
+        f"/v1/projects/{project_id}/factory/connections", headers=_headers("bob@example.com")
+    )
+    assert summary.status_code == 200, summary.text
+    assert summary.json()["sources"] == [
+        {"provider": "jira", "automation_count": 1, "states": ["active"]}
+    ]
+    state = auth_app.state
+    deps = FireDeps(
+        scheduled_task_store=store,
+        agent_store=state.agent_store,
+        conversation_store=state.factory.conversation_store,
+        permission_store=state.permission_store,
+        host_store=state.host_store,
+        host_registry=state.host_registry,
+        project_store=projects,
+        app_state=state,
+    )
+    assert await _fire_project_id(deps, task) == project_id
+    shares.grant(project, "alice@example.com", LEVEL_EDIT, actor="bob@example.com")
+    assert await _fire_project_id(deps, task) is None
+    assert store.get(task_id).project_id is None
+    assert (
+        await auth_client.patch(path, json={"project_id": project_id}, headers=_headers())
+    ).status_code == 404
+    shares.grant(project, "alice@example.com", LEVEL_MANAGE, actor="bob@example.com")
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "-factory,automations_v2"}
+    )
+    assert (
+        await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+    ).status_code == 404
+
+
 async def test_update_moves_and_clears_the_task_project(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:

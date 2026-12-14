@@ -337,6 +337,7 @@ def host_ownership_key(workspace_id: int, host_id: str | None) -> str:
 
 # The services trigger templates watch, as their prompts name them.
 TRIGGER_SERVICE_NAMES = ("Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar")
+PROJECT_INTAKE_SOURCES = frozenset({"Jira", "Linear", "GitHub", "PagerDuty"})
 # A task doesn't record its template, so, like the web form (``isTriggerPrompt`` in
 # web/src/components/scheduled/triggerTemplates.ts), recognize the opening sentence.
 # The trigger form saves its state as the prompt's first line; the model never sees it.

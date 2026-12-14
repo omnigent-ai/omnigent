@@ -172,6 +172,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     canEdit,
     canCreateSession,
     owner,
+    permissionLevel,
     betaAvailable,
     initialStage,
   } = useFactoryProject(projectName);
@@ -211,6 +212,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
             projectId={projectId}
             projectName={projectName}
             owner={owner}
+            canManage={owner || (permissionLevel !== null && canManageShares(permissionLevel))}
             betaAvailable={betaAvailable === true}
             initialStage={initialStage}
             compact={isMobile}
@@ -227,6 +229,7 @@ function FactoryHeaderConnections({
   projectId,
   projectName,
   owner,
+  canManage,
   betaAvailable,
   initialStage,
   compact,
@@ -234,6 +237,7 @@ function FactoryHeaderConnections({
   projectId: string;
   projectName: string;
   owner: boolean;
+  canManage: boolean;
   betaAvailable: boolean;
   initialStage: FactoryStage | undefined;
   compact: boolean;
@@ -243,6 +247,7 @@ function FactoryHeaderConnections({
       projectId={projectId}
       projectName={projectName}
       owner={owner}
+      canManage={canManage}
       initialStage={initialStage}
       slackAvailable={betaAvailable}
       compact={compact}
