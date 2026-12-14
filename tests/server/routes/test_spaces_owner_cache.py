@@ -823,6 +823,108 @@ async def test_a_catch_up_that_finds_ownership_moved_tracks_its_write_until_it_c
     assert after.json()["result"]["value"] == {"title": "v2"}
 
 
+async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_the_cache(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The catch-up falls back to a tracked write, held at its filesystem commit. A read during the
+    # hold must add nothing to the owner cache, and the read after the commit sees the new value.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.server import spaces as spaces_routes
+
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    # Only the router's clock moves; the write deadline keeps real time.
+    monkeypatch.setattr(
+        spaces_routes, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + offset[0])
+    )
+    caches = _record_owner_caches(monkeypatch)
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    owner_cache = caches[0]
+    # Both workers are blocked, so the catch-up queues; the write's own worker call runs after it.
+    executor = ThreadPoolExecutor(max_workers=2)
+    release_blocker = threading.Event()
+    entered = threading.Event()
+    resume_commit = threading.Event()
+    armed = {"on": False}
+    real_link = os.link
+
+    def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if armed["on"] and "/data/cards/" in os.fspath(target):
+            armed["on"] = False
+            entered.set()
+            resume_commit.wait(10)
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", held_link)
+    asyncio.get_running_loop().set_default_executor(executor)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            space = await _published(client)
+            base = f"/v1/spaces/{space['id']}"
+            rpc = f"{base}/rpc"
+            created = await client.post(
+                rpc,
+                json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+                headers=_as(ALICE),
+            )
+            record = created.json()["result"]
+            owner.notify_acquired(space["id"])
+            offset[0] += 46  # grace is over: the next request starts the catch-up
+
+            executor.submit(release_blocker.wait, 10)
+            executor.submit(release_blocker.wait, 10)
+            write = asyncio.create_task(
+                client.post(
+                    rpc,
+                    json=_rpc(
+                        space,
+                        "replace",
+                        id=record["id"],
+                        if_version=record["version"],
+                        value={"title": "v2"},
+                        operation_id="r2",
+                    ),
+                    headers=_as(ALICE),
+                )
+            )
+            # The write reaches its catch-up, which queues behind the blocker.
+            for _ in range(500):
+                if not executor._work_queue.empty():
+                    break
+                await asyncio.sleep(0.01)
+            owner.notify_lost(space["id"])
+            owner.notify_acquired(space["id"])  # a new acquisition, inside its grace period
+            offset[0] += 46  # ...which is then over
+            armed["on"] = True
+            release_blocker.set()
+            if not await asyncio.to_thread(entered.wait, 10):
+                done = await asyncio.wait_for(write, 5)
+                raise AssertionError(f"no commit: {done.status_code} {done.text}")
+
+            # The write is held before its commit.
+            cached_before = owner_cache.cached_bytes()
+            during = await client.post(
+                rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+            )
+            assert owner_cache.cached_bytes() == cached_before
+            resume_commit.set()
+            assert (await write).status_code == 200
+            after = await client.post(
+                rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+            )
+    finally:
+        resume_commit.set()
+        release_blocker.set()
+        executor.shutdown(wait=True)
+
+    assert during.json()["result"]["value"] == {"title": "v1"}
+    assert after.json()["result"]["value"] == {"title": "v2"}
+
+
 async def test_requests_overlapping_a_drain_completion_do_not_start_another_drain(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
