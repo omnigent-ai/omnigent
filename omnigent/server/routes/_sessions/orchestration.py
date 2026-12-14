@@ -14252,6 +14252,7 @@ async def _create_session_from_existing_agent(
             user_id=user_id,
             inherited_session_id=body.parent_session_id,
             project=launch_project,
+            factory_active=project_resolution.factory_active,
         )
     if sandbox_profile is not None and body.host_type == "managed":
         body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})

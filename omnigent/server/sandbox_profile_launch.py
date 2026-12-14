@@ -26,6 +26,7 @@ async def prepare_profile(
     user_id: str | None = None,
     inherited_session_id: str | None = None,
     project: Project | None = None,
+    factory_active: bool | None = None,
 ) -> dict[str, Any] | None:
     """Resolve a selection, inherit an already-authorized session's, or use the default."""
     catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -52,8 +53,8 @@ async def prepare_profile(
         elif snapshot is not None:
             provider = provider or snapshot["provider"]
         factory = getattr(request.app.state, "factory", None)
-        active = None
-        if project is not None:
+        active = factory_active
+        if active is None and project is not None:
             active = (
                 factory is not None
                 and factory.may_be_enabled()
@@ -66,6 +67,8 @@ async def prepare_profile(
             project.id if project is not None else getattr(body, "project_id", None),
             factory_active=active,
         )
+        if provider != body.sandbox_provider:
+            body.sandbox_provider = provider
     if body.sandbox_profile_id is not None:
         if catalog is None:
             raise OmnigentError("Sandbox profiles are unavailable", code=ErrorCode.INVALID_INPUT)

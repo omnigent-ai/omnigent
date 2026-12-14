@@ -2574,6 +2574,8 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         ("multipart", True, ("provider-a",), False, "provider-b", None),
         ("profile-project-read", True, ("provider-a",), False, None, "provider-a"),
         ("profile-fork", True, ("provider-a",), False, "provider-b", None),
+        ("multi-repo", True, ("provider-a",), False, None, "provider-a"),
+        ("identity-lead", True, ("provider-a",), False, "provider-b", None),
     ],
     ids=[
         "closed-refused",
@@ -2597,6 +2599,8 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         "multipart",
         "profile-project-read",
         "profile-fork",
+        "multi-repo",
+        "identity-lead",
     ],
 )
 async def test_factory_provider_launch_policy(
@@ -2606,12 +2610,19 @@ async def test_factory_provider_launch_policy(
     from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
     from omnigent.server.feature_flags import Feature, FeatureFlags
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests._helpers.statements import recorded_statements
 
     profiles_on = source.startswith("profile-")
 
     class ProviderLauncher(_ProviderLauncher):
         provision = _Launcher.provision
         resume = _Launcher.resume
+
+        @property
+        def capabilities(self):
+            return dataclasses.replace(
+                super().capabilities, multi_repo=self.provider == "provider-a"
+            )
 
         def bind_owner(self, owner):
             assert owner == _OWNER
@@ -2658,6 +2669,10 @@ async def test_factory_provider_launch_policy(
         SqlAlchemyFactorySettingsStore(db_uri).update(
             project_id, actor_user_id=_OWNER, changes={"enabled": True}
         )
+    if source == "identity-lead":
+        identity = env.app.state.factory.identities.create_identity(
+            project_id, actor_user_id=_OWNER, name="Developer", agent_id=env.agent_id
+        )
     if source in ("profile-inherited", "profile-fork"):
         parent = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
         assert parent.status_code == 201, parent.text
@@ -2678,9 +2693,20 @@ async def test_factory_provider_launch_policy(
         "multipart",
         "profile-project-read",
         "profile-fork",
+        "multi-repo",
+        "identity-lead",
     ):
         before = env.persisted()
         metadata = {"project_id": project_id, "sandbox_provider": provider}
+        if source == "multi-repo":
+            # Guards provider propagation; missed because profile-free selection returned None.
+            metadata["workspaces"] = [
+                "https://example.test/repository-a.git",
+                "https://example.test/repository-b.git",
+            ]
+        if source == "identity-lead":
+            # Guards one Lead lookup; missed because identity admission repeated the project gate.
+            metadata["project_identity_id"] = identity.id
         if source in ("profile-explicit", "profile-fork"):
             metadata["sandbox_profile_id"] = "build"
         if source == "profile-inherited":
@@ -2695,13 +2721,22 @@ async def test_factory_provider_launch_policy(
                 },
             )
         else:
-            response = await env.create(
-                "multipart" if source == "multipart" else "json", **metadata
-            )
+            with recorded_statements(db_uri) as statements:
+                response = await env.create(
+                    "multipart" if source == "multipart" else "json", **metadata
+                )
         if expected is None:
             assert response.status_code == 400, response.text
             assert env.persisted() == before
             assert env.recording.allocations == []
+            if source == "identity-lead":
+                lead_reads = [
+                    sql
+                    for sql in statements
+                    if "select project_identities.id from project_identities"
+                    in " ".join(sql.lower().split())
+                ]
+                assert len(lead_reads) == 1, lead_reads
             reason = (
                 "No sandbox provider allowed for Factory projects could start for this owner"
                 if provider is None and source != "profile-inherited"
