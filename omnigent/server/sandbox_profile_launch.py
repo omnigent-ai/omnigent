@@ -48,9 +48,7 @@ async def prepare_profile(
         and deployment is not None
         and getattr(deployment, "factory_allowed_providers", None) is not None
     ):
-        if body.sandbox_profile_id is not None:
-            provider = provider or deployment.default.provider
-        elif snapshot is not None:
+        if snapshot is not None:
             provider = provider or snapshot["provider"]
         factory = getattr(request.app.state, "factory", None)
         active = factory_active
@@ -60,15 +58,20 @@ async def prepare_profile(
                 and factory.may_be_enabled()
                 and await asyncio.to_thread(factory.project_active, project)
             )
-        provider = await asyncio.to_thread(
+        provider, selected_profile = await asyncio.to_thread(
             deployment.factory_provider,
             provider,
             user_id or RESERVED_USER_LOCAL,
             project.id if project is not None else getattr(body, "project_id", None),
             factory_active=active,
+            catalog=catalog,
+            profile_id=body.sandbox_profile_id,
+            profile_revision=body.sandbox_profile_revision,
+            multi_repo=len(body.workspaces or []) > 1,
         )
-        if provider != body.sandbox_provider:
-            body.sandbox_provider = provider
+        body.sandbox_provider = provider
+        if selected_profile is not None:
+            return selected_profile
     if body.sandbox_profile_id is not None:
         if catalog is None:
             raise OmnigentError("Sandbox profiles are unavailable", code=ErrorCode.INVALID_INPUT)

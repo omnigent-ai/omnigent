@@ -1215,7 +1215,7 @@ async def test_create_managed_sandbox_requires_configured_sandboxes(
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("managed", [False, True, "factory"])
 @pytest.mark.parametrize("operation", ["create", "patch"])
 async def test_profile_schedules_are_rejected_before_persistence(
     auth_app, auth_client, db_uri, enabled, managed, operation
@@ -1226,6 +1226,36 @@ async def test_profile_schedules_are_rejected_before_persistence(
     deployment = _sandbox_deployment(manages_profiles=managed)
     factory = Mock(side_effect=AssertionError("Schedule validation must not construct providers"))
     deployment.default.launcher_factory = factory
+    project_id = None
+    if managed == "factory":
+        # Guards effective schedule placement; missed because admission checked the default.
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        project = SqlAlchemyProjectStore(db_uri).create(
+            uuid.uuid4().hex, "Schedule project", "alice@example.com"
+        )
+        project_id = project.id
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id="alice@example.com", changes={"enabled": True}
+        )
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id="alice@example.com")
+        deployment = dataclasses.replace(
+            deployment,
+            configs=(
+                dataclasses.replace(deployment.default, provider="provider-b"),
+                dataclasses.replace(
+                    deployment.default,
+                    provider="provider-a",
+                    manages_profiles=False,
+                    launcher_factory=FakeSandboxLauncher,
+                ),
+            ),
+            factory_allowed_providers=("provider-a",),
+            factory_project_enabled=lambda identifier: (
+                identifier == project_id and auth_app.state.factory.project_active(project)
+            ),
+        )
     auth_app.state.sandbox_config = deployment
     auth_app.state.sandbox_profiles = (
         None
@@ -1234,7 +1264,7 @@ async def test_profile_schedules_are_rejected_before_persistence(
     )
     if operation == "patch":
         created = await auth_client.post(
-            "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+            "/v1/scheduled-tasks", json=_create_body(project_id=project_id), headers=_headers()
         )
         assert created.status_code == 200, created.text
         task_id = created.json()["id"]
@@ -1244,12 +1274,12 @@ async def test_profile_schedules_are_rejected_before_persistence(
             headers=_headers(),
         )
     else:
-        body = _create_body(execution_target="managed_sandbox")
+        body = _create_body(execution_target="managed_sandbox", project_id=project_id)
         del body["host_id"], body["workspace"]
         response = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
-    assert response.status_code == (400 if managed else 200), response.text
+    assert response.status_code == (400 if managed is True else 200), response.text
     factory.assert_not_called()
-    if managed:
+    if managed is True:
         assert "cannot select a profile yet" in response.text
         tasks = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()[
             "scheduled_tasks"

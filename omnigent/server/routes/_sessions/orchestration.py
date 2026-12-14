@@ -5808,7 +5808,7 @@ async def _run_managed_launch(
                     sandbox_profiles, session_id, user_id=owner, bind_host=False
                 )
             failure_reason = "failed to resolve Factory sandbox provider"
-            provider = await asyncio.to_thread(
+            provider, selected_profile = await asyncio.to_thread(
                 sandbox_config.factory_provider,
                 relaunch_host.sandbox_provider
                 if relaunch_host is not None
@@ -5817,7 +5817,14 @@ async def _run_managed_launch(
                 else provider,
                 owner,
                 saved_conversation.project_id if saved_conversation is not None else None,
+                multi_repo=len(repos) > 1,
+                catalog=sandbox_profiles,
             )
+            if selected_profile is not None:
+                await asyncio.to_thread(
+                    sandbox_profiles.bind_session, session_id, selected_profile
+                )
+                profile = selected_profile
         failure_reason = "failed to load sandbox profile"
         if adopt_default_profile and relaunch_host is not None:
             profile = await default_profile_for_unrecorded_host(
@@ -14064,6 +14071,7 @@ async def _create_session_from_existing_agent(
             body=body,
             project_id=role_session.project_id,
             project_identity_id=role_session.identity_id,
+            project=getattr(request.state, "role_project", None),
         )
     body = project_resolution.body
     launch_project = project_resolution.project

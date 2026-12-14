@@ -1080,6 +1080,7 @@ def create_scheduled_tasks_router(
         reasoning_effort: str | None,
         permission_mode: str | None,
         execution_target: str = "connected_host",
+        project_id: str | None = None,
         continues_session: bool = False,
         joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
@@ -1131,10 +1132,21 @@ def create_scheduled_tasks_router(
                     "managed sandboxes are not configured on this server",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            # A default profile is authorized at fire time, like every launch.
-            if sandbox_config.default.manages_profiles and (
+            target = sandbox_config.default
+            if sandbox_config.factory_allowed_providers is not None:
+                provider, _ = await asyncio.to_thread(
+                    sandbox_config.factory_provider,
+                    None,
+                    owner,
+                    project_id,
+                    catalog=getattr(request.app.state, "sandbox_profiles", None),
+                )
+                target = sandbox_config.for_provider(provider)
+                assert target is not None
+            # A default profile is authorized again at fire time.
+            if target.manages_profiles and (
                 getattr(request.app.state, "sandbox_profiles", None) is None
-                or sandbox_config.default.default_profile_id is None
+                or target.default_profile_id is None
             ):
                 raise OmnigentError(
                     "Scheduled fresh sandboxes cannot select a profile yet; "
@@ -1959,6 +1971,7 @@ def create_scheduled_tasks_router(
             reasoning_effort=body.reasoning_effort,
             permission_mode=permission_mode,
             execution_target=execution_target,
+            project_id=body.project_id,
             continues_session=body.session_id is not None,
             joins_session_sandbox=joined_sandbox is not None,
         )
@@ -2995,7 +3008,16 @@ def create_scheduled_tasks_router(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        if agent_changed or {"workspace", "host_id", "execution_target"}.intersection(fields):
+        if (
+            agent_changed
+            or {"workspace", "host_id", "execution_target"}.intersection(fields)
+            or (
+                "project_id" in fields
+                and target_execution == "managed_sandbox"
+                and (deployment := getattr(request.app.state, "sandbox_config", None)) is not None
+                and deployment.factory_allowed_providers is not None
+            )
+        ):
             # Revalidate placement against the selected agent and execution target.
             agent, workspace, _, _ = await _validate_launch_inputs(
                 request,
@@ -3009,6 +3031,7 @@ def create_scheduled_tasks_router(
                 reasoning_effort=fields.get("reasoning_effort", existing.reasoning_effort),
                 permission_mode=None,
                 execution_target=target_execution,
+                project_id=fields.get("project_id", existing.project_id),
                 continues_session=continues_session,
                 joins_session_sandbox=keeps_session_sandbox,
             )

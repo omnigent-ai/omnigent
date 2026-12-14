@@ -225,7 +225,7 @@ from fastapi import HTTPException
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
 from omnigent.debug_logging import debug_event
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
@@ -233,6 +233,7 @@ from omnigent.onboarding.sandboxes.base import (
     resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.profiles import PROFILE_ID_PATTERN
+from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 
 # RepoWorkspace lives in the launcher's own package so a launcher can accept it
 # without importing omnigent.server; re-exported here (its parser is here) so
@@ -1092,21 +1093,26 @@ class ManagedSandboxDeployment:
         project_id: str | None,
         *,
         factory_active: bool | None = None,
-    ) -> str | None:
+        multi_repo: bool = False,
+        catalog: Any = None,
+        profile_id: str | None = None,
+        profile_revision: str | None = None,
+        moving: bool = False,
+    ) -> tuple[str | None, dict[str, Any] | None]:
         """Select an allowed Factory provider while preserving explicit and recorded choices."""
         allowed = self.factory_allowed_providers
         if allowed is None:
-            return provider
+            return provider, None
         if factory_active is None:
             factory_active = (
                 self.factory_project_enabled is not None
                 and self.factory_project_enabled(project_id)
             )
         if not factory_active:
-            return provider
+            return provider, None
         if provider is not None:
             if provider in allowed:
-                return provider
+                return provider, None
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -1114,15 +1120,43 @@ class ManagedSandboxDeployment:
                     "in this deployment"
                 ),
             )
+        move_refused = False
         for candidate in allowed:
             entry = self.for_provider(candidate)
             if entry is None or not entry.managed_launch_supported:
                 continue
             try:
-                build_owner_launcher(entry, self, owner)
+                launcher = build_owner_launcher(entry, self, owner)
+            except (HTTPException, OmnigentError, SandboxRegistryError):
+                continue
+            if moving and entry.manages_profiles:
+                move_refused = True
+                continue
+            try:
+                if multi_repo and not launcher.capabilities.multi_repo:
+                    continue
+                snapshot = None
+                if profile_id is not None:
+                    if catalog is None:
+                        continue
+                    snapshot = catalog.resolve(
+                        profile_id, profile_revision, candidate, user_id=owner
+                    )
+                elif entry.manages_profiles:
+                    if catalog is None:
+                        continue
+                    snapshot = catalog.default_selection(candidate, user_id=owner)
+                    if snapshot is None:
+                        catalog.require_selection(candidate, user_id=owner)
             except (HTTPException, OmnigentError):
                 continue
-            return candidate
+            return candidate, snapshot
+        if move_refused:
+            raise OmnigentError(
+                "This sandbox provider uses sandbox profiles, so a session can't be "
+                "moved onto it. Fork the session onto it instead.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         raise HTTPException(
             status_code=400,
             detail="No sandbox provider allowed for Factory projects could start for this owner",

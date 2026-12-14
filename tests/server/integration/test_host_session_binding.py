@@ -1291,7 +1291,9 @@ async def _session_released_from_laptop(env: ManagedSessionEnv, *, agent_name: s
 
 
 @pytest.mark.parametrize(
-    "allowed_profiles", [False, True], ids=["unprofiled-allowed", "profiled-refused"]
+    "allowed_profiles",
+    [False, True, "next"],
+    ids=["unprofiled-allowed", "profiled-refused", "next-unprofiled"],
 )
 async def test_factory_move_resolves_provider_before_profile_admission(
     env, db_uri, allowed_profiles
@@ -1310,7 +1312,10 @@ async def test_factory_move_resolves_provider_before_profile_admission(
 
     deployment = replace(
         env.app.state.sandbox_config,
-        factory_allowed_providers=("provider-a",),
+        # Guards move fallback; missed because the allowlist contained one provider.
+        factory_allowed_providers=("provider-b", "provider-a")
+        if allowed_profiles == "next"
+        else ("provider-a",),
         configs=tuple(
             replace(
                 env.app.state.sandbox_config.default,
@@ -1322,8 +1327,8 @@ async def test_factory_move_resolves_provider_before_profile_admission(
                 ),
             )
             for provider, profiles in (
-                ("provider-b", not allowed_profiles),
-                ("provider-a", allowed_profiles),
+                ("provider-b", allowed_profiles is not True),
+                ("provider-a", allowed_profiles is True),
             )
         ),
     )
@@ -1351,7 +1356,7 @@ async def test_factory_move_resolves_provider_before_profile_admission(
 
     response = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
 
-    if allowed_profiles:
+    if allowed_profiles is True:
         assert response.status_code == 400, response.text
         assert response.json()["error"]["message"] == (
             "This sandbox provider uses sandbox profiles, so a session can't be "

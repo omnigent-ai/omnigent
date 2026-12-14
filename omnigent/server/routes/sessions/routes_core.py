@@ -1345,8 +1345,16 @@ def register_core_routes(
         # API callers). Resolve the provider the launch will actually use.
         if len(workspaces) > 1:
             resolved = sandbox_provider or sandbox_config.default.provider
-            caps = sandbox_config.provider_ui_capabilities().get(resolved or "", {})
-            if not caps.get("multi_repo", False):
+            if sandbox_config.factory_allowed_providers is None:
+                caps = sandbox_config.provider_ui_capabilities().get(resolved or "", {})
+                multi_repo = caps.get("multi_repo", False)
+            else:
+                # Build only the resolved launcher; another allowed provider may fail to load.
+                target = sandbox_config.for_provider(resolved)
+                multi_repo = (
+                    target is not None and target.launcher_factory().capabilities.multi_repo
+                )
+            if not multi_repo:
                 raise OmnigentError(
                     f"sandbox provider '{resolved}' clones only one repository; "
                     "select a single repository or choose a provider that supports several",
@@ -7001,11 +7009,12 @@ def register_core_routes(
         ):
             from omnigent.server.auth import RESERVED_USER_LOCAL
 
-            body.sandbox_provider = await asyncio.to_thread(
+            body.sandbox_provider, _ = await asyncio.to_thread(
                 sandbox_config.factory_provider,
                 body.sandbox_provider,
                 user_id or RESERVED_USER_LOCAL,
                 conv.project_id,
+                moving=True,
             )
         if attach:
             # The launch resolves the provider's default profile for a session
@@ -7031,6 +7040,16 @@ def register_core_routes(
                     f"This session already has a sandbox profile for "
                     f"'{saved_profile['provider']}'; attach a sandbox from that provider.",
                     code=ErrorCode.INVALID_INPUT,
+                )
+            if sandbox_config is not None and sandbox_config.factory_allowed_providers is not None:
+                from omnigent.server.auth import RESERVED_USER_LOCAL
+
+                body.sandbox_provider, _ = await asyncio.to_thread(
+                    sandbox_config.factory_provider,
+                    body.sandbox_provider,
+                    user_id or RESERVED_USER_LOCAL,
+                    conv.project_id,
+                    catalog=profile_catalog,
                 )
         elif (
             sandbox_config is not None
