@@ -16,8 +16,15 @@ next change, or at the session's next launch.
 
 from __future__ import annotations
 
+import itertools
+import threading
+from pathlib import Path
+
+import cachetools
+
 from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
+    deliver_claude_instructions_update,
 )
 
 _latest: dict[str, str] = {}
@@ -113,3 +120,25 @@ def mark_delivery_unresolved(session_id: str) -> None:
     """Record that writing a session's update failed, so the next turn retries it."""
     if session_id in _given:
         _pending[session_id] = _UNRESOLVED
+
+
+_publications = itertools.count(1)
+# Newest publication written to each bridge dir. Sessions that share a bridge after a Claude
+# /clear or /fork write in claim order. Capped like other runner caches; evicting a long-idle
+# bridge only reopens that ordering for it.
+_written: cachetools.LRUCache[Path, int] = cachetools.LRUCache(maxsize=4096)
+_write_lock = threading.Lock()
+
+
+def claim_instructions_publication() -> int:
+    """Order a publication on the event loop, before its write leaves for a thread."""
+    return next(_publications)
+
+
+def deliver_in_claim_order(bridge_dir: Path, text: str | None, *, publication: int) -> None:
+    """Write *text* to *bridge_dir* unless a later-claimed publication already landed there."""
+    with _write_lock:
+        if _written.get(bridge_dir, 0) > publication:
+            return
+        deliver_claude_instructions_update(bridge_dir, text)
+        _written[bridge_dir] = publication

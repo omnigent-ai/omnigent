@@ -260,3 +260,23 @@ async def test_hidden_update_lifecycle(
             assert deleted.status_code == 200
             assert session_id not in instructions._given
             assert instructions.latest_session_instructions(session_id) is None
+
+
+def test_a_stale_write_to_a_shared_bridge_never_lands_last(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # After a /clear, the old session's delayed write of B finishes after the new one wrote C.
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    shared = bridge.bridge_dir_for_bridge_id("conv_shared")
+    shared.mkdir(parents=True)
+    older, newer = (
+        instructions.claim_instructions_publication(),
+        instructions.claim_instructions_publication(),
+    )
+    instructions.deliver_in_claim_order(shared, "C", publication=newer)
+    instructions.deliver_in_claim_order(shared, "B", publication=older)
+    for name in (
+        bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+        bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+    ):
+        assert (shared / name).read_text().endswith("C")

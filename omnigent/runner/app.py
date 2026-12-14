@@ -192,6 +192,8 @@ from omnigent.runner.session_init_protocol import (
     parse_runner_session_init_envelope,
 )
 from omnigent.runner.session_instructions import (
+    claim_instructions_publication,
+    deliver_in_claim_order,
     forget_session_instructions,
     latest_session_instructions,
     latest_session_skills,
@@ -248,7 +250,6 @@ from omnigent.runner.subagent_work import (
 )
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
-from omnigent.runtime.project_instructions_notice import deliver_claude_instructions_update
 from omnigent.runtime.prompt import (
     GATED_COMPOSED_INSTRUCTION_HARNESSES,
     build_instructions,
@@ -7726,12 +7727,14 @@ def create_runner_app(
                         or bridge_dir_for_bridge_id(conv_id)
                     )
                     remember_pending_instructions(conv_id, given_instructions)
+                    publication = claim_instructions_publication()
                     try:
                         # Joined, so a cancelled turn keeps its slot until the write lands.
                         await to_thread_joined(
-                            deliver_claude_instructions_update,
+                            deliver_in_claim_order,
                             bridge_dir,
                             given_instructions,
+                            publication=publication,
                         )
                     except OSError:
                         _logger.warning(
