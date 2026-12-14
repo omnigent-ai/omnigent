@@ -28,7 +28,11 @@ pytestmark = pytest.mark.asyncio
 
 def _image(image_format: str = "PNG") -> bytes:
     content = BytesIO()
-    Image.effect_noise((400, 400), 100).convert("RGB").save(content, format=image_format)
+    image = Image.effect_noise((400, 400), 100).convert("RGB")
+    if image_format == "MPO":
+        image.save(content, format="MPO", save_all=True, append_images=[image.copy()])
+    else:
+        image.save(content, format=image_format)
     return content.getvalue()
 
 
@@ -83,12 +87,22 @@ async def _send(
     return result
 
 
-@pytest.mark.parametrize("image_format", ["PNG", "JPEG", "GIF", "WEBP"])
+@pytest.mark.parametrize(
+    ("image_format", "content_type"),
+    [
+        ("PNG", "image/png"),
+        ("JPEG", "image/jpeg"),
+        ("MPO", "image/jpeg"),
+        ("GIF", "image/gif"),
+        ("WEBP", "image/webp"),
+    ],
+)
 async def test_workspace_image_is_a_ticket_output_with_detected_type(
     board: Any,  # noqa: F811
     db_uri: str,
     tmp_path: Path,
     image_format: str,
+    content_type: str,
 ) -> None:
     client, app, project_id = board
     ticket_id = await _ticket(client, project_id)
@@ -99,7 +113,7 @@ async def test_workspace_image_is_a_ticket_output_with_detected_type(
     assert result["url"].startswith(f"/v1/projects/{project_id}/files/"), result
     assert result["markdown"] == f"![capture.txt]({result['url']})"
     stored = app.state.factory.file_store.get(result["file_id"])
-    assert stored.content_type == Image.MIME[image_format]
+    assert stored.content_type == content_type
     assert app.state.factory.artifact_store.get(stored.blob_key or stored.id) == content
     attachments = await client.get(
         f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments", headers=AS_ALICE

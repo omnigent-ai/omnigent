@@ -24,7 +24,7 @@ import unicodedata
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from omnigent.db.db_models import MAX_STORED_VALUE_BYTES
@@ -45,6 +45,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.tickets import require_level
 from omnigent.runtime.content_resolver import (
+    _ALLOWED_PIL_FORMATS,
     MAX_ATTACHMENT_UPLOAD_BYTES,
     _resolve_content_type,
     attachment_text_type_for_extension,
@@ -137,7 +138,9 @@ def image_content_type(content: bytes) -> str:
 
     try:
         with Image.open(BytesIO(content), formats=["PNG", "JPEG", "GIF", "WEBP"]) as image:
-            content_type = Image.MIME[cast(str, image.format)]
+            content_type = next(
+                mime for mime, formats in _ALLOWED_PIL_FORMATS.items() if image.format in formats
+            )
             image.verify()
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
         raise _invalid("Attach a valid PNG, JPEG, GIF or WebP image") from exc
