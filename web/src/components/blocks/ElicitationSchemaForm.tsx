@@ -48,6 +48,8 @@ interface SchemaProperty {
   maxItems?: number;
   minLength?: number;
   maxLength?: number;
+  minimum?: number;
+  maximum?: number;
 }
 
 /** A property paired with the name it is keyed under. */
@@ -225,6 +227,8 @@ function numberOrNull(field: SchemaField, value: ElicitValue): number | null {
   const parsed = Number(String(value));
   if (!Number.isFinite(parsed)) return null;
   if (type === "integer" && !Number.isInteger(parsed)) return null;
+  if (typeof field.prop.minimum === "number" && parsed < field.prop.minimum) return null;
+  if (typeof field.prop.maximum === "number" && parsed > field.prop.maximum) return null;
   return parsed;
 }
 

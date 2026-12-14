@@ -167,6 +167,16 @@ describe("MCP multi-select arrays", () => {
     expect(toContent(optional, { channels: [] })).toEqual({ channels: [] });
   });
 
+  it("enforces numeric bounds including zero", () => {
+    const bounded = schemaFields({
+      properties: { count: { type: "integer", minimum: 0, maximum: 2 } },
+      required: ["count"],
+    });
+    expect(isComplete(bounded, { count: "0" })).toBe(true);
+    expect(isComplete(bounded, { count: "-1" })).toBe(false);
+    expect(isComplete(bounded, { count: "3" })).toBe(false);
+  });
+
   it("validates titled single and multi-select values by their constants", () => {
     const titled = schemaFields({
       properties: {
