@@ -457,7 +457,7 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
         "owner",
         # Guards shared-project guidance; missed because conflicts ignored access.
         "member",
-        # Guards project privacy; missed because conflicts never named the owner.
+        # Guards project and owner privacy; missed because a known holder looks safe to name.
         "unrelated",
         # Guards undecidable claims; missed because known holders were never distinguished.
         "undecidable",
@@ -507,7 +507,8 @@ async def test_slack_link_conflict_identifies_only_accessible_holders(
             f"Open /projects/Board?projectId={holder} and ask them to unlink it."
         ),
         "unrelated": (
-            "That Slack channel is linked to a project owned by Alice. Ask them to unlink it."
+            "That Slack channel is linked to another project. A channel belongs to one "
+            "project, so unlink it there first."
         ),
         "undecidable": (
             "That Slack channel is linked to another project. A channel belongs to one "
@@ -517,6 +518,7 @@ async def test_slack_link_conflict_identifies_only_accessible_holders(
     assert refused.json()["error"]["message"] == expected[relationship]
     if relationship in {"unrelated", "undecidable"}:
         assert "Board" not in refused.text and holder not in refused.text
+        assert "Alice" not in refused.text and ALICE not in refused.text
     if relationship == "undecidable":
         with pytest.raises(BetaClaimTakenError) as conflict:
             app.state.factory.beta.put_with_claim(

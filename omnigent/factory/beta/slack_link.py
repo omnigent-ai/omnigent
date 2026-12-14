@@ -222,9 +222,13 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
 
 
 def _claim_conflict_message(
-    factory: FactoryRuntime, holder_project_id: str | None, actor: str | None
+    factory: FactoryRuntime, holder_project_id: str | None, actor: str | None, base_path: str = ""
 ) -> str:
-    """Identify the owner, revealing the project only when the caller can open it."""
+    """Name the holding project and its owner only to a caller who can open it.
+
+    Anyone else gets the generic message, since the link route doesn't check that the
+    caller can see the channel, so naming its holder would reveal who linked it.
+    """
     fallback = (
         "That Slack channel is linked to another project. A channel belongs to one "
         "project, so unlink it there first."
@@ -242,20 +246,18 @@ def _claim_conflict_message(
         )
     if not holder.user_id:
         return fallback
-    owner_name = person_display_name(holder.user_id)
     level = (
         factory.access_provider.level(holder, actor)
         if factory.enabled_for(holder.user_id)
         else None
     )
-    if level is not None and level >= LEVEL_READ:
-        return (
-            f"That Slack channel is linked to project {holder.name}, owned by {owner_name}. "
-            f"Open /projects/{quote(holder.name, safe='')}?projectId={holder.id} "
-            "and ask them to unlink it."
-        )
+    if level is None or level < LEVEL_READ:
+        return fallback
+    owner_name = person_display_name(holder.user_id)
     return (
-        f"That Slack channel is linked to a project owned by {owner_name}. Ask them to unlink it."
+        f"That Slack channel is linked to project {holder.name}, owned by {owner_name}. "
+        f"Open {base_path}/projects/{quote(holder.name, safe='')}?projectId={holder.id} "
+        "and ask them to unlink it."
     )
 
 
@@ -268,6 +270,7 @@ def _claim_link(
     channel_name: str | None,
     actor: str | None,
     factory: FactoryRuntime,
+    base_path: str = "",
 ) -> dict[str, Any]:
     """Link the project to *channel_id*, claiming the channel; an existing link to it is
     returned as it is.
@@ -295,7 +298,7 @@ def _claim_link(
         if existing is not None:
             return existing
         raise OmnigentError(
-            _claim_conflict_message(factory, error.holder_project_id, actor),
+            _claim_conflict_message(factory, error.holder_project_id, actor, base_path),
             code=ErrorCode.CONFLICT,
         ) from None
     if claimed is None:
@@ -636,6 +639,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             channel_name=channel_name,
             actor=caller.user_id,
             factory=request.app.state.factory,
+            base_path=request.scope.get("root_path", ""),
         )
         try:
             if placement_error is not None:
