@@ -3617,17 +3617,23 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
             assert owner.receive_json()["type"] == "snapshot"
 
 
+@pytest.mark.parametrize("republish", ["succeeds", "fails-after-its-commit-then-is-retried"])
 def test_a_republish_without_read_ends_the_old_sockets(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, republish: str
 ) -> None:
     # R1 carries data.read; the socket subscribes. R2 drops read for the same collection:
     # HTTP reads under either revision are refused, and the old socket is re-checked —
-    # it reconnects and cannot resubscribe, so no post-R2 metadata reaches it.
+    # it reconnects and cannot resubscribe, so no post-R2 metadata reaches it. Also when R2's
+    # publish fails at the filesystem after its publication committed, and is then retried.
     read_and_write = ["data.read", "data.write"]
     write_only = ["data.write"]
 
     def publish_revision(
-        client: TestClient, space: dict, capabilities: list[str], if_version: str | None
+        client: TestClient,
+        space: dict,
+        capabilities: list[str],
+        if_version: str | None,
+        fail_after_the_commit: bool = False,
     ) -> dict:
         revision = client.post(
             f"/v1/spaces/{space['id']}/revisions",
@@ -3641,11 +3647,30 @@ def test_a_republish_without_read_ends_the_old_sockets(
             headers=_as(ALICE),
         )
         assert revision.status_code == 201, revision.text
-        published = client.post(
-            f"/v1/spaces/{space['id']}/publish",
-            json={"revision_id": revision.json()["id"], "if_version": if_version},
-            headers=_as(ALICE),
-        )
+        body = {"revision_id": revision.json()["id"], "if_version": if_version}
+        if fail_after_the_commit:
+            committed = threading.Event()
+            real_link, real_open = os.link, io.open
+
+            def link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+                real_link(source, target, *args, **keywords)
+                if "/state/publication/current/" in str(target):
+                    committed.set()  # the publication is committed
+
+            def failing_settings_read(file: Any, *args: Any, **keywords: Any) -> Any:
+                if committed.is_set() and "/state/settings/current/" in str(file):
+                    raise OSError("synthetic failure reading the settings after the commit")
+                return real_open(file, *args, **keywords)
+
+            monkeypatch.setattr(os, "link", link)
+            monkeypatch.setattr(io, "open", failing_settings_read)
+            with pytest.raises(OSError):
+                client.post(f"/v1/spaces/{space['id']}/publish", json=body, headers=_as(ALICE))
+            monkeypatch.setattr(os, "link", real_link)
+            monkeypatch.setattr(io, "open", real_open)
+            assert committed.is_set()
+        # A retry of the same publish after a failure is a replay of the committed one.
+        published = client.post(f"/v1/spaces/{space['id']}/publish", json=body, headers=_as(ALICE))
         assert published.status_code == 200, published.text
         return published.json()
 
@@ -3661,7 +3686,13 @@ def test_a_republish_without_read_ends_the_old_sockets(
             socket.send_json(_subscribe(space))
             assert socket.receive_json()["type"] == "snapshot"
 
-            r2 = publish_revision(client, space, write_only, r1["version"])
+            r2 = publish_revision(
+                client,
+                space,
+                write_only,
+                r1["version"],
+                fail_after_the_commit=republish != "succeeds",
+            )
             # HTTP reads are refused under R1 (the publication changed) and under R2
             # (no data.read).
             for revision_id in (r1["published_revision"], r2["published_revision"]):

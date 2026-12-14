@@ -1746,15 +1746,24 @@ def create_spaces_router(
         body = await _body(request)
         outcome = WriteOutcome()
         from_agent = request_from_agent(request)
-        result = await run(
-            request,
-            lambda service: service.publish(app_id, body, outcome=outcome, from_agent=from_agent),
-        )
+        try:
+            result = await run(
+                request,
+                lambda service: service.publish(
+                    app_id, body, outcome=outcome, from_agent=from_agent
+                ),
+            )
+        except BaseException:
+            if outcome.created:
+                # The publication committed and a later step failed: its sockets still go.
+                hub.reconnect_space(app_id)
+            raise
+        # Sockets authorized under the previous publication may no longer read this one (its
+        # capability set decides): each reconnects and is re-authorized. A replay does it too,
+        # so retrying a publish whose request failed after its commit repairs a missed close.
+        hub.reconnect_space(app_id)
         # A replay of an earlier identical publish publishes nothing new.
         if outcome.created:
-            # Sockets authorized under the previous publication may no longer read the
-            # new one (its capability set decides): each reconnects and is re-authorized.
-            hub.reconnect_space(app_id)
             kind = "first" if body.get("if_version") is None else "republish"
             note(space_publish_kind=kind)
             _emit_space_event(
