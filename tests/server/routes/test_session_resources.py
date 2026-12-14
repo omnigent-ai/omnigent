@@ -10660,17 +10660,27 @@ async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
 
 
 @pytest.mark.asyncio
-async def test_claude_auth_refusal_is_not_reclassified_as_missing_by_later_mirror(
-    tmp_path: Path,
+@pytest.mark.parametrize("harness", ["claude-native", "antigravity-native"])
+async def test_native_refusal_before_delivery_is_not_reclassified_as_missing_by_later_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
 ) -> None:
     """A pre-delivery refusal must not be reported again as a missing message.
 
-    Claude refuses web ``/login`` before touching the terminal. If that failure
-    is not marked undelivered, the input stays pending. The next successful
-    message's transcript mirror skips it and persists a second error with code
+    Claude refuses web ``/login`` before touching the terminal; agy's workspace
+    trust menu stops delivery before anything is typed. If that failure is not
+    marked undelivered, the input stays pending. The next successful message's
+    transcript mirror skips it and persists a second error with code
     ``native_prompt_not_recorded``.
     """
+    import omnigent.inner.antigravity_native_executor as antigravity_executor
+    from omnigent.harnesses.antigravity_native.bridge import (
+        ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+        AgyMessageNotSentError,
+        AntigravityNativeBridgeState,
+        write_bridge_state,
+    )
     from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
+    from omnigent.inner.executor import Executor
     from omnigent.runtime import pending_inputs
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext
@@ -10687,7 +10697,22 @@ async def test_claude_auth_refusal_is_not_reclassified_as_missing_by_later_mirro
     assert conversation is not None
     first_stable_id = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
     later_stable_id = "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b"
-    auth_content = [{"type": "input_text", "text": "/login"}]
+    executor: Executor
+    if harness == "claude-native":
+        auth_content = [{"type": "input_text", "text": "/login"}]
+        executor = ClaudeNativeExecutor(tmp_path)
+    else:
+        auth_content = [{"type": "input_text", "text": "set up the worktree"}]
+
+        def _trust_menu_up(_bridge_dir: Path, *, content: str) -> None:
+            raise AgyMessageNotSentError(f"agy is asking whether to trust /work/repo: {content}")
+
+        write_bridge_state(
+            tmp_path, AntigravityNativeBridgeState(session_id=session_id, conversation_id="c1")
+        )
+        monkeypatch.delenv(ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR, raising=False)
+        monkeypatch.setattr(antigravity_executor, "inject_user_message_via_tui", _trust_menu_up)
+        executor = antigravity_executor.AntigravityNativeExecutor(bridge_dir=tmp_path)
     later_content = [{"type": "input_text", "text": "continue after login"}]
     first_pending = pending_inputs.record(
         session_id,
@@ -10695,7 +10720,7 @@ async def test_claude_auth_refusal_is_not_reclassified_as_missing_by_later_mirro
         created_by="alice@example.com",
         stable_id=first_stable_id,
     )
-    adapter = ExecutorAdapter(executor_factory=lambda: ClaudeNativeExecutor(tmp_path))
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
     context = TurnContext(
         response_id="resp_login_refused",
         event_queue=asyncio.Queue(),
