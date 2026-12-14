@@ -16,6 +16,7 @@ import yaml
 
 import omnigent.onboarding.harness_install as hi
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.harness_aliases import HARNESS_ALIASES
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
     HARNESS_CLI_UNRESPONSIVE,
@@ -24,14 +25,17 @@ from omnigent.harness_availability import (
     HARNESS_VERSION_TOO_LOW,
     HarnessAvailability,
 )
+from omnigent.harness_plugins import valid_harnesses
 from omnigent.onboarding.harness_readiness import (
     _READINESS_PROBE_MAX_WORKERS,
     _binary_availability_reason,
     _databricks_credential_source,
     _with_tmux_requirement,
     configured_harness_map,
+    harness_cli_unavailable_reason,
     harness_is_configured,
 )
+from omnigent.onboarding.provider_config import _HARNESS_FAMILY
 from tests.budgets import budget
 
 
@@ -1039,6 +1043,94 @@ def test_configured_harness_map_reports_version_too_low_for_outdated_clis(
         assert result[harness] == HARNESS_VERSION_TOO_LOW, (
             f"{harness} should report version-too-low, not binary-missing"
         )
+
+
+@pytest.mark.parametrize(
+    ("harness", "cli", "expected_reason"),
+    [
+        ("claude-native", "missing", HARNESS_BINARY_MISSING),
+        ("claude-native", "outdated", HARNESS_VERSION_TOO_LOW),
+        # An unanswered probe passes the readiness gate, so the CLI is not the cause.
+        ("claude-native", "unresponsive", None),
+        ("claude-native", "usable", None),
+        # An alias the gate resolves through its family rather than the install-name
+        # table; the every-spelling guard below covers the rest.
+        ("codex", "missing", HARNESS_BINARY_MISSING),
+    ],
+)
+def test_harness_cli_unavailable_reason_names_only_the_states_that_fail_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    cli: str,
+    expected_reason: str | None,
+) -> None:
+    """A launch refusal names the CLI only for the states that fail the readiness gate.
+
+    The one version probe is bounded by the readiness timeout, and a missing
+    binary is never probed.
+    """
+    hi.invalidate_harness_probe_caches()
+    if cli == "missing":
+        _no_clis_installed(monkeypatch)
+    else:
+        _all_clis_installed(monkeypatch)
+    answered_run = hi.run_isolated
+    probe_timeouts: list[object] = []
+
+    def _version_probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] != ["--version"]:
+            return answered_run(argv, **kwargs)
+        probe_timeouts.append(kwargs.get("timeout"))
+        if cli == "unresponsive":
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        version = "0.0.1" if cli == "outdated" else "9.9.9"
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout=f"{version} (Claude Code)\n", stderr=""
+        )
+
+    monkeypatch.setattr(hi, "run_isolated", _version_probe)
+
+    assert harness_cli_unavailable_reason(harness) == expected_reason
+    assert probe_timeouts == ([] if cli == "missing" else [hi.READINESS_CLI_PROBE_TIMEOUT_S])
+
+
+# Spellings the gate refuses with no CLI installed for a reason other than the
+# binary: a missing credential, or no registered ACP agent.
+_NON_BINARY_REFUSED_SPELLINGS: tuple[str, ...] = ("acp", "copilot", "cursor", "github-copilot")
+
+
+def test_harness_cli_unavailable_reason_names_the_missing_cli_for_every_refused_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every known spelling the gate refuses for a missing CLI names ``binary-missing``.
+
+    With no CLI installed, a spelling the gate passes names no CLI state, and one it
+    refuses names ``binary-missing`` unless it is refused for another reason. A new
+    alias the gate refuses therefore cannot silently lose its reason.
+    """
+    _no_clis_installed(monkeypatch)
+    spellings = (
+        set(valid_harnesses())
+        | set(HARNESS_ALIASES)
+        | set(hi._all_harness_name_to_key())
+        | set(_HARNESS_FAMILY)
+    )
+    for harness in sorted(spellings):
+        reason = harness_cli_unavailable_reason(harness)
+        if harness_is_configured(harness) or harness in _NON_BINARY_REFUSED_SPELLINGS:
+            assert reason is None, harness
+        else:
+            assert reason == HARNESS_BINARY_MISSING, harness
+
+
+def test_harness_cli_unavailable_reason_names_no_cli_for_a_native_harness_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows refuses native harnesses outright, so the refusal names no CLI state."""
+    _no_clis_installed(monkeypatch)
+    monkeypatch.setattr("omnigent.onboarding.harness_readiness.IS_WINDOWS", True)
+    assert harness_is_configured("claude-native") is False
+    assert harness_cli_unavailable_reason("claude-native") is None
 
 
 def test_timed_out_version_probe_reports_cli_unresponsive_and_passes_launch_gates(
