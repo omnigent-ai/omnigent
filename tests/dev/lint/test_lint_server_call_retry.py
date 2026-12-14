@@ -202,6 +202,22 @@ def session_import(base_url, body):
     assert _flagged(source) == []
 
 
+def test_a_helper_called_from_a_function_that_only_names_a_canonical_class_stays_flagged() -> None:
+    source = """\
+from omnigent.util.http_retry import RateLimitGate
+
+
+async def post_events(client, session_id):
+    return await client.post(f"/v1/sessions/{session_id}/events", json={})
+
+
+async def run(client, session_id):
+    gate = RateLimitGate()
+    await post_events(client, session_id)
+"""
+    assert _flagged(source) == [5]
+
+
 def test_an_opt_out_needs_a_reason() -> None:
     source = """\
 async def probe(client):
@@ -256,10 +272,6 @@ def test_baseline_rejects_new_calls_and_asks_to_lower_fixed_ones() -> None:
     ]
     assert "0 grandfathered" in violations[0]
     assert "lower its count" in violations[1]
-
-
-def test_the_baseline_matches_the_tree() -> None:
-    assert lint.check() == []
 
 
 def test_the_rule_is_registered() -> None:

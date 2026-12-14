@@ -16,8 +16,9 @@ WebSocket ``connect`` whose URL is a string or f-string naming a ``/v1/`` route.
 retried when an enclosing function uses a name from one of those modules or is passed to
 one (``wait_out_rate_limits(send)``), when it sits inside the arguments of one, or when it
 sits inside a ``with`` on one or on a retrying factory, a function whose body uses one such
-as ``open_daemon_client``. A helper is retried when every call of it in its file is. The
-rule matches modules, not function names, so a new entry point added to them counts at once.
+as ``open_daemon_client``. A helper is retried when every call of it in its file is wrapped
+by one of those, or sits inside a function passed to a canonical helper. The rule matches
+modules, not function names, so a new entry point added to them counts at once.
 
 Not scanned: server-side packages, which call runners rather than the server; route
 decorators; and the Python SDK's calls on its own client, which sends through the
@@ -259,17 +260,19 @@ def _walk(
 def _covered_functions(
     tree: ast.AST, sites: list[_Site], passed: set[str], names: set[str], modules: set[str]
 ) -> set[str]:
-    """Names of functions in the file that a retry covers, directly or through their callers.
+    """Names of functions whose server calls a retry covers.
 
-    A function is covered when it uses a canonical name or is passed to one, or when it has
-    call sites in the file and every one is covered. The last rule runs to a fixed point.
+    A function is covered when it lexically uses a canonical name or is passed to one. A
+    helper defined in the file is also covered when it has call sites in the file and every
+    one is wrapped by a retry, or sits inside a function passed to one or already covered as
+    a helper. A bare mention of a canonical name does not cover a helper's callers.
     """
     functions = [
         node
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
-    covered = {
+    direct = {
         node.name for node in functions if node.name in passed or _uses(node, names, modules)
     }
     callers: dict[str, list[_Site]] = {}
@@ -278,17 +281,20 @@ def _covered_functions(
         callee = _local_callee(site.call)
         if callee in defined:
             callers.setdefault(callee, []).append(site)
+    helpers: set[str] = set()
     changed = True
     while changed:
         changed = False
         for name, calls in callers.items():
-            if name in covered or not all(
-                site.wrapped or any(f.name in covered for f in site.functions) for site in calls
-            ):
+            if name in helpers or not calls or name in direct:
                 continue
-            covered.add(name)
-            changed = True
-    return covered
+            if all(
+                site.wrapped or any(f.name in passed or f.name in helpers for f in site.functions)
+                for site in calls
+            ):
+                helpers.add(name)
+                changed = True
+    return direct | helpers
 
 
 def _opt_outs_without_reason(source: str) -> list[int]:
