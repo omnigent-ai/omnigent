@@ -2035,8 +2035,8 @@ class SqlAlchemyConversationStore(ConversationStore):
     def _discard_unpublished_fork(self, conversation_id: str) -> None:
         """Undo a fork whose conversation committed but whose metadata write failed.
 
-        Items go in bounded batches, one transaction each, then the labels and the
-        conversation row, then the staged journal. Its search-index rows stay (see below).
+        Items go in bounded batches, one transaction each, then its search-index rows
+        in one delete, then the labels and the conversation row, then the staged journal.
 
         :raises RuntimeError: When the items outlast the cleanup budget; the fork stays.
         """
@@ -2055,9 +2055,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if not item_ids:
                 return False
-            # The SQLite FTS mirror is left as is: its ids are unindexed, so any delete
-            # there scans the whole table, and search checks every candidate against
-            # conversation_items by primary key, so rows for these items never surface.
             session.execute(
                 delete(SqlConversationItem).where(
                     SqlConversationItem.workspace_id == current_workspace_id(),
@@ -2074,6 +2071,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 break
         else:
             raise RuntimeError(f"unpublished fork {conversation_id} outlasted its cleanup budget")
+        # The SQLite FTS mirror's ids are unindexed, so its rows go in one delete by
+        # conversation id after the items, as delete_conversation does, not once per batch.
+        run_write_transaction(
+            self._conv_session_immediate,
+            "discard_unpublished_fork_fts",
+            lambda session: delete_fts_by_conversation_ids(session, [conversation_id]),
+        )
         self._discard_unbound_conversation(conversation_id)
         discard_fork_journal(self._session_immediate, conversation_id)
 

@@ -1367,6 +1367,14 @@ def _conversation_items(conversations: SqlAlchemyConversationStore) -> int:
         return session.scalar(select(func.count()).select_from(SqlConversationItem)) or 0
 
 
+def _fts_rows(conversations: SqlAlchemyConversationStore) -> int:
+    """How many rows the SQLite FTS mirror holds."""
+    from sqlalchemy import text
+
+    with conversations._conv_session("count_fts") as session:
+        return session.scalar(text("SELECT COUNT(*) FROM conversation_items_fts")) or 0
+
+
 @pytest.mark.parametrize("cleanup", ["undone", "delete_fails", "out_of_budget"])
 async def test_a_source_fork_throttled_after_its_copy_committed_defers_only_once_undone(
     store, db_uri, tmp_path, monkeypatch, cleanup
@@ -1376,7 +1384,8 @@ async def test_a_source_fork_throttled_after_its_copy_committed_defers_only_once
     conversations = SqlAlchemyConversationStore(db_uri)
     source_id = _source_session(conversations)
     source_items = _conversation_items(conversations)
-    assert source_items > 1
+    source_fts = _fts_rows(conversations)
+    assert source_items > 1 and source_fts > 0
     claimed = _claim(store, source_session_id=source_id)
     # One item per cleanup transaction, so the copy's items take several batches.
     monkeypatch.setattr(sqlalchemy_store, "_DISCARD_FORK_ITEM_BATCH_SIZE", 1)
@@ -1404,6 +1413,8 @@ async def test_a_source_fork_throttled_after_its_copy_committed_defers_only_once
     if cleanup == "undone":
         assert runs == [("scheduled", None), ("failed", "rate_limited")] and copies == 0
         assert _conversation_items(conversations) == source_items
+        # The copy's search-index rows went with it.
+        assert _fts_rows(conversations) == source_fts
     else:
         # The copy (or part of it) stayed, so a deferred try would leave another.
         assert runs == [("failed", "session_create_failed")] and copies == 1
