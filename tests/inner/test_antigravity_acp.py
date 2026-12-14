@@ -482,3 +482,71 @@ def test_an_unusable_gemini_provider_points_at_setup(isolated_setup: Path) -> No
         _configure()
     assert caught.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
     assert "omni setup" in caught.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_fork_from_another_harness_replays_its_conversation_into_agy(
+    tmp_path: Path,
+) -> None:
+    """A session forked from another harness starts agy with that transcript as text.
+
+    The system prompt rides in ``session/new``, not the replayed transcript.
+    """
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+
+    executor, record = _wire_executor(tmp_path)
+    # The Responses-shaped transcript a claude-native session hands to its fork.
+    transcript = [
+        {
+            "type": "message",
+            "role": "user",
+            "id": "msg_1",
+            "content": [{"type": "input_text", "text": "Name the repo."}],
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "Bash",
+            "arguments": json.dumps({"command": "ls"}),
+        },
+        {"type": "function_call_output", "call_id": "call_1", "output": "README.md"},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "The repo is omnigent."}],
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "id": "msg_2",
+            "content": [{"type": "input_text", "text": "plain: summarize it"}],
+        },
+    ]
+    messages = _translate_input_to_messages(
+        transcript,
+        include_tool_history=executor.replays_tool_history(),
+        preserve_content_blocks=executor.preserves_message_content_blocks(),
+        preserve_empty_initiating_message=executor.preserves_empty_initiating_message(),
+    )
+    try:
+        events = [
+            event async for event in executor.run_turn(messages, [], "OMNIGENT_SYSTEM_PROMPT")
+        ]
+    finally:
+        await executor.close()
+
+    assert isinstance(events[-1], TurnComplete) and events[-1].response == "plain reply"
+    frames = _frames(record)
+    # The first session/new is refused until authenticate; the retry carries the prompt.
+    session_new = [f for f in frames if f.get("method") == "session/new"][-1]
+    assert session_new["params"]["_meta"] == {
+        "antigravity": {"systemPrompt": {"append": "OMNIGENT_SYSTEM_PROMPT"}}
+    }
+    (prompt_frame,) = [f for f in frames if f.get("method") == "session/prompt"]
+    prompt_text = prompt_frame["params"]["prompt"][0]["text"]
+    assert prompt_text.startswith("Conversation so far:")
+    assert "user: Name the repo." in prompt_text
+    assert "assistant: The repo is omnigent." in prompt_text
+    assert prompt_text.endswith("user: plain: summarize it")
+    assert "OMNIGENT_SYSTEM_PROMPT" not in prompt_text
+    assert prompt_frame["params"]["_meta"] == {"ai.omnigent/inputItemId": "msg_2"}
