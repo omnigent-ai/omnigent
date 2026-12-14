@@ -335,7 +335,7 @@ async def test_native_terminal_check_asks_again_after_a_failed_lookup(
     from omnigent.server.routes._sessions.orchestration import _NativeTerminalCheck
 
     answers = iter([None, "codex-native"])
-    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c: next(answers))
+    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c, **_kwargs: next(answers))
     check = _NativeTerminalCheck()
     conv = _chat_first_conversation()
 
@@ -353,7 +353,7 @@ async def test_native_terminal_check_reuses_a_resolved_answer_until_the_selectio
 
     resolved: list[Conversation] = []
 
-    def resolve(conv: Conversation) -> str:
+    def resolve(conv: Conversation, **_kwargs: object) -> str:
         resolved.append(conv)
         return conv.harness_override or "claude-sdk"
 

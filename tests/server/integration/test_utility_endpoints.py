@@ -109,6 +109,8 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
         "spaces": False,
+        # Off by default; runners read it to offer the orchestrator skill.
+        "session_triggers": False,
         # Off: it follows workspace_sidebar_v2 while no deployment names it.
         "floating_panes": False,
         "session_orchestration": True,
@@ -129,6 +131,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
+        "github_read_budget": True,
     }
     assert data["sibling_sessions"] is True
     # The Chrome browser's setup routes follow its flag.

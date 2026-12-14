@@ -1,12 +1,14 @@
-"""Saved managed inputs dispatch normally while live gates bound recovery scan and poll load."""
+"""Saved inputs dispatch in order past a withheld echo, and live gates bound recovery load."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,8 @@ from omnigent.entities.conversation import ErrorData, MessageData, NewConversati
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -34,6 +38,7 @@ from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled.telemetry import scheduled_run_scope
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
+    SENT_AT_LABEL,
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
@@ -66,6 +71,7 @@ from tests.server.integration.test_sessions_native_kickoff_duplicate import (
     _simulate_transcript_forwarder_echo,
 )
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+from tests.server.test_runner_query_budget import budget_app as budget_app
 
 pytestmark = pytest.mark.asyncio
 _TEXT = "Run the saved first message after the browser has gone."
@@ -1441,7 +1447,7 @@ async def test_uncertain_native_submission_is_not_retried_on_restart(
     entered.clear()
     await startup._deliver(env.app, session_id, entry)
     assert not entered.is_set()
-    assert not await startup.retry(session_id)
+    assert not (await startup.retry(session_id)).changed
     pending_inputs.reset_for_tests()
     await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
     assert env.conv_store.list_pending_inputs(session_id) == []
@@ -2307,7 +2313,7 @@ async def test_refused_input_does_not_hold_back_the_next_one(
         }
 
         denied_texts.clear()
-        assert await startup.retry(session_id)
+        assert (await startup.retry(session_id)).changed
         await recover_until_idle()
         assert sent() == ["Second input", _TEXT]
         assert env.conv_store.list_pending_inputs(session_id) == []
@@ -2507,50 +2513,622 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     ]
 
 
-@pytest.mark.parametrize("failed_reads", [False, True, "blocked_catch_up", "housekeeping_off"])
-async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect(
-    startup_env: _Env,
-    monkeypatch: pytest.MonkeyPatch,
-    failed_reads: bool | str,
-    caplog,
-    db_uri: str,
-    record_property,
-) -> None:
-    from dataclasses import replace
-    from types import SimpleNamespace
+def _echoing_dispatch(
+    env: _Env, forwarded: list[tuple[str, float]], echoes: list[asyncio.Task[None]], withheld: str
+) -> Any:
+    """Take each saved input as a native session does, and echo all but *withheld* at once."""
 
-    from omnigent.server import startup_inputs
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        text = event.data["content"][-1]["text"]
+        assert await context.claim(env.conv_store, session_id)
+        forwarded.append((text, time.time()))
+        pending_id = pending_inputs.record(
+            session_id, [{"type": "input_text", "text": text}], stable_id=context.input_id
+        )
+        if text != withheld:
+            echo = _forwarder_echo(env.client, session_id, text, f"echo-{context.input_id}")
+            echoes.append(asyncio.create_task(echo))
+        return {"queued": True, "pending_id": pending_id}
+
+    return dispatch
+
+
+async def _forwarder_echo(
+    client: httpx.AsyncClient, session_id: str, text: str, source_id: str
+) -> None:
+    """Post a transcript echo the way the native forwarder does, keyed by its source id."""
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                "response_id": "resp_claude_echo",
+                "source_id": source_id,
+            },
+        },
+    )
+    assert resp.status_code in (200, 201, 202), resp.text
+
+
+def _message_event(text: str) -> SessionEventInput:
+    content = [{"type": "input_text", "text": text}]
+    return SessionEventInput.model_validate(
+        {"type": "message", "data": {"role": "user", "content": content}}
+    )
+
+
+def _tunnel_runner(env: _Env, session_id: str) -> None:
+    """Bind the session to a runner whose tunnel this server holds, so its inputs drain here."""
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+
+    runner_id = uuid4().hex
+    env.conv_store.set_runner_id(session_id, runner_id)
+    tunnels = TunnelRegistry()
+    hello = HelloFrame(runner_version="0.0.0", frame_protocol_version=1)
+    tunnels.register(runner_id, AsyncMock(), hello)
+    env.app.state.tunnel_registry = tunnels
+
+
+async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A withheld echo holds the inputs behind it one hold period; each goes out once, in order."""
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    hold_s = 0.5
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", hold_s)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    # Automatic kinds go out in the order they were saved, between people's messages.
+    queued = [
+        ("Automatic ticket update", "ticket_update"),
+        ("Second message", None),
+        ("Third message", None),
+        ("Automatic digest", "ticket_update"),
+    ]
+    for text, automatic in queued:
+        await startup.enqueue(
+            session_id,
+            _message_event(text),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            automatic=automatic,
+        )
+    await startup.deliver_pending(env.app, session_id)
+    expected = [
+        _TEXT,
+        "Automatic ticket update",
+        "Second message",
+        "Third message",
+        "Automatic digest",
+    ]
+    try:
+        await poll_until_async(lambda: len(forwarded) == len(expected), timeout_s=10)
+        assert [text for text, _ in forwarded] == expected
+        # The rest waited out the head's hold before going out.
+        assert forwarded[1][1] - forwarded[0][1] >= hold_s
+        # The later inputs' echoes land first; the withheld head is still awaiting its own.
+        await asyncio.gather(*echoes)
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert [item for item in items if item.get("type") == "error"] == []
+        [head] = env.conv_store.list_pending_inputs(session_id)
+        assert head.status == "incomplete"
+
+        await _forwarder_echo(env.client, session_id, _TEXT, f"echo-{head.id}")
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert [item for item in items if item.get("type") == "error"] == []
+        transcript = [
+            block["text"]
+            for item in items
+            if item.get("type") == "message"
+            for block in item.get("content", [])
+            if block.get("type") == "input_text"
+        ]
+        assert [transcript.count(text) for text in expected] == [1] * len(expected)
+    finally:
+        await startup.shutdown()
+
+
+async def test_restart_keeps_a_withheld_echo_holding_later_inputs(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restart keeps the recorded send time, so the input behind a withheld echo still waits."""
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    hold_s = 0.5
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", hold_s)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    await startup.enqueue(
+        session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
+    )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: len(forwarded) == 1, timeout_s=10)
+    # The dispatch records the send before its send time is persisted; restart only after that.
+    await poll_until_async(
+        lambda: (
+            (conv := env.conv_store.get_conversation(session_id)) is not None
+            and SENT_AT_LABEL in conv.labels
+        ),
+        timeout_s=10,
+    )
+    await startup.shutdown()
+
+    restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    restarted.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    try:
+        await restarted.deliver_pending(env.app, session_id)
+        await poll_until_async(lambda: len(forwarded) == 2, timeout_s=10)
+        assert [text for text, _ in forwarded] == [_TEXT, "Second message"]
+        assert forwarded[1][1] - forwarded[0][1] >= hold_s
+    finally:
+        await restarted.shutdown()
+
+
+def _withholding_dispatch(env: _Env, submitted: list[str]) -> Any:
+    """Take each saved input as a native session does, and never echo it."""
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        text = event.data["content"][-1]["text"]
+        assert await context.claim(env.conv_store, session_id)
+        submitted.append(text)
+        pending_id = pending_inputs.record(
+            session_id, [{"type": "input_text", "text": text}], stable_id=context.input_id
+        )
+        return {"queued": True, "pending_id": pending_id}
+
+    return dispatch
+
+
+async def test_restart_rebuilds_receipts_in_the_order_inputs_were_sent(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inputs go out in saved order, so a restart's receipt cache matches each echo as sent."""
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 0.5)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    automatic_text, typed_text = "Automatic ticket update", "Typed follow-up"
+    await startup.enqueue(
+        session_id,
+        _message_event(automatic_text),
+        user_id=None,
+        headers=Headers(),
+        first=False,
+        automatic="ticket_update",
+    )
+    await startup.enqueue(
+        session_id, _message_event(typed_text), user_id=None, headers=Headers(), first=False
+    )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: len(submitted) == 2, timeout_s=10)
+    assert submitted == [automatic_text, typed_text]
+    assert [item.status for item in env.conv_store.list_pending_inputs(session_id)] == [
+        "incomplete",
+        "incomplete",
+    ]
+    await startup.shutdown()
+
+    pending_inputs.reset_for_tests()
+    restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    restarted.dispatch = _withholding_dispatch(env, submitted)
+    try:
+        await restore_pending_inputs(env.conv_store, session_id)
+        await restarted.deliver_pending(env.app, session_id)
+        for index, text in enumerate(submitted):
+            response = await env.client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "message",
+                        "item_data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": text}],
+                        },
+                        "response_id": "native-transcript",
+                        "source_id": f"native-transcript:{index}",
+                    },
+                },
+            )
+            assert response.status_code == 202, response.text
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        assert submitted == [automatic_text, typed_text]
+        assert not [
+            notice
+            for notice in env.conv_store.list_items(session_id).data
+            if isinstance(notice.data, ErrorData)
+        ]
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        transcript = [
+            block["text"]
+            for item in items
+            if item.get("type") == "message"
+            for block in item.get("content", [])
+            if block.get("type") == "input_text"
+        ]
+        assert [transcript.count(text) for text in submitted] == [1, 1]
+    finally:
+        await restarted.shutdown()
+
+
+async def test_release_past_an_unconfirmed_input_keeps_the_drain_backoff(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Releases past one unconfirmed input share the drain's backoff, not a fresh one each."""
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    released = ["Released one", "Released two", "Released three"]
+    # A hold long enough for the backoff to climb.
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 2.0)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    head_text = "Unconfirmed head"
+    await startup.enqueue(
+        session_id, _message_event(head_text), user_id=None, headers=Headers(), first=False
+    )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: submitted == [head_text], timeout_s=10)
+
+    store_reads: list[str] = []
+    for method in ("get_conversation", "list_pending_inputs"):
+        original = getattr(startup.conversations, method)
+
+        def counted(*args: Any, _original=original, _method=method, **kwargs: Any) -> Any:
+            store_reads.append(_method)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(startup.conversations, method, counted)
+    for text in released:
+        await startup.enqueue(
+            session_id, _message_event(text), user_id=None, headers=Headers(), first=False
+        )
+    try:
+        await poll_until_async(lambda: len(submitted) == 1 + len(released), timeout_s=10)
+        assert submitted == [head_text, *released]
+        # Each drain pass reads the pending inputs once, so the releases share one backoff.
+        passes = store_reads.count("list_pending_inputs")
+        assert passes <= 8, f"{passes} drain passes, {len(store_reads)} store reads"
+    finally:
+        await startup.shutdown()
+
+
+_RECEIPT_DEADLINE_S = 600.0
+
+
+class _VirtualDrainClock:
+    """Run the drain's waits on virtual time: each wait advances the clock and returns at once.
+
+    The drain's task ends cancelled once the clock reaches *end*.
+    """
+
+    def __init__(self, start: float, end: float) -> None:
+        self.now = start
+        self.end = end
+        self.waits: list[float] = []
+
+    def time_module(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            **{**vars(time), "time": lambda: self.now, "monotonic": lambda: self.now}
+        )
+
+    def asyncio_module(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(**{**vars(asyncio), "wait_for": self.wait_for})
+
+    async def wait_for(self, awaitable: Any, *, timeout: float) -> Any:
+        awaitable.close()
+        self.waits.append(timeout)
+        self.now += timeout
+        if self.now >= self.end:
+            raise asyncio.CancelledError
+        raise TimeoutError
+
+
+def _doubling_retry_delay(attempts: int, *, base_seconds: float, max_seconds: float) -> float:
+    """The drain's backoff without jitter, so each pass lands at a known time."""
+    return min(max_seconds, base_seconds * 2 ** (attempts - 1))
+
+
+@pytest.mark.parametrize(
+    "followers",
+    [[], ["Queued one", "Queued two"]],
+    ids=["no_follower", "two_followers"],
+)
+async def test_flag_off_unconfirmed_input_holds_the_queue_on_main_cadence(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, followers: list[str]
+) -> None:
+    """Flag off, an unconfirmed input holds everything behind it on main's polling schedule."""
+    env = startup_env
+    start = time.time()
+    clock = _VirtualDrainClock(start, end=start + _RECEIPT_DEADLINE_S)
+    monkeypatch.setattr("omnigent.server.startup_inputs.time", clock.time_module())
+    monkeypatch.setattr("omnigent.server.startup_inputs.asyncio", clock.asyncio_module())
+    monkeypatch.setattr("omnigent.server.startup_inputs.retry_delay", _doubling_retry_delay)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    reads: list[str] = []
+    original_list_pending = startup.conversations.list_pending_inputs
+
+    def counted_list_pending(*args: Any, **kwargs: Any) -> Any:
+        reads.append("list_pending_inputs")
+        return original_list_pending(*args, **kwargs)
+
+    monkeypatch.setattr(startup.conversations, "list_pending_inputs", counted_list_pending)
+    for text in [_TEXT, *followers]:
+        await startup.enqueue(
+            session_id, _message_event(text), user_id=None, headers=Headers(), first=False
+        )
+    try:
+        assert await startup.deliver_pending(env.app, session_id)
+        task, _ = startup._drains[(current_workspace_id(), session_id)]
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        # Only the head goes out: no follower is released past the unconfirmed input.
+        assert submitted == [_TEXT]
+        # Unjittered backoff: 0.25 s after the delivery, doubling to the 30 s cap. A 30 s
+        # wake at the hold's end would cut the 16 s wait short and add a pass.
+        assert clock.waits == [0.25, 1.0, 2.0, 4.0, 8.0, 16.0, *[30.0] * 19]
+        assert reads == ["list_pending_inputs"] * len(clock.waits)
+    finally:
+        await startup.shutdown()
+
+
+async def test_flag_off_restart_holds_the_queue_until_the_submitted_head_echoes(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flag off, after a restart, a queued input waits for the submitted head's echo."""
+    env = startup_env
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    head_text, follower_text = "Submitted head", "Queued follower"
+    for text in (head_text, follower_text):
+        await startup.enqueue(
+            session_id, _message_event(text), user_id=None, headers=Headers(), first=False
+        )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: submitted == [head_text], timeout_s=10)
+    await startup.shutdown()
+
+    pending_inputs.reset_for_tests()
+    restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    restarted.dispatch = _withholding_dispatch(env, submitted)
+    passes: list[str] = []
+    original_list_pending = restarted.conversations.list_pending_inputs
+
+    def counted_list_pending(*args: Any, **kwargs: Any) -> Any:
+        passes.append("list_pending_inputs")
+        return original_list_pending(*args, **kwargs)
+
+    monkeypatch.setattr(restarted.conversations, "list_pending_inputs", counted_list_pending)
+    try:
+        await restore_pending_inputs(env.conv_store, session_id)
+        await restarted.deliver_pending(env.app, session_id)
+        # Let several drain passes run while the head is unconfirmed.
+        await poll_until_async(lambda: len(passes) >= 3, timeout_s=10)
+        assert submitted == [head_text]
+        [head, follower] = env.conv_store.list_pending_inputs(session_id)
+        assert (head.status, follower.status) == ("incomplete", "in_progress")
+
+        await _forwarder_echo(env.client, session_id, head_text, f"echo-{head.id}")
+        await poll_until_async(lambda: submitted == [head_text, follower_text], timeout_s=10)
+        [submitted_follower] = env.conv_store.list_pending_inputs(session_id)
+        assert submitted_follower.id == follower.id and submitted_follower.status == "incomplete"
+        await _forwarder_echo(env.client, session_id, follower_text, f"echo-{follower.id}")
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert [item for item in items if item.get("type") == "error"] == []
+        transcript = [
+            block["text"]
+            for item in items
+            if item.get("type") == "message"
+            for block in item.get("content", [])
+            if block.get("type") == "input_text"
+        ]
+        assert [transcript.count(text) for text in (head_text, follower_text)] == [1, 1]
+    finally:
+        await restarted.shutdown()
+
+
+async def test_native_submission_without_saved_delivery_writes_no_send_time(
+    startup_env: _Env,
+) -> None:
+    """With saved-message delivery off, a native submission writes no send-time label."""
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    env = startup_env
+    store = env.conv_store
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    entry = _bind(env, session_id)
+    try:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            await startup._deliver_scoped(env.app, session_id, entry)
+        writes = [statement for statement in statements if is_write_statement(statement)]
+        assert len(forwarded) == 1
+        conv = store.get_conversation(session_id)
+        assert conv is not None and SENT_AT_LABEL not in conv.labels
+        # The in-memory hold still applies with the flag off.
+        assert startup._hold_end(env.app, conv, entry) is not None
+        # Only the startup-label swap may write the label table; a send-time upsert would add one.
+        label_writes = [statement for statement in writes if "conversation_labels" in statement]
+        assert len(label_writes) == 1, label_writes
+    finally:
+        await startup.shutdown()
+        await asyncio.gather(*echoes, return_exceptions=True)
+
+
+_MALFORMED_SEND_TIMES = [
+    pytest.param("nan", id="nan"),
+    pytest.param("inf", id="inf"),
+    pytest.param(str(time.time() + 3600), id="future"),
+    pytest.param("soon", id="garbage"),
+]
+# Drain reads over the window below. A spinning drain reads thousands of rows; a settled one, tens.
+_MALFORMED_TIME_READ_BOUND = 150
+
+
+@pytest.mark.parametrize("raw_time", _MALFORMED_SEND_TIMES)
+async def test_malformed_persisted_send_time_releases_the_next_input(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, raw_time: str
+) -> None:
+    """A persisted send time that is not a real past time releases the next input on schedule."""
+    from tests._helpers.statements import recorded_statements
 
     env = startup_env
     env.app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "saved_message_delivery"}
     )
-    session_id = await _create(env, initial_input=None)
-    conversation = env.conv_store.get_conversation(session_id)
-    assert conversation is not None
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 30.0)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
     startup = env.app.state.startup_inputs
-    if failed_reads in ("blocked_catch_up", "housekeeping_off"):
-        caplog.set_level(logging.INFO)
-        # Admission refusal must not turn a failed-only queue into busy-looping work.
-        from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
-        from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
-        from omnigent.stores.automatic_updates import record_expired_automatic
-        from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
-        from tests._helpers.statements import recorded_statements
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    await startup.enqueue(
+        session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
+    )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: len(forwarded) == 1, timeout_s=10)
+    head = env.conv_store.list_pending_inputs(session_id)[0]
+    await startup.shutdown()
 
-        env.app.state.feature_flags = resolve_feature_flags(
-            {
-                "OMNIGENT_FEATURES": "saved_message_delivery"
-                if failed_reads == "blocked_catch_up"
-                else ""
-            }
+    restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    restarted.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    try:
+        # The stored value is what a restart reads; no in-memory send time survives it.
+        env.conv_store.set_labels(session_id, {SENT_AT_LABEL: f"{head.id}:{raw_time}"})
+        with recorded_statements(
+            engines=[env.conv_store._engine, env.conv_store._conv_engine]
+        ) as statements:
+            await restarted.deliver_pending(env.app, session_id)
+            await asyncio.sleep(3.0)
+        reads = [
+            statement
+            for statement in statements
+            if statement.lstrip().upper().startswith("SELECT")
+        ]
+        assert [text for text, _ in forwarded] == [_TEXT, "Second message"]
+        assert len(reads) <= _MALFORMED_TIME_READ_BOUND, len(reads)
+    finally:
+        await restarted.shutdown()
+        await asyncio.gather(*echoes, return_exceptions=True)
+
+
+async def test_failed_send_time_write_keeps_the_delivery(startup_env: _Env, db_uri: str) -> None:
+    """A send-time label the store refuses to write does not fail a submission already sent."""
+    from omnigent.entities.conversation import ErrorData
+
+    class _SendTimeWriteRefused(SqlAlchemyConversationStore):
+        def set_labels(
+            self, conversation_id: str, updates: dict[str, str], *args: Any, **kwargs: Any
+        ) -> None:
+            if SENT_AT_LABEL in updates:
+                raise RuntimeError("label store refused the write")
+            return super().set_labels(conversation_id, updates, *args, **kwargs)
+
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    startup.conversations = _SendTimeWriteRefused(db_uri)
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    try:
+        await startup.deliver_pending(env.app, session_id)
+        await poll_until_async(lambda: len(forwarded) == 1, timeout_s=10)
+        [head] = env.conv_store.list_pending_inputs(session_id)
+        assert head.status == "incomplete"
+        notices = [
+            item
+            for item in env.conv_store.list_items(session_id).data
+            if isinstance(item.data, ErrorData)
+        ]
+        assert notices == []
+    finally:
+        await startup.shutdown()
+        await asyncio.gather(*echoes, return_exceptions=True)
+
+
+@pytest.mark.parametrize("features", ["", "saved_message_delivery"])
+async def test_runner_recovery_full_failed_queue_stays_bounded(
+    budget_app: FastAPI,
+    features: str,
+    caplog: pytest.LogCaptureFixture,
+    db_uri: str,
+) -> None:
+    # A refused catch-up must keep its expiry ledger without starting another scan.
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.stores.automatic_updates import record_expired_automatic
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+    from tests._helpers.statements import recorded_statements
+    from tests.server.integration.test_runner_tunnel_route import _connect_route, _send_hello
+
+    app = budget_app
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    caplog.set_level(logging.INFO)
+    runner_id = "blocked-catch-up"
+    startup = app.state.session_inputs
+    store = app.state.runner_router._conversation_store
+    communicator = await _connect_route(app, f"/v1/runners/{runner_id}/tunnel")
+    try:
+        await _send_hello(communicator, app.state.tunnel_registry, runner_id=runner_id)
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_recovery"
+                and row.attributes.get("outcome") == "completed"
+                for row in caplog.records
+            )
         )
-
-        conversation = env.conv_store.create_conversation(agent_id=conversation.agent_id)
-        runner_id = "blocked-catch-up"
-        env.conv_store.set_runner_id(conversation.id, runner_id)
-        env.conv_store.append(
-            conversation.id,
+        conv = store.create_conversation(agent_id=generate_agent_id(), runner_id=runner_id)
+        store.append(
+            conv.id,
             [
                 NewConversationItem(
                     type="message",
@@ -2561,124 +3139,40 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
                 for _ in range(MAX_PENDING_INPUTS)
             ],
         )
-        record_expired_automatic(env.conv_store, conversation.id, trigger=uuid4().hex, since=1)
-        original_count = env.conv_store.get_automatic_expiry(conversation.id)
-        tunnels = TunnelRegistry()
-        connection = tunnels.register(
-            runner_id, AsyncMock(), HelloFrame(runner_version="0.0.0", frame_protocol_version=1)
-        )
-        env.app.state.tunnel_registry = tunnels
-        if failed_reads == "housekeeping_off":
-            # The off path must retain main's scan and drain SQL, without housekeeping reads.
-            host_id = uuid4().hex
-            host = _connect_host(env, host_id)
-            env.conv_store.set_host_id(conversation.id, host_id, "/tmp/workspace")
-            with recorded_statements(db_uri) as host_statements:
-                for saved_id in env.conv_store.list_host_conversation_ids(host_id):
-                    assert not await startup._recover_session(
-                        env.app, saved_id, host, housekeeping_enabled=False
-                    )
-            env.conv_store.set_host_id(conversation.id, None)
-            with recorded_statements(db_uri) as drain_statements:
-                await startup._drain(
-                    env.app, (current_workspace_id(), conversation.id), asyncio.Event()
-                )
-            record_property("host_pass_sql", json.dumps(host_statements))
-            record_property("drain_pass_sql", json.dumps(drain_statements))
-            assert sum(statement.startswith("SELECT ") for statement in host_statements) == 5
-            assert sum(statement.startswith("SELECT ") for statement in drain_statements) == 7
-            assert not any(
-                statement.startswith("SELECT conversation_labels.value")
-                for statement in [*host_statements, *drain_statements]
-            ), (len(host_statements), len(drain_statements))
-        blocked_delays: list[float] = []
-
-        async def idle_sleep(delay: float) -> None:
-            blocked_delays.append(delay)
-            await poll_until_async(lambda: not startup._drains)
-            if len(blocked_delays) == 8:
-                tunnels.deregister(runner_id, connection)
-
-        monkeypatch.setattr(
-            startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": idle_sleep})
-        )
-        with recorded_statements(db_uri) as runner_statements:
-            startup.runner_changed(env.app, runner_id)
-            if failed_reads != "housekeeping_off":
-                [(_, worker)] = startup._runner_workers.values()
-                await asyncio.wait_for(worker, timeout=10)
-        if failed_reads == "housekeeping_off":
-            record_property("runner_scan_sql", json.dumps(runner_statements))
-            assert runner_statements == []
-        assert blocked_delays == (
-            [] if failed_reads == "housekeeping_off" else [0.5, 1, 2, 4, 8, 16, 30, 30]
-        )
-        assert env.conv_store.get_automatic_expiry(conversation.id) == original_count
-        assert len(env.conv_store.list_pending_inputs(conversation.id)) == MAX_PENDING_INPUTS
-        assert len(
-            [
-                record
-                for record in caplog.records
-                if record.name == "omnigent.server.startup_inputs"
-                and record.levelno == logging.WARNING
-                and record.msg == "Admission refused catch-up for session %s: %s"
-            ]
-        ) == (1 if failed_reads == "blocked_catch_up" else 0)
+        record_expired_automatic(store, conv.id, trigger=uuid4().hex, since=1)
+        original_count = store.get_automatic_expiry(conv.id)
+        assert "omnigent.recovery.expired_automatic" not in store.get_conversation(conv.id).labels
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        with recorded_statements(db_uri) as statements:
+            startup.runner_changed(app, runner_id)
+            if features:
+                worker = next(iter(startup._runner_workers.values()))[1]
+                await asyncio.wait_for(asyncio.shield(worker), timeout=10)
+                await poll_until_async(lambda: not startup._drains)
+            else:
+                assert statements == []
         assert not startup._runner_workers
-        return
-    tunnels = Mock()
-    tunnels.get.return_value = object()
-    monkeypatch.setattr(env.app.state, "tunnel_registry", tunnels)
-    delays: list[float] = []
-    first_page = [replace(conversation, id=f"{index:032x}") for index in range(1, 33)]
-    completed_scans = 0
-
-    def read_page(*_: Any, after: str | None, limit: int) -> list[Any]:
-        nonlocal completed_scans
-        assert limit == 32
-        if failed_reads and completed_scans < 8:
-            completed_scans += 1
-            raise RuntimeError("temporarily unavailable")
-        if after is None:
-            return first_page
-        assert after == first_page[-1].id
-        completed_scans += 1
-        return [conversation]
-
-    async def sleep(delay: float) -> None:
-        delays.append(delay)
-        if completed_scans == 10:
-            tunnels.get.return_value = None
-        await asyncio.sleep(0)
-
-    reads = Mock(side_effect=read_page)
-    deliver = AsyncMock(return_value=True)
-    monkeypatch.setattr(env.conv_store, "list_conversations_by_runner_id", reads)
-    monkeypatch.setattr(startup, "drains_here", Mock(return_value=True))
-    monkeypatch.setattr(startup_inputs, "restore_pending_inputs", AsyncMock())
-    monkeypatch.setattr(
-        startup,
-        "has_undelivered",
-        AsyncMock(
-            side_effect=lambda session_id: completed_scans == 8 and session_id == first_page[0].id
-        ),
-    )
-    monkeypatch.setattr(startup, "deliver_pending", deliver)
-    monkeypatch.setattr(
-        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
-    )
-    startup.runner_changed(env.app, "runner-recovery")
-    [(_, worker)] = startup._runner_workers.values()
-    await asyncio.wait_for(worker, timeout=5)
-
-    idle_delays = [0.5, 1, 2, 4, 8, 16, 30, 30]
-    expected_idle = (
-        idle_delays if failed_reads else [delay for idle in idle_delays for delay in (0.25, idle)]
-    )
-    assert delays == [*expected_idle, 0.25, 0.25, 0.25, 0.5]
-    assert reads.call_count == len(delays)
-    deliver.assert_awaited_once_with(env.app, first_page[0].id, first_page[0])
-    assert not startup._runner_workers
+        assert store.get_automatic_expiry(conv.id) == original_count
+        assert len(store.list_pending_inputs(conv.id)) == MAX_PENDING_INPUTS
+        warnings = [
+            row
+            for row in caplog.records
+            if row.name == "omnigent.server.startup_inputs"
+            and row.msg == "Admission refused catch-up for session %s: %s"
+        ]
+        assert len(warnings) == bool(features)
+    finally:
+        await startup.shutdown()
+        await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await communicator.wait(timeout=5)
+        grace = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith(f"runner-disconnect-grace-{runner_id}")
+        ]
+        for task in grace:
+            task.cancel()
+        await asyncio.gather(*grace, return_exceptions=True)
 
 
 @pytest.mark.parametrize(
@@ -2859,7 +3353,7 @@ async def test_saved_delivery_identifies_failed_boundary(
             with pytest.raises(asyncio.CancelledError, match="bookkeeping cancelled"):
                 await startup._deliver(env.app, session_id, entry)
             assert env.conv_store.list_pending_inputs(session_id) == []
-            assert not await startup.retry(session_id)
+            assert not (await startup.retry(session_id)).changed
             await startup._deliver(env.app, session_id, entry)
             assert len([event for event in forwarded if event.get("type") == "message"]) == 1
         else:
@@ -3070,3 +3564,421 @@ async def test_cancelled_receipt_wait_uses_a_five_second_off_budget(
         assert not inputs._drains
     finally:
         await inputs.shutdown()
+
+
+class _OneHost:
+    """The host registry of a replica that holds one managed host's tunnel."""
+
+    def __init__(self, host_id: str) -> None:
+        from types import SimpleNamespace
+
+        self.connection: Any = SimpleNamespace(host_id=host_id, registered_with_managed_token=True)
+
+    def get(self, host_id: str) -> Any:
+        connection = self.connection
+        return connection if connection is not None and connection.host_id == host_id else None
+
+
+class _WorkerClock:
+    """Stand in for the host worker's ``asyncio``, recording its thread hops and passes.
+
+    Hops go to the real ``asyncio.to_thread``. A pass ends at the first wait after the page
+    read that reached the end of the host's sessions, under either page read.
+    """
+
+    def __init__(self, hosts: _OneHost, *, instant: bool, passes: int | None = None) -> None:
+        self.hosts = hosts
+        self.instant = instant
+        self.passes = passes
+        self.hops: list[tuple[str, tuple[Any, ...]]] = []
+        self.completed = 0
+        self._last_page = False
+
+    async def to_thread(self, function: Any, /, *args: Any, **kwargs: Any) -> Any:
+        name = getattr(function, "__name__", repr(function))
+        self.hops.append((name, args))
+        result = await asyncio.to_thread(function, *args, **kwargs)
+        if name == "list_host_startup_work_page":
+            self._last_page = result[1] is None
+        elif name == "list_host_conversation_ids":
+            self._last_page = len(result) < 32
+        return result
+
+    async def wait_for(self, awaitable: Any, *, timeout: float) -> Any:
+        if self._last_page:
+            self._last_page = False
+            self.completed += 1
+            if self.passes is not None and self.completed >= self.passes:
+                self.hosts.connection = None
+        if self.instant:
+            awaitable.close()
+            raise TimeoutError
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+
+    def module(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            **{**vars(asyncio), "to_thread": self.to_thread, "wait_for": self.wait_for}
+        )
+
+
+def _scan_app(*features: str) -> Any:
+    from types import SimpleNamespace
+
+    from omnigent.server.feature_flags import FeatureFlags
+
+    return SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=FeatureFlags(enabled_features=frozenset(features)),
+            tunnel_registry={},
+        )
+    )
+
+
+def _bind_sessions(
+    store: SqlAlchemyConversationStore, host_id: str, indexes: range, **options: Any
+) -> list[str]:
+    """Bind sessions with ids in index order, so a test knows where each falls on its pages."""
+    return [
+        store.create_conversation(
+            conversation_id=f"{index:032x}",
+            agent_id=uuid4().hex,
+            runner_id=options.get("runner_id", uuid4().hex),
+            host_id=host_id,
+            workspace="/repo",
+        ).id
+        for index in indexes
+    ]
+
+
+def _saved_input(store: SqlAlchemyConversationStore, session_id: str, status: str) -> str:
+    [item] = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                stable_id=uuid4().hex,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": _TEXT}]),
+            )
+        ],
+    )
+    if status != "in_progress":
+        assert store.transition_pending_input(
+            session_id, item.id, expected="in_progress", status=status
+        )
+    return item.id
+
+
+def _record_recovery(inputs: ManagedStartupInputs, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Record deliveries and runner launches in place of the host round trips."""
+    from types import SimpleNamespace
+
+    effects = SimpleNamespace(delivered=[], launched=[])
+
+    async def deliver(_app: Any, session_id: str, _item: Any, **_: Any) -> None:
+        effects.delivered.append(session_id)
+
+    async def launch(conv: Any, conversations: Any, *_: Any) -> _HostLaunchAttempt:
+        effects.launched.append(conv.id)
+        runner_id = uuid4().hex
+        conversations.set_runner_id(conv.id, runner_id)
+        return _HostLaunchAttempt(runner_id=runner_id, error_code=None, error=None)
+
+    monkeypatch.setattr(inputs, "_deliver", deliver)
+    monkeypatch.setattr("omnigent.server.routes.sessions._launch_runner_on_host", launch)
+    return effects
+
+
+async def test_host_scan_reads_each_page_in_one_hop_and_leaves_idle_sessions_unread(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pass over idle history costs one thread hop and at most three statements per page.
+
+    One store call reads and filters each window of up to 500 bound sessions, so the
+    event loop hands one job per page to the executor; no idle session is read on its own.
+    """
+    import math
+    from collections import Counter
+
+    from omnigent.server import startup_inputs
+    from tests._helpers.statements import recorded_statements
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid4().hex
+    idle = _bind_sessions(store, host_id, range(1, 1001))
+    hosts = _OneHost(host_id)
+    clock = _WorkerClock(hosts, instant=True, passes=1)
+    inputs = ManagedStartupInputs(store, hosts)  # type: ignore[arg-type]
+    monkeypatch.setattr(startup_inputs, "asyncio", clock.module())
+    try:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            inputs.host_changed(_scan_app("host_saved_input_scan"), host_id)
+            [(_, worker, _)] = inputs._workers.values()
+            await asyncio.wait_for(worker, timeout=120)
+    finally:
+        await inputs.shutdown()
+    # Two full pages, then the empty read that ends the pass.
+    pages = math.ceil(len(idle) / 500) + 1
+    assert Counter(name for name, _ in clock.hops) == {"list_host_startup_work_page": pages}
+    # Connection setup isn't a read of the host's sessions.
+    reads = [
+        statement
+        for statement in statements
+        if not statement.lstrip().upper().startswith("PRAGMA")
+    ]
+    assert len(reads) <= 3 * pages, len(reads)
+
+
+_STARTUP_STATES = (None, "pending", "ready", "cancelled", "failed", "withdrawn")
+_SAVED_STATES = (None, "in_progress", "incomplete", "failed")
+_RUNNER_KINDS = ("runner", None, "live move claim", "expired move claim")
+_EXPIRY_LEDGERS = (None, "reported", "unreported")
+
+
+def _seed_startup_state(
+    store: SqlAlchemyConversationStore,
+    session_id: str,
+    *,
+    startup: str | None,
+    saved: str | None,
+    ledger: str | None,
+) -> None:
+    from omnigent.stores.automatic_updates import record_expired_automatic
+
+    if saved is not None:
+        _saved_input(store, session_id, saved)
+    if startup is not None:
+        store.set_labels(session_id, {STARTUP_LABEL: startup})
+    if ledger == "unreported":
+        record_expired_automatic(store, session_id, trigger=uuid4().hex, since=1000)
+    elif ledger == "reported":
+        assert store.replace_automatic_expiry(session_id, expected=None, value=uuid4().hex)
+
+
+def _runner_id(kind: str | None) -> str | None:
+    from omnigent.server.managed_hosts import MOVE_CLAIM_RUNNER_ID_PREFIX, new_move_claim
+
+    if kind == "runner":
+        return uuid4().hex
+    if kind == "live move claim":
+        return new_move_claim()
+    if kind == "expired move claim":
+        return f"{MOVE_CLAIM_RUNNER_ID_PREFIX}{0:012x}{uuid4().hex}"
+    return None
+
+
+async def test_host_scan_skips_only_sessions_their_recovery_would_leave_alone(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every startup state the worker skips is one where recovering it does nothing.
+
+    The host carries every combination of startup label, saved-input status, runner kind
+    and catch-up ledger, beside sessions with none of them. After one pass, no idle
+    session was recovered, and recovering each skipped session again from scratch
+    returns idle with no writes, deliveries, launches or receipt watches.
+    """
+    from itertools import product
+
+    from omnigent.server import startup_inputs
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid4().hex
+    states: dict[str, tuple[str | None, ...]] = {}
+    combinations = list(product(_STARTUP_STATES, _SAVED_STATES, _RUNNER_KINDS, _EXPIRY_LEDGERS))
+    for index, (startup, saved, runner, ledger) in enumerate(combinations, start=1):
+        [session_id] = _bind_sessions(
+            store, host_id, range(index, index + 1), runner_id=_runner_id(runner)
+        )
+        _seed_startup_state(store, session_id, startup=startup, saved=saved, ledger=ledger)
+        states[session_id] = (startup, saved, runner, ledger)
+    idle = set(_bind_sessions(store, host_id, range(1001, 1101)))
+    app = _scan_app("host_saved_input_scan", "saved_message_delivery")
+    hosts = _OneHost(host_id)
+    clock = _WorkerClock(hosts, instant=True, passes=1)
+    inputs = ManagedStartupInputs(store, hosts)  # type: ignore[arg-type]
+    _record_recovery(inputs, monkeypatch)
+    visited: list[str] = []
+    recover = inputs._recover_session
+
+    async def spy(app_: Any, session_id: str, connection: Any, **kwargs: Any) -> bool:
+        visited.append(session_id)
+        return await recover(app_, session_id, connection, **kwargs)
+
+    monkeypatch.setattr(inputs, "_recover_session", spy)
+    monkeypatch.setattr(startup_inputs, "asyncio", clock.module())
+    replay_hosts = _OneHost(host_id)
+    replay = ManagedStartupInputs(store, replay_hosts)  # type: ignore[arg-type]
+    try:
+        inputs.host_changed(app, host_id)
+        [(_, worker, _)] = inputs._workers.values()
+        await asyncio.wait_for(worker, timeout=120)
+        assert not idle & set(visited), f"{len(idle & set(visited))} idle sessions were read"
+        skipped = [session_id for session_id in states if session_id not in visited]
+        # A failed startup holding saved inputs is among them, unless a move claims it.
+        assert any(
+            states[session_id][0] == "failed" and states[session_id][1] == "in_progress"
+            for session_id in skipped
+        )
+        effects = _record_recovery(replay, monkeypatch)
+        for session_id in skipped:
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+                busy = await replay._recover_session(
+                    app, session_id, replay_hosts.connection, housekeeping_enabled=True
+                )
+            outcome = (
+                busy,
+                [statement for statement in statements if is_write_statement(statement)],
+                dict(replay._deliveries),
+                dict(replay._receipt_watches),
+                effects.delivered,
+                effects.launched,
+            )
+            assert outcome == (False, [], {}, {}, [], []), states[session_id]
+    finally:
+        await replay.shutdown()
+        await inputs.shutdown()
+
+
+@pytest.mark.parametrize(
+    "work",
+    [
+        "saved input",
+        "submitted input",
+        "cancelled submitted input",
+        "cancelled startup",
+        "launch to start",
+        "startup to finish",
+        "catch-up",
+        "saved input on a busy host",
+    ],
+)
+async def test_host_scan_recovers_startup_work_written_without_a_wake(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, work: str
+) -> None:
+    """Startup work another replica writes, waking nobody, is found within the scan cadence.
+
+    The session sorts after 200 idle ones, the worst place for a pass that walks them. The
+    write lands right after the first pass, while the worker waits; the time to its
+    recovery is printed for comparison across builds.
+    """
+    import time
+
+    from omnigent.server import startup_inputs
+    from omnigent.server.managed_hosts import new_move_claim
+    from omnigent.stores.automatic_updates import record_expired_automatic
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid4().hex
+    _bind_sessions(store, host_id, range(1, 201))
+    if work == "saved input on a busy host":
+        # A live move claim keeps the host's scan on its short busy cadence.
+        _bind_sessions(store, host_id, range(900, 901), runner_id=new_move_claim())
+    [session_id] = _bind_sessions(
+        store,
+        host_id,
+        range(1000, 1001),
+        runner_id=None if work == "launch to start" else uuid4().hex,
+    )
+    hosts = _OneHost(host_id)
+    clock = _WorkerClock(hosts, instant=False)
+    inputs = ManagedStartupInputs(store, hosts)  # type: ignore[arg-type]
+    effects = _record_recovery(inputs, monkeypatch)
+    monkeypatch.setattr(startup_inputs, "asyncio", clock.module())
+
+    def recovered() -> bool:
+        if work in ("saved input", "saved input on a busy host", "catch-up"):
+            return session_id in effects.delivered
+        if work in ("submitted input", "cancelled submitted input"):
+            return any(key[1] == session_id for key in inputs._receipt_watches)
+        if work == "launch to start":
+            return session_id in effects.launched
+        return STARTUP_LABEL not in store.get_labels(session_id, (STARTUP_LABEL,))
+
+    try:
+        inputs.host_changed(_scan_app("host_saved_input_scan", "saved_message_delivery"), host_id)
+        await poll_until_async(lambda: clock.completed >= 1, timeout_s=60, interval_s=0.005)
+        written = time.monotonic()
+        if work in ("saved input", "saved input on a busy host"):
+            _saved_input(store, session_id, "in_progress")
+        elif work == "submitted input":
+            _saved_input(store, session_id, "incomplete")
+        elif work == "cancelled submitted input":
+            _saved_input(store, session_id, "incomplete")
+            store.set_labels(session_id, {STARTUP_LABEL: "cancelled"})
+        elif work == "cancelled startup":
+            store.set_labels(session_id, {STARTUP_LABEL: "cancelled"})
+        elif work == "launch to start":
+            store.set_labels(session_id, {STARTUP_LABEL: "pending"})
+        elif work == "startup to finish":
+            store.set_labels(session_id, {STARTUP_LABEL: "ready"})
+        else:
+            record_expired_automatic(store, session_id, trigger=uuid4().hex, since=1000)
+        await poll_until_async(recovered, timeout_s=30, interval_s=0.005)
+        latency = time.monotonic() - written
+    finally:
+        await inputs.shutdown()
+    print(json.dumps({"startup_work": work, "recovered_after_s": round(latency, 3)}))
+    # The next pass follows a wait of at most half a second; walking the 200 idle
+    # sessions one by one took the worker about two more.
+    assert latency < 10
+
+
+async def test_host_pass_and_drain_keep_their_sql_budget_without_housekeeping(
+    startup_env: _Env,
+    db_uri: str,
+) -> None:
+    # Housekeeping-off host and drain passes keep their SELECT budgets and read no expiry label.
+    from omnigent.stores.automatic_updates import record_expired_automatic
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+    from tests._helpers.statements import recorded_statements
+
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    session_id = await _create(env, initial_input=None)
+    seeded = env.conv_store.get_conversation(session_id)
+    assert seeded is not None
+    startup = env.app.state.startup_inputs
+    conversation = env.conv_store.create_conversation(agent_id=seeded.agent_id)
+    runner_id = "budget-runner"
+    env.conv_store.set_runner_id(conversation.id, runner_id)
+    # A live tunnel lets the drain pass reach its delivery reads.
+    tunnels = TunnelRegistry()
+    tunnels.register(
+        runner_id, AsyncMock(), HelloFrame(runner_version="0.0.0", frame_protocol_version=1)
+    )
+    env.app.state.tunnel_registry = tunnels
+    env.conv_store.append(
+        conversation.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(role="user", content=[]),
+                status="failed",
+            )
+            for _ in range(MAX_PENDING_INPUTS)
+        ],
+    )
+    record_expired_automatic(env.conv_store, conversation.id, trigger=uuid4().hex, since=1)
+    host_id = uuid4().hex
+    host = _connect_host(env, host_id)
+    env.conv_store.set_host_id(conversation.id, host_id, "/tmp/workspace")
+    with recorded_statements(db_uri) as host_statements:
+        for saved_id in env.conv_store.list_host_conversation_ids(host_id):
+            assert not await startup._recover_session(
+                env.app, saved_id, host, housekeeping_enabled=False
+            )
+    env.conv_store.set_host_id(conversation.id, None)
+    with recorded_statements(db_uri) as drain_statements:
+        await startup._drain(env.app, (current_workspace_id(), conversation.id), asyncio.Event())
+    host_selects = sum(statement.startswith("SELECT ") for statement in host_statements)
+    drain_selects = sum(statement.startswith("SELECT ") for statement in drain_statements)
+    assert (host_selects, drain_selects) == (5, 7), (host_statements, drain_statements)
+    assert not any(
+        statement.startswith("SELECT conversation_labels.value")
+        for statement in [*host_statements, *drain_statements]
+    )

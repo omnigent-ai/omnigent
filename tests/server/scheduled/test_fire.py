@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import time
@@ -112,6 +113,7 @@ class _FakeConversation:
     root_conversation_id: str = ""
     terminal_launch_args: list[str] | None = None
     title: str | None = None
+    project_id: str | None = None
 
     def __post_init__(self) -> None:
         self.root_conversation_id = self.root_conversation_id or self.id
@@ -4482,21 +4484,39 @@ async def test_a_sandbox_continue_never_reaches_a_runner_outside_its_sandbox(
 
 
 @pytest.mark.asyncio
-async def test_continue_dispatch_failure_records_a_failed_run() -> None:
+@pytest.mark.parametrize("failure", ["unreachable", "runner-unavailable", "unexpected"])
+async def test_continue_dispatch_failure_records_a_failed_run(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
     conv_store = _ExistingConversationStore(_continued_session())
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
 
-    async def _launch(conv: Any, task: Any) -> None:
-        raise RuntimeError("runner never came up")
+    error = {
+        "unreachable": fire_mod._SessionUnreachableError("no runner can be reached or woken"),
+        "runner-unavailable": OmnigentError(
+            "runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+        ),
+        "unexpected": RuntimeError("runner never came up"),
+    }[failure]
 
-    await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
-        0, "task_1"
-    )
-    await _drain()
+    async def _launch(conv: Any, task: Any) -> None:
+        raise error
+
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
+            0, "task_1"
+        )
+        await _drain()
 
     assert [(run["status"], run["error_code"], run["conversation_id"]) for run in store.runs] == [
         ("failed", "launch_failed", "conv_prev")
     ]
+    records = [record for record in caplog.records if record.name == fire_mod._logger.name]
+    expected_level = logging.ERROR if failure == "unexpected" else logging.WARNING
+    assert [record.levelno for record in records] == [expected_level]
+    assert (records[0].exc_info is not None) == (failure == "unexpected")
 
 
 # Whether a runner that never connected makes its startup ``rate_limited``, by the
@@ -5139,6 +5159,18 @@ def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
 
 
 # ── Runs that start from a copy of a session ───────────────────────────────
+
+
+def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt() -> None:
+    """Sender facts reach a Slack manager at run time, so its saved prompt never changes."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
+
+    saved = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    text = fire_mod._task_event(_task(prompt=saved)).data["content"][0]["text"]
+    assert "omnigent-trigger" not in text
+    assert text.startswith("This automation watches Slack")
+    assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
 
 
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:

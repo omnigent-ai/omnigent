@@ -10,6 +10,7 @@ production exactly.
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 import pytest
@@ -210,6 +211,54 @@ async def test_sub_agent_delegates_access_to_parent(
     assert access.conversation.id == child.id, "snapshot reuses the sub-agent row"
     # Displayed level is the direct grant on the sub-agent (none granted).
     assert access.level is None, "displayed level is the sub-agent's own grant, which is None here"
+
+
+@pytest.mark.asyncio
+async def test_access_check_returns_its_row_without_changing_a_decision(
+    perm_store: SqlAlchemyPermissionStore, conv_store: SqlAlchemyConversationStore
+) -> None:
+    """``read_conversation`` returns the stored row and decides exactly as the plain check.
+
+    Covers the rows that aren't simply the requested id's: a sub-agent, whose access comes
+    from its parent's grant, and a dashed spelling of a stored bare-hex id, where the check
+    reads its own row by the requested spelling.
+    """
+    parent = conv_store.create_conversation()
+    child = conv_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, sub_agent_name="summarizer"
+    )
+    stranger = "carol@example.test"
+    for user in (ALICE, BOB, stranger):
+        perm_store.ensure_user(user)
+    perm_store.grant(ALICE, parent.id, LEVEL_EDIT)
+    perm_store.grant(BOB, parent.id, LEVEL_READ)
+    expected = {ALICE: None, BOB: ErrorCode.FORBIDDEN, stranger: ErrorCode.NOT_FOUND}
+
+    for stored in (parent, child):
+        for requested in (stored.id, str(uuid.UUID(hex=stored.id))):
+            for user, refusal in expected.items():
+                outcomes = []
+                for read_conversation in (False, True):
+                    try:
+                        row = await require_access(
+                            user,
+                            requested,
+                            LEVEL_EDIT,
+                            perm_store,
+                            conv_store,
+                            read_conversation=read_conversation,
+                        )
+                    except OmnigentError as exc:
+                        outcomes.append(exc.code)
+                        continue
+                    outcomes.append(None)
+                    returned = row.id if row is not None else None
+                    assert returned == (stored.id if read_conversation else None), (
+                        user,
+                        requested,
+                        returned,
+                    )
+                assert outcomes == [refusal, refusal], (user, requested, outcomes)
 
 
 @pytest.mark.parametrize(

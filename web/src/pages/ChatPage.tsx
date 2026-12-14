@@ -121,12 +121,17 @@ import {
   returnPendingInitialPrompt,
   isTempConvId,
   retryConversationLoad,
-  sendHandedOffPrompt,
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
   useChatStore,
 } from "@/store/chatStore";
+import {
+  forgetLaunchNote,
+  hasCommittedUserMessage,
+  shownLaunchNote,
+  useLaunchNoteFor,
+} from "@/store/launchNotes";
 import { trackPlanStop } from "@/store/planStops";
 import {
   registerContinuePlan,
@@ -181,13 +186,15 @@ import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
-import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
+import { quoteTextStart, settleQuoteLines, unweaveReplyDraft } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
   appendReplyQuote,
+  authoredReplyText,
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
+  withReplyText,
   type ComposerDraft,
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
@@ -345,7 +352,11 @@ import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
 import { ResumeWithDirectoryDialog } from "@/shell/ResumeWithDirectoryDialog";
 import { useSessionReconnect, wakeSandboxSession } from "@/hooks/useSessionReconnect";
-import { canAutoWakeSandbox, useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import {
+  canAutoWakeSandbox,
+  useSandboxAutoWake,
+  useSandboxPrewarmOnTyping,
+} from "@/hooks/useSandboxAutoWake";
 import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
@@ -608,6 +619,22 @@ export function ChatPage() {
   const hasPendingInitialMessage = useChatStore((s) =>
     s.pendingUserMessages.some((message) => message.initialDraft !== undefined),
   );
+  // A floating launch's note shows Working, and no Stop, until its message is in the transcript.
+  const launchNote = useLaunchNoteFor(activeConversationId);
+  // Scanned only while a note is held, so the streaming store updates don't pay for it.
+  const sessionHasCommitted = useChatStore(
+    (s) => launchNote !== undefined && hasCommittedUserMessage(s.blocks),
+  );
+  const sessionPendingCount = useChatStore((s) => s.pendingUserMessages.length);
+  const launchNoteShown =
+    shownLaunchNote(launchNote, {
+      hasCommitted: sessionHasCommitted,
+      pendingCount: sessionPendingCount,
+    }) !== null;
+  useEffect(() => {
+    if (launchNote !== undefined && sessionHasCommitted && activeConversationId)
+      forgetLaunchNote(activeConversationId);
+  }, [launchNote, sessionHasCommitted, activeConversationId]);
   const nativeInputPending = useChatStore((s) =>
     hasSentNativeInputPending(s.isNativeTerminalSession, s.pendingUserMessages),
   );
@@ -666,10 +693,6 @@ export function ChatPage() {
   const dispatchFirstMessage = useCallback(
     (prompt: PendingInitialPrompt, agent: string) => {
       if (!effectiveConvId) return;
-      if (prompt.pendingTempId !== undefined) {
-        sendHandedOffPrompt(effectiveConvId, prompt, agent);
-        return;
-      }
       const { send, sendSlashCommand } = useChatStore.getState();
       dispatchInitialPrompt(
         prompt,
@@ -786,6 +809,7 @@ export function ChatPage() {
     status,
     sessionStatus,
     hasPendingInitialMessage,
+    launchNoteShown,
     nativeInputPending,
     conversationId: sessionConvId,
   });
@@ -1141,8 +1165,8 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
-  // Explicit host-requiring view actions (Files, Changes, Pull Requests) wake
-  // an asleep sandbox through Reconnect host; merely opening a session does not.
+  // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
+  // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
   const sandboxAutoWakeAllowed: boolean | null =
@@ -1258,9 +1282,9 @@ export function ChatPage() {
       isTempConvId(effectiveConvId) &&
       activeConversationId !== null &&
       !isTempConvId(activeConversationId);
-    // A first message held on screen, such as a handed-off launch's, stays up through the load.
+    // A first message held on screen, such as a floating launch's note, stays up through the load.
     if (
-      (loadingConversation && !hasPendingInitialMessage) ||
+      (loadingConversation && !hasPendingInitialMessage && !launchNoteShown) ||
       (activeConversationId !== effectiveConvId && !promotingTempConversation)
     )
       return <HydratingPlaceholder />;
@@ -2835,6 +2859,7 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(composerSessionId, fullText);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
@@ -5047,6 +5072,13 @@ function ComposerImpl(
     if (replyDocument !== null) setReplyDocument(input.value);
     else editText(id, input.value);
     dirtyRef.current = true;
+    prewarmSandboxForTyping(
+      authoredReplyText(
+        replyDocument !== null
+          ? unweaveReplyDraft(input.value)
+          : withReplyText(draft, id, input.value),
+      ),
+    );
     if (commandError !== null) setCommandError(null);
     if (attachmentError !== null) clearError();
     // Sessions are taggable in every harness; files only in native ones.
@@ -5814,12 +5846,15 @@ export function useWorkingSignals({
   status,
   sessionStatus,
   hasPendingInitialMessage,
+  launchNoteShown = false,
   nativeInputPending,
   conversationId,
 }: {
   status: ChatState["status"];
   sessionStatus: SessionStatus;
   hasPendingInitialMessage: boolean;
+  /** A floating launch's note is showing: Working lights, but Stop doesn't. */
+  launchNoteShown?: boolean;
   nativeInputPending: boolean;
   conversationId: string | undefined;
 }): { isWorking: boolean; indicatorSendInFlight: boolean } {
@@ -5834,7 +5869,7 @@ export function useWorkingSignals({
   return {
     isWorking,
     indicatorSendInFlight:
-      status === "streaming" || awaitingNativePickup || hasPendingInitialMessage,
+      status === "streaming" || awaitingNativePickup || hasPendingInitialMessage || launchNoteShown,
   };
 }
 

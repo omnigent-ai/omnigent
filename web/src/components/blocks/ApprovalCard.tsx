@@ -156,7 +156,7 @@ function questionPromptTitle(policyName: string, phase: string, message: string)
  * structured schema), but kept for MCP-elicitation paths that may
  * emit this shape.
  */
-function extractOptionLabels(schema: Record<string, unknown>): string[] {
+function extractOptionLabels(schema: Record<string, unknown>, phase: string): string[] {
   const properties = schema.properties;
   if (!properties || typeof properties !== "object") return [];
   // Only when ``answer`` is the whole question. A schema pairing it with, say,
@@ -165,8 +165,17 @@ function extractOptionLabels(schema: Record<string, unknown>): string[] {
   if (Object.keys(properties as Record<string, unknown>).length !== 1) return [];
   const answer = (properties as Record<string, unknown>).answer;
   if (!answer || typeof answer !== "object") return [];
+  const required = schema.required;
+  if (
+    phase !== "ask_user_question" &&
+    (!Array.isArray(required) || !required.includes("answer") || Object.hasOwn(answer, "default"))
+  )
+    return [];
+  // Preserve server-supplied display labels in the schema form.
+  if (Array.isArray((answer as Record<string, unknown>).enumNames)) return [];
   const enumValues = (answer as Record<string, unknown>).enum;
   if (!Array.isArray(enumValues)) return [];
+  if (enumValues.some((value) => typeof value !== "string" || value.length === 0)) return [];
   return enumValues.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
@@ -632,7 +641,7 @@ export function ApprovalCard({
   // string. Anything else falls back to the binary card.
   const planMarkdown = exitPlanModePlan(exitPlanMode);
   const isExitPlanMode = planMarkdown !== null;
-  const optionLabels = askPayload === null ? extractOptionLabels(requestedSchema) : [];
+  const optionLabels = askPayload === null ? extractOptionLabels(requestedSchema, phase) : [];
   const isAskUserQuestion = askPayload !== null;
   const isMultiChoice = optionLabels.length > 0;
   // Any other schema that names fields: a free-form string, several

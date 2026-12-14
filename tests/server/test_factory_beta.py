@@ -13,10 +13,12 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.factory.beta import (
     hooks,
     tools,
 )
+from omnigent.factory.beta import pr_metrics as metrics
 from omnigent.factory.beta.tools import BetaTool, BetaToolCall
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
@@ -34,6 +36,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.budgets import budget
 from tests.server.helpers import create_test_session
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
@@ -255,7 +258,7 @@ async def _turn_end(session_id: str, db_uri: str) -> None:
     await session_hooks.notify_stored_turn_end(
         session_id, "completed", conversations, before_position=conversation.next_position
     )
-    assert session_hooks.flush_session_hooks()
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
 
 
 @pytest.mark.asyncio
@@ -427,7 +430,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             )
             session_hooks.notify_turn_end(conversation, owner, "completed")
             runtime.stored_turn_end(conversation, owner, "completed", conversations)
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended", 0) == 0
 
@@ -439,7 +442,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=owner
             )
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
 
     # Closing only the background gate must stop usage even with Factory still on.
@@ -450,13 +453,13 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=owner
             )
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     with recorded_statements(engines=[sa.Engine]) as statements:
         session_hooks.notify_turn_end(conversation, None, "completed")
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert statements == []
 
 
@@ -664,3 +667,28 @@ async def test_ticket_cost_viewer_scope_and_missing_snapshot(make: Any, db_uri: 
     assert (await client.get(path.replace(ticket["id"], "a" * 32))).status_code == 404
     app.state.factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": False})
     assert (await client.get(path)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_merged_pr_rebuild_flags_an_unbuilt_list_and_a_busy_refresh(make: Any) -> None:
+    """An unbuilt list says whether a build runs, and a held refresh lease gets its own code."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    path = f"/v1/projects/{project}/factory/beta/merged-prs"
+    unbuilt = await client.get(path)
+    assert unbuilt.status_code == 409
+    assert unbuilt.json()["error"]["building"] is False
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        held = app.state.factory.beta.acquire_lease(
+            metrics._writer_name(project), "other-holder", 60
+        )
+    assert held is not None
+    busy = await client.post(f"{path}/refresh")
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "refresh_busy"
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        app.state.factory.beta.put_doc(
+            project, "merged_prs_refresh", "refresh", {"v": 1, "complete": False, "building": True}
+        )
+    building = await client.get(path)
+    assert building.status_code == 409
+    assert building.json()["error"]["building"] is True

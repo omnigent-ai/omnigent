@@ -67,12 +67,19 @@ export function parseEventPosition(value: string | null): number | null {
   return Number.isSafeInteger(position) && position <= 2 ** 31 - 1 ? position : null;
 }
 
+const neutralAvatar = (
+  <span className="flex size-5 shrink-0 items-center justify-center">
+    <BotIcon aria-hidden className="size-3.5" />
+  </span>
+);
+
 /** Who an entry is from: the role whose session wrote it, else the person. */
 function entryActor(
   event: TicketEvent,
   roles: ReadonlyMap<string, ProjectIdentity>,
   viewerId: string | null,
 ): { name: string; avatar: ReactNode; title?: string } {
+  if (event.system) return { name: "System", avatar: neutralAvatar };
   if (event.session_id) {
     const role = roles.get(event.session_id);
     if (role) {
@@ -81,14 +88,7 @@ function entryActor(
         avatar: <FactoryAvatar name={role.name} colorKey={apiRoleId(role.id)} />,
       };
     }
-    return {
-      name: "An agent",
-      avatar: (
-        <span className="flex size-5 shrink-0 items-center justify-center">
-          <BotIcon aria-hidden className="size-3.5" />
-        </span>
-      ),
-    };
+    return { name: "An agent", avatar: neutralAvatar };
   }
   const userId = event.user_id;
   const name = userId ? personLabel(userId, viewerId) : "you";

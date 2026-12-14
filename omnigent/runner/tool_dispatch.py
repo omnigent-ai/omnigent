@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
-from omnigent.util.http_retry import jittered_retry_delay
+from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
 from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -78,10 +78,12 @@ from omnigent.models.model_override import (
 )
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
@@ -113,6 +115,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
     reminder_rrule,
+    reminder_title,
     resolve_reminder_time,
 )
 from omnigent.tools.builtins.session_compact import SysSessionCompactTool
@@ -507,6 +510,7 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
     }
 )
 
@@ -5207,6 +5211,11 @@ def _set_runner_timer(
     )
 
 
+# Nobody waits on a timer wake, so it can wait out a rate limit for longer than an
+# interactive request would.
+_TIMER_WAKE_RATE_LIMIT_BUDGET_S = 120.0
+
+
 async def _timer_loop(
     *,
     timer_id: str,
@@ -5234,22 +5243,39 @@ async def _timer_loop(
             text = f"[System: timer {timer_id} fired]"
             if note:
                 text += f"\nnote: {note!r}"
+            wake = {
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "is_meta": True,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            }
             try:
-                resp = await server_client.post(
-                    f"{_session_url(conversation_id)}/events",
-                    json={
-                        "type": "message",
-                        "data": {
-                            "role": "user",
-                            "is_meta": True,
-                            "content": [{"type": "input_text", "text": text}],
-                        },
-                    },
-                    timeout=30.0,
+                # A rate limiter refuses before the server takes the wake, so it is
+                # safe to wait the limit out and send it again.
+                resp = await wait_out_rate_limits(
+                    lambda wake=wake: server_client.post(
+                        f"{_session_url(conversation_id)}/events", json=wake, timeout=30.0
+                    ),
+                    budget_s=_TIMER_WAKE_RATE_LIMIT_BUDGET_S,
                 )
-                # httpx does not raise on 4xx/5xx by default; treat those
-                # as delivery failures so they share the warning path below.
-                resp.raise_for_status()
+                if resp.status_code == 429:
+                    _logger.error(
+                        "Timer %s fired, but %s stayed rate limited past the retry budget; "
+                        "the wake was not delivered",
+                        timer_id,
+                        conversation_id,
+                        extra={
+                            "session_id": conversation_id,
+                            "timer_id": timer_id,
+                            "fallback_reason": "rate_limited",
+                        },
+                    )
+                else:
+                    # httpx does not raise on 4xx/5xx by default; treat those
+                    # as delivery failures so they share the warning path below.
+                    resp.raise_for_status()
             except (TimeoutError, httpx.HTTPError, ValueError):
                 _logger.warning(
                     "Timer %s firing persist failed for %s",
@@ -5643,6 +5669,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5666,6 +5693,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5684,6 +5712,19 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "project_id",
     "workflow_id",
     "workflow_details",
+)
+# Fields sys_trigger_subscription_update forwards to trigger-subscription PATCH.
+_TRIGGER_SUBSCRIPTION_UPDATE_FIELDS = (
+    "events",
+    "agent_ids",
+    "project_ids",
+    "session_ids",
+    "created_by_session_id",
+    "labels",
+    "title_contains",
+    "muted_session_ids",
+    "mute_session_ids",
+    "unmute_session_ids",
 )
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.
@@ -5718,6 +5759,11 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "scheduled_task_retries",
         "does not support max_retries; omit it: a new task then runs without automatic "
         "retries, and an update keeps the number the task has",
+    ),
+    (
+        ("trigger_config",),
+        "scheduled_task_session_triggers",
+        "does not support event triggers (trigger_config); use a schedule (rrule) instead",
     ),
 )
 
@@ -5908,8 +5954,8 @@ async def _execute_reminder_set(
     ``scheduled_task_one_time``; elsewhere the call is refused before anything is
     created.
 
-    :param args: Parsed ``sys_reminder_set`` arguments: ``message`` plus ``at`` or
-        ``delay_seconds``.
+    :param args: Parsed ``sys_reminder_set`` arguments: ``message``, an optional
+        ``title``, plus ``at`` or ``delay_seconds``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: The calling session, e.g. ``"conv_abc123"``.
     :returns: Tool output JSON with the new ``scheduled_task_id`` and fire time.
@@ -5920,6 +5966,7 @@ async def _execute_reminder_set(
     message = args.get("message")
     if not isinstance(message, str) or not message.strip():
         return json.dumps({"error": f"{tool_name}: message must be a non-empty string"})
+    title = reminder_title(args.get("title"))
     when = resolve_reminder_time(args, datetime.now(UTC))
     if isinstance(when, str):
         return json.dumps({"error": f"{tool_name}: {when}"})
@@ -5964,8 +6011,8 @@ async def _execute_reminder_set(
         resp = await server_client.post(
             "/v1/scheduled-tasks",
             json={
-                "name": reminder_name(message),
-                "prompt": reminder_prompt(message, when),
+                "name": reminder_name(message, title),
+                "prompt": reminder_prompt(message, when, title),
                 "rrule": reminder_rrule(when),
                 "timezone": "UTC",
                 "agent_id": agent_id,
@@ -6012,6 +6059,7 @@ async def _execute_reminder_set(
             "next_run_at": task.get("next_run_at"),
             "message": message,
             "cancel_with": "sys_scheduled_task_delete",
+            **({"title": title} if title is not None else {}),
         }
     )
 
@@ -6160,6 +6208,48 @@ async def _execute_scheduled_task_tool(
                 json=payload,
                 timeout=30.0,
                 headers={**(mutation_headers or {}), "x-omnigent-automation-source": "agent"},
+            )
+        elif tool_name == "sys_trigger_subscription_update":
+            if conversation_id is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a live session context so the server "
+                        "can bind the update to the trigger continuing this session"
+                    }
+                )
+            payload = {k: args[k] for k in _TRIGGER_SUBSCRIPTION_UPDATE_FIELDS if k in args}
+            if not payload:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: provide at least one filter or mute field "
+                        "(e.g. mute_session_ids, unmute_session_ids, events, project_ids)"
+                    }
+                )
+            trigger_info = await get_server_info()
+            if (
+                trigger_info.status_code >= 400
+                or trigger_info.json().get("scheduled_task_session_triggers") is not True
+            ):
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: this server does not enable omnigent event "
+                        "triggers (scheduled_task_session_triggers)"
+                    }
+                )
+            task_id = args.get("scheduled_task_id")
+            task_url = _scheduled_task_url(task_id)
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a scheduled_task_id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.patch(
+                f"{task_url}/trigger-subscription",
+                json=payload,
+                headers=mutation_headers,
+                timeout=30.0,
             )
         elif tool_name in ("sys_scheduled_task_update", "sys_scheduled_task_delete"):
             task_id = args.get("scheduled_task_id")
@@ -9073,6 +9163,7 @@ async def execute_tool(
                 agent_spec=agent_spec,
                 runner_workspace=runner_workspace,
                 workflows_enabled=await server_workflows_enabled(server_client),
+                session_triggers_enabled=await server_session_triggers_enabled(server_client),
             )
         elif tool_name in _COMMENT_TOOLS:
             output = await _execute_comment_tool(
@@ -10885,8 +10976,17 @@ async def _drain_inbox(
             retry_payloads.append(payload)
         else:
             await _cleanup_drained_subagent_work(evaluation.payload, server_client=server_client)
+    from omnigent.runner import subagent_work as _subagent_work
+
     for payload in retry_payloads:
-        inbox.put_nowait(payload)
+        bounded_put(
+            inbox,
+            payload,
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
+        )
     return "\n\n".join(items) if items else "Inbox is empty — no completed tasks."
 
 
@@ -11022,9 +11122,16 @@ def _spawn_async_tool(
     handle_id = f"handle_{uuid.uuid4().hex[:12]}"
     cancel_event = asyncio.Event()
 
+    from omnigent.runner import subagent_work as _subagent_work
+
     def _report(status: str, output: str) -> None:
-        session_inbox.put_nowait(
-            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output}
+        bounded_put(
+            session_inbox,
+            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output},
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
         )
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return
@@ -11534,6 +11641,7 @@ def _execute_skill_tool(
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
 ) -> str:
     """
     Runner-local handler for ``load_skill`` and ``read_skill_file``.
@@ -11571,7 +11679,11 @@ def _execute_skill_tool(
         agent_root=runner_workspace,
         skills_filter=skills_filter,
         fallback_skills=(
-            framework_skills(agent_spec, workflows_enabled=workflows_enabled)
+            framework_skills(
+                agent_spec,
+                workflows_enabled=workflows_enabled,
+                session_triggers_enabled=session_triggers_enabled,
+            )
             if isinstance(agent_spec, AgentSpec)
             else []
         ),

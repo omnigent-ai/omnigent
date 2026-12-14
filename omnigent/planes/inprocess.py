@@ -19,7 +19,7 @@ from omnigent.db.account_authority import (
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
@@ -51,6 +51,9 @@ _ROLE_CREATE_FIELDS = frozenset(
         "cost_control_mode_override",
         "subagent_routing_override",
         "mcp_registry_services",
+        "host_type",
+        "sandbox_provider",
+        "workspaces",
     }
 )
 
@@ -379,7 +382,7 @@ class InProcessRoleSessions:
             if projects is not None
             else None
         )
-        if project is None or factory_settings(project.config).get("enabled") is not True:
+        if project is None or not factory_enabled(project.config):
             raise OmnigentError(
                 "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
             )

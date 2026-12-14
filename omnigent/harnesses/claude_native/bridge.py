@@ -103,6 +103,7 @@ from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -1085,6 +1086,8 @@ class TranscriptReadResult:
     :param record_items: Parsed items grouped by their complete source JSONL
         record, with the byte offset immediately after each record. Native
         child-transcript batching uses these boundaries for partial checkpoints.
+    :param stop_hook_feedback_at: Unix time of the latest ``Stop hook feedback``
+        prompt in the batch, which Claude writes when a Stop hook blocks the stop.
     """
 
     line_cursor: int
@@ -1095,6 +1098,7 @@ class TranscriptReadResult:
     latest_model: str | None = None
     latest_custom_title: str | None = None
     record_items: tuple[TranscriptRecordItems, ...] = ()
+    stop_hook_feedback_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -3020,19 +3024,9 @@ def build_hook_settings(
             "mcp__omnigent__sys_scheduled_task_update",
         )
     )
-    # A workflow run's timer wakes it with no one watching, so its own journal and
-    # timer calls must not wait on a prompt or classifier; Omnigent policies still apply.
-    allow_rules.extend(
-        f"mcp__omnigent__{name}"
-        for name in (
-            "sys_timer_set",
-            "sys_timer_cancel",
-            "sys_journal_read",
-            "sys_journal_write_plan",
-            "sys_journal_write_status",
-            "sys_journal_write_note",
-        )
-    )
+    # Unattended wakes call these; explicit ask/deny rules and Omnigent policies still apply.
+    # Plan mode still asks: its prompt reaches hooks looking just like an explicit ask.
+    allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
     if permissions:
         settings["permissions"] = permissions
@@ -4190,6 +4184,7 @@ def read_transcript_items_since_with_position(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    settled_at: float | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -4213,6 +4208,7 @@ def read_transcript_items_since_with_position(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
+    :param settled_at: Stop timestamp of the ``settled_response_id`` turn.
     :returns: Parsed items plus line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
@@ -4228,6 +4224,7 @@ def read_transcript_items_since_with_position(
     latest_usage: dict[str, int] | None = None
     latest_model: str | None = None
     latest_custom_title: str | None = None
+    stop_hook_feedback_at: float | None = None
     record_items: list[TranscriptRecordItems] = []
     for record in read_result.records:
         parsed: list[ClaudeTranscriptItem] = []
@@ -4265,6 +4262,15 @@ def read_transcript_items_since_with_position(
         if any(item.is_compact_summary for item in parsed):
             active_settled_id = None
             active_pending_settled_id = None
+        # A blocked Stop continues the SAME turn: drop the settle armed by its Stop edge.
+        feedback_at = _stop_hook_feedback_at(entry)
+        if feedback_at is not None:
+            stop_hook_feedback_at = max(feedback_at, stop_hook_feedback_at or feedback_at)
+            # Each settle answers its own Stop edge; a later pending one can coexist.
+            if stop_hook_feedback_cancels(feedback_at, pending_settled_at):
+                active_pending_settled_id = None
+            if stop_hook_feedback_cancels(feedback_at, settled_at):
+                active_settled_id = None
         usage = _usage_from_transcript_entry(entry)
         if usage is not None:
             latest_usage = usage
@@ -4298,6 +4304,7 @@ def read_transcript_items_since_with_position(
         latest_model=latest_model,
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
+        stop_hook_feedback_at=stop_hook_feedback_at,
     )
 
 
@@ -4384,6 +4391,7 @@ def read_transcript_items_from_offset(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    settled_at: float | None = None,
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
 ) -> TranscriptReadResult:
@@ -4411,6 +4419,7 @@ def read_transcript_items_from_offset(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
+    :param settled_at: Stop timestamp of the ``settled_response_id`` turn.
     :param include_sidechains: Pass ``True`` when reading a
         sub-agent's own ``agent-<id>.jsonl`` — every record there is
         a sidechain by Claude's definition, and dropping them would
@@ -4433,6 +4442,7 @@ def read_transcript_items_from_offset(
     latest_usage: dict[str, int] | None = None
     latest_model: str | None = None
     latest_custom_title: str | None = None
+    stop_hook_feedback_at: float | None = None
     record_items: list[TranscriptRecordItems] = []
     for record in read_result.records:
         parsed: list[ClaudeTranscriptItem] = []
@@ -4481,6 +4491,15 @@ def read_transcript_items_from_offset(
         if any(item.is_compact_summary for item in parsed):
             active_settled_id = None
             active_pending_settled_id = None
+        # A blocked Stop continues the SAME turn: drop the settle armed by its Stop edge.
+        feedback_at = _stop_hook_feedback_at(entry)
+        if feedback_at is not None:
+            stop_hook_feedback_at = max(feedback_at, stop_hook_feedback_at or feedback_at)
+            # Each settle answers its own Stop edge; a later pending one can coexist.
+            if stop_hook_feedback_cancels(feedback_at, pending_settled_at):
+                active_pending_settled_id = None
+            if stop_hook_feedback_cancels(feedback_at, settled_at):
+                active_settled_id = None
         usage = _usage_from_transcript_entry(entry)
         if usage is not None:
             latest_usage = usage
@@ -4514,6 +4533,7 @@ def read_transcript_items_from_offset(
         latest_model=latest_model,
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
+        stop_hook_feedback_at=stop_hook_feedback_at,
     )
 
 
@@ -11832,6 +11852,51 @@ def _subagent_handback_id(origin: object) -> str | None:
         return None
     task_id = origin.get("senderTaskId")
     return task_id if isinstance(task_id, str) and task_id else None
+
+
+# Claude's transcript timestamps have millisecond resolution.
+TRANSCRIPT_TIMESTAMP_RESOLUTION_S = 0.001
+
+
+def stop_hook_feedback_cancels(feedback_at: float, stopped_at: float | None) -> bool:
+    """
+    Whether Stop hook feedback answers the Stop edge recorded at ``stopped_at``.
+
+    Claude writes the feedback only after every Stop hook, Omnigent's included,
+    has exited, so it follows its own Stop edge. Older feedback, e.g. history
+    copied into a new transcript, belongs to an earlier Stop.
+
+    :param feedback_at: Unix time of the feedback prompt.
+    :param stopped_at: Unix time of the settle's Stop edge, ``None`` if unknown.
+    :returns: ``True`` when the settle must be cancelled. An unknown edge, e.g. a
+        settle persisted before Stop times were recorded, keeps its settle:
+        dropping it would fold the next scheduled wake into the previous turn.
+    """
+    return stopped_at is not None and feedback_at + TRANSCRIPT_TIMESTAMP_RESOLUTION_S > stopped_at
+
+
+def _stop_hook_feedback_at(entry: _JsonObject) -> float | None:
+    """
+    Time of the prompt Claude feeds back when a Stop hook blocks the stop.
+
+    Written for exit code 2 and ``{"decision": "block"}`` alike, but not for a
+    non-blocking hook error, which only lands in ``stop_hook_summary.hookErrors``.
+
+    :param entry: Decoded Claude transcript record.
+    :returns: The record's Unix time, or ``None`` for any other record. Without
+        a timestamp the record cannot be ordered against Stop edges, so it is
+        ignored as well.
+    """
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    is_feedback = (
+        entry.get("type") == "user"
+        and entry.get("isMeta") is True
+        and entry.get("isSidechain") is not True
+        and isinstance(content, str)
+        and content.startswith("Stop hook feedback:\n")
+    )
+    return _transcript_timestamp(entry.get("timestamp")) if is_feedback else None
 
 
 def _is_task_completion_text(text: str) -> bool:

@@ -27,6 +27,7 @@ from omnigent.server.scheduled.telemetry import fire_stage
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
 from tests.server.test_factory_beta import make as beta_make
@@ -102,7 +103,9 @@ class _HeartbeatStreamResponse:
 
 
 @pytest.mark.asyncio
-async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
+async def test_runner_relay_ready_waits_for_runner_heartbeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """
     Omnigent relay readiness is set only after the runner stream heartbeat.
 
@@ -114,6 +117,18 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
     """
     from omnigent.server.routes import sessions as sessions_module
 
+    closed: list[bool] = []
+    original_aiter_text = httpx.Response.aiter_text
+
+    async def tracked_aiter_text(response, chunk_size=None):
+        try:
+            async for chunk in original_aiter_text(response, chunk_size):
+                yield chunk
+        finally:
+            closed.append(True)
+
+    # Observe the actual HTTP text generator while the real relay consumes it.
+    monkeypatch.setattr(httpx.Response, "aiter_text", tracked_aiter_text)
     sessions_module._runner_relay_tasks.clear()
     release = asyncio.Event()
     requests: list[httpx.Request] = []
@@ -166,6 +181,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
                 )
                 if handle is not None:
                     await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
+                    assert closed == [True]
                 sessions_module._runner_relay_tasks.clear()
 
     ready_row = next(row for row in rows if row["event_name"] == "runner_stream_ready")
@@ -728,7 +744,7 @@ async def test_relay_output_free_failure_captures_input_before_queued_hooks_run(
         assert await asyncio.to_thread(entered.wait, _TASK_TIMEOUT_S)
         append_input("The next turn must stay excluded")
         release_hook.set()
-        assert await asyncio.to_thread(session_hooks.flush_session_hooks)
+        assert await asyncio.to_thread(session_hooks.flush_session_hooks, budget(5.0))
         assert len(ended) == 1 and ended[0].status == "failed"
         assert ended[0].conversation.next_position == store.transcript_boundary_after_item(
             session_id, first.id
