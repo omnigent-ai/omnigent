@@ -35,9 +35,9 @@ from sqlalchemy import (
     tuple_,
     update,
 )
-from sqlalchemy.engine import CursorResult
+from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import QueryableAttribute, Session, load_only
+from sqlalchemy.orm import QueryableAttribute, Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
@@ -842,6 +842,7 @@ def _row_columns(model: type[Any]) -> list[Any]:
 _CONVERSATIONS = SqlConversation.__table__
 _CONVERSATION_METADATA = SqlConversationMetadata.__table__
 _CONVERSATION_LABELS = SqlConversationLabel.__table__
+_CONVERSATION_ITEMS = SqlConversationItem.__table__
 
 # Session reads run on nearly every request. Building their selects on each call,
 # and loading them as ORM rows, costs more than the queries, so these are built
@@ -879,6 +880,20 @@ _SELECT_BULK_LABELS = select(
 )
 _SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABELS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
+)
+_SELECT_ITEM_ROWS = select(
+    _CONVERSATION_ITEMS.c.id,
+    _CONVERSATION_ITEMS.c.response_id,
+    _CONVERSATION_ITEMS.c.created_at,
+    _CONVERSATION_ITEMS.c.status,
+    _CONVERSATION_ITEMS.c.position,
+    _CONVERSATION_ITEMS.c.type,
+    _CONVERSATION_ITEMS.c.data,
+    _CONVERSATION_ITEMS.c.created_by,
+).where(
+    _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
+    _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
 )
 
 
@@ -1254,14 +1269,13 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
         session.execute(insert(SqlConversationItem).values(chunk))
 
 
-def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
+def _to_item(row: SqlConversationItem | Row[Any], data_json: str) -> ConversationItem:
     """
-    Convert a :class:`SqlConversationItem` ORM row to a
-    :class:`ConversationItem` entity.
+    Convert an item row to a :class:`ConversationItem` entity.
 
     Parses *data_json* into the appropriate typed data model.
 
-    :param row: The SQLAlchemy ORM row to convert.
+    :param row: An item row with the projected fields needed for the entity.
     :param data_json: The row's already-decoded ``data`` JSON. Callers decode a
         page of rows up front via
         :meth:`SqlAlchemyConversationStore._decode_item_data_batch` (identity by
@@ -4276,48 +4290,31 @@ class SqlAlchemyConversationStore(ConversationStore):
             # column (roughly mirrors the message body) that this read path never
             # touches; on Postgres it is TOAST-ed, so omitting it skips a detoast
             # and roughly halves the bytes pulled per row on a chatty conversation.
-            stmt = (
-                select(SqlConversationItem)
-                .options(
-                    load_only(
-                        SqlConversationItem.id,
-                        SqlConversationItem.type,
-                        SqlConversationItem.status,
-                        SqlConversationItem.response_id,
-                        SqlConversationItem.created_at,
-                        SqlConversationItem.data,
-                        SqlConversationItem.created_by,
-                        # position stitches chunked reads below; loading it here
-                        # avoids a per-chunk lazy refresh that would pull the
-                        # wide search_text column back in.
-                        SqlConversationItem.position,
-                    )
-                )
-                .where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
-                )
-            )
+            stmt = _SELECT_ITEM_ROWS
+            parameters = {
+                "workspace_id": current_workspace_id(),
+                "conversation_id": conversation_id,
+            }
+            item_columns = _CONVERSATION_ITEMS.c
             if before_position is not None:
-                stmt = stmt.where(SqlConversationItem.position < before_position)
+                stmt = stmt.where(item_columns.position < before_position)
             if type is not None:
-                stmt = stmt.where(SqlConversationItem.type == encode_item_type(type))
+                stmt = stmt.where(item_columns.type == encode_item_type(type))
             if after:
                 after_pos = self._resolve_item_cursor_position(session, conversation_id, after)
                 # "after" = further in sort direction
                 stmt = stmt.where(
-                    SqlConversationItem.position > after_pos
+                    item_columns.position > after_pos
                     if is_asc
-                    else SqlConversationItem.position < after_pos
+                    else item_columns.position < after_pos
                 )
             if before:
                 before_pos = self._resolve_item_cursor_position(session, conversation_id, before)
                 # "before" = opposite of sort direction
                 stmt = stmt.where(
-                    SqlConversationItem.position < before_pos
+                    item_columns.position < before_pos
                     if is_asc
-                    else SqlConversationItem.position > before_pos
+                    else item_columns.position > before_pos
                 )
             # Never ask the backend for more than the per-statement row cap:
             # deployed managed Postgres failed one oversized read of a large
@@ -4325,20 +4322,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             # statements. Chunks stitch on position (unique per conversation
             # via the append counter); pages at or under the cap remain the
             # single statement they always were.
-            stmt = stmt.order_by(sort_fn(SqlConversationItem.position))
+            stmt = stmt.order_by(sort_fn(item_columns.position))
             target = limit + 1  # one sentinel row decides has_more
-            rows: list[SqlConversationItem] = []
+            rows: list[Row[Any]] = []
             last_position: int | None = None
             while len(rows) < target:
                 chunk_stmt = stmt
                 if last_position is not None:
                     chunk_stmt = chunk_stmt.where(
-                        SqlConversationItem.position > last_position
+                        item_columns.position > last_position
                         if is_asc
-                        else SqlConversationItem.position < last_position
+                        else item_columns.position < last_position
                     )
                 chunk_size = min(target - len(rows), _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
-                chunk = list(session.execute(chunk_stmt.limit(chunk_size)).scalars().all())
+                chunk = list(session.execute(chunk_stmt.limit(chunk_size), parameters).all())
                 rows.extend(chunk)
                 if len(chunk) < chunk_size:
                     break
@@ -4347,7 +4344,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             if has_more:
                 rows = rows[:limit]
             decoded = self._decode_item_data_batch([r.data for r in rows])
-            items = [_to_item(r, d) for r, d in zip(rows, decoded, strict=True)]
+            items = [
+                _to_item(row, data_json) for row, data_json in zip(rows, decoded, strict=True)
+            ]
             return PagedList(
                 data=items,
                 first_id=items[0].id if items else None,
