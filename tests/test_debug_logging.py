@@ -6,6 +6,9 @@ import asyncio
 import json
 import logging
 import queue
+import signal
+import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -2466,6 +2469,78 @@ def test_lingering_batches_stay_within_the_record_cap() -> None:
 
     assert max(len(batch) for _, batch in recorder.batches) <= dl._BATCH_MAX_RECORDS
     assert recorder.messages() == ["first", *(f"row {i}" for i in range(total))]
+
+
+@pytest.mark.parametrize("source", ["harness", "runner", "host", "cli"])
+def test_only_the_server_sink_waits_for_more_rows(source: str) -> None:
+    """A non-server sink uploads a row as soon as it is queued, whatever the linger.
+
+    Those processes have no shutdown hook that ends the wait, and a SIGTERM can
+    skip the atexit drain, so a waiting row would be lost.
+    """
+    dl.set_debug_log_linger_provider(lambda: dl._MAX_BATCH_LINGER_S)
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler(source, recorder)
+    logger = _sink_logger(f"test.debug_logging.no_linger_{source}", sink)
+    try:
+        logger.info("row")
+        recorder.wait_for(1, timeout=3.0)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert [batch for _, batch in recorder.batches] == [["row"]]
+
+
+_HARNESS_CHILD = """
+import json, logging, sys, time
+from omnigent import debug_logging as dl
+from omnigent.process_logging import configure_process_logging
+
+out, log_path = sys.argv[1], sys.argv[2]
+
+def send(batch):
+    with open(out, "a", encoding="utf-8") as f:
+        for row in batch:
+            f.write(json.dumps(row["message"]) + "\\n")
+
+# The longest linger an integration may set: a waiting row is easy to tell apart.
+dl.set_debug_log_linger_provider(lambda: dl._MAX_BATCH_LINGER_S)
+configure_process_logging("harness", log_path=log_path, debug_log_send=send)
+logging.getLogger("omnigent.test_harness_child").warning("harness row before SIGTERM")
+print("logged", flush=True)
+time.sleep(120)
+"""
+
+
+def test_a_harness_child_killed_by_sigterm_keeps_its_logged_rows(tmp_path: Path) -> None:
+    """A real harness-logging process loses no uploaded row to a SIGTERM.
+
+    Harness children are stopped with SIGTERM and never end the linger, so their
+    sink must not hold a row back waiting for more.
+    """
+    out = tmp_path / "rows.jsonl"
+    child = subprocess.Popen(
+        [sys.executable, "-c", _HARNESS_CHILD, str(out), str(tmp_path / "harness.log")],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "logged"
+        # Generous for a loaded box, still far below the 10 s linger.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (out.exists() and out.read_text()):
+            time.sleep(0.02)
+        child.send_signal(signal.SIGTERM)
+        child.wait(timeout=30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=30)
+
+    rows = [json.loads(line) for line in out.read_text().splitlines()] if out.exists() else []
+    assert "harness row before SIGTERM" in rows, rows
 
 
 # ── bounded shutdown drain ──────────────────────────────────────────────────

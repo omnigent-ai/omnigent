@@ -116,8 +116,15 @@ _FLUSH_INTERVAL_S = 2.0
 # After a batch's first row, wait up to this long for more rows before uploading,
 # so a steady trickle shares one POST instead of paying one per row. close() and
 # the shutdown drain never wait. An integration can choose another value at
-# runtime with set_debug_log_linger_provider().
+# runtime with set_debug_log_linger_provider(). Only the server's sink waits (see
+# _LINGER_SOURCES).
 _BATCH_LINGER_S = 0.25
+# Sink sources whose uploads may wait for more rows. The server ends the wait when
+# its shutdown starts (end_debug_log_linger), so a SIGTERM that skips the atexit
+# drain loses no more rows than with no wait. Other processes (runners, harness
+# children, hosts, the CLI) have no such hook and can be killed at any time, so
+# their sinks upload each batch as soon as its first row is queued.
+_LINGER_SOURCES = frozenset({"server"})
 # The longest linger a provider may set; larger values are clamped to it.
 _MAX_BATCH_LINGER_S = 10.0
 _QUEUE_MAX_RECORDS = 10_000
@@ -1047,9 +1054,14 @@ class DebugLogHandler(logging.Handler):
     serialization, queue overflow, batching, flush timing, and shutdown drains.
     """
 
+    # Whether uploads may wait for more rows (see _LINGER_SOURCES). A class-level
+    # default so a handler built without __init__ (object.__new__) never waits.
+    _lingers = False
+
     def __init__(self, source: str, send: DebugLogSend) -> None:
         super().__init__()
         self._source = source
+        self._lingers = source in _LINGER_SOURCES
         self._send = send
         self._closed = False
         self._terminal = False
@@ -1127,9 +1139,10 @@ class DebugLogHandler(logging.Handler):
         try:
             while not self._stop.is_set():
                 try:
-                    # Rows held for a token retry don't wait for more rows; otherwise
-                    # the linger is chosen when the batch's first row arrives.
-                    linger = 0.0 if self._has_held_rows() else _batch_linger
+                    # Only a server sink waits for more rows, and never with rows held
+                    # for a token retry; the linger is chosen when the batch's first
+                    # row arrives.
+                    linger = _batch_linger if self._lingers and not self._has_held_rows() else 0.0
                     batch = self._collect_batch(self._FLUSH_WAIT, linger)
                     if batch or self._has_held_rows():
                         self._send(batch)
@@ -1735,7 +1748,8 @@ def close_debug_log_sink(timeout: float = 5.0) -> None:
 def set_debug_log_linger_provider(provider: Callable[[], float] | None) -> None:
     """Let an integration choose the batching linger at runtime, e.g. from a live setting.
 
-    *provider* runs on the uploader thread once per batch, when its first row
+    It applies to the server's sink only; other processes' sinks never wait (see
+    ``_LINGER_SOURCES``). *provider* runs on the uploader thread once per batch, when its first row
     arrives, and returns seconds; a value of 0 or less uploads each batch as soon
     as its first row is queued. If it
     raises or returns a non-finite value, the default (``_BATCH_LINGER_S``) applies.
