@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 import uuid
@@ -998,18 +999,34 @@ def _inconclusive(task: ScheduledTask, reason: str) -> None:
     )
 
 
-async def _runner_result(response: Any) -> dict[str, Any] | None:
+async def _runner_result(
+    runner_client: Any, session_id: str, request: dict[str, Any]
+) -> dict[str, Any] | None:
     """The ``result`` of a runner MCP reply, or ``None`` for an error or an input request.
 
-    A reply larger than ``TRIGGER_CHECK_RESPONSE_MAX_BYTES`` is never parsed: a bound
-    that turns the reply into an unusable answer keeps a hostile or broken runner from
-    putting unbounded parsing work on the loop. What is parsed is parsed off the loop.
+    The reply is read in chunks and abandoned once it passes
+    ``TRIGGER_CHECK_RESPONSE_MAX_BYTES``, so an oversized reply is never buffered whole
+    or parsed; what is read is parsed off the loop.
     """
-    if response.status_code != 200:
+    async with runner_client.stream(
+        "POST",
+        f"/v1/sessions/{session_id}/mcp/execute",
+        json=request,
+        timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
+    ) as response:
+        if response.status_code != 200:
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > TRIGGER_CHECK_RESPONSE_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+    try:
+        body = await asyncio.to_thread(json.loads, b"".join(chunks))
+    except ValueError:
         return None
-    if len(response.content) > TRIGGER_CHECK_RESPONSE_MAX_BYTES:
-        return None
-    body = await asyncio.to_thread(response.json)
     if not isinstance(body, dict) or body.get("error") is not None:
         return None
     result = body.get("result")
@@ -1036,13 +1053,7 @@ async def _runner_tools(
     body: dict[str, Any] = {"method": "tools/list"}
     if harness_source is not None:
         body["harness_tools"] = {"source": harness_source}
-    listed = await _runner_result(
-        await runner_client.post(
-            f"/v1/sessions/{session_id}/mcp/execute",
-            json=body,
-            timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
-        )
-    )
+    listed = await _runner_result(runner_client, session_id, body)
     if listed is None or listed.get("failures"):
         return None
     tools = listed.get("schemas")
@@ -1061,13 +1072,7 @@ async def _runner_call(
     }
     if harness_source is not None:
         body["harness_tools"] = {"source": harness_source}
-    called = await _runner_result(
-        await runner_client.post(
-            f"/v1/sessions/{session_id}/mcp/execute",
-            json=body,
-            timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
-        )
-    )
+    called = await _runner_result(runner_client, session_id, body)
     return None if called is None else called.get("output")
 
 

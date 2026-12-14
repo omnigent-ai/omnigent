@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import threading
@@ -342,6 +343,23 @@ class _Response:
         return self._body
 
 
+class _StreamedReply:
+    """A reply read as the check reads it: status, then the body in chunks."""
+
+    CHUNK = 64 * 1024
+
+    def __init__(self, response: _Response, reads: list[int]) -> None:
+        self.status_code = response.status_code
+        self._content = response.content
+        self._reads = reads
+
+    async def aiter_bytes(self):
+        for start in range(0, len(self._content), self.CHUNK):
+            chunk = self._content[start : start + self.CHUNK]
+            self._reads.append(len(chunk))
+            yield chunk
+
+
 class _Runner:
     """A runner whose ``/mcp/execute`` lists ``schemas`` and answers calls with ``reply``.
 
@@ -379,6 +397,14 @@ class _Runner:
         self.reply_content = reply_content
         self.reply_unparsable = reply_unparsable
         self.calls: list[dict] = []
+        # The byte count of every chunk the check read from a streamed reply.
+        self.bytes_read: list[int] = []
+
+    @contextlib.asynccontextmanager
+    async def stream(self, method: str, path: str, *, json: dict, timeout: float):
+        assert method == "POST"
+        response = await self.post(path, json=json, timeout=timeout)
+        yield _StreamedReply(response, self.bytes_read)
 
     async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
         assert path == f"/v1/sessions/{self.session_id}/mcp/execute"
@@ -960,8 +986,13 @@ async def test_a_reply_that_cannot_be_an_answer_is_refused_before_the_adapter(
 
     from omnigent.server.scheduled.fire import _runner_result
 
-    reply = httpx.Response(200, content=json.dumps(body).encode())
-    assert await _runner_result(reply) is None, reason
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    async with httpx.AsyncClient(
+        base_url="http://runner", transport=httpx.MockTransport(answer)
+    ) as runner:
+        assert await _runner_result(runner, "session-1", {"method": "tools/call"}) is None, reason
 
 
 async def test_an_adapter_error_sends_the_poll(store, monkeypatch) -> None:
@@ -3827,20 +3858,20 @@ async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
 
     conversation_store, conversation_id = _real_conversation(db_uri)
     empty = {"result": {"output": '{"total_count": 0, "items": []}'}}
-    oversized = (json.dumps(empty) + " " * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)).encode()
+    oversized = (json.dumps(empty) + " " * (3 * TRIGGER_CHECK_RESPONSE_MAX_BYTES)).encode()
     runner = _github_runner("", conversation_id)
-    runner.json_reads = json_reads = []
     runner.reply = empty  # parsed, this reply would answer "nothing new" and skip
-    runner.reply_unparsable = True  # the parse-failure sentinel: json() must never run
     runner.reply_content = oversized
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = anchored_trigger_check(_deps(conversation_store, task_store=store))
 
     assert await check(store.get(task_id), NOW) is None
-    # Parsing was never entered — observed outside the check, where the
-    # inconclusive fallback cannot swallow the proof — and no state moved.
-    assert json_reads == []
+    # The reply was abandoned one chunk past the bound, never read to its end —
+    # observed outside the check, where the fallback cannot swallow the proof —
+    # and no state moved. The small tool listing is read whole before it.
+    assert sum(runner.bytes_read) <= TRIGGER_CHECK_RESPONSE_MAX_BYTES + 2 * _StreamedReply.CHUNK
+    assert sum(runner.bytes_read) < len(oversized), "the oversized reply was never read whole"
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL, ACCEPTED_LABEL)
     ).labels
