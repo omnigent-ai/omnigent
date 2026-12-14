@@ -1269,7 +1269,15 @@ def create_imports_router(
                 if existing is not None:
                     counts["already_imported"] += 1
                     continue
-                items = [ImportItemInput.model_validate(raw).to_item() for raw in raw_items]
+                # Only the transcript's conversion: a storage failure deriving from
+                # ValueError must still reach the store's classifier below.
+                try:
+                    items = [ImportItemInput.model_validate(raw).to_item() for raw in raw_items]
+                except ValueError:
+                    _fail(
+                        external_session_id, source, "This session's data could not be imported."
+                    )
+                    continue
                 workspace = session.get("workspace")
                 native_title = session.get("title")
                 session_id, title = await _persist_import(
@@ -1304,9 +1312,6 @@ def create_imports_router(
                 else:
                     code = ImportErrorCode.INTERNAL
                 _fail(external_session_id, source, exc.message, code)
-                continue
-            except ValueError:
-                _fail(external_session_id, source, "This session's data could not be imported.")
                 continue
             except HTTPException:
                 # Host authorization can change during a batch. Retain the

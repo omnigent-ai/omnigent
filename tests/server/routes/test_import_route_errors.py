@@ -29,7 +29,7 @@ import sqlite3
 import tempfile
 import types
 import unittest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,6 +39,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.db.envelope import EnvelopeDecodeError, EnvelopeSizeError
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import ErrorCode, OmnigentError, is_permission_denied_rpc_error
 from omnigent.runtime import init as init_runtime
@@ -524,7 +525,7 @@ class AuditRowTest(ImportPatchTestCase):
         conversation_uri = f"sqlite:///{path / 'conversations.db'}"
         self.hosts = HostStore(metadata_uri)
         agents = SqlAlchemyAgentStore(metadata_uri, conversation_uri)
-        conversations = _FolderDenialClassifyingStore(metadata_uri, conversation_uri)
+        conversations = _BackendClassifyingStore(metadata_uri, conversation_uri)
         self.conversations = conversations
         files = SqlAlchemyFileStore(metadata_uri)
         artifacts = LocalArtifactStore(str(path / "artifacts"))
@@ -778,19 +779,40 @@ class AuditRowTest(ImportPatchTestCase):
         ):
             return asyncio.run(scenario())
 
-    def test_an_upstream_cancel_or_denial_in_a_host_session_keeps_its_code(self) -> None:
+    def test_a_mapped_failure_in_a_host_session_keeps_its_code(self) -> None:
+        mapped: tuple[tuple[str, Callable[[], Exception], int, str, bool], ...] = (
+            (
+                "cancelled",
+                lambda: _make_rpc_error("CANCELLED"),
+                499,
+                ErrorCode.UPSTREAM_CANCELLED,
+                True,
+            ),
+            (
+                "denied",
+                lambda: _make_rpc_error("PERMISSION_DENIED"),
+                403,
+                ErrorCode.UPSTREAM_PERMISSION_DENIED,
+                False,
+            ),
+            # A ValueError, so it must not read as a malformed transcript.
+            (
+                "undecodable",
+                lambda: EnvelopeDecodeError("stored row is corrupt"),
+                500,
+                ErrorCode.STORED_CONTENT_UNREADABLE,
+                False,
+            ),
+        )
         for step, failing in (
             ("lookup", _EXTERNAL_ID_LOOKUP),
             ("save", r"INSERT INTO conversations\b"),
         ):
-            for status_name, status, code, retryable in (
-                ("CANCELLED", 499, ErrorCode.UPSTREAM_CANCELLED, True),
-                ("PERMISSION_DENIED", 403, ErrorCode.UPSTREAM_PERMISSION_DENIED, False),
-            ):
-                with self.subTest(step=step, status=status_name):
+            for name, make_error, status, code, retryable in mapped:
+                with self.subTest(step=step, error=name):
                     # The buffered route answers before its body, as on any route.
                     buffered = self._host_import(
-                        "/v1/imports/local", failing=failing, error=_make_rpc_error(status_name)
+                        "/v1/imports/local", failing=failing, error=make_error()
                     )
                     assert buffered.status_code == status, buffered.text
                     error = buffered.json()["error"]
@@ -799,9 +821,7 @@ class AuditRowTest(ImportPatchTestCase):
                     # The stream has sent its 200, so each session says what stopped it.
                     events = ndjson(
                         self._host_import(
-                            "/v1/imports/local/stream",
-                            failing=failing,
-                            error=_make_rpc_error(status_name),
+                            "/v1/imports/local/stream", failing=failing, error=make_error()
                         )
                     )
                     failed = [e for e in events if e["event"] == "failed"]
@@ -827,19 +847,42 @@ class AuditRowTest(ImportPatchTestCase):
             ImportErrorCode.SESSION_SAVE_DENIED
         }
 
+    def test_the_store_hook_classifies_a_value_error_on_both_host_routes(self) -> None:
+        # A ValueError, which must reach the hook rather than read as a bad transcript.
+        oversized = EnvelopeSizeError("value exceeds its column's bound")
+        save = r"INSERT INTO conversations\b"
+        buffered = self._host_import("/v1/imports/local", failing=save, error=oversized)
+        assert buffered.status_code == 200, buffered.text
+        assert {(f["code"], f["retryable"]) for f in buffered.json()["failures"]} == {
+            (ImportErrorCode.SESSION_TOO_LARGE, False)
+        }
+        events = ndjson(
+            self._host_import("/v1/imports/local/stream", failing=save, error=oversized)
+        )
+        assert {e["code"] for e in events if e["event"] == "failed"} == {
+            ImportErrorCode.SESSION_TOO_LARGE
+        }
 
-class _FolderDenialClassifyingStore(SqlAlchemyConversationStore):
-    """Classifies a denial it marks as its own, as a backend's hook can."""
+
+class _BackendClassifyingStore(SqlAlchemyConversationStore):
+    """Classifies what a backend's hook can: a denial it marks as its own, an oversized value."""
 
     def classify_import_error(self, exc: BaseException) -> LocalImportError | None:
-        if not getattr(exc, "session_folder_denied", False):
-            return None
-        return LocalImportError(
-            "Saving this session was denied.",
-            import_code=ImportErrorCode.SESSION_SAVE_DENIED,
-            code=ErrorCode.FORBIDDEN,
-            http_status=403,
-        )
+        if getattr(exc, "session_folder_denied", False):
+            return LocalImportError(
+                "Saving this session was denied.",
+                import_code=ImportErrorCode.SESSION_SAVE_DENIED,
+                code=ErrorCode.FORBIDDEN,
+                http_status=403,
+            )
+        if isinstance(exc, EnvelopeSizeError):
+            return LocalImportError(
+                "This session is too large to import.",
+                import_code=ImportErrorCode.SESSION_TOO_LARGE,
+                code=ErrorCode.INVALID_INPUT,
+                http_status=413,
+            )
+        return None
 
 
 def _reads_of(table: str) -> str:
