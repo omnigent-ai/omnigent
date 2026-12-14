@@ -4,6 +4,10 @@ A 429 is retryable and never an auth failure: the CLI's clients wait it out and
 re-send for up to :data:`RATE_LIMIT_RETRY_BUDGET_S`. The administrator ban is a 403
 whose body carries ``detail`` :data:`BAN_DETAIL` (or ``error.code == "user_blocked"``);
 it is terminal, so callers must not retry it, refresh credentials or sign in again.
+
+:func:`rejection_of` also reports a 502, 503 or 504, and :func:`transport_failure_of` a
+dropped, failed or timed-out connection, as a transient failure: the user is told to
+retry, not shown a crash report or advice about stale hosts.
 """
 
 from __future__ import annotations
@@ -25,6 +29,14 @@ BAN_ERROR_CODE = "user_blocked"
 #: CLI exit codes for a rejected command: sysexits ``EX_TEMPFAIL`` and ``EX_NOPERM``.
 RATE_LIMITED_EXIT_CODE = 75
 BANNED_EXIT_CODE = 77
+#: Statuses that mean the server, or a gateway in front of it, can't answer right now.
+TRANSIENT_STATUS_CODES = frozenset({502, 503, 504})
+#: Transport failures that mean the server couldn't be reached or the connection dropped.
+TRANSIENT_TRANSPORT_ERRORS = (
+    httpx.NetworkError,
+    httpx.TimeoutException,
+    httpx.RemoteProtocolError,
+)
 #: How long the CLI keeps re-sending a rate-limited request before reporting the limit.
 RATE_LIMIT_RETRY_BUDGET_S = 60.0
 _RATE_LIMIT_INITIAL_BACKOFF_S = 1.0
@@ -32,9 +44,10 @@ _RATE_LIMIT_INITIAL_BACKOFF_S = 1.0
 
 @dataclass(frozen=True)
 class ServerRejection:
-    """A rate limit or an administrator ban that the server answered with.
+    """A rate limit, an administrator ban, or a transient server failure.
 
-    :param banned: ``True`` for the administrator ban, ``False`` for a rate limit.
+    :param banned: ``True`` for the administrator ban, ``False`` for a rate limit or a
+        transient failure, which exit with the retryable code.
     :param message: What to tell the user, e.g. ``"Rate limited by the server; retry in 7 s."``.
     """
 
@@ -53,8 +66,37 @@ def rate_limited(retry_after_s: float | None) -> ServerRejection:
     :param retry_after_s: The server's ``Retry-After`` in seconds, if any.
     :returns: The rejection.
     """
-    when = f"in {math.ceil(retry_after_s)} s" if retry_after_s else "shortly"
-    return ServerRejection(banned=False, message=f"Rate limited by the server; retry {when}.")
+    return ServerRejection(
+        banned=False, message=f"Rate limited by the server; retry {_when(retry_after_s)}."
+    )
+
+
+def server_unavailable(status_code: int, retry_after_s: float | None = None) -> ServerRejection:
+    """Build the transient rejection for a 502, 503 or 504.
+
+    :param status_code: The status, e.g. ``503``.
+    :param retry_after_s: The server's ``Retry-After`` in seconds, if any.
+    :returns: The rejection, e.g. ``"Server unavailable (503); retry shortly."``.
+    """
+    return ServerRejection(
+        banned=False, message=f"Server unavailable ({status_code}); retry {_when(retry_after_s)}."
+    )
+
+
+def transient_server_error(response: httpx.Response) -> ServerRejection | None:
+    """Classify *response* as a transient server failure (a 502, 503 or 504), or not.
+
+    :param response: The server's response.
+    :returns: The rejection, or ``None`` for any other response.
+    """
+    if response.status_code not in TRANSIENT_STATUS_CODES:
+        return None
+    retry_after_s = bounded_retry_after_seconds(response, fallback=0.0, max_delay=math.inf)
+    return server_unavailable(response.status_code, retry_after_s or None)
+
+
+def _when(retry_after_s: float | None) -> str:
+    return f"in {math.ceil(retry_after_s)} s" if retry_after_s else "shortly"
 
 
 def server_rejection(response: httpx.Response) -> ServerRejection | None:
@@ -85,7 +127,7 @@ def server_rejection(response: httpx.Response) -> ServerRejection | None:
 
 
 def rejection_of(exc: BaseException | None) -> ServerRejection | None:
-    """Find a rate limit or ban behind *exc*, following its cause chain.
+    """Find a rate limit, ban or transient server failure behind *exc*, following its cause chain.
 
     :param exc: An error raised by a CLI command, e.g. an ``httpx.HTTPStatusError``
         or a ``click.ClickException`` raised from one.
@@ -99,18 +141,42 @@ def rejection_of(exc: BaseException | None) -> ServerRejection | None:
         if isinstance(exc, ServerRejectionError):
             return exc.rejection
         if isinstance(exc, httpx.HTTPStatusError):
-            return server_rejection(exc.response)
+            return server_rejection(exc.response) or transient_server_error(exc.response)
         if isinstance(exc, OmnigentError):
             if exc.status_code == 429:
                 return rate_limited(None)
             if exc.status_code == 403 and (exc.code == BAN_ERROR_CODE or BAN_DETAIL in str(exc)):
                 return ServerRejection(banned=True, message=BAN_DETAIL)
+            if exc.status_code is not None and exc.status_code in TRANSIENT_STATUS_CODES:
+                return server_unavailable(exc.status_code)
+        exc = exc.__cause__
+    return None
+
+
+def transport_failure_of(exc: BaseException | None) -> ServerRejection | None:
+    """Find a failed, dropped or timed-out connection behind *exc*, following its cause chain.
+
+    :param exc: An error a CLI command raised, e.g. an ``httpx.RemoteProtocolError``.
+    :returns: The transient rejection, e.g. ``"Couldn't reach the server
+        (RemoteProtocolError: Server disconnected ...); retry shortly."``, or ``None``.
+    """
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, TRANSIENT_TRANSPORT_ERRORS):
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            # A refused or unresolvable connection may be a wrong URL, not a blip.
+            connect = isinstance(exc, httpx.ConnectError)
+            hint = "check the URL, or retry shortly" if connect else "retry shortly"
+            return ServerRejection(
+                banned=False, message=f"Couldn't reach the server ({detail}); {hint}."
+            )
         exc = exc.__cause__
     return None
 
 
 class ServerRejectionError(click.ClickException):
-    """A command the server rate-limited or banned; ``main()`` exits with its rejection's code.
+    """A command the server rejected or couldn't serve; ``main()`` exits with its rejection's code.
 
     :param rejection: The server's rejection.
     :param context: Optional lead-in naming what already happened, e.g.

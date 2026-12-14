@@ -23,6 +23,8 @@ from omnigent.server_rejection import (
     rejection_of,
     send_waiting_out_rate_limits,
     server_rejection,
+    transient_server_error,
+    transport_failure_of,
 )
 from omnigent.util import http_retry
 
@@ -100,6 +102,71 @@ def test_rejection_of_follows_the_cause_chain_and_sdk_errors() -> None:
     assert rejection_of(OmnigentError(str({"detail": BAN_DETAIL}), 403, "")) == banned
     assert rejection_of(OmnigentError("forbidden", 403, "")) is None
     assert rejection_of(click.ClickException("No server configured.")) is None
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_rejection_of_reports_a_gateway_or_availability_status_as_transient(status: int) -> None:
+    """A 502, 503 or 504 left to ``main()`` is a transient failure, not a crash.
+
+    :param status: The server's status.
+    :returns: None.
+    """
+    response = _response(status, {"detail": "unavailable"}, {"retry-after": "5"})
+    error = httpx.HTTPStatusError(str(status), request=response.request, response=response)
+    expected = ServerRejection(
+        banned=False, message=f"Server unavailable ({status}); retry in 5 s."
+    )
+
+    assert transient_server_error(response) == expected
+    assert rejection_of(error) == expected
+    assert rejection_of(OmnigentError("unavailable", status, "")) == ServerRejection(
+        banned=False, message=f"Server unavailable ({status}); retry shortly."
+    )
+    assert expected.exit_code == RATE_LIMITED_EXIT_CODE
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.RemoteProtocolError("Server disconnected without sending a response."),
+        httpx.ReadError("[Errno 104] Connection reset by peer"),
+        httpx.ConnectError("[Errno 111] Connection refused"),
+        httpx.ReadTimeout(""),
+    ],
+    ids=["disconnected", "reset", "refused", "read-timeout"],
+)
+def test_rejection_of_reports_a_failed_connection_as_transient(error: httpx.HTTPError) -> None:
+    """A dropped, refused or timed-out connection, even wrapped, says to retry.
+
+    :param error: The transport failure.
+    :returns: None.
+    """
+    wrapped = click.ClickException("Could not read the session.")
+    wrapped.__cause__ = error
+
+    rejection = transport_failure_of(wrapped)
+
+    assert rejection is not None
+    assert not rejection.banned
+    assert rejection.message.startswith(f"Couldn't reach the server ({type(error).__name__}")
+    assert rejection.message.endswith("retry shortly.")
+    # A command's own ClickException for the failure keeps its exit code in main().
+    assert rejection_of(wrapped) is None
+
+
+@pytest.mark.parametrize("status", [500, 501, 404])
+def test_rejection_of_leaves_other_server_errors_alone(status: int) -> None:
+    """A 500 may be a bug worth reporting, so it is no transient failure.
+
+    :param status: The server's status.
+    :returns: None.
+    """
+    response = _response(status, {"detail": "boom"})
+    error = httpx.HTTPStatusError(str(status), request=response.request, response=response)
+
+    assert transient_server_error(response) is None
+    assert rejection_of(error) is None
+    assert transport_failure_of(httpx.LocalProtocolError("bad request line")) is None
 
 
 class _VirtualTime:
