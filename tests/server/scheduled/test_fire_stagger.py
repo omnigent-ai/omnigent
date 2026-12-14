@@ -441,16 +441,46 @@ def test_busy_trigger_uses_live_delay_but_keeps_quiet_period_and_backstop(store)
     check = build_busy_until(
         SimpleNamespace(
             app_state=None, conversation_store=conversation_store, scheduled_task_store=store
-        ),
-        trigger_poll_seconds=lambda task: 360,
+        )
     )
-    assert asyncio.run(check(task, _CREATED_AT + 120)) == _CREATED_AT + 480
-    assert asyncio.run(check(task, _CREATED_AT + 480)) == _CREATED_AT + 600
-    assert asyncio.run(check(task, _CREATED_AT + 600)) is None
+    assert asyncio.run(check(task, _CREATED_AT + 120, 360)) == _CREATED_AT + 480
+    assert asyncio.run(check(task, _CREATED_AT + 480, 360)) == _CREATED_AT + 600
+    assert asyncio.run(check(task, _CREATED_AT + 600, 360)) is None
     activity.live_status = "idle"
     activity.updated_at = _CREATED_AT + 100
-    assert asyncio.run(check(task, _CREATED_AT + 120)) == _CREATED_AT + 220
-    assert asyncio.run(check(task, _CREATED_AT + 220)) is None
+    assert asyncio.run(check(task, _CREATED_AT + 120, 360)) == _CREATED_AT + 220
+    assert asyncio.run(check(task, _CREATED_AT + 220, 360)) is None
+
+
+@pytest.mark.parametrize("with_policy", [False, True], ids=["default", "policy"])
+async def test_the_busy_check_is_given_the_trigger_poll_delay(
+    store: SqlAlchemyScheduledTaskStore, with_policy: bool
+) -> None:
+    clock = FakeClock(_CREATED_AT)
+    # A busy session's poll moves on by the delay the scheduler passes.
+    busy = AsyncMock(side_effect=lambda task, now, recheck_s: now + recheck_s)
+    scheduler = PersistentTaskScheduler(
+        store,
+        AsyncMock(),
+        AsyncMock(),
+        now=clock.now,
+        busy_until=busy,
+        trigger_poll_policy=(lambda: lambda task: 300 + fire_offset_seconds(task.id, 61))
+        if with_policy
+        else None,
+    )
+    await _poll(scheduler)
+    task = _trigger_task(store)
+    delay = 300 + fire_offset_seconds(task.id, 61) if with_policy else TRIGGER_POLL_SECONDS
+    assert task.next_run_at == _CREATED_AT + delay
+
+    clock.advance(delay)
+    await _poll(scheduler)
+
+    assert busy.await_args is not None
+    assert busy.await_args.args[1:] == (task.next_run_at, delay)
+    assert store.list_runs(task.id)[0] == []
+    assert store.get(task.id).next_run_at == task.next_run_at + delay
 
 
 def test_trigger_due_claims_persist_the_jittered_next_check(store) -> None:

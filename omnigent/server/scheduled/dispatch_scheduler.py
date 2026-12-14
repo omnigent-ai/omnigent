@@ -500,9 +500,10 @@ PollInterval = Callable[[], float]
 # Read at each poll: the seconds past its scheduled time over which a task's fire is
 # spread; 0 or less claims every due occurrence at the first poll.
 FireStagger = Callable[[], float]
-# Given the current time, when a trigger automation's busy session should next be checked,
-# skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
-BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
+# Given the current time and the trigger's poll delay in seconds, when a trigger
+# automation's busy session should next be checked, skipping this poll unrecorded; ``None``
+# polls now. Asked only for trigger automations.
+BusyUntil = Callable[[ScheduledTask, int, int], Awaitable[int | None]]
 # Whether the session an automation continues is still busy with an earlier prompt. Asked
 # only for automations whose ``overlap_mode`` isn't ``allow`` and that have no unfinished run.
 SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
@@ -1061,8 +1062,9 @@ class PersistentTaskScheduler:
             return False
         assert task.next_run_at is not None
         try:
+            recheck_s = await asyncio.to_thread(self.trigger_poll_seconds, task)
             with workspace_scope(task.workspace_id):
-                until = await self._busy_until(task, now)
+                until = await self._busy_until(task, now, recheck_s)
         except Exception:
             _logger.exception(
                 "Could not check whether task %s's session is busy; sending its prompt", task.id
