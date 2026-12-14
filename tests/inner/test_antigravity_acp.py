@@ -17,6 +17,7 @@ from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.antigravity_acp import (
     ANTIGRAVITY_ACP_EXTENSION,
     antigravity_system_prompt_meta,
+    antigravity_turn_error,
     configure_antigravity_acp,
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
@@ -67,9 +68,11 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-1"}})
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
-        if "fail" in text:
+        if "fail" in text or "missing" in text:
+            reply = ("\n⚠ agent executor error: Error 404, Message: no model" if "fail" in text
+                     else "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n")
             update("agy-1", {"sessionUpdate": "agent_message_chunk", "content": {
-                "type": "text", "text": "\n⚠ agent executor error: Error 404, Message: no model"}})
+                "type": "text", "text": reply}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
         update("agy-1", {"sessionUpdate": "tool_call", "status": "pending", **tool})
@@ -118,6 +121,7 @@ async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path
     try:
         first = await _run(executor, "run it")
         second = await _run(executor, "fail please")
+        third = await _run(executor, "missing model")
     finally:
         await executor.close()
 
@@ -134,7 +138,7 @@ async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path
     prompts = [
         r["params"]["prompt"][0]["text"] for r in requests if r.get("method") == "session/prompt"
     ]
-    assert prompts == ["run it", "fail please"]
+    assert prompts == ["run it", "fail please", "missing model"]
     permission_replies = [r for r in requests if r.get("id") == "1" and "method" not in r]
     assert [r.get("result") for r in permission_replies] == [
         {"outcome": {"outcome": "selected", "optionId": "allow"}}
@@ -150,6 +154,38 @@ async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path
     assert not [e for e in second if isinstance(e, (TextChunk, TurnComplete))]
     errors = [e for e in second if isinstance(e, ExecutorError)]
     assert [e.message for e in errors] == ["⚠ agent executor error: Error 404, Message: no model"]
+
+    assert not [e for e in third if isinstance(e, (TextChunk, TurnComplete))]
+    errors = [e for e in third if isinstance(e, ExecutorError)]
+    assert [e.message for e in errors] == [
+        "⚠ NOT_FOUND (code 404): Requested entity was not found."
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "⚠ agent executor error: Error 404, Message: no model",
+        "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+        "⚠ PERMISSION_DENIED (code 403): Caller lacks access.",
+    ],
+)
+def test_agy_failure_replies_are_turn_errors(text: str) -> None:
+    assert antigravity_turn_error(text) == text.strip()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Check the ⚠ NOT_FOUND (code 404): line in the log.",
+        "⚠ Heads up, this file is large.",
+        "⚠ not_found (code 404): lower-case codes are not agy's shape.",
+        "⚠ NOT_FOUND: no status code in this text.",
+        "Ordinary answer with a ⚠ sign.",
+    ],
+)
+def test_ordinary_replies_mentioning_a_warning_sign_are_not_turn_errors(text: str) -> None:
+    assert antigravity_turn_error(text) is None
 
 
 @pytest.mark.parametrize(

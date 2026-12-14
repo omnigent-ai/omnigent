@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import shlex
 from collections.abc import Mapping
 
@@ -29,6 +30,8 @@ from omnigent.inner.acp_extension import AcpExtension
 GOOGLE_SIGN_IN_METHOD = "oauth-personal"
 API_KEY_METHOD = "gemini-api-key"
 _EXECUTOR_ERROR_PREFIX = "⚠ agent executor error:"
+# A status-coded failure, e.g. "⚠ NOT_FOUND (code 404): Requested entity was not found."
+_STATUS_ERROR_PATTERN = re.compile(r"⚠ [A-Z][A-Z_]* \(code \d+\):")
 
 
 def configure_antigravity_acp(config: AcpAgentConfig) -> AcpAgentConfig:
@@ -81,9 +84,15 @@ def antigravity_system_prompt_meta(
 
 
 def antigravity_turn_error(text: str) -> str | None:
-    """Return agy's error message when a message chunk reports a failed turn."""
+    """Return agy's error message when a message chunk reports a failed turn.
+
+    agy writes failures as reply text in two shapes; a reply that merely
+    contains ``⚠`` mid-text is an ordinary answer.
+    """
     stripped = text.strip()
-    return stripped if stripped.startswith(_EXECUTOR_ERROR_PREFIX) else None
+    if stripped.startswith(_EXECUTOR_ERROR_PREFIX) or _STATUS_ERROR_PATTERN.match(stripped):
+        return stripped
+    return None
 
 
 ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
