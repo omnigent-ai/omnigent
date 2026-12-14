@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ from typing import Any, NamedTuple, TypeVar, cast, get_args
 
 import httpx
 
-from omnigent.entities import NewConversationItem, parse_item_data
+from omnigent.entities import ErrorData, NewConversationItem, parse_item_data
 from omnigent.harnesses.claude_native.bridge import (
     RESUME_COPY_MARKER_SUFFIX,
     ClaudeTranscriptItem,
@@ -76,6 +77,59 @@ _T = TypeVar("_T")
 # Claude transcript size above which import keeps only the last compaction onward.
 # See docs/session-compaction.md.
 _IMPORT_COMPACT_TRIM_BYTES = 2 * 1024 * 1024
+
+# Most items one imported session keeps, counting the notice that says the rest
+# was left out: the server's own ``session_import.models.MAX_IMPORT_ITEMS``. A
+# longer history keeps its first items instead of failing.
+IMPORT_MAX_ITEMS = 100_000
+IMPORT_TRIMMED_NOTICE_CODE = "import_history_trimmed"
+_IMPORT_TRIMMED_NOTICE_RESPONSE_ID = "import:trimmed"
+
+
+def _trimmed_history_notice(dropped: int, kept: int) -> NewConversationItem:
+    """The visible last item of a trimmed import, saying what was left out."""
+    imported = "item was" if kept == 1 else "items were"
+    left_out = f"the {dropped:,} later {'item was' if dropped == 1 else 'items were'} left out"
+    return NewConversationItem(
+        type="error",
+        response_id=_IMPORT_TRIMMED_NOTICE_RESPONSE_ID,
+        data=ErrorData(
+            source="execution",
+            code=IMPORT_TRIMMED_NOTICE_CODE,
+            level="info",
+            title="Later history not imported",
+            message=(
+                f"This session was too long to import in full, so only its first "
+                f"{kept:,} {imported} imported; {left_out}."
+            ),
+        ),
+    )
+
+
+def cap_import_items(
+    items: Sequence[NewConversationItem],
+    *,
+    max_items: int = IMPORT_MAX_ITEMS,
+) -> tuple[tuple[NewConversationItem, ...], int]:
+    """Keep the first history that fits in ``max_items``.
+
+    Returns ``(items, dropped)``. Under the cap the items are returned unchanged
+    with ``dropped == 0``. Over it, the first ``max_items - 1`` items are kept
+    and a notice item naming the number of dropped items is appended.
+    """
+    if len(items) <= max_items:
+        return tuple(items), 0
+    kept = tuple(items[: max_items - 1])
+    dropped = len(items) - len(kept)
+    return (*kept, _trimmed_history_notice(dropped, len(kept))), dropped
+
+
+def _cap_session_items(session: LocalSessionImport) -> LocalSessionImport:
+    """Apply :func:`cap_import_items`."""
+    items, dropped = cap_import_items(session.items, max_items=IMPORT_MAX_ITEMS)
+    if dropped == 0:
+        return session
+    return dataclasses.replace(session, items=items, trimmed_item_count=dropped)
 
 
 def _exceeds_compaction_trim_size(path: Path) -> bool:
@@ -2087,8 +2141,19 @@ def load_local_session(
 ) -> LocalSessionImport:
     """Load one local session from the selected first-party harness.
 
-    ``full_history`` keeps a large Claude Code session whole; other harnesses ignore it.
+    Shared by ``omnigent import`` and the host's import handler. A history over
+    :data:`IMPORT_MAX_ITEMS` keeps its first items (after any compaction trim
+    the harness loader applied). ``full_history`` keeps a large Claude Code
+    session whole; other harnesses ignore it.
     """
+    return _cap_session_items(
+        _load_uncapped_local_session(source, session_id, full_history=full_history)
+    )
+
+
+def _load_uncapped_local_session(
+    source: ImportSource, session_id: str, *, full_history: bool = False
+) -> LocalSessionImport:
     if source == "claude":
         return load_claude_session(session_id, full_history=full_history)
     if source == "codex":
@@ -2107,6 +2172,9 @@ def load_local_session(
 
 
 __all__ = [
+    "IMPORT_MAX_ITEMS",
+    "IMPORT_TRIMMED_NOTICE_CODE",
+    "cap_import_items",
     "list_recent_local_session_ids",
     "load_claude_session",
     "load_codex_session",
