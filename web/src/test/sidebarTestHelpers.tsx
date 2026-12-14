@@ -1,6 +1,6 @@
 /** Standard mounted Sidebar with a fresh query cache for each test; `setOpen` rerenders it. */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
 import { getBasePath } from "@/lib/basePath";
@@ -11,6 +11,16 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { Sidebar } from "@/shell/Sidebar";
+import { resetSidebarWidthStoreForTesting } from "@/hooks/useResizableSidebar";
+import { writePanelSizePreference } from "@/lib/panelSizePreferences";
+
+/** Set the real resize store before rendering or resizing a mounted sidebar. */
+export function setSidebarWidth(width: number) {
+  act(() => {
+    writePanelSizePreference("sidebarWidthPx", width);
+    resetSidebarWidthStoreForTesting();
+  });
+}
 
 /**
  * `info` is the server info served; else `features` serves the fallback info with
