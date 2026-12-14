@@ -184,6 +184,7 @@ def test_import_graph_is_single_threaded() -> None:
             "print(all(name in sys.modules for name in (",
             "    'omnigent.runner.background_titles.claude_native',",
             "    'omnigent.runner.background_titles.codex_native',",
+            "    'omnigent.runner.background_titles.pi_native',",
             "    'omnigent.runner.background_titles.sdk',",
             ")))",
         ]

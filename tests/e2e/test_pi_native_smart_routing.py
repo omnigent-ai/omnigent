@@ -270,8 +270,11 @@ def _judge_call_count(mock: str) -> int:
 
 
 def _enable_smart_routing(server: str, conv: str) -> None:
+    # Seed a title so background title inference does not consume scripted mock turns.
     httpx.patch(
-        f"{server}/v1/sessions/{conv}", json={"cost_control_mode_override": "on"}, timeout=30
+        f"{server}/v1/sessions/{conv}",
+        json={"cost_control_mode_override": "on", "title": "Smart routing e2e"},
+        timeout=30,
     ).raise_for_status()
     if _snapshot(server, conv).get("model_override"):
         httpx.patch(
