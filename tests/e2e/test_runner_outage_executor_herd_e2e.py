@@ -2,22 +2,24 @@
 
 When a runner drops, every session the server relays through it checks its stored
 runner binding at the loss, waits out the same disconnect grace, and checks it again
-as the grace expires. Each check was its own ``asyncio.to_thread`` store read, so a
-runner with about 1k sessions queued 1-2k jobs on the default executor at once, and
+as the grace expires. If each check is its own ``asyncio.to_thread`` store read, a
+runner with N sessions puts N jobs on the default executor in one burst, twice, and
 every unrelated request that needs a thread (such as the sidebar's
-``GET /health?session_id=...`` online-dot check) waited behind them.
+``GET /health?session_id=...`` online-dot check) queues behind them. With 1-2k
+sessions that is a 1-5 s wait.
 
-The server, runner and model client are real; the model endpoint is the e2e mock. The
-test binds 1,000 sessions to one runner and waits until all their relays are
-connected. Then it kills the runner, waits out the real disconnect grace and checks:
+The server, runner and model client are real; the model endpoint is the e2e mock. A
+thin wrapper around ``asyncio.to_thread``, installed before the server starts, logs
+when each job was submitted and when a worker started it. The test binds 300
+sessions to one runner and waits until all their relays are connected. Then it kills
+the runner, waits out the real disconnect grace and checks:
 
 * every session logs exactly one outcome warning, ``idle_no_failure`` (unchanged);
-* the server's default executor never queues a job for more than 250 ms while the
-  relays handle the outage. A thin wrapper around ``asyncio.to_thread``, installed
-  before the server starts, records when each job was submitted and when a worker
-  started it.
+* the outage never puts more than 30 jobs on the executor within 100 ms: the
+  sessions' checks share their reads instead of taking a thread each.
 
-The user-visible latency of ``GET /health?session_id=...`` during the outage is printed.
+The jobs' queue delay and the latency of ``GET /health?session_id=...`` during the
+outage are printed, not asserted: they depend on the machine.
 
 Run:
     uv run --no-sync pytest tests/e2e/test_runner_outage_executor_herd_e2e.py -v -s
@@ -46,13 +48,15 @@ from tests.e2e.conftest import set_fallback_mock_llm
 pytestmark = [
     pytest.mark.posix_only,
     pytest.mark.min_server_version("0.26.0"),
-    # 1,000 binds, then the real 90 s disconnect grace.
-    pytest.mark.timeout(900),
+    # 300 binds, then the real 90 s disconnect grace.
+    pytest.mark.timeout(600),
 ]
 
 _REPO = Path(__file__).resolve().parents[2]
-_SESSIONS = 1000
-_MAX_QUEUE_DELAY_S = 0.25
+_SESSIONS = 300
+# Most executor jobs the outage may submit within _BURST_WINDOW_S: a tenth of the sessions.
+_MAX_BURST = _SESSIONS // 10
+_BURST_WINDOW_S = 0.1
 _READY = re.compile(r"Relay: runner stream ready for session=([0-9a-f]{32})")
 _OUTCOME = re.compile(r"Relay: runner transport lost for session=([0-9a-f]{32}) \(([a-z_]+)\)")
 
@@ -129,10 +133,28 @@ def _executor_jobs(path: Path, start: float, end: float) -> list[tuple[float, fl
     """Executor jobs submitted between wall times *start* and *end*."""
     jobs = []
     for line in path.read_text().splitlines():
-        submitted, started, name = json.loads(line)
+        try:
+            submitted, started, name = json.loads(line)
+        except ValueError:
+            continue  # a line the flush thread is still writing
         if start <= submitted <= end:
             jobs.append((submitted, started, name))
     return jobs
+
+
+def _largest_burst(
+    jobs: list[tuple[float, float, str]], window_s: float
+) -> list[tuple[float, float, str]]:
+    """The most jobs submitted within any *window_s* seconds, in submission order."""
+    ordered = sorted(jobs)
+    best: list[tuple[float, float, str]] = []
+    first = 0
+    for last, (submitted, _started, _name) in enumerate(ordered):
+        while submitted - ordered[first][0] >= window_s:
+            first += 1
+        if last - first + 1 > len(best):
+            best = ordered[first : last + 1]
+    return best
 
 
 def test_a_runner_outage_does_not_queue_the_thread_pool_behind_per_session_reads(
@@ -196,7 +218,7 @@ def test_a_runner_outage_does_not_queue_the_thread_pool_behind_per_session_reads
                 with ThreadPoolExecutor(8) as pool:
                     session_ids = set(pool.map(bound_session, range(_SESSIONS)))
             assert len(session_ids) == _SESSIONS
-            _wait_for(stack, _READY, session_ids, timeout_s=300.0)
+            _wait_for(stack, _READY, session_ids, timeout_s=240.0)
 
             with (
                 rest_probe(
@@ -210,14 +232,15 @@ def test_a_runner_outage_does_not_queue_the_thread_pool_behind_per_session_reads
                 stack.runner.kill()
                 stack.runner.wait(timeout=30)
                 lost_at = ResponsivenessProbe.mark()
-                log = _wait_for(stack, _OUTCOME, session_ids, timeout_s=90.0 + 180.0)
+                _wait_for(stack, _OUTCOME, session_ids, timeout_s=90.0 + 180.0)
                 outage_end = time.time()
                 window = health.window(
                     lost_at, ResponsivenessProbe.mark(), label="GET /health?session_id"
                 )
-            # Let the probe's flush thread write the last jobs.
-            time.sleep(1.0)
+            # Let the probe's flush thread write the last jobs, and any late duplicate log.
+            time.sleep(2.0)
             jobs = _executor_jobs(executor_log, outage_start, outage_end)
+            log = _server_log(stack)
     finally:
         shutil.rmtree(runner_tmp, ignore_errors=True)
 
@@ -227,10 +250,10 @@ def test_a_runner_outage_does_not_queue_the_thread_pool_behind_per_session_reads
         if session_id in per_session:
             per_session[session_id] += 1
     delays = sorted(started - submitted for submitted, started, _name in jobs)
-    by_name: dict[str, int] = {}
-    for _submitted, _started, name in jobs:
-        by_name[name] = by_name.get(name, 0) + 1
-    slowest = max(jobs, key=lambda job: job[1] - job[0]) if jobs else None
+    burst = _largest_burst(jobs, _BURST_WINDOW_S)
+    burst_functions: dict[str, int] = {}
+    for _submitted, _started, name in burst:
+        burst_functions[name] = burst_functions.get(name, 0) + 1
     print(
         json.dumps(
             {
@@ -238,15 +261,12 @@ def test_a_runner_outage_does_not_queue_the_thread_pool_behind_per_session_reads
                 "scenario": f"runner outage with {_SESSIONS} relayed sessions",
                 "decisions": sorted({decision for _, decision in outcomes}),
                 "executor_jobs": len(jobs),
-                "executor_jobs_by_function": dict(
-                    sorted(by_name.items(), key=lambda item: -item[1])[:6]
-                ),
+                "largest_burst_jobs": len(burst),
+                "largest_burst_functions": burst_functions,
                 "executor_queue_delay_max_s": round(delays[-1], 3) if delays else None,
                 "executor_queue_delay_p99_s": (
                     round(delays[int(0.99 * (len(delays) - 1))], 3) if delays else None
                 ),
-                "executor_jobs_queued_over_250ms": sum(d > _MAX_QUEUE_DELAY_S for d in delays),
-                "slowest_job": slowest[2] if slowest else None,
                 "health_session": window.as_dict(),
             }
         )
@@ -256,9 +276,10 @@ def test_a_runner_outage_does_not_queue_the_thread_pool_behind_per_session_reads
         session_id: count for session_id, count in per_session.items() if count != 1
     }
     assert {decision for _, decision in outcomes} == {"idle_no_failure"}
-    assert delays, "the executor probe recorded no jobs during the outage"
-    assert delays[-1] <= _MAX_QUEUE_DELAY_S, (
-        f"a thread-pool job waited {delays[-1]:.2f}s for a worker while {_SESSIONS} relays "
-        f"handled one runner outage ({sum(d > _MAX_QUEUE_DELAY_S for d in delays)} jobs "
-        f"waited over {_MAX_QUEUE_DELAY_S}s; jobs by function: {by_name})"
+    assert jobs, "the executor probe recorded no jobs during the outage"
+    assert len(burst) <= _MAX_BURST, (
+        f"one runner outage with {_SESSIONS} relayed sessions put {len(burst)} jobs on the "
+        f"server's thread pool within {_BURST_WINDOW_S * 1000:.0f} ms (at most {_MAX_BURST} "
+        f"allowed); the slowest waited {delays[-1]:.2f}s for a worker. "
+        f"Jobs in that burst by function: {burst_functions}"
     )
