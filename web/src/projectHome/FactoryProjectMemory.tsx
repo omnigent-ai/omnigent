@@ -108,7 +108,7 @@ export function FactoryProjectMemory({
                 model={model}
                 aria-label="Memory entries"
                 className={WORKSPACE_FILE_TREE_CLASS}
-                style={FILE_TREE_THEME}
+                style={{ ...FILE_TREE_THEME, flex: 1, minHeight: 0 }}
               />
             </div>
           )}
