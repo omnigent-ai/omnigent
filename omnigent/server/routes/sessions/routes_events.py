@@ -4656,6 +4656,10 @@ def register_events_routes(
                     trigger="web_message",
                 )
             )
+            if forwarding_source_id is not None and not native_terminal_ready:
+                # The terminal isn't confirmed up: refused for a retry, not left to wait for it.
+                if await native_terminal(conv):
+                    await refuse_forwarding_unavailable()
         await unless_forward_unavailable(
             _ensure_runner_relay_ready(
                 session_id,

@@ -712,6 +712,8 @@ def _fake_runner(
     ending in a key of *faults* gets that answer instead."""
 
     def runner_api(request: httpx.Request) -> httpx.Response:
+        if request.method != "GET":
+            sent.append(json.loads(request.content or b"{}"))
         for ending, answer in (faults or {}).items():
             if request.url.path.endswith(ending):
                 return answer
@@ -722,7 +724,6 @@ def _fake_runner(
                 headers={"content-type": "text/event-stream"},
                 content=b'data: {"type": "session.heartbeat"}\n\n',
             )
-        sent.append(json.loads(request.content or b"{}"))
         return httpx.Response(202, json={"queued": True})
 
     runner = httpx.AsyncClient(transport=httpx.MockTransport(runner_api), base_url="http://runner")
@@ -1111,6 +1112,7 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
         "relay-fails",
         "agent-removed",
         "older-runtime",
+        "terminal-not-ready",
         "archived",
         "runner-not-connected",
     ],
@@ -1128,12 +1130,15 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
 
     env, sent, launched = manager, [], []
     stream = httpx.Response(200, headers={"content-type": "text/event-stream"})
+    # A current runner confirms the Lead's terminal is up once it's set up.
+    ready = {"session_init_protocol_version": 2, "terminal_ready": True}
     faults = {
+        "terminal-not-ready": {},  # Set up, but the runner doesn't confirm its terminal.
         "relay-fails": {"/stream": stream},  # The stream closes before its ready heartbeat.
         "agent-removed": {
             "/v1/sessions": httpx.Response(410, json={"error": "session_agent_missing"})
         },
-    }.get(lead, {})
+    }.get(lead, {"/v1/sessions": httpx.Response(201, json=ready)})
     runner = _fake_runner(monkeypatch, sent, faults)
     env.conversations.update_conversation(env.router, harness_override="claude-native")
     env.conversations.set_runner_id(env.router, "lead-runner")
