@@ -1261,7 +1261,7 @@ class PersistentTaskScheduler:
                 self._store.purge_deleted_tasks,
                 after=self._cleanup_cursor,
                 limit=self._batch_size,
-                **({"before_purge": self._on_purge} if self._on_purge is not None else {}),
+                **({"on_purged": self._on_purge} if self._on_purge is not None else {}),
             )
         except Exception:
             _logger.exception(

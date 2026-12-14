@@ -214,3 +214,80 @@ async def test_deleted_watcher_purge_stops_only_its_sandbox_once_behind_live_gat
             )
     finally:
         await scheduler.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teardown_fails", [False, True], ids=["success", "failure"])
+async def test_deleted_watcher_cleanup_runs_once_after_all_history_pages(
+    make: Any, teardown_fails: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    from sqlalchemy import event
+
+    from omnigent.server.scheduled import fire
+    from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+
+    app, _client, _project, _binding, watcher, fake = await _first_start(make)
+    tasks = app.state.scheduled_task_store
+    run_count = 3 * tasks._deleted_task_purge_batch_size + 1
+    for position in range(run_count):
+        tasks.create_run(uuid.uuid4().hex, watcher.id, "succeeded", position)
+    app.state.host_store.register_managed_host(
+        host_id=continued_sandbox_host_id(watcher.id, watcher.workspace_id),
+        name="history-watcher",
+        user_id=watcher.user_id,
+        token="test-token",
+        token_expires_at=int(time.time()) + 3600,
+        provider=fake.provider,
+        sandbox_id="sb-history",
+    )
+    tasks.update(watcher.id, state="deleted")
+    deps = _deps_for_app(app, fake=fake, startup=session_inputs(app))
+    executor = ClaimedRunExecutor(deps)
+    cleanup_calls: list[str] = []
+    cleanup_active = False
+
+    def cleanup(task: Any) -> None:
+        nonlocal cleanup_active
+        cleanup_calls.append(task.id)
+        cleanup_active = True
+        try:
+            fire.cleanup_deleted_watcher(deps, task)
+        finally:
+            cleanup_active = False
+
+    def database_fault(
+        _connection: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        if teardown_fails and cleanup_active and "FROM hosts" in statement:
+            raise RuntimeError("teardown database unavailable")
+
+    scheduler = PersistentTaskScheduler(
+        tasks,
+        executor.fire,
+        executor.recover,
+        on_purge=cleanup,
+    )
+    engine = app.state.host_store._engine
+    event.listen(engine, "before_cursor_execute", database_fault)
+    try:
+        for _ in range(8):
+            await scheduler._recover()
+            if tasks.get(watcher.id) is None:
+                break
+            assert cleanup_calls == []
+        assert tasks.get(watcher.id) is None
+        assert tasks.list_runs(watcher.id)[0] == []
+        await scheduler._recover()
+        await scheduler._recover()
+        assert cleanup_calls == [watcher.id]
+        assert fake.terminated == ([] if teardown_fails else ["sb-history"])
+        if teardown_fails:
+            assert "teardown database unavailable" in caplog.text
+    finally:
+        event.remove(engine, "before_cursor_execute", database_fault)
+        await scheduler.stop()

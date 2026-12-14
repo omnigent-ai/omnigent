@@ -46,7 +46,7 @@ class ScheduledTaskDispatchStore(Protocol):
         *,
         after: DeletedTaskCursor | None = None,
         limit: int = 100,
-        before_purge: Callable[[ScheduledTask], None] | None = None,
+        on_purged: Callable[[ScheduledTask], None] | None = None,
     ) -> DeletedTaskCursor | None:
         """Clean bounded run pages, returning progress within and across deleted tasks."""
         ...
