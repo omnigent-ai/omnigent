@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -25,7 +26,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+import omnigent.db.utils as db_utils
 import omnigent.server.routes.sessions as sessions_routes
+import omnigent.server.session_pull_requests as server_prs
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
@@ -227,7 +230,7 @@ def test_watch_returns_snapshot_of_accessible_sessions(
             snapshot = _recv_until(ws, {"snapshot"})
         selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
         print(f"updates tick: {len(selects)} SELECTs, {meter.checkouts} checkouts")
-        # Concurrent enrichments remain outside the serial read scope.
+        # The scoped reads reuse a connection; allow initialization reads.
         assert 1 <= meter.checkouts <= 7, (len(selects), meter.checkouts)
         # Allow the optional initialization reads seen in a standalone run.
         assert 1 <= len(selects) <= 15
@@ -254,6 +257,49 @@ def test_watch_returns_snapshot_of_accessible_sessions(
         if row["event_name"] == "session_updates" and row["attributes"].get("phase") == "connected"
     ]
     assert [row["user_id"] for row in connected] == [ALICE]
+
+
+def test_watched_row_reads_share_one_scope(
+    app: FastAPI, stores, comment_store: SqlAlchemyCommentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _seed_session(stores, owner=ALICE, title="watched")
+    conversation_store, agent_store, _ = stores
+    pull_requests = server_prs.open_store(conversation_store)
+    assert pull_requests is not None
+    observed: list[tuple[str, bool, int]] = []
+
+    def record(target: object, name: str, label: str) -> None:
+        original = getattr(target, name)
+
+        def read(*args: Any, **kwargs: Any) -> Any:
+            observed.append(
+                (label, db_utils._shared_read_sessions.get() is not None, threading.get_ident())
+            )
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, read)
+
+    record(conversation_store, "get_conversations", "sessions")
+    record(conversation_store, "list_child_conversation_ids_by_parent", "children")
+    record(agent_store, "get_many", "agents")
+    record(comment_store, "get_comments_fingerprints", "comments")
+    record(pull_requests, "summaries", "pull requests")
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_json({"type": "watch", "session_ids": [session_id]})
+        assert _recv_until(ws, {"snapshot"})["items"][0]["id"] == session_id
+
+    assert sorted(label for label, _, _ in observed) == [
+        "agents",
+        "children",
+        "comments",
+        "pull requests",
+        "sessions",
+    ]
+    assert all(in_scope for _, in_scope, _ in observed)
+    assert len({thread for _, _, thread in observed}) == 1
 
 
 def test_child_busy_rollup_flows_through_updates_stream(
@@ -1063,6 +1109,16 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
     assert items[never_imported]["pull_requests_synced"] is False
     assert items[fresh]["pull_requests_synced"] is True
     assert items[elsewhere]["pull_requests_synced"] is False
+    assert sorted(spy.requested) == sorted([never_imported, stale])
+
+    spy.requested.clear()
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_json({"type": "watch", "session_ids": [never_imported, fresh, stale, elsewhere]})
+        snapshot = _recv_until(ws, {"snapshot"})
+    assert len(snapshot["items"]) == 4
     assert sorted(spy.requested) == sorted([never_imported, stale])
 
 
