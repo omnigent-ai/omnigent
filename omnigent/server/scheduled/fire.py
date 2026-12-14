@@ -69,7 +69,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -84,7 +84,7 @@ from starlette.datastructures import Headers
 from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import debug_event, set_current_session_id
-from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
@@ -2363,11 +2363,19 @@ async def _continue_session(
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):
             raise
-        _logger.exception(
-            "scheduled fire: dispatch into continued session %s failed for task %s",
-            session_id,
-            task.id,
-        )
+        if _is_unreachable_session(exc):
+            _logger.warning(
+                "scheduled fire: continued session %s is unreachable for task %s: %s",
+                session_id,
+                task.id,
+                exc,
+            )
+        else:
+            _logger.exception(
+                "scheduled fire: dispatch into continued session %s failed for task %s",
+                session_id,
+                task.id,
+            )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
         await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
@@ -2447,7 +2455,9 @@ _APPROVAL_SKIPPING_VALUE_OPTIONS = frozenset(
 )
 
 
-def _launch_args_approval_skipping_mode(launch_args: Sequence[str]) -> str | None:
+def _launch_args_approval_skipping_mode(
+    launch_args: Sequence[str], *, harness: str | None = None
+) -> str | None:
     """Check original arguments first, then permission options using equals spellings."""
     options = list(launch_args)
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
@@ -2466,28 +2476,61 @@ def _launch_args_approval_skipping_mode(launch_args: Sequence[str]) -> str | Non
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
+    from omnigent.harness_aliases import canonicalize_harness
+
+    # An unresolved harness keeps the conservative policy check.
+    if canonicalize_harness(harness) in (
+        None,
+        "codex-native",
+    ) and _codex_effective_policy_skips_approval(options):
+        return "--ask-for-approval never"
     return None
 
 
-def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
+def _codex_effective_policy_skips_approval(options: Sequence[str]) -> bool:
+    """Whether Codex, reading *options* as it does at launch and resume, never asks.
+
+    This reuses Codex's own normalization, precedence and config decoding, so a legacy
+    Full Access profile counts too. Settings it can't read, whether conflicting or too
+    deeply nested to parse, count as skipping.
+    """
+    from omnigent.harnesses.codex_native.app_server import _codex_resume_permission_params
+    from omnigent.harnesses.codex_native.launch_args import codex_config_profile
+
+    try:
+        # A file profile's policy is only known at launch, so it can't be shown to ask.
+        if codex_config_profile(options) is not None:
+            return True
+        return dict(_codex_resume_permission_params(options)).get("approvalPolicy") == "never"
+    except (ValueError, RecursionError):
+        return True
+
+
+def launch_args_skip_approval(launch_args: Sequence[str], *, harness: str | None = None) -> bool:
     """Whether *launch_args* start a native CLI without an approval gate."""
-    return _launch_args_approval_skipping_mode(launch_args) is not None
+    return _launch_args_approval_skipping_mode(launch_args, harness=harness) is not None
 
 
-def session_approval_skipping_mode(conv: Conversation) -> str | None:
+def session_approval_skipping_mode(
+    conv: Conversation, *, agents_by_id: Mapping[str, Agent] | None = None
+) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
     The Claude label tracks the live mode, including switches made inside the
     CLI, so it wins over the launch flags it may have replaced. Without a live
     label, check every original argument first, then permission options using
-    the equals spelling, without inferring CLI-specific parsing rules.
+    the equals spelling, then Codex's own reading of its approval policy.
     """
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if claude_mode:
         return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
-    return _launch_args_approval_skipping_mode(getattr(conv, "terminal_launch_args", None) or ())
+    from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+    launch_args = getattr(conv, "terminal_launch_args", None) or ()
+    harness = _resolve_harness(conv, agents_by_id=agents_by_id) if launch_args else None
+    return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
 
 def _asks_for_approval(task: ScheduledTask) -> bool:
@@ -2520,6 +2563,7 @@ async def continued_session_problem(
     *,
     host_store: Any | None,
     permission_store: Any | None,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> tuple[str, str] | None:
     """Why ``conv`` cannot take *task*'s prompts, with an error code, or ``None`` if it can.
 
@@ -2533,6 +2577,7 @@ async def continued_session_problem(
         conv,
         host_store=host_store,
         permission_store=permission_store,
+        agents_by_id=agents_by_id,
     )
 
 
@@ -2552,13 +2597,23 @@ async def continued_fire_admission_problem(
 
     Reads only; nothing is written. The continued fire and the trigger check both call it.
     """
+    # One agent-row read serves both checks, as the continued fire's own admission does.
+    agent = (
+        await asyncio.to_thread(scoped_agent_row, deps.agent_store, task.agent_id)
+        if conv is not None and conv.agent_id == task.agent_id
+        else None
+    )
+    agents_by_id = {agent.id: agent} if agent is not None and agent.bundle_location else {}
     problem = await continued_session_problem(
-        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
+        task,
+        conv,
+        host_store=deps.host_store,
+        permission_store=deps.permission_store,
+        agents_by_id=agents_by_id,
     )
     if problem is not None:
         return ContinuedAdmissionProblem("session", *problem)
     assert conv is not None  # a missing session is refused by continued_session_problem
-    agent = await asyncio.to_thread(scoped_agent_row, deps.agent_store, task.agent_id)
     inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
     if inherited is not None:
         return ContinuedAdmissionProblem("permission", *inherited)
@@ -2599,6 +2654,7 @@ def check_continued_session(
     *,
     host_store: Any | None,
     permission_store: Any | None,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> tuple[str, str] | None:
     """Check a stored continuation from a worker, shared by firing and manager health."""
     if conv is None:
@@ -2615,7 +2671,7 @@ def check_continued_session(
     if conv.agent_id != task.agent_id:
         return "the session runs a different agent", "continued_session_incompatible"
     # A task without a mode wakes the session in whatever mode it is in.
-    session_mode = session_approval_skipping_mode(conv)
+    session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
     if session_mode is not None and _asks_for_approval(task):
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
@@ -4013,6 +4069,17 @@ async def _stop_unused_runner(
     await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
 
 
+class _SessionUnreachableError(RuntimeError):
+    """A continued session's runner cannot be reached or woken for this automation."""
+
+
+def _is_unreachable_session(exc: Exception) -> bool:
+    """Unreachable sessions are expected until the owner reconnects or wakes them."""
+    return isinstance(exc, _SessionUnreachableError) or (
+        isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_UNAVAILABLE
+    )
+
+
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
     if isinstance(exc, RunnerConnectRateLimited):
@@ -4162,7 +4229,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
             ):
                 # A sandbox automation's prompt never goes to a runner outside its
                 # sandbox, such as a local one a hostless session may have.
-                raise RuntimeError(f"session {conv.id} is not bound to the automation's sandbox")
+                raise _SessionUnreachableError(
+                    f"session {conv.id} is not bound to the automation's sandbox"
+                )
             runner_client, conv = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,
@@ -4178,7 +4247,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     else None
                 )
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
-                raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
+                raise _SessionUnreachableError(
+                    f"no runner can be reached or woken for session {conv.id}"
+                )
         await _send_prompt(deps, conv, runner_client, task)
 
     return _dispatch

@@ -121,6 +121,7 @@ from omnigent.inner.databricks_executor import (
 )
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
     harness_stderr_capture_enabled,
@@ -330,13 +331,14 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Pre-approve session self-management so it can run without an interactive prompt.
-# Automation mutations still require Omnigent's server-side human approval.
+#: Pre-approve session self-management and the unattended journal, timer and reminder
+# tools. Automation mutations still require Omnigent's server-side human approval.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
     "sys_session_compact",
     "sys_session_rename",
     "sys_scheduled_task_create",
     "sys_scheduled_task_update",
+    *UNPROMPTED_OMNIGENT_TOOLS,
 )
 
 #: Additionally pre-approved for an auto-harness Smart Routing session, whose
@@ -368,11 +370,34 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
     return (*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)
 
 
+def _user_prompted_tools(mcp_servers: _JsonObject) -> frozenset[str]:
+    """
+    Return the unprompted Omnigent tools the user's Codex config sets to ``prompt``.
+
+    No Omnigent release wrote such a setting into the user's config, so it is the user's
+    own choice rather than a stale generated table, which the generated config replaces.
+
+    :param mcp_servers: Source MCP inventory, e.g. ``{"omnigent": {"tools":
+        {"sys_timer_set": {"approval_mode": "prompt"}}}}``.
+    :returns: Tool names, e.g. ``frozenset({"sys_timer_set"})``.
+    """
+    server = mcp_servers.get("omnigent")
+    tools = server.get("tools") if isinstance(server, dict) else None
+    if not isinstance(tools, dict):
+        return frozenset()
+    return frozenset(
+        name
+        for name in UNPROMPTED_OMNIGENT_TOOLS
+        if isinstance(tools.get(name), dict) and tools[name].get("approval_mode") == "prompt"
+    )
+
+
 def _codex_mcp_server_config_section(
     bridge_dir: Path,
     python_executable: str | None = None,
     *,
     routed_spawns: bool = False,
+    prompted: Collection[str] = (),
 ) -> str:
     """
     Build the generated Codex MCP server TOML section.
@@ -384,6 +409,7 @@ def _codex_mcp_server_config_section(
         :data:`sys.executable`.
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
         which pre-approves the cross-harness redirect tools too.
+    :param prompted: Tools to keep at ``prompt``, from :func:`_user_prompted_tools`.
     :returns: TOML text for ``[mcp_servers.omnigent]`` and its
         framework-managed tool approvals.
     """
@@ -398,7 +424,8 @@ def _codex_mcp_server_config_section(
     ]
     args_toml = ", ".join(json.dumps(a) for a in args)
     approvals = "\n".join(
-        f'[mcp_servers.omnigent.tools.{tool}]\napproval_mode = "approve"\n'
+        f"[mcp_servers.omnigent.tools.{tool}]\n"
+        f'approval_mode = "{"prompt" if tool in prompted else "approve"}"\n'
         for tool in framework_approved_tools(routed_spawns=routed_spawns)
     )
     relay_data_dir = native_bridge_common.native_bridge_data_dir()
@@ -1042,7 +1069,10 @@ def _inject_mcp_server_config(
         document["mcp_servers"] = servers
     updated = tomlkit.dumps(document).rstrip()
     section = _codex_mcp_server_config_section(
-        bridge_dir, python_executable, routed_spawns=routed_spawns
+        bridge_dir,
+        python_executable,
+        routed_spawns=routed_spawns,
+        prompted=_user_prompted_tools(mcp_servers),
     )
     rendered = f"{updated}\n\n{section}" if updated else section
     _write_private_config(config_path, rendered)

@@ -414,6 +414,8 @@ export interface TicketCardStatus {
     | null;
   agents_total: number | null;
   agents_total_capped: boolean | null;
+  /** The stall clock the board scanner reads, or null when the card can't stall; older servers omit it. */
+  stall?: { idle_since: number; after_s: number } | null;
 }
 
 export interface Ticket {
@@ -661,6 +663,7 @@ export const factoryKeys = {
       viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
   ticketOwnerReload: (projectId: string, ticketId: string) =>
@@ -693,7 +696,7 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
-/** One owner-managed Slack channel link for a Factory project. */
+/** One Slack channel link; private watcher fields are present only for the project owner. */
 export interface SlackLink {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
@@ -707,7 +710,7 @@ export interface SlackLink {
   channel_id: string;
   team_id: string | null;
   channel_name: string | null;
-  linked_by: string | null;
+  linked_by?: string | null;
   linked_at: number;
 }
 
@@ -715,6 +718,20 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+export interface ProjectConnections {
+  object: "project.connections";
+  configured_count: number;
+  configured_count_more: boolean;
+  source_scan_complete: boolean;
+  sources: {
+    provider: "jira" | "linear" | "github" | "pagerduty";
+    automation_count: number;
+    states: string[];
+  }[];
+  slack_count: number;
+  slack_count_more: boolean;
 }
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
@@ -869,8 +886,14 @@ export function listFactoryMergedPrs(
   );
 }
 
-export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
+export function rebuildFactoryMergedPrs(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<FactoryPrBuild> {
+  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), {
+    method: "POST",
+    signal,
+  });
 }
 
 export function listFactoryLineStats(
@@ -933,7 +956,17 @@ export async function getFactoryOptInSettings(projectId: string): Promise<Factor
   }
 }
 
-/** One page of Slack channels linked to a Factory project (owner only). */
+/** Sanitized provider and Slack counts for any project reader. */
+export async function getProjectConnections(projectId: string): Promise<ProjectConnections | null> {
+  try {
+    return await request(projectPath(projectId, "/factory/connections"));
+  } catch (error) {
+    if (factoryFilesUnsupported(error)) return null;
+    throw error;
+  }
+}
+
+/** One page of Slack channels; watcher internals are returned only to the project owner. */
 export function listSlackLinks(
   projectId: string,
   after: string | null = null,
@@ -1400,6 +1433,8 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /** The role's own saved permission mode; null when it inherits one. */
+  saved_permission_mode?: string | null;
   retired: { retired_at: number; reason: string } | null;
 }
 
