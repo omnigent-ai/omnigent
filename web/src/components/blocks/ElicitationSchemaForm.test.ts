@@ -218,6 +218,16 @@ describe("empty string answers", () => {
     expect(isComplete(fields, { answer: "", nonempty: "" })).toBe(false);
     expect(toContent(fields, { answer: "", optional: "" })).toEqual({ answer: "", optional: "" });
   });
+
+  it("measures Unicode length in code points", () => {
+    const unicode = schemaFields({
+      properties: { text: { type: "string", minLength: 1, maxLength: 1 } },
+      required: ["text"],
+    });
+    expect(isComplete(unicode, { text: "😀" })).toBe(true);
+    expect(isComplete(unicode, { text: "😀a" })).toBe(false);
+    expect(isComplete(unicode, { text: "" })).toBe(false);
+  });
 });
 
 describe("values the server must never receive", () => {

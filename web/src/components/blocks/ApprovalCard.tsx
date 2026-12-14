@@ -169,6 +169,7 @@ function extractOptionLabels(schema: Record<string, unknown>): string[] {
   if (Array.isArray((answer as Record<string, unknown>).enumNames)) return [];
   const enumValues = (answer as Record<string, unknown>).enum;
   if (!Array.isArray(enumValues)) return [];
+  if (enumValues.some((value) => typeof value !== "string" || value.length === 0)) return [];
   return enumValues.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 

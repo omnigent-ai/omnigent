@@ -879,6 +879,66 @@ describe("ApprovalCard — Codex MCP persistence choices", () => {
 });
 
 describe("ApprovalCard — MCP multi-select", () => {
+  it("lets an optional choice be cleared without sending it", () => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_optional"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            note: { type: "string", default: "ready" },
+            tier: { type: "string", enum: ["basic", "pro"] },
+          },
+        }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    const tier = screen.getByRole("combobox", { name: "tier" });
+    fireEvent.change(tier, { target: { value: "value:pro" } });
+    fireEvent.change(tier, { target: { value: "" } });
+    const button = screen.getByRole("button", { name: "Submit" });
+    expect(button).not.toBeDisabled();
+    fireEvent.click(button);
+    expect(submit).toHaveBeenCalledWith("elic_optional", "accept", { note: "ready" });
+  });
+
+  it.each([
+    {
+      type: "string",
+      oneOf: [
+        { const: "", title: "Empty" },
+        { const: "a", title: "A" },
+      ],
+      default: "",
+    },
+    { type: "string", enum: ["", "a"], default: "" },
+  ])("distinguishes the empty string choice from the placeholder", (answer) => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_empty"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{ type: "object", properties: { answer }, required: ["answer"] }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    expect(screen.getByRole("combobox", { name: /answer/i })).toHaveValue("value:");
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(submit).toHaveBeenCalledWith("elic_empty", "accept", { answer: "" });
+  });
+
   it("submits the selected values as an array", () => {
     const submit = vi.fn();
     render(
@@ -979,7 +1039,9 @@ describe("ApprovalCard — MCP multi-select", () => {
         onSubmit={submit}
       />,
     );
-    fireEvent.change(screen.getByRole("combobox", { name: /tier/i }), { target: { value: "pro" } });
+    fireEvent.change(screen.getByRole("combobox", { name: /tier/i }), {
+      target: { value: "value:pro" },
+    });
     fireEvent.click(screen.getByRole("checkbox", { name: "Beta" }));
     fireEvent.click(screen.getByRole("button", { name: "Submit" }));
     expect(submit).toHaveBeenCalledWith("elic_titled", "accept", { tier: "pro", channels: ["b"] });
@@ -1001,7 +1063,7 @@ describe("ApprovalCard — MCP multi-select", () => {
         response={null}
       />,
     );
-    expect(screen.getByRole("option", { name: "Beta" })).toHaveValue("b");
+    expect(screen.getByRole("option", { name: "Beta" })).toHaveValue("value:b");
   });
 });
 

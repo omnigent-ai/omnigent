@@ -199,8 +199,9 @@ export function isComplete(fields: SchemaField[], answers: ElicitationDraft): bo
       if (Array.isArray(choices) && !choices.includes(value)) return false;
       if (Array.isArray(oneOf) && !titledOptions(oneOf).some((option) => option.value === value))
         return false;
-      if (typeof minLength === "number" && value.length < minLength) return false;
-      if (typeof maxLength === "number" && value.length > maxLength) return false;
+      const length = Array.from(value).length;
+      if (typeof minLength === "number" && length < minLength) return false;
+      if (typeof maxLength === "number" && length > maxLength) return false;
       return true;
     }
     if (typeof value === "boolean") return true;
@@ -284,7 +285,7 @@ export function ElicitationSchemaForm({ fields, onSubmit, onReject }: Elicitatio
   const [answers, setAnswers] = useState<ElicitationDraft>(() =>
     Object.fromEntries(fields.map((field) => [field.name, initialValue(field)])),
   );
-  const set = (name: string, value: ElicitValue) =>
+  const set = (name: string, value: ElicitValue | undefined) =>
     setAnswers((prev) => ({ ...prev, [name]: value }));
   // Two pending cards can both ask for "branch"; a bare field name would give
   // them the same DOM id and point every label at the first card's input.
@@ -353,12 +354,14 @@ export function ElicitationSchemaForm({ fields, onSubmit, onReject }: Elicitatio
                 required={required}
                 aria-required={required}
                 aria-describedby={describedBy}
-                value={String(value ?? "")}
-                onChange={(e) => set(name, e.target.value)}
+                value={value === undefined ? "" : `value:${String(value)}`}
+                onChange={(e) =>
+                  set(name, e.target.value === "" ? undefined : e.target.value.slice(6))
+                }
               >
                 <option value="">Choose…</option>
                 {options.map((option, index) => (
-                  <option key={option} value={option}>
+                  <option key={option} value={`value:${option}`}>
                     {enumLabel(prop, index, option)}
                   </option>
                 ))}
