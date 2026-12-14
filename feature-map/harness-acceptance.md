@@ -123,7 +123,7 @@ no harness-specific tests exist. No passing per-harness results are implied.
 | `auth-recovery` | — | No shared auth-renewal probe. Reuse the owning harness credential tests; distinguish injected rotation from real elapsed expiry. For sandboxed Claude SDK and terminals, `tests/inner/test_claude_worker_containment.py` uses a real CLI and synthetic provider; it does not prove live-provider authentication. |
 | `approvals` | `policy_allow`, `policy_deny`, `policy_ask` | Supported policy paths through the chosen transport; Chat/Inbox presentation and post-decision continuation need their own evidence. |
 | `steering-queue` | — | No shared probe. Map the harness-specific steer/queue scenarios from Composer and Native harnesses. |
-| `compaction` | — | No shared probe. Use the Composer compaction recipe and the harness's supported entry points. |
+| `compaction` | — | No shared probe. Use the Composer compaction recipe, [agent-requested self-compaction](./session-orchestration.md#driving-it-with-the-repro-environment), and the harness's supported entry points. |
 | `images` | — | No shared probe. Attachment UI alone does not establish delivery to a real harness/model. |
 | `fork` | `fork_replay` | Copied-history use through server/runner; fork dialog, alternate targets and parent isolation need the Sessions recipe. |
 | `mcp` | `omnigent_mcp` | Read-only relay tool for supported natives; Settings inventory alone is not a tool-execution check. |

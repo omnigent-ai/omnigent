@@ -12,6 +12,7 @@ import re
 import shlex
 import urllib.error
 import urllib.request
+import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
@@ -93,6 +94,7 @@ from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -132,7 +134,7 @@ _SOURCE_ID_MAX_CHARS = 256
 _REPLAY_MAX_RECORDS = 500
 _REPLAY_POST_TIMEOUT_SECONDS = 5.0
 _REPLAY_DEADLINE_SECONDS = 30.0
-_DELTA_FLUSH_INTERVAL_SECONDS = 0.05
+_DELTA_FLUSH_INTERVAL_SECONDS = 0.2
 _DELTA_FLUSH_CHAR_THRESHOLD = 8 * 1024
 # Transient output can be discarded because completed items are persisted
 # separately. Bound queued text so a slow relay cannot create hours of lag.
@@ -248,6 +250,9 @@ _CODEX_TOOL_REQUEST_USER_INPUT_METHOD = "item/tool/requestUserInput"
 _CODEX_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD = "item/commandExecution/requestApproval"
 _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD = "item/fileChange/requestApproval"
 _CODEX_PERMISSIONS_REQUEST_APPROVAL_METHOD = "item/permissions/requestApproval"
+_CODEX_FILE_CHANGE_PATCH_UPDATED_METHOD = "item/fileChange/patchUpdated"
+# Events wait on user-message recovery, so a hung resume would hold back the turn's approvals.
+_USER_MESSAGE_RECOVERY_TIMEOUT_SECONDS = _SUBSCRIBE_RESUME_TIMEOUT_SECONDS
 _CODEX_EXEC_COMMAND_APPROVAL_METHOD = "execCommandApproval"
 _CODEX_APPLY_PATCH_APPROVAL_METHOD = "applyPatchApproval"
 _CODEX_SERVER_REQUEST_RESOLVED_METHOD = "serverRequest/resolved"
@@ -780,6 +785,10 @@ class _CodexForwarderState:
     posted_tool_calls: set[str] = field(default_factory=set)
     # User shell commands whose input was mirrored at item start.
     started_user_shell_items: set[str] = field(default_factory=set)
+    # Unfinished file changes by item id, as (item/started params, item with the latest patch).
+    pending_file_changes: dict[str, tuple[_JsonObject, _JsonObject]] = field(default_factory=dict)
+    # Turns whose user message a started tool call already tried to recover.
+    user_message_recovery_turns: set[str] = field(default_factory=set)
     partial_text_by_turn: dict[str, list[_PartialTextBuffer]] = field(default_factory=dict)
     _anon_item_counters: dict[tuple[str, str], int] = field(default_factory=dict)
     completed_plan_text_by_turn: dict[str, str] = field(default_factory=dict)
@@ -1879,7 +1888,7 @@ class _OutputTextDeltaCoalescer:
         :param client: HTTP client for Omnigent event posts.
         :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
         :param flush_interval_seconds: Maximum buffering delay in
-            seconds, e.g. ``0.05``.
+            seconds, e.g. ``0.2``.
         :param flush_char_threshold: Character threshold that triggers
             an immediate flush, e.g. ``8192``.
         """
@@ -3107,6 +3116,8 @@ async def supervise_forwarder(
                 if isinstance(result, BaseException)
                 and not isinstance(result, asyncio.CancelledError)
             ]
+            # A rate limit can't hold up shutdown; undelivered durable events are dead-lettered.
+            _mark_closing(ap_client)
             # Child lanes run first: their queued handlers use the shared tracker.
             for close in (
                 forwarder_state.close_child_streams,
@@ -4297,10 +4308,18 @@ async def _handle_event(
                 if event_state is not None and isinstance(item_id := item.get("id"), str):
                     event_state.started_user_shell_items.add(item_id)
         elif isinstance(item, dict) and item.get("type") == "commandExecution":
-            call_id = await _post_tool_call_item(client, route_session_id, params, item)
-            if call_id is not None and event_state is not None:
-                event_state.note_tool_call_posted(call_id)
+            await _post_started_tool_call(client, route_session_id, params, item, event_state)
+        elif (
+            isinstance(item, dict) and item.get("type") == "fileChange" and event_state is not None
+        ):
+            _note_started_file_change(event_state, params, item)
         return
+    if method == _CODEX_FILE_CHANGE_PATCH_UPDATED_METHOD:
+        if event_state is not None:
+            _note_file_change_patch(event_state, params)
+        return
+    if method == _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD:
+        await _post_file_change_before_its_approval(client, route_session_id, event, event_state)
     if method == _CODEX_SERVER_REQUEST_RESOLVED_METHOD:
         # Resolve on the session the elicitation was published on (a child
         # thread when is_child), not the parent — otherwise a child-thread
@@ -6552,15 +6571,18 @@ async def _post_codex_elicitation_request(
     server-side (keeping the approval card alive) and can collect a
     verdict that landed between attempts via the server's pre-resolved
     tombstone. Retries transport errors and 5xx responses within the
-    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget; 2xx and 4xx
+    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget. A 429 means a
+    rate limiter refused the request before the server took it, so it is
+    waited out inside the same budget (``Retry-After`` as a floor, then a
+    jittered backoff that grows) and sent again. Other 2xx and 4xx
     responses are final.
 
     :param client: HTTP client for Omnigent hook posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param event: Codex JSON-RPC request envelope.
     :returns: The final hook response, or ``None`` when the retry budget
-        ran out — the caller leaves the native request unanswered, as
-        before.
+        ran out, a rate limit included — the caller leaves the native
+        request unanswered rather than answer for the user.
     """
     url = f"/v1/sessions/{url_component(session_id)}/hooks/codex-elicitation-request"
     timeout = httpx.Timeout(
@@ -6574,7 +6596,10 @@ async def _post_codex_elicitation_request(
         response: httpx.Response | None = None
         attempt_started = loop.time()
         try:
-            response = await client.post(url, json=event, timeout=timeout)
+            response = await wait_out_rate_limits(
+                lambda: client.post(url, json=event, timeout=timeout),
+                budget_s=max(0.0, deadline - loop.time()),
+            )
         except httpx.HTTPError:
             _logger.warning(
                 "Codex elicitation hook POST failed; retrying: method=%s",
@@ -6582,6 +6607,16 @@ async def _post_codex_elicitation_request(
                 exc_info=True,
             )
         held_s = loop.time() - attempt_started
+        if response is not None and response.status_code == 429:
+            # Still limited when the budget ran out: the request never reached the user,
+            # so nobody may be answered for. A decline would reach Codex as "rejected
+            # by user".
+            _logger.warning(
+                "Codex elicitation hook still rate limited after waiting; the request did "
+                "not reach the user: method=%s",
+                event.get("method"),
+            )
+            return None
         if response is not None and response.status_code < 500:
             return response
         if response is not None:
@@ -7675,6 +7710,8 @@ async def _handle_completed_item_inner(
         return
     if item_type in _TOOL_ITEM_TYPES:
         if item_type == "fileChange":
+            if forwarder_state is not None and isinstance(file_change_id := item.get("id"), str):
+                forwarder_state.pending_file_changes.pop(file_change_id, None)
             await _observe_file_change(
                 file_observer_bridge_dir if file_observer_bridge_dir is not None else bridge_dir,
                 item,
@@ -8808,7 +8845,10 @@ async def _ensure_user_message_posted(
     if codex_client is None or thread_id is None:
         return
     try:
-        response = await codex_client.request("thread/resume", {"threadId": thread_id})
+        response = await asyncio.wait_for(
+            codex_client.request("thread/resume", {"threadId": thread_id}),
+            timeout=_USER_MESSAGE_RECOVERY_TIMEOUT_SECONDS,
+        )
     except asyncio.CancelledError:
         raise
     except Exception:  # degrade to current behavior on resume failure.
@@ -8963,6 +9003,124 @@ async def _post_agent_message(
         message_id=_completed_streaming_message_id(params, item, "agentMessage"),
         source_id=source_id or _source_id(params, item),
     )
+
+
+def _note_started_file_change(
+    forwarder_state: _CodexForwarderState, params: _JsonObject, item: _JsonObject
+) -> None:
+    """
+    Remember a started file change until its approval or completion.
+
+    Its call is not posted at ``item/started``: Codex can start a file change before listing its
+    changes and stream them as ``item/fileChange/patchUpdated``, so the patch is only final once
+    Codex asks to apply it.
+
+    :param forwarder_state: Mutable forwarder state.
+    :param params: Codex ``item/started`` params.
+    :param item: The started item, e.g. ``{"type": "fileChange", "id": "call_1", "changes": []}``.
+    :returns: None.
+    """
+    item_id = item.get("id")
+    if isinstance(item_id, str) and item_id:
+        forwarder_state.pending_file_changes[item_id] = (params, item)
+
+
+def _note_file_change_patch(forwarder_state: _CodexForwarderState, params: _JsonObject) -> None:
+    """
+    Merge a streamed patch into its unfinished file change, replacing changes by path.
+
+    :param forwarder_state: Mutable forwarder state.
+    :param params: Codex ``item/fileChange/patchUpdated`` params, e.g.
+        ``{"threadId": "thr_1", "turnId": "turn_1", "itemId": "call_1", "changes": [...]}``.
+    :returns: None.
+    """
+    item_id = params.get("itemId")
+    changes = params.get("changes")
+    if not isinstance(item_id, str) or not item_id or not isinstance(changes, list):
+        return
+    started_params, item = forwarder_state.pending_file_changes.get(
+        item_id,
+        (
+            {"threadId": params.get("threadId"), "turnId": params.get("turnId")},
+            {"type": "fileChange", "id": item_id, "changes": []},
+        ),
+    )
+    previous_changes = item.get("changes")
+    by_path = {
+        change.get("path"): change
+        for change in (previous_changes if isinstance(previous_changes, list) else [])
+        if isinstance(change, dict)
+    }
+    by_path.update({change.get("path"): change for change in changes if isinstance(change, dict)})
+    forwarder_state.pending_file_changes[item_id] = (
+        started_params,
+        {**item, "changes": list(by_path.values())},
+    )
+
+
+async def _post_file_change_before_its_approval(
+    client: httpx.AsyncClient,
+    session_id: str,
+    event: CodexMessage,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Post a file change's call before its approval is forwarded.
+
+    The approval names only the item, so its diff is posted to history first. A file change
+    whose start was not seen or that has listed no changes is posted at its completion instead.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param event: Codex ``item/fileChange/requestApproval`` request, e.g.
+        ``{"id": 7, "params": {"itemId": "call_1"}}``.
+    :param forwarder_state: Mutable forwarder state, or ``None`` in tests.
+    :returns: None.
+    """
+    params = event.get("params")
+    item_id = params.get("itemId") if isinstance(params, dict) else None
+    if forwarder_state is None or not isinstance(item_id, str):
+        return
+    pending = forwarder_state.pending_file_changes.pop(item_id, None)
+    if pending is None or not pending[1].get("changes"):
+        return
+    started_params, item = pending
+    await _post_started_tool_call(client, session_id, started_params, item, forwarder_state)
+
+
+async def _post_started_tool_call(
+    client: httpx.AsyncClient,
+    session_id: str,
+    params: _JsonObject,
+    item: _JsonObject,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Post an unfinished item's function call after its turn's user message.
+
+    The live ``userMessage`` can be missed on a fresh thread, and a command or file change can be
+    the turn's first posted item, so without recovery its call would land above the request. Each
+    recovery is a ``thread/resume``, so a turn gets one try rather than one per call.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param params: Codex ``item/started`` params.
+    :param item: The item, e.g. ``{"type": "fileChange", "changes": [...]}``.
+    :param forwarder_state: Mutable forwarder state, or ``None`` in tests.
+    :returns: None.
+    """
+    turn_id = _turn_id_from_payload(params)
+    if (
+        forwarder_state is None
+        or not turn_id
+        or turn_id not in forwarder_state.user_message_recovery_turns
+    ):
+        if forwarder_state is not None and turn_id:
+            forwarder_state.user_message_recovery_turns.add(turn_id)
+        await _ensure_user_message_posted(client, session_id, params, forwarder_state)
+    call_id = await _post_tool_call_item(client, session_id, params, item)
+    if call_id is not None and forwarder_state is not None:
+        forwarder_state.note_tool_call_posted(call_id)
 
 
 async def _post_tool_call_item(
@@ -10767,8 +10925,17 @@ async def _post_session_event_inner(
             reason,
         )
         return _PostResult(response=None, rejection_reason=reason)
+    rate_limit = _rate_limit_gate(client)
     attempt = 0
     while max_attempts is None or attempt < max_attempts:
+        # A rate limit holds back every post on this client, not just the one it hit; check
+        # again after each wait, since another post's 429 can extend it meanwhile.
+        while (rate_limit_wait := rate_limit.remaining_s()) > 0:
+            if not _waits_out_rate_limits(client, max_attempts):
+                # A one-shot post (a streaming delta, a replay) or a shutdown flush doesn't
+                # wait; an undelivered durable event goes to the dead letters.
+                return _PostResult(response=None)
+            await _wait_at_gate(client, rate_limit_wait)
         attempt += 1
         try:
             if timeout is None:
@@ -10808,11 +10975,79 @@ async def _post_session_event_inner(
         # connection could have an old failure misattributed to a later,
         # unrelated idle-watchdog stall.
         note_native_post_success()
+        if response.status_code < 400:
+            rate_limit.reset()
+        elif response.status_code == 429 and _waits_out_rate_limits(client, max_attempts):
+            # The server didn't take the event: it waits at the gate without using
+            # up an attempt, so a bounded event isn't dropped during a rate limit.
+            wait = rate_limit.record_rate_limit(response)
+            _logger.warning(
+                "Codex session event rate limited; session=%s type=%s next_retry_s=%.3f",
+                session_id,
+                event_type,
+                wait,
+            )
+            attempt -= 1
+            continue
+        elif response.status_code == 429:
+            # A one-shot post or a shutdown flush doesn't wait out the limit it just hit.
+            rate_limit.record_rate_limit(response)
+            return _PostResult(response=response)
         if _post_response_is_final(response, attempt, max_attempts):
             return _PostResult(response=response)
         _log_unbounded_post_retry(event_type, session_id, attempt, response=response)
-        await _sleep(_post_retry_delay(attempt))
+        await _sleep(_post_retry_delay(attempt, response))
     return _PostResult(response=None)
+
+
+# One gate per Omnigent client: every post a forwarder makes shares the server's rate limit.
+_RATE_LIMIT_GATES: weakref.WeakKeyDictionary[httpx.AsyncClient, RateLimitGate] = (
+    weakref.WeakKeyDictionary()
+)
+# Set once a client's forwarder is shutting down: its posts no longer wait out a rate limit.
+_CLOSING_CLIENTS: weakref.WeakKeyDictionary[httpx.AsyncClient, asyncio.Event] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _closing_event(client: httpx.AsyncClient) -> asyncio.Event:
+    """Return the event set when *client*'s forwarder starts shutting down."""
+    closing = _CLOSING_CLIENTS.get(client)
+    if closing is None:
+        closing = _CLOSING_CLIENTS[client] = asyncio.Event()
+    return closing
+
+
+def _mark_closing(client: httpx.AsyncClient) -> None:
+    """Stop *client*'s posts waiting out a rate limit, waking any that are waiting now."""
+    _closing_event(client).set()
+
+
+def _waits_out_rate_limits(client: httpx.AsyncClient, max_attempts: int | None) -> bool:
+    """Whether a post waits at the rate-limit gate rather than giving up while it is closed."""
+    closing = _CLOSING_CLIENTS.get(client)
+    return max_attempts != 1 and (closing is None or not closing.is_set())
+
+
+async def _wait_at_gate(client: httpx.AsyncClient, seconds: float) -> None:
+    """Wait out a rate limit, returning early when the forwarder starts shutting down."""
+    waits = [
+        asyncio.ensure_future(_sleep(seconds)),
+        asyncio.ensure_future(_closing_event(client).wait()),
+    ]
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for wait in waits:
+            wait.cancel()
+
+
+def _rate_limit_gate(client: httpx.AsyncClient) -> RateLimitGate:
+    """Return the rate-limit gate shared by every session-event post on *client*."""
+    gate = _RATE_LIMIT_GATES.get(client)
+    if gate is None:
+        gate = _RATE_LIMIT_GATES[client] = RateLimitGate()
+    return gate
 
 
 def _post_response_is_final(
@@ -10938,15 +11173,20 @@ def _should_retry_post_status(status_code: int) -> bool:
     return status_code in _POST_RETRY_STATUS_CODES
 
 
-def _post_retry_delay(attempt: int) -> float:
+def _post_retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
     """
     Return the retry delay for a failed Omnigent event POST attempt.
 
+    A rate limit's ``Retry-After`` is a floor; every wait is jittered so
+    sessions limited together don't retry together.
+
     :param attempt: One-based failed attempt number, e.g. ``1``.
+    :param response: The retryable response, or ``None`` for a transport failure.
     :returns: Delay in seconds before the next attempt.
     """
     exponent = min(max(0, attempt - 1), 32)
-    return min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    backoff = min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    return retry_wait_seconds(response, backoff=backoff)
 
 
 def _turn_id_from_payload(payload: object) -> str | None:

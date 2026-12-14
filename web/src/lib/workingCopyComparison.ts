@@ -5,9 +5,12 @@
 // module holds the comparison views, the user-facing texts, and the decision of
 // which base a session shows.
 
+import { comparisonPatchDiffsEnabled } from "@/lib/capabilities";
 import { Code, ConnectError } from "@connectrpc/connect";
 
+import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import type { WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
+import type { ComparisonPatchPage } from "@/lib/workspaceApi";
 import { type RevisionField, type RevisionSpec, sameRevisions } from "@/lib/customComparison";
 import { workspacePathInRepository } from "@/lib/repositoryFolder";
 import type { WorkingCopyBaseIntent } from "@/lib/workingCopyBasePreference";
@@ -232,6 +235,10 @@ interface ListedComparison {
   files: Map<string, ComparedFile>;
   /** The folder relative to the workspace the files were listed in; empty for the workspace. */
   repository: string;
+  /** The host and root the session's views showed when it was listed; empty when unknown. */
+  workspace: string;
+  /** Both sides are commits, so the host can answer the patch between them. */
+  patchable: boolean;
 }
 
 /** The latest listings by session and comparison, newest last; old ones go past the limit. */
@@ -254,11 +261,19 @@ function remember(sessionId: string, id: string, listed: ListedComparison): void
   }
 }
 
-/** Forget a session's listings, as when its workspace moves; its reads then list again. */
+/**
+ * Forget a session's listings and the patches read for them, as when its workspace moves;
+ * its reads then list again. Another workspace can hold the same commits and folder.
+ */
 export function forgetListedComparisons(sessionId: string): void {
   const prefix = JSON.stringify([sessionId]).slice(0, -1) + ",";
   for (const key of [...listedComparisons.keys()]) {
     if (key.startsWith(prefix)) listedComparisons.delete(key);
+  }
+  for (const [key, patch] of [...comparisonPatches]) {
+    if (!key.startsWith(prefix)) continue;
+    patch.controller.abort();
+    comparisonPatches.delete(key);
   }
 }
 
@@ -325,6 +340,7 @@ export function branchPointListingFrom(
   listedAt: number,
   spec: RevisionSpec | null = null,
   repository = "",
+  workspace = "",
 ): BranchPointListing | null {
   const base = response.base;
   if (!base) return null;
@@ -370,6 +386,9 @@ export function branchPointListingFrom(
     headOid: snapshotCommit ?? base.head,
     files,
     repository,
+    workspace,
+    // A live working-copy listing's head side is the working tree, not a commit.
+    patchable: !(headIsWorkingCopy && !snapshot),
   });
   return {
     kind: "comparison",
@@ -407,12 +426,18 @@ export async function fetchBranchPointListing(
     signal,
     spec = null,
     repository = "",
+    workspace = "",
+    nestedRepositories,
   }: {
     refresh?: boolean;
     signal?: AbortSignal;
     spec?: RevisionSpec | null;
     /** A folder relative to the workspace, such as a worktree; empty lists the workspace. */
     repository?: string;
+    /** The session's host and root as its views report them, which names the listing's patch. */
+    workspace?: string;
+    /** How a snapshot holding a nested repository answers; as one entry by default. */
+    nestedRepositories?: NestedRepositoryHandling;
   } = {},
 ): Promise<BranchPointListing> {
   let response: ListWorkingCopyChangesResponse;
@@ -422,13 +447,21 @@ export async function fetchBranchPointListing(
       comparisonRequest(spec),
       signal,
       repository,
+      nestedRepositories,
     );
   } catch (error) {
     const problem = repository && !signal?.aborted ? folderProblemFrom(error) : null;
     if (problem) return { kind: "unavailable", problem };
     throw error;
   }
-  const listing = branchPointListingFrom(sessionId, response, Date.now(), spec, repository);
+  const listing = branchPointListingFrom(
+    sessionId,
+    response,
+    Date.now(),
+    spec,
+    repository,
+    workspace,
+  );
   if (!listing) return { kind: "unavailable", problem: { reason: "git_failed", transient: true } };
   return listing;
 }
@@ -556,11 +589,8 @@ export async function fetchComparisonFileText(
   if (!listed) throw new ComparisonFileError("comparison_expired");
   const file = listed.files.get(path);
   if (!file) throw new ComparisonFileError("not_in_comparison");
-  if (file.problem) throw new ComparisonFileError(file.problem);
-  if (file.baseKind === "submodule" || file.workingKind === "submodule") {
-    throw new ComparisonFileError("submodule");
-  }
-  if (file.binary) throw new ComparisonFileError("binary");
+  const textless = textlessReason(file);
+  if (textless) throw new ComparisonFileError(textless);
   try {
     const { repository } = listed;
     const before = await blobText(
@@ -596,6 +626,170 @@ export async function fetchComparisonFileText(
   } catch (error) {
     throw fileReadError(error);
   }
+}
+
+/** Why a listed file has no text to diff, as a submodule or binary file; null when it has. */
+function textlessReason(file: ComparedFile): string | null {
+  if (file.problem) return file.problem;
+  if (file.baseKind === "submodule" || file.workingKind === "submodule") return "submodule";
+  return file.binary ? "binary" : null;
+}
+
+// ── A listed comparison's patch ─────────────────────────────────────────────
+
+/** Files of one comparison's patch, read page by page once and shared by every file's load. */
+class ComparisonPatch {
+  private readonly patches = new Map<string, string | null>();
+  private readonly waiting = new Map<string, Set<(patch: string | null) => void>>();
+  private done = false;
+  readonly controller = new AbortController();
+  private readonly read: (
+    startAfter: string,
+    signal: AbortSignal,
+  ) => Promise<ComparisonPatchPage | null>;
+
+  private readonly onFlagOff: () => void;
+
+  constructor(
+    read: (startAfter: string, signal: AbortSignal) => Promise<ComparisonPatchPage | null>,
+    onFlagOff: () => void,
+  ) {
+    this.read = read;
+    this.onFlagOff = onFlagOff;
+    void this.readAll();
+  }
+
+  /** The file's patch; null when it has none to give, and the file is read whole instead. */
+  patchFor(path: string, signal?: AbortSignal): Promise<string | null> {
+    if (this.patches.has(path)) return Promise.resolve(this.patches.get(path)!);
+    if (this.done) return Promise.resolve(null);
+    return new Promise((resolve, reject) => {
+      const waiters = this.waiting.get(path) ?? new Set();
+      this.waiting.set(path, waiters);
+      const onAbort = () => {
+        waiters.delete(resolve);
+        reject(signal!.reason);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      waiters.add((patch) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(patch);
+      });
+    });
+  }
+
+  private settle(path: string, patch: string | null): void {
+    this.patches.set(path, patch);
+    for (const resolve of this.waiting.get(path) ?? []) resolve(patch);
+    this.waiting.delete(path);
+  }
+
+  private async readAll(): Promise<void> {
+    let startAfter = "";
+    const asked = new Set([startAfter]);
+    try {
+      // Each page starts after the last file of the one before.
+      /* oxlint-disable no-await-in-loop */
+      do {
+        const page = await this.read(startAfter, this.controller.signal);
+        if (page === null || page.files.length === 0) break;
+        for (const file of page.files) this.settle(file.path, file.patch);
+        startAfter = page.nextStartAfter;
+        // A cursor asked before would read the same pages again, without end.
+        if (asked.has(startAfter)) break;
+        asked.add(startAfter);
+        // Read at each page: turned off, the rest is read whole, and a later load reads afresh.
+        if (startAfter && !comparisonPatchDiffsEnabled()) {
+          this.onFlagOff();
+          break;
+        }
+      } while (startAfter);
+      /* oxlint-enable no-await-in-loop */
+    } catch {
+      // The files not read yet are read whole, as on a host without the patch.
+    } finally {
+      this.done = true;
+      for (const path of [...this.waiting.keys()]) this.settle(path, null);
+    }
+  }
+}
+
+/**
+ * Recent comparisons' patches, newest last, by session, the listing's two commits, its
+ * workspace and folder, and the whitespace setting. A comparison's id can outlive its head
+ * commit, as a clean working copy's does when HEAD moves, so the commits name the patch; two
+ * workspaces can hold the same commits and folder, so the workspace does too.
+ */
+const comparisonPatches = new Map<string, ComparisonPatch>();
+const COMPARISON_PATCH_LIMIT = 4;
+
+/**
+ * One file's patch in a listed comparison, from the host's patch between its two commits.
+ * The first file asked for starts reading the whole patch, page by page, for all of them.
+ *
+ * :returns: Null when the file is read whole instead: the listing's head is the working
+ *     tree, the host doesn't serve the patch or refused it, the file's patch is over its
+ *     limit or isn't UTF-8, or Git shows no change for it.
+ */
+export async function fetchComparisonFilePatch(
+  sessionId: string,
+  comparisonId: string,
+  path: string,
+  ignoreWhitespace: boolean,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const listed = listedComparisons.get(listingKey(sessionId, comparisonId));
+  const source = workspaceSidebarSource();
+  const file = listed?.files.get(path);
+  // A file with no text keeps its message, as a submodule's patch would parse as text.
+  if (!listed?.patchable || !file || textlessReason(file) || !source.readComparisonPatch) {
+    return null;
+  }
+  const { baseOid, headOid, repository, workspace } = listed;
+  const key = JSON.stringify([
+    sessionId,
+    baseOid,
+    headOid,
+    workspace,
+    repository,
+    ignoreWhitespace,
+  ]);
+  let patch = comparisonPatches.get(key);
+  if (!patch) {
+    const read = source.readComparisonPatch;
+    const created: ComparisonPatch = new ComparisonPatch(
+      (startAfter, patchSignal) =>
+        read(
+          sessionId,
+          { base: baseOid, head: headOid, startAfter, ignoreWhitespace },
+          patchSignal,
+          repository,
+        ),
+      () => {
+        if (comparisonPatches.get(key) === created) comparisonPatches.delete(key);
+      },
+    );
+    patch = created;
+    comparisonPatches.set(key, patch);
+    while (comparisonPatches.size > COMPARISON_PATCH_LIMIT) {
+      const [oldestKey, oldest] = comparisonPatches.entries().next().value!;
+      oldest.controller.abort();
+      comparisonPatches.delete(oldestKey);
+    }
+  }
+  const text = await patch.patchFor(path, signal);
+  // An empty patch, e.g. a whitespace change with whitespace ignored, has nothing to parse.
+  return text ? text : null;
+}
+
+/** Forget every comparison's patch, for tests. */
+export function resetComparisonPatchesForTests(): void {
+  for (const patch of comparisonPatches.values()) patch.controller.abort();
+  comparisonPatches.clear();
 }
 
 // ── What the user reads ────────────────────────────────────────────────────

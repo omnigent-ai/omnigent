@@ -1,5 +1,6 @@
 // Summary journeys guard source limits, UTC windows and refusal after cached private values.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { chooseSummaryWindow } from "@/test/summaryWindow";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -92,12 +93,12 @@ it("opens supported Highlights without inventing prototype totals", async () => 
   expect(within(daily).getByRole("cell", { name: "$12.34" })).toBeVisible();
   expect(within(daily).getByRole("cell", { name: "3" })).toBeVisible();
   expect(screen.getAllByRole("combobox")).toHaveLength(1);
-  fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+  chooseSummaryWindow(screen.getByLabelText("Window"), 30);
   expect(await within(daily).findByRole("cell", { name: "$45.67" })).toBeVisible();
   expect(await within(daily).findByRole("cell", { name: "9" })).toBeVisible();
   expect(within(highlights).getByText(/Last 30 days, through today/)).toBeVisible();
   fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
-  expect(screen.getByLabelText("Window")).toHaveValue("30");
+  expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
   expect(screen.getByText(/Last 30 days, through yesterday/)).toBeVisible();
   expect(await screen.findByText("2025-11-08 to 2025-12-07 UTC")).toBeVisible();
   expect(
@@ -106,7 +107,32 @@ it("opens supported Highlights without inventing prototype totals", async () => 
   expect(within(highlights).getAllByText("2025-11-09 to 2025-12-08 UTC")).toHaveLength(2);
   fireEvent.click(screen.getByRole("link", { name: "Highlights" }));
   expect(daily).toBeVisible();
-  expect(screen.getByLabelText("Window")).toHaveValue("30");
+  expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
+});
+
+it("picks the window from its labelled dropdown with the keyboard", async () => {
+  serve();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  render(summaryView(client, LEVEL_READ, true, "kpis"));
+  fireEvent.click(screen.getByRole("link", { name: "Highlights" }));
+  const highlights = screen.getByRole("region", { name: "Highlights" });
+  expect(await within(highlights).findByText(/Last 7 days, through today/)).toBeVisible();
+  const trigger = screen.getByRole("combobox", { name: "Window" });
+  expect(trigger).toHaveTextContent("Last 7 days");
+
+  fireEvent.keyDown(trigger, { key: "Enter" });
+  const menu = await screen.findByRole("listbox");
+  // Uses popper positioning rather than trigger-aligned positioning.
+  expect(menu).toHaveAttribute("data-align-trigger", "false");
+  expect(
+    within(menu)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["Last 7 days", "Last 30 days"]);
+  fireEvent.keyDown(within(menu).getByRole("option", { name: "Last 30 days" }), { key: "Enter" });
+
+  expect(await within(highlights).findByText(/Last 30 days, through today/)).toBeVisible();
+  expect(trigger).toHaveTextContent("Last 30 days");
 });
 
 it("keeps one readable source when the other fails without filling missing daily values", async () => {
@@ -300,7 +326,7 @@ it("keeps paged role and ticket allocations within their generation and shared w
   expect(await within(panel).findByRole("rowheader", { name: roleId(3) })).toBeVisible();
   expect(within(panel).getByText("$120.00")).toBeVisible();
   expect(requests.filter(({ url }) => url.pathname.endsWith("/identities"))).toHaveLength(1);
-  fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+  chooseSummaryWindow(screen.getByLabelText("Window"), 30);
   await waitFor(() =>
     expect(
       requests.some(
@@ -318,7 +344,7 @@ it("keeps paged role and ticket allocations within their generation and shared w
   const reads = requests.length;
   fireEvent.click(screen.getByRole("link", { name: "Spend breakdown" }));
   expect(within(panel).getByRole("rowheader", { name: roleId(12) })).toBeVisible();
-  expect(screen.getByLabelText("Window")).toHaveValue("30");
+  expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
   expect(requests).toHaveLength(reads);
   rendered.rerender(summaryView(client, LEVEL_EDIT));
   expect(builds).toBe(0);
@@ -334,7 +360,7 @@ it("keeps paged role and ticket allocations within their generation and shared w
   fireEvent.click(within(panel).getByRole("button", { name: "Build" }));
   expect(await within(panel).findByText(/Build is not allowed/)).toBeVisible();
   expect(within(panel).getByRole("rowheader", { name: roleId(13) })).toBeVisible();
-  fireEvent.change(screen.getByLabelText("Window"), { target: { value: "7" } });
+  chooseSummaryWindow(screen.getByLabelText("Window"), 7);
   expect(await within(panel).findByRole("rowheader", { name: roleId(13) })).toBeVisible();
   expect(builds).toBe(2);
 });
@@ -382,7 +408,7 @@ it.each([
     expect(await screen.findByText(/Reload the page to check access again/)).toBeVisible();
     expect(screen.queryAllByText(money)).toHaveLength(0);
     const reads = vi.mocked(fetch).mock.calls.length;
-    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+    chooseSummaryWindow(screen.getByLabelText("Window"), 30);
     rendered.unmount();
     render(view());
     expect(screen.getByText(/Reload the page to check access again/)).toBeVisible();

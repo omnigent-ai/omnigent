@@ -15,8 +15,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _settle_undelivered_native_input,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.mark.asyncio
@@ -169,6 +171,75 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
     )
     assert [p["pending_id"] for p in pending_inputs.snapshot_for(conv.id)] == [newer]
     pending_inputs.resolve(conv.id, newer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_delivery", [True, False], ids=["saved_delivery", "flag_off"])
+async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded(
+    db_uri: str, saved_delivery: bool
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Test",
+        labels={"omnigent.wrapper": "claude-native-ui", STARTUP_LABEL: "ready"},
+    )
+    awaiting_id = "a" * 32
+    later_id = "b" * 32
+    for stable_id, text in ((awaiting_id, "awaiting echo"), (later_id, "later message")):
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": text}],
+                        user_authored=True,
+                    ),
+                    stable_id=stable_id,
+                    status="incomplete",
+                )
+            ],
+        )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "later message"}],
+            },
+            "response_id": "resp_native",
+            "source_id": "native:later-record:0",
+        },
+    )
+
+    with recorded_statements(db_uri) as statements:
+        assert await _persist_external_conversation_item(
+            conv.id, conv, body, store, saved_echo_waits=saved_delivery
+        )
+
+    reads = statements[: statements.index("BEGIN IMMEDIATE")]
+    item_reads = [sql for sql in reads if sql.lstrip().startswith("SELECT conversation_items.")]
+    # The retry lookup, the pending list, and restore's recheck of each row it recorded;
+    # classifying the held input reuses those rows.
+    assert len(item_reads) == 4
+    items = store.list_items(conv.id).data
+    echoed = [item for item in items if item.response_id == "resp_native"]
+    assert [item.status for item in echoed] == ["completed"]
+    errors = [item for item in items if item.type == "error"]
+    if not saved_delivery:
+        # As before saved-message delivery: the jumped-over input is reported undelivered now.
+        assert len(errors) == 1
+        assert pending_inputs.snapshot_for(conv.id) == []
+        assert store.list_pending_inputs(conv.id) == []
+        return
+    assert errors == []
+    # The input still awaiting its own echo stays queued.
+    [awaiting] = pending_inputs.snapshot_for(conv.id)
+    assert [item.id for item in store.list_pending_inputs(conv.id)] == [awaiting_id]
+    pending_inputs.resolve(conv.id, awaiting["pending_id"])
 
 
 @pytest.mark.asyncio

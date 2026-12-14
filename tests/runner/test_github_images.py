@@ -32,6 +32,11 @@ GHES_PR_URL = f"https://{GHES}/example-org/example-repo/pull/7"
 GHES_ASSET = f"https://{GHES}/user-attachments/assets/0f1e2d3c-aaaa"
 ASSET = "https://github.com/user-attachments/assets/0f1e2d3c-aaaa-bbbb-cccc-000000000001"
 SIGNED = "https://private-user-images.githubusercontent.com/1/2-x.png?jwt=eyJ.secret.sig"
+# Where github.com now redirects an attachment: its user-asset bucket, signed with S3 credentials.
+S3_SIGNED = (
+    "https://github-production-user-asset-6210df.s3.amazonaws.com/1/2-x.png"
+    "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=secret"
+)
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 JPEG = b"\xff\xd8\xff" + b"\x00" * 64
 GIF = b"GIF89a" + b"\x00" * 64
@@ -218,15 +223,22 @@ def test_a_fragment_is_dropped_before_the_check_and_never_fetched(fake: FakeGitH
 # Redirects and where the token goes.
 
 
-def test_the_token_goes_only_on_the_first_request_to_the_pr_host(fake: FakeGitHub) -> None:
-    transport = Transport(_redirect(SIGNED), _image())
+@pytest.mark.parametrize(
+    "signed",
+    [SIGNED, S3_SIGNED],
+    ids=["private-user-images", "user-asset-bucket"],
+)
+def test_the_token_goes_only_on_the_first_request_to_the_pr_host(
+    fake: FakeGitHub, signed: str
+) -> None:
+    transport = Transport(_redirect(signed), _image())
 
     assert _read(ASSET, transport).data == PNG
 
     first, second = transport.seen
     assert first.headers["authorization"] == f"token {TOKEN}"
     assert first.headers["accept-encoding"] == "identity"
-    assert str(second.url) == SIGNED
+    assert str(second.url) == signed
     assert "authorization" not in second.headers
     assert fake.calls == []
 
@@ -267,6 +279,11 @@ def test_an_enterprise_attachment_redirects_to_its_hosts_signed_images(
         "https://github.com/storage/user/1/a.png",
         f"https://media.{GHES}/user/1/a.png",
         "https://raw.githubusercontent.com/a.png",
+        # Only GitHub's own user-asset bucket, by its exact name.
+        "https://github-production-user-asset-6210df.s3.amazonaws.com.example.net/a.png",
+        "https://example-bucket.s3.amazonaws.com/a.png",
+        "https://s3.amazonaws.com/github-production-user-asset-6210df/a.png",
+        "http://github-production-user-asset-6210df.s3.amazonaws.com/a.png",
         "/example-org/example-repo/issues/1",
         # Back to github.com: another asset, or the same one with a query.
         "https://github.com/user-attachments/assets/0f1e2d3c-aaaa-bbbb-cccc-000000000002",
@@ -310,11 +327,14 @@ def test_a_relative_redirect_on_the_signed_image_host_is_followed_without_the_to
     assert "authorization" not in followed.headers
 
 
+@pytest.mark.parametrize(
+    "signed", [SIGNED, S3_SIGNED], ids=["private-user-images", "user-asset-bucket"]
+)
 def test_an_enterprise_redirect_to_github_coms_signed_images_is_refused(
-    fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+    fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch, signed: str
 ) -> None:
     monkeypatch.setenv("GH_HOST", GHES)
-    transport = Transport(_redirect(SIGNED))
+    transport = Transport(_redirect(signed))
 
     assert _refusal(lambda: _read(GHES_ASSET, transport, pr_url=GHES_PR_URL)) == (
         "host_not_allowed"
@@ -804,7 +824,7 @@ def test_a_pr_on_a_host_the_user_never_set_up_reads_nothing_and_sends_no_token(
     monkeypatch.setattr(github, "_gh_active_token", lambda _root, host: lookups.append(host))
     transport = Transport()
 
-    with pytest.raises(ValueError, match="Sign in to this GitHub host with gh"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         _read(GHES_ASSET, transport, pr_url=GHES_PR_URL)
 
     assert fake.calls == []

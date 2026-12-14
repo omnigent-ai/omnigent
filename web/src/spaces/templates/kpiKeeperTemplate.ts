@@ -800,21 +800,21 @@ const PAGE_SCRIPT = `
   function theWatch() { return newestWatch(store.watches); }
   const mine = (coll, w) => [...store[coll].values()].filter((d) => w && d.value.watch_id === w.id);
   const primaryOf = (w) => mine("series", w)[0] || null;
+  // A waiting task's session asks the person; Answer shows that session's own question there.
+  const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
   // A task of an already-triaged change is retired: never waiting, so never offered to answer.
   const changeTriaged = (t) => {
     const ch = t.value.change_id && store.changes.get(t.value.change_id);
     return !!ch && ["ignored", "dismissed"].includes(ch.value.status);
   };
   const waiting = (t) =>
-    !changeTriaged(t) && NEEDS.includes(t.value.status);
+    !changeTriaged(t) && pendingInput.taskWaits(t, NEEDS.includes(t.value.status));
   // A change with tasks that still wait cannot be triaged from under them.
   const linkedWaiting = (changeId) =>
     mine("tasks", theWatch()).filter(
       (t) => t.value.change_id === changeId && waiting(t),
     );
   const waitingTasks = (w) => mine("tasks", w).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
-  // A waiting task's session asks the person; Answer shows that session's own question there.
-  const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
     getTasks: (w) => mine("tasks", w), getRelated: (t) => t.value.change_id && store.changes.get(t.value.change_id),
     waiting, rel, openSessionBtn, detailsBox, pending: pendingInput,
@@ -1046,7 +1046,7 @@ const PAGE_SCRIPT = `
           v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null),
         h("h2", { style: "margin-top:6px" }, v.title),
         v.description ? md(v.description, "sub") : null),
-      stepper(v.stage),
+      running ? null : stepper(v.stage),
       running ? renderWatching(w) : renderPre(w),
     ];
   }

@@ -1,4 +1,4 @@
-import type { ServerInfo } from "./capabilities";
+import { getCachedServerInfo, subscribeServerInfo, type ServerInfo } from "./capabilities";
 
 export const SERVER_INFO_OFFLINE_FALLBACK: ServerInfo = {
   accounts_enabled: false,
@@ -65,5 +65,29 @@ export function createBootServerInfo(
   return {
     initial: withBootTimeout(settled, SERVER_INFO_OFFLINE_FALLBACK, timeoutMs),
     settled,
+  };
+}
+
+/**
+ * Feed *setInfo* the boot probe's answer, then every later one (a retry that
+ * replaces a failed probe's fallback). When the boot probe settles it applies
+ * the current cache, so a retry that already answered isn't undone.
+ *
+ * @param settled - The boot probe.
+ * @param setInfo - Receives each server info to render with.
+ * @returns A function that stops following.
+ */
+export function followServerInfo(
+  settled: Promise<ServerInfo>,
+  setInfo: (info: ServerInfo) => void,
+): () => void {
+  let following = true;
+  const unsubscribe = subscribeServerInfo(setInfo);
+  void settled.then((resolved) => {
+    if (following) setInfo(getCachedServerInfo() ?? resolved);
+  });
+  return () => {
+    following = false;
+    unsubscribe();
   };
 }

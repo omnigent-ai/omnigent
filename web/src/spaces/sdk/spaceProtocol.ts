@@ -37,6 +37,9 @@ export const SPACE_LIMITS = {
   /** Consecutive failed polls after which a watch reports `stale` instead of `reconnecting`. */
   watchStaleAfterFailures: 3,
   maxListLimit: 100,
+  /** Tickets per page; a ticket row is long enough that the 64 KiB message cap bounds this. */
+  maxTicketListLimit: 50,
+  defaultTicketListLimit: 20,
   maxIdentifierLength: 64,
   /** Characters an app may put in a New session prompt; the prompt travels in the page URL. */
   maxSessionPromptLength: 6000,
@@ -47,7 +50,7 @@ export const SPACE_LIMITS = {
   maxJsonNodes: 16_384,
 } as const;
 
-export type SpaceCapability = "data.read" | "data.write" | "sessions.read";
+export type SpaceCapability = "data.read" | "data.write" | "sessions.read" | "tickets.read";
 
 export const SPACE_DATA_METHODS = [
   "data.v1.get",
@@ -69,6 +72,16 @@ export const SPACE_SESSION_METHODS = [
   "sessions.v1.pendingInput",
   "sessions.v1.showPendingInput",
 ] as const;
+/**
+ * `tickets.v1.summary` and `tickets.v1.list` read a Factory project's tickets as the viewer. They
+ * need `tickets.read`. A call names its project with `projectId`; without one, the project whose
+ * Home tab shows the space is read, and the host refuses the call with `UNSUPPORTED` when there is
+ * neither. Results carry only overview fields.
+ */
+export const SPACE_TICKET_METHODS = ["tickets.v1.summary", "tickets.v1.list"] as const;
+/** The characters and length a space may use to name a Factory project. */
+// `.` and `..` would be path segments in the project route, so they are never IDs.
+export const SPACE_PROJECT_ID_PATTERN = /^(?!\.\.?$)[A-Za-z0-9_.:-]{1,128}$/;
 /**
  * Open an Omnigent page. They need no capability: the page is one the viewer could open by
  * URL, nothing starts until the viewer acts on it, and the host opens it only right after a
@@ -107,11 +120,17 @@ export const SPACE_UI_METHODS = ["ui.v1.selection"] as const;
 
 export type SpaceDataMethod = (typeof SPACE_DATA_METHODS)[number];
 export type SpaceSessionMethod = (typeof SPACE_SESSION_METHODS)[number];
+export type SpaceTicketMethod = (typeof SPACE_TICKET_METHODS)[number];
 export type SpaceNavigationMethod = (typeof SPACE_NAVIGATION_METHODS)[number];
 export type SpaceAgentMethod = (typeof SPACE_AGENT_METHODS)[number];
 export type SpaceUiMethod = (typeof SPACE_UI_METHODS)[number];
 export type SpaceMethod =
-  SpaceDataMethod | SpaceSessionMethod | SpaceNavigationMethod | SpaceAgentMethod | SpaceUiMethod;
+  | SpaceDataMethod
+  | SpaceSessionMethod
+  | SpaceTicketMethod
+  | SpaceNavigationMethod
+  | SpaceAgentMethod
+  | SpaceUiMethod;
 
 /** The capability a published revision must hold for each method; `null` when none is needed. */
 export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null> = {
@@ -124,6 +143,8 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
   "sessions.v1.list": "sessions.read",
   "sessions.v1.pendingInput": "sessions.read",
   "sessions.v1.showPendingInput": "sessions.read",
+  "tickets.v1.summary": "tickets.read",
+  "tickets.v1.list": "tickets.read",
   "navigation.v1.newSession": null,
   "navigation.v1.openSession": null,
   "navigation.v1.newAutomation": null,
@@ -218,7 +239,7 @@ export const SPACE_FRAME_ERROR_DETAILS = {
   /** The frame never said hello, so its SDK never connected. */
   connect_timeout: [],
   /** The viewer declined to let the space read their sessions. */
-  consent_declined: ["sessions_read"],
+  consent_declined: ["sessions_read", "tickets_read"],
   /** The host closed the frame's port after too many invalid messages. */
   protocol_violations: ["protocol_violations"],
 } as const satisfies Record<string, readonly string[]>;
@@ -266,10 +287,22 @@ export interface SpaceInitContext {
   colorScheme: "light" | "dark";
   /** A template preview: data lives in memory and actions are off. Older hosts omit it. */
   preview?: boolean;
+  /** Off screen when the frame connects; a later change follows as a `ui.visibility` event. Older hosts omit it. */
+  hidden?: boolean;
   /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
   cachedReads?: SpaceCachedRead[];
   /** The app's look when the frame connects; a change follows as a `ui.theme` event. Older hosts omit it. */
   theme?: SpaceTheme;
+  /**
+   * True when ticket calls can be answered here: the space is a Factory project's Home and holds
+   * `tickets.read`. The project itself is never named to the frame.
+   */
+  ticketsAvailable?: boolean;
+  /**
+   * True when the space holds `tickets.read` and the host can read a project the space names
+   * itself. The viewer still decides per project; no project is named to the frame.
+   */
+  ticketProjectsAvailable?: boolean;
 }
 
 /** The app's look as a frame applies it: its scheme and the values of the design tokens (`--omni-*`). */
@@ -347,12 +380,18 @@ export interface SpacePendingInputItem {
   since: number;
 }
 
-/** The sessions waiting for the viewer's answer changed, after `sessions.v1.pendingInput` subscribed. */
+/**
+ * The sessions waiting for the viewer's answer changed, after `sessions.v1.pendingInput` subscribed.
+ * `answered` names the sessions among the previous report's that the viewer answered (the host's
+ * sidebar still lists them with nothing waiting). A session that left for any other reason, such
+ * as scrolling out of the loaded window, is not named.
+ */
 export interface SpacePendingInputEventMessage {
   v: typeof SPACE_PROTOCOL_VERSION;
   kind: "event";
   event: "sessions.pendingInput";
   items: SpacePendingInputItem[];
+  answered: string[];
 }
 
 /**
@@ -365,6 +404,17 @@ export interface SpacePendingInputClosedMessage {
   event: "sessions.pendingInputClosed";
   token: string;
   answered: boolean;
+}
+
+/**
+ * Sent after `sessions.pendingInputClosed` once the space has had a chance to redraw and the host
+ * confirmed focus remained in the space frame: asks the SDK to restore focus to the opener.
+ */
+export interface SpacePendingInputFocusMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.pendingInputFocus";
+  token: string;
 }
 
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;
@@ -386,12 +436,25 @@ export interface SpaceSessionsConsentMessage {
   pending: boolean;
 }
 
+/**
+ * Whether Omnigent keeps the frame off screen (`hidden`), to show it again later without loading
+ * it anew. While it does, the frame's polls wait; they run once it shows again.
+ */
+export interface SpaceVisibilityMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "ui.visibility";
+  hidden: boolean;
+}
+
 export type SpaceHostMessage =
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage
+  | SpaceVisibilityMessage
   | SpacePendingInputEventMessage
   | SpacePendingInputClosedMessage
+  | SpacePendingInputFocusMessage
   | SpaceSessionsConsentMessage
   | SpaceThemeMessage;
 
@@ -424,10 +487,66 @@ export interface SpaceSessionListRequest {
   after?: string;
 }
 
+/** A Factory ticket as a space with `tickets.read` sees it: the overview's fields only. */
+export interface SpaceTicket {
+  id: string;
+  /** The ticket's display number, or null when the project has none. */
+  number: number | null;
+  title: string;
+  stageId: string;
+  /** Whether the ticket waits for an answer or sign-off from a person. */
+  needsInput: boolean;
+  /** When the ticket last changed, in Unix seconds. */
+  updatedAt: number;
+  /**
+   * The role the ticket is assigned to. A retired role still counts as assigned; free-text
+   * assignees are never shared, since they can be a person's email.
+   */
+  assignee: SpaceTicketAssignee | null;
+  /** Whether the viewer owns the ticket. False when the viewer or the owner is unknown. */
+  ownedByViewer: boolean;
+  /**
+   * A key that groups tickets by owner without naming the owner. It is stable only while this page
+   * load lasts, so do not store it in records; null when the ticket has no owner.
+   */
+  ownerKey: string | null;
+}
+
+/** A Factory role, the agent identity a ticket is assigned to. */
+export interface SpaceTicketAssignee {
+  id: string;
+  name: string;
+}
+
+/** One stage of the bound project's board, with how many tickets it holds. */
+export interface SpaceTicketStage {
+  id: string;
+  name: string;
+  /** How an end stage finishes its tickets; null on an active stage. */
+  outcome: "done" | "cancelled" | null;
+  /** Tickets in the stage, exact up to a cap; null when the server could not count them. */
+  count: number | null;
+  /** True when `count` stopped at the cap, so the stage holds more tickets. */
+  more: boolean;
+}
+
+export interface SpaceTicketSummary {
+  stages: SpaceTicketStage[];
+}
+
+export interface SpaceTicketPage {
+  items: SpaceTicket[];
+  nextCursor: string | null;
+}
+
 export function isSpaceNavigationMethod(value: unknown): value is SpaceNavigationMethod {
   return (
     typeof value === "string" && (SPACE_NAVIGATION_METHODS as readonly string[]).includes(value)
   );
+}
+
+export function isSpaceTicketMethod(value: unknown): value is SpaceTicketMethod {
+  return typeof value === "string" && (SPACE_TICKET_METHODS as readonly string[]).includes(value);
 }
 
 export function isSpaceMethod(value: unknown): value is SpaceMethod {

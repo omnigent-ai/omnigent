@@ -115,7 +115,11 @@ it.each([
         // Only the list's own read writes it, so the reply's list is never shown.
         return page([two, { ...two, url: "https://github.com/example/stale/pull/9" }]);
       }
-      expect(JSON.parse(String(init.body))).toEqual({ url: one, action: "remove" });
+      expect(JSON.parse(String(init.body))).toEqual({
+        url: one,
+        action: "remove",
+        reply: "association",
+      });
       return new Response(
         JSON.stringify({ object: "session.github.info", available: true, prs: [two] }),
         { status: 200 },

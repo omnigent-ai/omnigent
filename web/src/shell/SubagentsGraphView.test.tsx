@@ -46,7 +46,9 @@ vi.mock("@/hooks/useAgentCosts", async (importOriginal) => ({
   ...(await importOriginal<typeof UseAgentCostsModule>()),
   useAgentCosts: () => ({ data: agentCosts.current }),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(),
 }));
 

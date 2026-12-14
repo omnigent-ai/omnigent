@@ -1,6 +1,6 @@
 # Automation sharing
 
-An automation's owner can share it with users and groups at Read access. Each
+An automation's owner can share it with users and groups as Viewers. Each
 run's session is then shared with them, and a continue-session automation keeps
 its one session's sharing in step with the automation's list. The session's own
 share dialog warns its owner when an automation manages that session's sharing.
@@ -12,7 +12,7 @@ runs' sessions in their own Omnigent Automation folder.
 - `share-action`: Share appears on an automation's detail page and in its row's
   ⋯ and right-click menus only when the server advertises
   `scheduled_task_sharing`, the server is not single-user, and the viewer owns
-  the automation.
+  the automation. The server refuses sharing a Factory manager, even with Factory off.
 - `share-dialog`: Share opens the same dialog as session sharing, titled Share
   this automation. It lists grantees by display name, with the user or group ID
   beside a name that differs, and adds or removes one at a time. Loading and
@@ -20,8 +20,8 @@ runs' sessions in their own Omnigent Automation folder.
 - `load-error`: when the grants list fails to load, the automation and session
   dialogs say they couldn't load who has access, with the server's message,
   instead of No grants yet.
-- `read-only`: Read is the only level. Rows and the add form show a fixed Read,
-  with no level picker.
+- `read-only`: Viewer is the only role. Rows and the add form show a fixed
+  Viewer, with no role picker.
 - `no-public`: there is no General access, Copy link or Open in mobile app.
 - `refusals`: the server's message appears under the form when it refuses a
   grant (the owner, `__public__` or a reserved ID; a sharing-policy refusal) or a
@@ -68,7 +68,8 @@ runs' sessions in their own Omnigent Automation folder.
   copy is paused like the original.). A copy of a finite schedule with no runs
   left says so (Its schedule has no runs left.); otherwise the toast says to pause
   or delete the original so they don't both run. A refused clone shows the
-  server's reason in a toast and stays put.
+  server's reason in a toast and stays put. Factory managers cannot be cloned,
+  even with Factory off.
 - `palette-automation-list`: with `quick_pick_palette` on (off by default), the
   Automations list offers its actions in ⌘K on Your automations: New automation…,
   an Automations filter setting (All, Active, Paused) while the filter tabs show,
@@ -116,6 +117,12 @@ runs' sessions in their own Omnigent Automation folder.
   only where sharing applies. Delete stays on its button, which deletes without
   asking (`web/src/components/scheduled/AutomationPaletteCommands.test.tsx`,
   `tests/e2e_ui/scheduled/test_quick_pick_automation_commands.py`).
+  Factory Slack watchers are an exception: list actions for the current watcher
+  or a displaced watcher awaiting cleanup open read-only details. Editing, sharing,
+  deletion and state changes stay unavailable there; use Connections to manage
+  the link. An ordinary or unbound task keeps its usual palette actions. The stored
+  watcher ownership journey in `web/src/projectHome/FactorySmokeJourneys.test.tsx`
+  covers this distinction.
 
 ## How to get to it (user POV)
 
@@ -189,7 +196,7 @@ uses, because the session Share button is disabled on a local server.
   the creation time a clone keeps. Run
   them with plain `uv run --no-sync pytest`.
 - **Detail page and row menu, manually:** as alice, open an automation you own
-  and choose Share. Add bob: he appears with Read, and the dialog offers no level
+  and choose Share. Add bob: he appears as Viewer, and the dialog offers no role
   picker or General access. Add `__public__`: the refusal appears under the form.
   Remove bob. Repeat from the row's ⋯ menu and right-click menu. With sharing off
   (`OMNIGENT_SHARING_MODE=off`), Share is disabled with its tooltip in both places.

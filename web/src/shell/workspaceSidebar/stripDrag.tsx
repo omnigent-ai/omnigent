@@ -95,6 +95,8 @@ export function StripDragContext({
   const latestDragOut = useRef(dragOut);
   latestDragOut.current = dragOut;
   const stopFollowing = useRef<(() => void) | null>(null);
+  // A drag given up as its release went unseen: it ends as Escape would, dropping nothing.
+  const abandoned = useRef(false);
   // dnd-kit reports no end when the strip unmounts mid-drag, as on a session switch: stop
   // following the pointer and tell the drop target the drag is over.
   useEffect(
@@ -107,6 +109,7 @@ export function StripDragContext({
     [],
   );
   const endDrag = () => {
+    abandoned.current = false;
     travel.current = null;
     setDragging(false);
     stopFollowing.current?.();
@@ -120,13 +123,37 @@ export function StripDragContext({
     if (!latestDragOut.current) return;
     const key = String(active.id);
     pointer.current = { key, point: null };
+    // The mouse drag ends only on a release its document sees. One it never sees, as the button
+    // comes up in another app, would leave the tab following the pointer: end it as Escape would.
+    const mouseDrag = activatorEvent instanceof MouseEvent;
+    const ownerDocument =
+      activatorEvent.target instanceof Node ? activatorEvent.target.ownerDocument : document;
+    const abandon = () => {
+      if (abandoned.current) return;
+      abandoned.current = true;
+      ownerDocument?.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    };
     const follow = (event: PointerEvent | MouseEvent) => {
+      if (mouseDrag && (event as PointerEvent).pointerType === "mouse" && event.buttons === 0) {
+        abandon();
+        return;
+      }
       const point = { x: event.clientX, y: event.clientY };
       pointer.current = { key, point };
       latestDragOut.current?.over(key, point);
     };
+    // A frame taking the keyboard blurs the window too, but the document keeps focus.
+    const onWindowBlur = () => {
+      window.setTimeout(() => {
+        if (pointer.current?.key === key && !document.hasFocus()) abandon();
+      }, 0);
+    };
     window.addEventListener("pointermove", follow, true);
-    stopFollowing.current = () => window.removeEventListener("pointermove", follow, true);
+    if (mouseDrag) window.addEventListener("blur", onWindowBlur);
+    stopFollowing.current = () => {
+      window.removeEventListener("pointermove", follow, true);
+      window.removeEventListener("blur", onWindowBlur);
+    };
   };
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     const point = pointer.current?.point ?? null;
@@ -148,6 +175,8 @@ export function StripDragContext({
       autoScroll={AUTO_SCROLL}
       accessibility={{ announcements: ANNOUNCEMENTS, container: document.body }}
       onDragStart={onDragStart}
+      // A given-up drag's end is a cancel: the tab goes back, dropped nowhere.
+      cancelDrop={() => abandoned.current}
       onDragEnd={onDragEnd}
       onDragCancel={endDrag}
     >

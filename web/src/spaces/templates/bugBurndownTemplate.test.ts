@@ -94,10 +94,14 @@ function startPage({
   const requestOptions: ({ idempotencyKey?: string } | undefined)[] = [];
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
+      pendingInput.listener?.(
+        sessionIds.map((sessionId) => ({ sessionId })),
+        { answeredSessionIds },
+      ),
   };
   const client = {
     context: { app: { id: "app1" }, viewer: { displayName: "Example viewer" }, preview },
@@ -107,7 +111,12 @@ function startPage({
     navigation: { openSession: () => Promise.resolve() },
     sessions: {
       canList: true,
-      onPendingInputChange: (listener: (items: { sessionId: string }[]) => void) => {
+      onPendingInputChange: (
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
+      ) => {
         pendingInput.listener = listener;
         return () => undefined;
       },
@@ -499,6 +508,8 @@ describe("bug burndown page", () => {
       "every hour",
     );
     expect(document.querySelector("#main")?.textContent).not.toContain("every 3600 seconds");
+    // A running burndown is past its setup, so its steps are not drawn.
+    expect(document.querySelector(".stepper")).toBeNull();
     expect(document.querySelector("#main")?.textContent).not.toMatch(/\bdraining\b|\bin_review\b/);
     expect(document.querySelector("#main")?.textContent).toContain("In review");
     expect(document.querySelector('[aria-label="Issue progress"]')?.textContent).toContain(
@@ -963,6 +974,27 @@ describe("bug burndown page", () => {
     expect(page.pendingInput.shown).toEqual([{ sessionId: "w1", anchor: answer }]);
     expect(page.requests).toHaveLength(0);
     expect(page.writes).toHaveLength(0);
+  });
+  it("stops counting a task once its session has answered, and says the agent is continuing", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({
+      queues: { q1: running },
+      issues: { i1: issue },
+      tasks: { t1: { ...task, status: "needs_input" } },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you"));
+    button("Show what to answer")?.click();
+    page.pendingInput.report(["w1"]);
+    await waitFor(() => expect(document.getElementById("answer-t1")).not.toBeNull());
+    // Answered in the session. The task record still says needs_input until the agent rewrites it.
+    page.pendingInput.report([], ["w1"]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+    expect(document.getElementById("needs-t1")).toBeNull();
+    expect(document.body.textContent).not.toContain("Waiting on you (1)");
+    expect(document.body.textContent).not.toContain("1 waiting on you");
   });
   it("shows made-up data with controls disabled in preview", async () => {
     const page = startPage({ preview: true });

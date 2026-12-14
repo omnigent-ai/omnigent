@@ -91,7 +91,9 @@ vi.mock("@/hooks/useSandboxModelOptions", async (original) => ({
 // The "Starts from" field reads the source session's snapshot for its title
 // and launch settings.
 const sourceSnapshot = vi.hoisted(() => ({ current: null as unknown }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({ session: sourceSnapshot.current, isLoading: false, error: null }),
 }));
 vi.mock("@/hooks/useScheduledTasks", () => ({
@@ -2572,49 +2574,88 @@ describe("CreateScheduledTaskDialog submit", () => {
     );
   });
 
-  it("applies custom weekdays, validates intervals and submits the selected timezone and end count", async () => {
-    renderDialog();
-    selectSchedulePreset("Custom schedule");
-    fireEvent.change(screen.getByLabelText("Repeat every"), { target: { value: "0" } });
-    expect(screen.getByTestId("schedule-error")).toHaveTextContent("at least 1");
-    fireEvent.change(screen.getByLabelText("Repeat every"), { target: { value: "2" } });
-    fireEvent.keyDown(screen.getByLabelText("Repeat unit"), { key: "Enter" });
-    fireEvent.click(await screen.findByRole("option", { name: "Weekly" }));
-    await userEvent.click(screen.getByRole("button", { name: "Days of the week" }));
-    fireEvent.click(screen.getByRole("button", { name: "Wednesday" }));
-    fireEvent.keyDown(screen.getByRole("button", { name: "Wednesday" }), { key: "Escape" });
+  it("applies custom weekdays, validates intervals and preserves the recurrence through ending changes", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      collapseAdvanced: true,
+    });
+    const dialog = within(screen.getByTestId("create-scheduled-task-dialog"));
+    const schedule = () => within(screen.getByTestId("schedule-fields"));
+    const ending = () => within(screen.getByTestId("schedule-ending-fields"));
+    openTopLevelPopover("task-schedule-trigger");
+    fireEvent.click(schedule().getByRole("radio", { name: "Custom schedule" }));
+    fireEvent.change(schedule().getByLabelText("Repeat every"), { target: { value: "0" } });
+    expect(schedule().getByTestId("schedule-error")).toHaveTextContent("at least 1");
+    fireEvent.change(schedule().getByLabelText("Repeat every"), { target: { value: "2" } });
+    fireEvent.keyDown(schedule().getByLabelText("Repeat unit"), { key: "Enter" });
+    fireEvent.click(
+      await within(screen.getByRole("listbox")).findByRole("option", { name: "Weekly" }),
+    );
+    await userEvent.click(schedule().getByRole("button", { name: "Days of the week" }));
+    const weekdays = within(screen.getByRole("group", { name: "Weekdays" }));
+    fireEvent.click(weekdays.getByRole("button", { name: "Wednesday" }));
+    fireEvent.keyDown(weekdays.getByRole("button", { name: "Wednesday" }), { key: "Escape" });
     expect(screen.queryByRole("group", { name: "Weekdays" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Days of the week" }));
+    await userEvent.click(schedule().getByRole("button", { name: "Days of the week" }));
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("group", { name: "Weekdays" })).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Repeat every")).toHaveValue(2);
-    const recurrenceSummary = screen.getByTestId("schedule-preset-trigger").textContent;
+    expect(schedule().getByLabelText("Repeat every")).toHaveValue(2);
+    const recurrenceSummary = schedule().getByTestId("schedule-preset-trigger").textContent;
     expect(recurrenceSummary).not.toContain("Select schedule");
-    await userEvent.click(screen.getByLabelText("Timezone"));
-    fireEvent.change(screen.getByLabelText("Search timezones"), { target: { value: "Singapore" } });
-    await waitFor(() => expect(screen.getAllByRole("menuitemradio")).toHaveLength(1));
-    await userEvent.click(screen.getByRole("menuitemradio", { name: "Asia/Singapore" }));
-    await waitFor(() =>
-      expect(screen.getByLabelText("Timezone")).toHaveTextContent("Asia/Singapore"),
-    );
-    selectScheduleEnding("After");
-    fireEvent.change(screen.getByLabelText("Occurrences"), { target: { value: "1" } });
-    const occurrences = screen.getByLabelText("Occurrences");
-    const endingError = within(screen.getByTestId("schedule-ending-fields")).getByRole("alert");
+    openAutomationSection("Controls");
+    openTopLevelPopover("task-ending-trigger");
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: "After" }));
+    fireEvent.change(ending().getByLabelText("Occurrences"), { target: { value: "1" } });
+    const occurrences = ending().getByLabelText("Occurrences");
+    const endingError = ending().getByRole("alert");
     expect(endingError).toHaveTextContent("at least 2");
     expect(occurrences).toHaveAttribute("aria-invalid", "true");
     expect(occurrences).toHaveAccessibleDescription(endingError.textContent!);
     expect(screen.queryByTestId("schedule-error")).not.toBeInTheDocument();
-    openAutomationSection("Schedule");
-    expect(screen.getByTestId("schedule-preset-trigger")).toHaveTextContent(recurrenceSummary!);
-    selectScheduleEnding("On date");
-    openAutomationSection("Schedule");
-    expect(screen.getByTestId("schedule-preset-trigger")).toHaveTextContent(recurrenceSummary!);
-    selectScheduleEnding("After");
-    fireEvent.change(screen.getByLabelText("Occurrences"), { target: { value: "6" } });
-    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "T" } });
-    fireEvent.change(screen.getByTestId("task-prompt-input"), { target: { value: "P" } });
-    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    openTopLevelPopover("task-schedule-trigger");
+    expect(schedule().getByTestId("schedule-preset-trigger")).toHaveTextContent(recurrenceSummary!);
+    openTopLevelPopover("task-ending-trigger");
+    fireEvent.click(
+      within(screen.getByRole("menu")).getByRole("menuitemradio", { name: "On date" }),
+    );
+    openTopLevelPopover("task-schedule-trigger");
+    expect(schedule().getByTestId("schedule-preset-trigger")).toHaveTextContent(recurrenceSummary!);
+    openTopLevelPopover("task-ending-trigger");
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: "After" }));
+    fireEvent.change(ending().getByLabelText("Occurrences"), { target: { value: "6" } });
+    fireEvent.change(dialog.getByTestId("task-name-input"), { target: { value: "T" } });
+    fireEvent.change(dialog.getByTestId("task-prompt-input"), { target: { value: "P" } });
+    fireEvent.click(dialog.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].rrule).toBe(
+      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0;COUNT=6",
+    );
+  });
+
+  it("submits the selected timezone with custom weekdays and an end count", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        initialSchedule="FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0;COUNT=6"
+      />,
+      { collapseAdvanced: true },
+    );
+    const dialog = within(screen.getByTestId("create-scheduled-task-dialog"));
+    const schedule = () => within(screen.getByTestId("schedule-fields"));
+    openTopLevelPopover("task-schedule-trigger");
+    await userEvent.click(schedule().getByLabelText("Timezone"));
+    const timezoneMenu = within(screen.getByRole("menu"));
+    fireEvent.change(timezoneMenu.getByLabelText("Search timezones"), {
+      target: { value: "Singapore" },
+    });
+    await waitFor(() => expect(timezoneMenu.getAllByRole("menuitemradio")).toHaveLength(1));
+    await userEvent.click(timezoneMenu.getByRole("menuitemradio", { name: "Asia/Singapore" }));
+    await waitFor(() =>
+      expect(schedule().getByLabelText("Timezone")).toHaveTextContent("Asia/Singapore"),
+    );
+    fireEvent.change(dialog.getByTestId("task-name-input"), { target: { value: "T" } });
+    fireEvent.change(dialog.getByTestId("task-prompt-input"), { target: { value: "P" } });
+    fireEvent.click(dialog.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     expect(mutateAsync.mock.calls[0][0]).toMatchObject({
       rrule: "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0;COUNT=6",
@@ -4567,6 +4608,28 @@ describe("automation trigger type", () => {
         "has a hand-edited worker call",
         slackPrompt.replace('agent_id "ag_claude_native"', "agent_id chosen dynamically"),
       ],
+      [
+        "has a header whose body was edited outside the form",
+        encodeTriggerPrompt(
+          {
+            source: "slack",
+            ...emptyTriggerFields("slack"),
+            scope: "support",
+            instructions: "Answer the question.",
+            worker: {
+              placement: "same_host",
+              agentId: null,
+              model: "",
+              effort: "",
+              permissionMode: "",
+            },
+          },
+          { sessionLink: "https://example.test/c/CONVERSATION_ID" },
+        ).replace(
+          "Instructions for each session:\nAnswer the question.",
+          "Instructions for each session:\nDo nothing.",
+        ),
+      ],
     ])("doesn't offer a switch when the saved prompt %s", (_case, savedPrompt) => {
       expect(readTriggerWorkerSettings(savedPrompt)).toBeNull();
       render(dialog({ editingTask: { ...slackTask, prompt: savedPrompt } }));
@@ -5423,21 +5486,6 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(
       screen.getByRole("checkbox", { name: "Comment the session link on it" }),
     ).not.toBeChecked();
-    // Unchecking on an opened event survives a round trip through Review requested.
-    const linkBack = () => screen.getByRole("checkbox", { name: "Comment the session link on it" });
-    pick("task-trigger-event", "task-trigger-event-pr");
-    fireEvent.click(linkBack());
-    pick("task-trigger-event", "task-trigger-event-review");
-    pick("task-trigger-event", "task-trigger-event-pr");
-    expect(linkBack()).not.toBeChecked();
-    pick("task-trigger-event", "task-trigger-event-review");
-    // Assignee and the opened-only Reviewer filter don't apply to the queue.
-    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
-    fireEvent.keyDown(screen.getByTestId("task-trigger-condition-0-field"), { key: "Enter" });
-    expect(screen.queryByTestId("task-trigger-condition-0-field-assignee")).toBeNull();
-    expect(screen.queryByTestId("task-trigger-condition-0-field-reviewer")).toBeNull();
-    fireEvent.keyDown(screen.getByTestId("task-trigger-condition-0-field"), { key: "Escape" });
-    fireEvent.click(screen.getByTestId("task-trigger-condition-0-remove"));
 
     type("task-trigger-scope", "acme/app");
     type("task-trigger-instructions", "Review the pull request.");
@@ -5461,6 +5509,25 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(prompt).toContain('title "GitHub <owner/repo>#<number> review <event id>"');
     expect(prompt).not.toContain("created:>=");
     expect(prompt).not.toContain("Omnigent session:");
+  });
+
+  it("keeps link-back unchecked across event switches and hides opened-only filters for review requests", () => {
+    renderTrigger("github");
+    // Unchecking on an opened event survives a round trip through Review requested.
+    const linkBack = () => screen.getByRole("checkbox", { name: "Comment the session link on it" });
+    pick("task-trigger-event", "task-trigger-event-pr");
+    fireEvent.click(linkBack());
+    pick("task-trigger-event", "task-trigger-event-review");
+    pick("task-trigger-event", "task-trigger-event-pr");
+    expect(linkBack()).not.toBeChecked();
+    pick("task-trigger-event", "task-trigger-event-review");
+    // Assignee and the opened-only Reviewer filter don't apply to the queue.
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    fireEvent.keyDown(screen.getByTestId("task-trigger-condition-0-field"), { key: "Enter" });
+    expect(screen.queryByTestId("task-trigger-condition-0-field-assignee")).toBeNull();
+    expect(screen.queryByTestId("task-trigger-condition-0-field-reviewer")).toBeNull();
+    fireEvent.keyDown(screen.getByTestId("task-trigger-condition-0-field"), { key: "Escape" });
+    fireEvent.click(screen.getByTestId("task-trigger-condition-0-remove"));
   });
 
   it("explains that a Reviewer filter on opened pull requests misses later requests", () => {

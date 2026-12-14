@@ -529,6 +529,27 @@ def test_stale_entries_evicted_after_ttl(monkeypatch: pytest.MonkeyPatch) -> Non
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+def test_runner_hold_reports_renew_only_the_held_entrys_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    stable_id = "a" * 32
+    held = pending_inputs.record("conv", [_text_block("held")], stable_id=stable_id)
+    pending_inputs.record("conv", [_text_block("idle")])
+    assert pending_inputs.seconds_since_delivery_held("conv", held) is None
+
+    clock[0] += pending_inputs._TTL_S - 1
+    assert pending_inputs.mark_delivery_held("conv", stable_id) == held
+    clock[0] += 2
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")] == [held]
+    assert pending_inputs.seconds_since_delivery_held("conv", held) == 2
+
+    clock[0] += pending_inputs._TTL_S
+    assert pending_inputs.snapshot_for("conv") == []
+    assert pending_inputs.mark_delivery_held("conv", stable_id) is None
+
+
 @pytest.mark.parametrize(
     "text,stage,interrupted,retained",
     [

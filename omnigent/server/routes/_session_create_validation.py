@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
@@ -28,8 +29,9 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.spec import AgentSpec
 
 _logger = logging.getLogger(__name__)
 
@@ -46,6 +48,8 @@ class ProjectCreateResolution:
     project_id: str | None = None
     project_identity_id: str | None = None
     project_identity_active_session_id: str | None = None
+    project: Project | None = None
+    factory_active: bool | None = None
 
 
 class IdentitySessionTaken(OmnigentError):
@@ -116,7 +120,7 @@ async def resolve_project_session_create(
         # Scope-derived filing must not opt into saved launch defaults.
         if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
-        return ProjectCreateResolution(body=body, project_id=project_id)
+        return ProjectCreateResolution(body=body, project_id=project_id, project=project)
 
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
     config = {} if getattr(body, "sibling_source_id", None) else project.config
@@ -125,10 +129,11 @@ async def resolve_project_session_create(
         getattr(body, "host_type", None) == "managed"
         and getattr(body, "parent_session_id", None) is None
     )
-    repository = _saved_managed_repository(config) if managed else None
+    repository = saved_managed_repository(config) if managed else None
     identity_id = getattr(body, "project_identity_id", None)
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
+    factory_active = None
     if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
         if getattr(body, "parent_session_id", None) is not None:
             raise OmnigentError(
@@ -143,6 +148,7 @@ async def resolve_project_session_create(
             from_agent=from_agent,
             managed=managed,
         )
+        factory_active = True
         identity_id, identity_updates = start.identity_id, start.fields
         identity_active = start.active_session_id
         from omnigent.factory.role_launch import require_role_launch_flags
@@ -203,6 +209,8 @@ async def resolve_project_session_create(
         project_id=project_id,
         project_identity_id=identity_id,
         project_identity_active_session_id=identity_active,
+        project=project,
+        factory_active=factory_active,
     )
 
 
@@ -303,7 +311,7 @@ async def authorize_role_continuation(
     return source
 
 
-def _saved_managed_repository(config: dict[str, Any]) -> str | None:
+def saved_managed_repository(config: dict[str, Any]) -> str | None:
     """The project's saved repository as a managed workspace, or ``None``.
 
     A malformed saved value is ignored rather than failing the create, since
@@ -321,6 +329,30 @@ def _saved_managed_repository(config: dict[str, Any]) -> str | None:
     except ValueError:
         return None
     return parsed.url if parsed.branch is None else f"{parsed.url}#{parsed.branch}"
+
+
+def validate_acp_spec_models(
+    spec: AgentSpec, model_override: str | None = None, harness_override: str | None = None
+) -> None:
+    """Validate portable model choices; the runner validates its local ACP default."""
+    from dataclasses import replace
+
+    from omnigent.models.model_catalog import validate_acp_model
+
+    if harness_override:
+        spec = replace(
+            spec,
+            executor=replace(
+                spec.executor, config={**spec.executor.config, "harness": harness_override}
+            ),
+        )
+    default_model = spec.executor.model
+    if not default_model:
+        embedded = spec.executor.config.get("acp_agent")
+        if isinstance(embedded, dict):
+            default_model = embedded.get("model")
+    validate_acp_model(spec, default_model)
+    validate_acp_model(spec, model_override)
 
 
 def validate_session_model_metadata(
@@ -477,6 +509,59 @@ def _require_absolute_host_workspace(workspace: str | None) -> str:
         raise OmnigentError(
             "workspace must be an absolute path starting with /",
             code=ErrorCode.INVALID_INPUT,
+        )
+    return workspace
+
+
+def _project_uses_managed_runtime(config: Mapping[str, Any]) -> bool:
+    """Whether a project provisions its workspace instead of naming a connected host."""
+    return config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
+
+
+def factory_project_runtime_target(config: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """Return the fields that choose a Factory project's runtime target."""
+    return (config.get("host_type"), config.get("host_id"), config.get("workspace"))
+
+
+async def validate_factory_project_runtime_config(
+    config: Mapping[str, Any],
+    *,
+    user_id: str | None,
+    host_store: Any | None,
+) -> str | None:
+    """Validate the saved runtime target for a Factory project.
+
+    Managed projects provision their own workspace. Connected-host projects
+    require one owned host and one absolute directory path. Runtime-unchanged settings
+    edits skip this helper at the route boundary; launch still verifies the live path.
+
+    :returns: The canonical connected-host workspace, or ``None`` for managed projects.
+    """
+    if _project_uses_managed_runtime(config):
+        return None
+
+    host_id = config.get("host_id")
+    workspace = config.get("workspace")
+    if not isinstance(host_id, str) or not host_id.strip():
+        raise OmnigentError(
+            "Factory projects need a host and a working directory on it",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise OmnigentError(
+            "Choose a working directory on the selected host",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    workspace = _require_absolute_host_workspace(workspace)
+    if host_store is not None:
+        from omnigent.server.routes._host_launch import resolve_host_owner
+
+        await asyncio.to_thread(
+            resolve_host_owner,
+            user_id=user_id,
+            host_id=host_id,
+            host_store=host_store,
         )
     return workspace
 

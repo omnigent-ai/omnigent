@@ -33,11 +33,13 @@ import {
   createBubbleCache,
   liveCandidateAssistantIndex,
 } from "@/lib/renderItems";
-import { sendableQueuedHead, useChatStore } from "@/store/chatStore";
+import { launchNoteBubble, sendableQueuedHead, useChatStore } from "@/store/chatStore";
+import { hasCommittedUserMessage, shownLaunchNote, useLaunchNoteFor } from "@/store/launchNotes";
 import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
+import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -74,6 +76,7 @@ import {
   stripGatedSubagentRoutingChips,
   stripPendingElicitations,
   userMessageOrigin,
+  buildRateLimitedBubbles,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import { TranscriptPaletteCommands } from "@/components/chat/TranscriptPaletteCommands";
@@ -258,6 +261,9 @@ function TranscriptImpl({
   const pendingUserMessages = useChatStore((s) => s.pendingUserMessages);
   const failedUploads = useChatStore((s) => s.failedUploads);
   const failedInputs = useChatStore((s) => s.failedInputs);
+  const queuedMessages = useChatStore((s) => s.queuedMessages);
+  const steerMessage = useChatStore((s) => s.steerMessage);
+  const dequeueMessage = useChatStore((s) => s.dequeueMessage);
   const activeResponse = useChatStore((s) => s.activeResponse);
   const interruptedResponseIds = useChatStore((s) => s.interruptedResponseIds);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -265,6 +271,14 @@ function TranscriptImpl({
   const subagentRoutingOverride = useChatStore((s) => s.subagentRoutingOverride);
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
   const conversationId = useChatStore((s) => s.conversationId);
+  const loadingConversation = useChatStore((s) => s.loadingConversation);
+  // A floating launch's note shows in the transcript until its message is in it or on the server.
+  const launchNote = useLaunchNoteFor(conversationId);
+  const noteShown = shownLaunchNote(launchNote, {
+    hasCommitted: launchNote !== undefined && hasCommittedUserMessage(blocks),
+    pendingCount: pendingUserMessages.length,
+  });
+  const noteBubble = useMemo(() => (noteShown ? launchNoteBubble(noteShown) : null), [noteShown]);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
   const tasksToolbarHost = useChatPaneTasksHost(conversationId);
   // A strip showing the preview keeps room for it as its pane narrows.
@@ -306,22 +320,36 @@ function TranscriptImpl({
       ),
       subagentRoutingOverride,
     );
-    return withUncommittedUserBubbles(
-      committed,
-      pendingUserMessages,
-      failedInputs,
-      getCurrentAuthorId(),
-      failedUploads,
-      failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, blocks) : [],
-    );
+    const author = getCurrentAuthorId();
+    return [
+      ...withUncommittedUserBubbles(
+        committed,
+        noteBubble ? [noteBubble] : pendingUserMessages,
+        failedInputs,
+        author,
+        failedUploads,
+        failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, blocks) : [],
+      ),
+      // Sends a rate limit refused wait to go again where they were sent, after the rest.
+      ...buildRateLimitedBubbles(
+        queuedMessages.filter((m) => m.conversationId === conversationId),
+        author,
+        { retry: steerMessage, remove: dequeueMessage },
+      ),
+    ];
   }, [
     blocks,
     loadedItemIds,
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
+    noteBubble,
     failedUploads,
     failedInputs,
+    queuedMessages,
+    conversationId,
+    steerMessage,
+    dequeueMessage,
     subagentRoutingOverride,
     sessionStatus,
   ]);
@@ -514,6 +542,9 @@ function TranscriptImpl({
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
             />
+            {!hasMoreHistory && !loadingConversation && conversationId && (
+              <FactorySessionIdentity sessionId={conversationId} />
+            )}
             {display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
               sandboxLaunching || sandboxFailed ? (
                 <RunnerStartingIndicator variant="hero" />

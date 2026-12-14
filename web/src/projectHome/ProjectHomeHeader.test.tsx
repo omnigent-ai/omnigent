@@ -1,3 +1,4 @@
+// Project headers preserve permission, navigation and search behavior across Factory states.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -137,6 +138,7 @@ describe("ProjectHomeTitle", () => {
       client.setQueryData(["factory-shared-project", "Payments"], "shared-project");
       client.setQueryData(factoryKeys.settings("shared-project"), {
         permission_level: sharedLevel,
+        stages: { stages: [] },
       });
     }
     render(
@@ -439,7 +441,10 @@ describe("the project's ⌘K commands", () => {
       mocks.factoryFeature = true;
       mocks.projects = [];
       client.setQueryData(["factory-shared-project", "Payments"], "shared-project");
-      client.setQueryData(factoryKeys.settings("shared-project"), { permission_level: 1 });
+      client.setQueryData(factoryKeys.settings("shared-project"), {
+        permission_level: 1,
+        stages: { stages: [] },
+      });
     }
     const info = {
       ...FALLBACK_SERVER_INFO,

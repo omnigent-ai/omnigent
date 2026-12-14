@@ -118,6 +118,7 @@ function startStory({
   canWrite = true,
   allowErrors = false,
   failRequests = false,
+  noInitialActions = false,
 }: {
   html?: string;
   preview?: boolean;
@@ -127,6 +128,7 @@ function startStory({
   allowErrors?: boolean;
   /** Every action request fails, as when the space session can't be reached. */
   failRequests?: boolean;
+  noInitialActions?: boolean;
 } = {}) {
   const { listeners, writes, pages, failing, collection } = recordingCollections();
   let actionListener: Listener | null = null;
@@ -159,6 +161,7 @@ function startStory({
       },
       watch: (listener: Listener) => {
         actionListener = listener;
+        if (!noInitialActions) listener({ status: "live", items: [] });
         return { dispose: () => undefined, refresh: () => undefined };
       },
     },
@@ -166,7 +169,13 @@ function startStory({
   bootTemplatePage(html, client, { allowErrors });
   const emit = (name: string, items: Doc[], nextCursor: string | null = null) =>
     listeners[name]?.({ status: "live", items, nextCursor } as never);
-  const emitActions = (items: unknown[]) => actionListener?.({ status: "live", items });
+  const emitActions = (items: unknown[], status = "live") => actionListener?.({ status, items });
+  const emitFailure = (name: string) =>
+    listeners[name]?.({
+      status: "stale",
+      items: [],
+      error: { code: "UNAVAILABLE", message: "The server is unreachable." },
+    } as never);
   /** Loads the page with these records, as the first polls answer. */
   const load = ({ ideas = null, story = null, series = {}, layout = null }: Records = {}) => {
     emit("ideas", ideas ? [{ id: "current", version: "v1", value: ideas }] : []);
@@ -180,6 +189,7 @@ function startStory({
   return {
     emit,
     emitActions,
+    emitFailure,
     load,
     pages,
     failing,
@@ -192,6 +202,12 @@ function startStory({
 }
 
 const byId = (elementId: string) => document.getElementById(elementId) as HTMLElement;
+
+/** Lets the page draw what it queued: it renders on the next animation frame or timer. */
+const afterRender = () =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 50);
+  });
 
 /** jsdom does no layout: gives one element the width the page would measure for it. */
 function measureAs(element: HTMLElement | null, width: number) {
@@ -217,6 +233,68 @@ describe("data story template", () => {
 
     byId("find-empty").click();
     expect(requests).toEqual([{ action: "find_stories", params: { window_days: 7 } }]);
+  });
+
+  it("gates direct story requests until the first action snapshot", async () => {
+    const { load, emitActions, ready, requests } = startStory({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    load();
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    const button = byId("empty-custom-go") as HTMLButtonElement;
+    const field = byId("empty-custom-text") as HTMLInputElement;
+    field.value = "Latency by region";
+    expect(button.disabled).toBe(true);
+    button.click();
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(requests).toEqual([]);
+    emitActions([]);
+    await waitFor(() => expect(button.disabled).toBe(false));
+    button.click();
+    expect(requests).toEqual([{ action: "build_story", params: { request: "Latency by region" } }]);
+  });
+
+  it("lets the viewer describe a story directly from the empty state without scanning", async () => {
+    const { load, requests, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load();
+
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    expect(byId("empty-custom").hidden).toBe(false);
+
+    const field = byId("empty-custom-text") as HTMLInputElement;
+    field.value = "Weekly active users by plan since September";
+    byId("empty-custom-go").click();
+
+    await waitFor(() => expect(byId("building").hidden).toBe(false));
+    expect(byId("empty").hidden).toBe(true);
+    expect(byId("building-what").textContent).toBe("“Weekly active users by plan since September”");
+    expect(field.value).toBe("");
+    expect(requests).toEqual([
+      {
+        action: "build_story",
+        params: { request: "Weekly active users by plan since September" },
+      },
+    ]);
+  });
+
+  it("submits the empty-state story input on Enter and hides it for read-only viewers", async () => {
+    const { load, requests, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load();
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+
+    const field = byId("empty-custom-text") as HTMLInputElement;
+    field.value = "Latency by region";
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(requests).toEqual([{ action: "build_story", params: { request: "Latency by region" } }]);
+
+    document.body.replaceChildren();
+    const readOnly = startStory({ canAct: false });
+    await waitFor(() => expect(readOnly.ready()).toBe(true));
+    readOnly.load();
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    expect(byId("empty-custom").hidden).toBe(true);
   });
 
   it("shows the search's progress in the empty state", async () => {
@@ -326,6 +404,56 @@ describe("data story template", () => {
     expect(byId("window-label").hidden).toBe(true);
     expect(document.body.textContent).not.toContain("Other stories");
     expect(byId("refresh").hidden).toBe(false);
+  });
+
+  it("shows none of the ways to pick a story while a built story loads", async () => {
+    const { emit, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    const builderHidden = () => {
+      expect(byId("window-label").hidden).toBe(true);
+      expect(byId("guide").hidden).toBe(true);
+      expect(byId("empty").hidden).toBe(true);
+    };
+    await afterRender();
+    builderHidden();
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("title").textContent).toBe(STORY.title));
+    builderHidden();
+    emit("ideas", []);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    builderHidden();
+  });
+
+  it("keeps the ideas, picker and guide hidden when the ideas arrive before the built story", async () => {
+    const { emit, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("ideas", [{ id: "current", version: "v1", value: IDEAS }]);
+    await afterRender();
+    expect(byId("ideas").hidden).toBe(true);
+    expect(byId("find").hidden).toBe(true);
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    expect(byId("ideas").hidden).toBe(true);
+  });
+
+  it("keeps the ways to pick a story hidden when the first story read fails", async () => {
+    const { emit, emitFailure, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("ideas", []);
+    emitFailure("story");
+    await waitFor(() => expect(byId("notice").getAttribute("data-kind")).toBe("error"));
+    await afterRender();
+    expect(byId("empty").hidden).toBe(true);
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    expect(byId("loading").hidden).toBe(false);
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect(byId("empty").hidden).toBe(true);
   });
 
   it("shows a build's stages, then that it is designing once the story is written", async () => {
@@ -649,6 +777,69 @@ describe("data story template", () => {
     expect(requests).toEqual([{ action: "refresh_data", params: {} }]);
     emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "running" }]);
     await waitFor(() => expect(byId("run").textContent).toContain("Refreshing the data"));
+  });
+
+  it("does not offer refresh before the first action snapshot after a remount", async () => {
+    const { load, emitActions, ready, requests } = startStory({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+    expect(byId("refresh").textContent).toBe("Checking…");
+    byId("refresh").click();
+    expect(requests).toEqual([]);
+    emitActions([], "loading");
+    expect(byId("refresh").textContent).toBe("Checking…");
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+
+    load({ ideas: IDEAS });
+    await waitFor(() => expect(byId("ideas").hidden).toBe(false));
+    const ideaButtons = () => [
+      ...document.querySelectorAll<HTMLButtonElement>("#idea-list button.build"),
+    ];
+    expect(ideaButtons()).toHaveLength(2);
+    for (const button of ideaButtons()) {
+      expect(button.disabled).toBe(true);
+      button.click();
+    }
+    const customGo = byId("custom-go") as HTMLButtonElement;
+    const customText = byId("custom-text") as HTMLInputElement;
+    expect(customGo.disabled).toBe(true);
+    customText.value = "Weekly active users by plan";
+    customGo.click();
+    customText.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(requests).toEqual([]);
+
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    expect(byId("refresh").textContent).toBe("Checking…");
+    emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+    load({ ideas: IDEAS });
+    await waitFor(() => {
+      expect(ideaButtons()).toHaveLength(2);
+      expect(ideaButtons().every((button) => !button.disabled)).toBe(true);
+      expect(customGo.disabled).toBe(false);
+    });
+    customGo.click();
+    expect(requests).toEqual([
+      { action: "build_story", params: { request: "Weekly active users by plan" } },
+    ]);
+
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    emitActions([{ id: "a1", action: "refresh_data", status: "done" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
+  });
+
+  it("releases the initial action check when the watch reports an error", async () => {
+    const { load, emitActions, ready } = startStory({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    emitActions([], "stale");
+    await waitFor(() => expect((byId("refresh") as HTMLButtonElement).disabled).toBe(false));
   });
 
   it("shows an example story in a template preview", async () => {

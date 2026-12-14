@@ -3,12 +3,25 @@
 // sent to the composer) asks here; the session's panel takes the request once it shows.
 import { create } from "zustand";
 
+import {
+  type SessionSpaceFullScreen,
+  type SpaceFullScreenModes,
+  SPACE_FULL_SCREEN_STORAGE_KEY,
+  emptySpaceFullScreenModes,
+  MAX_REMEMBERED_SESSION_SPACES,
+  MAX_REMEMBERED_SPACES,
+  readSpaceFullScreenModes,
+  rememberMostRecent,
+  sessionSpaceKey,
+  writeSpaceFullScreenModes,
+} from "./spaceFullScreenPreferences";
+
 export interface SpaceRailRequest {
   conversationId: string;
   /** The side panel tab, for example `space:<id>`. */
   key: string;
-  maximize: boolean;
-  keepSidebar: boolean;
+  /** `true` enters full screen, `false` explicitly docks, `undefined` preserves current mode. */
+  maximize?: boolean;
 }
 
 interface SpaceRailState {
@@ -19,6 +32,12 @@ interface SpaceRailState {
   newSessionMaximized: boolean;
   /** The space filling the screen now, in a session's side panel or beside New session. */
   fullScreenSpaceId: string | null;
+  /** The viewer's last desktop full-screen choice per space, remembered in this browser. */
+  fullScreenBySpace: Map<string, boolean>;
+  /** Each session's own desktop full-screen choice per space; absent means docked. */
+  fullScreenBySessionSpace: Map<string, SessionSpaceFullScreen>;
+  /** The space the page's own side panel shows as its selected tab, on a desktop. */
+  shownSpaceId: string | null;
   /** Opens the Create session menu once it mounts, before a session exists. */
   createSessionMenuRequested: boolean;
   /** Opens a session's Open session menu once it mounts, for a control shown only there. */
@@ -81,11 +100,16 @@ export interface SpacePromptReview {
   fromSelection?: boolean;
 }
 
+const initialModes = readSpaceFullScreenModes() ?? emptySpaceFullScreenModes();
+
 export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   requested: null,
   exitFullScreen: null,
   newSessionMaximized: false,
   fullScreenSpaceId: null,
+  fullScreenBySpace: initialModes.spaces,
+  fullScreenBySessionSpace: initialModes.sessionSpaces,
+  shownSpaceId: null,
   createSessionMenuRequested: false,
   sessionMenuRequested: null,
   createSessionReview: null,
@@ -123,17 +147,174 @@ export function setFullScreenSpace(spaceId: string | null): void {
     useSpaceRailRequest.setState({ fullScreenSpaceId: spaceId });
 }
 
+type ModesChange = (modes: SpaceFullScreenModes) => SpaceFullScreenModes;
+
 /**
- * Shows the tab `key` in the side panel of `conversationId`, opening the panel, and in full
- * screen with `maximize`, where the panel shows only that tab; `keepSidebar` leaves the sidebar
- * open then. A request made before navigating to the session waits until its panel shows the tab.
+ * This tab's changes that storage has not accepted, in order. They are replayed over what storage
+ * holds, so a refused write isn't lost by the next change.
+ */
+let unsavedChanges: ModesChange[] = [];
+// The last save this tab queued, so a test can wait for it.
+let queuedSaves: Promise<void> = Promise.resolve();
+
+function replayUnsavedChanges(base: SpaceFullScreenModes): SpaceFullScreenModes {
+  return unsavedChanges.reduce((modes, unsaved) => unsaved(modes), base);
+}
+
+function currentModes(): SpaceFullScreenModes {
+  const state = useSpaceRailRequest.getState();
+  return { spaces: state.fullScreenBySpace, sessionSpaces: state.fullScreenBySessionSpace };
+}
+
+function setModes(modes: SpaceFullScreenModes): void {
+  useSpaceRailRequest.setState({
+    fullScreenBySpace: modes.spaces,
+    fullScreenBySessionSpace: modes.sessionSpaces,
+  });
+}
+
+/**
+ * Writes this tab's unsaved changes over what storage holds now, so another tab's write since this
+ * tab last looked is kept. If storage can't be read, this tab's own copy is the record.
+ */
+function writeUnsavedChanges(): void {
+  const pending = unsavedChanges.length;
+  if (pending === 0) return;
+  const stored = readSpaceFullScreenModes();
+  const modes = stored === null ? currentModes() : replayUnsavedChanges(stored);
+  // Storage already holds every change: nothing to write.
+  if (modes === stored || writeSpaceFullScreenModes(modes)) {
+    unsavedChanges = unsavedChanges.slice(pending);
+  }
+  setModes(modes);
+}
+
+/**
+ * Saves the unsaved changes. Where the browser has Web Locks, the read and the write run under the
+ * storage lock, so no other tab's write lands between them; elsewhere they run at once.
+ */
+function saveUnsavedChanges(): void {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (locks === undefined || locks === null) {
+    writeUnsavedChanges();
+    return;
+  }
+  queuedSaves = queuedSaves
+    .then(() => locks.request(SPACE_FULL_SCREEN_STORAGE_KEY, writeUnsavedChanges))
+    .then(
+      () => undefined,
+      () => undefined,
+    );
+}
+
+/** Applies one change to this tab's remembered modes now, and saves it. */
+function changeRememberedModes(change: ModesChange): void {
+  const base = currentModes();
+  const next = change(base);
+  // A choice this tab's copy already holds is still saved: another tab may have stored a
+  // different one that this tab hasn't heard about yet.
+  if (next !== base) setModes(next);
+  unsavedChanges = [...unsavedChanges, change];
+  saveUnsavedChanges();
+}
+
+/** Resolves once the saves this tab has queued have run. For tests. */
+export function whenRememberedModesSaved(): Promise<void> {
+  return queuedSaves;
+}
+
+function withSpaceMode(
+  modes: SpaceFullScreenModes,
+  spaceId: string,
+  fullScreen: boolean,
+): SpaceFullScreenModes {
+  if (modes.spaces.get(spaceId) === fullScreen) return modes;
+  return {
+    ...modes,
+    spaces: rememberMostRecent(modes.spaces, spaceId, fullScreen, MAX_REMEMBERED_SPACES),
+  };
+}
+
+function withSessionSpaceMode(
+  modes: SpaceFullScreenModes,
+  sessionId: string,
+  spaceId: string,
+  fullScreen: boolean,
+): SpaceFullScreenModes {
+  const key = sessionSpaceKey(sessionId, spaceId);
+  if (modes.sessionSpaces.get(key)?.fullScreen === fullScreen) return modes;
+  return {
+    ...modes,
+    sessionSpaces: rememberMostRecent(
+      modes.sessionSpaces,
+      key,
+      { sessionId, spaceId, fullScreen },
+      MAX_REMEMBERED_SESSION_SPACES,
+    ),
+  };
+}
+
+/** Records the space-wide mode and this session's panel mode for `spaceId`. */
+export function rememberSpaceFullScreenInSession(
+  sessionId: string,
+  spaceId: string,
+  fullScreen: boolean,
+): void {
+  changeRememberedModes((modes) =>
+    withSessionSpaceMode(withSpaceMode(modes, spaceId, fullScreen), sessionId, spaceId, fullScreen),
+  );
+}
+
+/** Remembers the viewer's choice for `spaceId` on its own, leaving every session's mode alone. */
+export function rememberSpaceFullScreen(spaceId: string, fullScreen: boolean): void {
+  changeRememberedModes((modes) => withSpaceMode(modes, spaceId, fullScreen));
+}
+
+if (typeof window !== "undefined") {
+  // Another tab's write arrives as a `storage` event; a null key means the store was cleared.
+  window.addEventListener("storage", (event) => {
+    try {
+      if (event.storageArea !== null && event.storageArea !== window.localStorage) return;
+    } catch {
+      // Unreadable storage: the read below keeps this tab's copy.
+    }
+    if (event.key !== null && event.key !== SPACE_FULL_SCREEN_STORAGE_KEY) return;
+    const stored = readSpaceFullScreenModes();
+    if (stored === null) return;
+    setModes(replayUnsavedChanges(stored));
+  });
+}
+
+/** Whether opening `spaceId` from the Spaces menu or a space link fills the screen (default true). */
+export function spaceOpensFullScreen(spaceId: string): boolean {
+  return useSpaceRailRequest.getState().fullScreenBySpace.get(spaceId) ?? true;
+}
+
+/** Whether `spaceId` fills the screen in `sessionId`'s panel when it opens (default docked). */
+export function sessionSpaceOpensFullScreen(sessionId: string, spaceId: string): boolean {
+  const mode = useSpaceRailRequest
+    .getState()
+    .fullScreenBySessionSpace.get(sessionSpaceKey(sessionId, spaceId));
+  return mode?.fullScreen ?? false;
+}
+
+/** Records the space the page's own side panel shows, or null when none is shown. */
+export function setShownSpaceId(spaceId: string | null): void {
+  if (useSpaceRailRequest.getState().shownSpaceId !== spaceId)
+    useSpaceRailRequest.setState({ shownSpaceId: spaceId });
+}
+
+/**
+ * Shows the tab `key` in the side panel of `conversationId`, opening the panel. `maximize: true`
+ * enters full screen, `maximize: false` explicitly docks, and omitting `maximize` preserves the
+ * panel's current state. Full screen never changes the left sidebar.
  */
 export function requestSpaceRailTab(
   conversationId: string,
   key: string,
-  { maximize = false, keepSidebar = false }: { maximize?: boolean; keepSidebar?: boolean } = {},
+  { maximize }: { maximize?: boolean } = {},
 ): void {
-  useSpaceRailRequest.setState({ requested: { conversationId, key, maximize, keepSidebar } });
+  useSpaceRailRequest.setState({ requested: { conversationId, key, maximize } });
 }
 
 /**
@@ -320,6 +501,9 @@ export function resetSpaceRailRequests(): void {
     exitFullScreen: null,
     newSessionMaximized: false,
     fullScreenSpaceId: null,
+    fullScreenBySpace: new Map(),
+    fullScreenBySessionSpace: new Map(),
+    shownSpaceId: null,
     createSessionMenuRequested: false,
     sessionMenuRequested: null,
     createSessionReview: null,
@@ -331,4 +515,6 @@ export function resetSpaceRailRequests(): void {
     handoffCover: null,
     opening: null,
   });
+  unsavedChanges = [];
+  writeSpaceFullScreenModes(emptySpaceFullScreenModes());
 }

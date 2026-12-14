@@ -1,4 +1,4 @@
-"""Tests for :class:`ScheduledTaskScheduler`.
+"""Scheduled tasks preserve timing/history while live gates bound reconnect waiting.
 
 Exercises boot-load from ``list_active_all_workspaces()``, per-task arming, the
 injected ``on_fire`` seam, SKIP overlap policy, the misfire grace window, and the
@@ -37,6 +37,7 @@ class _FakeTask:
     session_mode: str = "new"
     execution_target: str = "connected_host"
     kind: str = "automation"
+    trigger_config: dict[str, object] | None = None
 
 
 # ── Fakes ────────────────────────────────────────────────────────────────────
@@ -486,6 +487,7 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
     "scenario",
     [
         "reconnect",
+        "gate_off",
         "refused_then_reconnect",
         "offline",
         "missed",
@@ -516,6 +518,7 @@ async def test_host_reconnect_and_missed_run_history(
     from omnigent.native.native_coding_agents import CODEX_NATIVE_AGENT_NAME
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.app import _ensure_default_native_agents
+    from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.scheduled import fire as fire_module
     from omnigent.server.scheduled.dispatch_scheduler import StartupLease
@@ -573,6 +576,11 @@ async def test_host_reconnect_and_missed_run_history(
         host_registry=registry,
         artifact_store=artifacts,
         agent_cache=cache,
+        app_state=SimpleNamespace(
+            feature_flags=resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "" if scenario == "gate_off" else "serving_capacity"}
+            )
+        ),
     )
     deps.host_reconnect_grace_s = 180
     timers = FakeScheduleSeam()
@@ -746,6 +754,29 @@ async def test_host_reconnect_and_missed_run_history(
     scheduled_fire = None
     capture = contextlib.ExitStack()
     try:
+        if scenario == "gate_off":
+            # The real run must fail offline without reconnect reads or a grace timer.
+            from tests._helpers.statements import recorded_statements
+            from tests.server.scheduled.test_fire import _drain
+
+            with recorded_statements(db_uri) as reconnect_statements:
+                assert (
+                    await asyncio.wait_for(
+                        fire_module._await_host_reconnect(deps, task), timeout=0.25
+                    )
+                    is None
+                )
+            assert reconnect_statements == []
+            with recorded_statements(db_uri) as statements:
+                await fire_module.build_on_fire(deps)(task.workspace_id, task.id)
+                await asyncio.wait_for(_drain(), timeout=1)
+            assert not checked_clock.is_set()
+            # Pinned-host authorization requires one read.
+            assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 1
+            rows, _ = store.list_runs(task.id)
+            assert len(rows) == 1 and rows[0].error_code == "host_offline"
+            assert rows[0].status == "failed" and rows[0].conversation_id is None
+            return
         if scenario in {"run_now", "run_now_claimed"}:
             # Manual runs must fail promptly while scheduled runs retain their grace.
             if scenario == "run_now":

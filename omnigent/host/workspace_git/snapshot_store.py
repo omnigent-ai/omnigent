@@ -85,6 +85,10 @@ class StoreUnavailable(Exception):
     """This host can't keep snapshot stores: the state directory is unsafe or locked."""
 
 
+class StoresBusy(StoreUnavailable):
+    """Every store this host may keep has a capture running; one is free again soon."""
+
+
 def stores_root() -> Path:
     """Where every host's snapshot instances live."""
     return data_dir() / "working-copy"
@@ -361,6 +365,8 @@ class SnapshotStore:
     path: Path
     config_digest: str
     exclude_digest: str | None
+    # A checkout can keep this record after eviction and a rebuild at the same path.
+    retired: bool = False
 
     @property
     def index(self) -> Path:
@@ -368,6 +374,8 @@ class SnapshotStore:
 
     def intact(self) -> bool:
         """Whether the store is as the host left it; see the module docstring."""
+        if self.retired:
+            return False
         if not _real_chain(self.path.parent, self.path):
             return False
         for name in ("objects", "refs", "info", "hooks"):
@@ -414,6 +422,23 @@ class SnapshotStores:
             with self._lock:
                 self._in_use.discard(top_level)
 
+    def current(self, top_level: Path) -> SnapshotStore | None:
+        """The store kept for ``top_level`` now; evicting, forgetting or remaking replaces it."""
+        with self._lock:
+            return self._stores.get(top_level)
+
+    def serves(self, top_level: Path, store: SnapshotStore) -> bool:
+        """Whether ``store`` is still the one kept for ``top_level`` and passes its check.
+
+        A record taken out is never kept again, so one still kept after its files were checked
+        was kept throughout: they weren't a store made again at its path. Run it in a thread.
+        """
+        return (
+            self.current(top_level) is store
+            and store.intact()
+            and self.current(top_level) is store
+        )
+
     def path_for(self, top_level: Path) -> Path:
         """A checkout's store, keyed by its discovered top level."""
         key = hashlib.sha256(os.fsencode(str(top_level))).hexdigest()[:24]
@@ -433,7 +458,7 @@ class SnapshotStores:
         if store is not None:
             return store
         if not self._room_for(checkout.top_level):
-            raise StoreUnavailable("Every snapshot store has a capture running")
+            raise StoresBusy("Every snapshot store has a capture running")
         store = await self._create(path, checkout, deadline)
         await asyncio.to_thread(self._keep, checkout.top_level, store)
         return store
@@ -481,7 +506,7 @@ class SnapshotStores:
         for path in evicted:
             self._remove_claimed(path)
         if full:
-            raise StoreUnavailable("Every snapshot store has a capture running")
+            raise StoresBusy("Every snapshot store has a capture running")
 
     async def forget(self, top_level: Path) -> None:
         """Delete a checkout's store, e.g. after it was found changed."""
@@ -495,6 +520,8 @@ class SnapshotStores:
     def _claim(self, top_level: Path) -> Path:
         """Take ``top_level``'s store out for deletion; the caller holds the lock."""
         store = self._stores.pop(top_level, None)
+        if store is not None:
+            store.retired = True
         path = store.path if store is not None else self.path_for(top_level)
         self._removing[path] += 1
         return path

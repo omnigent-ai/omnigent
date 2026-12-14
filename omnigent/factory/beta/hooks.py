@@ -20,6 +20,7 @@ refusal (a cap, a rate limit, an oversized value) is logged, counted in
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections import Counter
@@ -29,6 +30,12 @@ from typing import TYPE_CHECKING, TypeVar
 
 from omnigent.factory.beta.cost import record
 from omnigent.factory.beta.memory import working_state_guidance
+from omnigent.factory.beta.slack_manager import (
+    clear_manager_checkpoint,
+    first_start_marker,
+    manager_mutation_problem,
+    pause_unbound_manager,
+)
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
 
@@ -66,6 +73,23 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     capture skips reads when no listed callback is eligible. Usage checks its
     background gate on each call; each event also passes its scoped gate.
     """
+    previous_loop = runtime.slack_manager_loop
+    try:
+        runtime.slack_manager_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        runtime.slack_manager_loop = None
+    previous_mutation = runtime.slack_manager_mutation_problem
+    mutation = partial(manager_mutation_problem, runtime)
+    runtime.slack_manager_mutation_problem = mutation
+    previous_preflight = runtime.slack_manager_preflight
+    preflight = partial(pause_unbound_manager, runtime)
+    runtime.slack_manager_preflight = preflight
+    previous_first_start = runtime.slack_manager_first_start
+    first_start = partial(first_start_marker, runtime)
+    runtime.slack_manager_first_start = first_start
+    previous_clear = runtime.slack_manager_clear_checkpoint
+    clear_checkpoint = partial(clear_manager_checkpoint, runtime)
+    runtime.slack_manager_clear_checkpoint = clear_checkpoint
     stops = [runtime.register_working_state_guidance(partial(working_state_guidance, runtime))]
     turn_callbacks = list(TURN_END)
     if turn_callbacks:
@@ -83,6 +107,15 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
         stops.append(runtime.on_cost_delta(_dispatcher(runtime, COST_DELTA), enabled=_always))
 
     def stop() -> None:
+        runtime.slack_manager_loop = previous_loop
+        if runtime.slack_manager_mutation_problem is mutation:
+            runtime.slack_manager_mutation_problem = previous_mutation
+        if runtime.slack_manager_preflight is preflight:
+            runtime.slack_manager_preflight = previous_preflight
+        if runtime.slack_manager_first_start is first_start:
+            runtime.slack_manager_first_start = previous_first_start
+        if runtime.slack_manager_clear_checkpoint is clear_checkpoint:
+            runtime.slack_manager_clear_checkpoint = previous_clear
         for each in stops:
             each()
 

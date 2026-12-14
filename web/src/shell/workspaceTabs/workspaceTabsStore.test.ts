@@ -1362,6 +1362,105 @@ describe("restored resources", () => {
   });
 });
 
+describe("space tabs", () => {
+  const board: WorkspaceTab = {
+    id: "S",
+    place: { kind: "space", id: "board" },
+    binding: { kind: "space", id: "board" },
+    openedBy: "restore",
+  };
+  const draft: WorkspaceTab = {
+    id: "D",
+    place: { kind: "space" },
+    binding: { kind: "space" },
+    openedBy: "user",
+  };
+
+  it("removes the tabs of spaces no longer shown, landing as a close, and can't reopen them", () => {
+    const { store } = makeStore({ initial: initial([files, board, draft], "S") });
+    store.removeSpaceTabs(["board", undefined]);
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F"]);
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.reopenClosed()).toBeNull();
+    expectInvariant(store);
+  });
+
+  it("opens a space in its own bound tab, which another place can't take over", async () => {
+    const { store } = makeStore();
+    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
+    const tab = store.selectedTab()!;
+    expect(tab).toMatchObject({ binding: { kind: "space", id: "board" } });
+    // The same space reuses its tab; a file opened over it gets its own.
+    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
+    expect(
+      store.tabs().filter((other) => "place" in other && other.place.kind === "space"),
+    ).toHaveLength(1);
+    await store.open({ place: file("a.ts") }, { opener: "user", disposition: "current" });
+    expect(store.findTab(tab.id)?.place).toEqual({ kind: "space", id: "board" });
+  });
+
+  it("reopens a space tab the viewer closed", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    expect(store.findTab(store.reopenClosed()!)?.place).toEqual({ kind: "space", id: "board" });
+  });
+
+  it("puts a closed space tab back where it was, unselected, and takes it off the closed list", async () => {
+    const { store } = makeStore({ initial: initial([board, files], "F") });
+    await store.close("S");
+    expect(store.restoreClosedSpaceTab("board")).toBe(true);
+    const [restored, other] = store.tabs();
+    expect(restored).toMatchObject({ place: { kind: "space", id: "board" } });
+    expect(other.id).toBe("F");
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expectInvariant(store);
+  });
+
+  it("forgets the closed tab of a space no longer shown, so nothing brings it back", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    expect(store.snapshot().canReopen).toBe(true);
+    store.removeSpaceTabs(["board"]);
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.recentPlaces("F").map((recent) => recent.place.kind)).not.toContain("space");
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+  });
+
+  it("doesn't put a closed space tab back past the tab cap", async () => {
+    const many = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+      id: `t${index}`,
+      place: file(`f${index}.ts`),
+      openedBy: "restore" as const,
+    }));
+    const { store } = makeStore({ initial: initial([...many, board], "S") });
+    await store.close("S");
+    await store.open({ place: file("last.ts") }, { opener: "user", disposition: "background" });
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+
+  it("doesn't reopen or restore a closed space tab whose space has a tab again", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    await store.open(
+      { place: { kind: "space", id: "board" } },
+      { opener: "restore", disposition: "background", position: "end" },
+    );
+    // Neither Reopen closed tab nor the refused-hide restore brings back a second tab, and Reopen
+    // closed tab isn't offered.
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expect(store.tabs().filter((tab) => "place" in tab && tab.place.kind === "space")).toHaveLength(
+      1,
+    );
+  });
+});
+
 describe("closing other tabs releases browser views after the tabs went", () => {
   const web: WorkspaceTab = {
     id: "W",
@@ -1843,4 +1942,78 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expect(store.findTab(newTabId)?.place).toEqual(file("src/tree.ts"));
     expectInvariant(store);
   });
+});
+
+describe("the Pull Requests app on the session's only pull request", () => {
+  const ONLY = "https://github.com/o/r/pull/7";
+  const appOnOnly: WorkspacePlace = {
+    kind: "pull",
+    url: ONLY,
+    view: "summary",
+    list: true,
+    app: true,
+  };
+  const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
+  /** The place `id` reloads with, from the last save. */
+  const savedPlace = (save: ReturnType<typeof makeStore>["save"], id: string) => {
+    const saved = parseSessionState(JSON.parse(JSON.stringify(save.mock.lastCall![0])));
+    const tab = saved?.tabs.find((each) => each.id === id);
+    return tab && "place" in tab ? tab.place : undefined;
+  };
+
+  it("is still the app: opening the app again, by ⌘K or a New tab, finds its tab", async () => {
+    const { store, save } = makeStore({ initial: initial([files, pulls, blank], "P") });
+    await store.navigate("P", appOnOnly, { replace: true });
+    for (let time = 0; time < 2; time += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- each open follows the one before
+      const opened = await store.open(
+        { place: { kind: "pulls" } },
+        { opener: "user", disposition: "focus" },
+      );
+      expect(opened).toMatchObject({ ok: true, tabId: "P", created: false });
+    }
+    expect(store.fillNewTab("N", { kind: "pulls" })).toBe("P");
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "P"]);
+    // It reloads as the app.
+    expect(savedPlace(save, "P")).toEqual(appOnOnly);
+  });
+
+  it("keeps a pull request opened on its own apart from the app", async () => {
+    const { store } = makeStore({ initial: initial([files, pulls], "P") });
+    await store.navigate("P", appOnOnly, { replace: true });
+    const opened = await store.open(
+      { place: { kind: "pull", url: ONLY, view: "summary" } },
+      { opener: "user", disposition: "focus" },
+    );
+    expect(opened).toMatchObject({ ok: true, created: true });
+  });
+
+  it.each([
+    ["an unchosen list in another tab", initial([files, pulls], "F"), false],
+    ["the unchosen list on screen", initial([files, pulls], "P"), false],
+    ["the app's tab on its only pull request", initial([files, pulls], "F"), true],
+  ])(
+    "shows the list asked for from %s, marked so in its visit and its save",
+    async (_case, state, onOnly) => {
+      const { store, save } = makeStore({ initial: state });
+      if (onOnly) {
+        await store.navigate("P", appOnOnly, { replace: true });
+        store.select("F");
+      }
+      const visits = store.history.serialize().visits.length;
+      await store.open(
+        { place: { kind: "pulls", chosen: true } },
+        { opener: "user", disposition: "focus" },
+      );
+      const chosen = { kind: "pulls", chosen: true };
+      expect(store.selectedTabId()).toBe("P");
+      expect(store.findTab("P")?.place).toEqual(chosen);
+      expect(currentVisit(store.history.state)?.place).toEqual(chosen);
+      // The list on screen is marked in place, with no step of its own.
+      if (state.selectedTabId === "P")
+        expect(store.history.serialize().visits).toHaveLength(visits);
+      expect(savedPlace(save, "P")).toEqual(chosen);
+      expectInvariant(store);
+    },
+  );
 });

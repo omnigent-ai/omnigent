@@ -103,7 +103,9 @@ if "--plane" in sys.argv and sys.argv[sys.argv.index("--plane") + 1] == "project
             trust_env=False,
         ) as client,
     ):
-        created = client.post("/v1/projects", json={"name": "Plane smoke"})
+        created = client.post(
+            "/v1/projects", json={"name": "Plane smoke", "config": {"host_type": "managed"}}
+        )
         created.raise_for_status()
         factory_path = f"/v1/projects/{created.json()['id']}/factory"
         enabled = client.put(factory_path, json={"enabled": True})
@@ -749,7 +751,10 @@ if "--plane" in sys.argv:
                         )
             project_pid, session_pid = [item["pid"] for item in record["children"]]
             with httpx.Client(base_url=record["url"], trust_env=False, timeout=10) as client:
-                created = client.post("/v1/projects", json={"name": "Forwarded project"})
+                created = client.post(
+                    "/v1/projects",
+                    json={"name": "Forwarded project", "config": {"host_type": "managed"}},
+                )
                 created.raise_for_status()
                 path = f"/v1/projects/{created.json()['id']}/factory"
                 enabled = client.put(path, json={"enabled": True})

@@ -1,4 +1,4 @@
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 const FILL_HOST = "flex min-h-0 flex-1 flex-col overflow-hidden";
@@ -140,12 +140,15 @@ export function ResponsiveViewerSlot({
     }
   }, [host, mobile, mobileTarget]);
 
-  useLayoutEffect(() => () => host.remove(), [host]);
+  // After the content's own cleanup, which still finds itself in the page: a space's frame
+  // leaves for the frame cache there, and a frame taken off the page first would be lost.
+  useEffect(() => () => host.remove(), [host]);
 
   return (
     <>
-      <div ref={desktopTarget} className={layout === "contents" ? "contents" : FILL_TARGET} />
+      {/* Before its desktop place, so on unmount the content cleans up before that place goes. */}
       {createPortal(children, host)}
+      <div ref={desktopTarget} className={layout === "contents" ? "contents" : FILL_TARGET} />
     </>
   );
 }

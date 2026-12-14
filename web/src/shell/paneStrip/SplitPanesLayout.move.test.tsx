@@ -34,9 +34,13 @@ vi.mock("@/shell/paneDividerDrag", async (importOriginal) => {
   };
 });
 
-// Floating panes split a row into its title, the grip, and the rest; off, the whole row does both.
-const floating = vi.hoisted(() => ({ on: false }));
-vi.mock("../useFloatingPanes", () => ({ useFloatingPanes: () => floating.on }));
+// The floating design splits a row into its title, the grip, and the rest, with either Pane
+// corners; without it, the whole row does both.
+const floating = vi.hoisted(() => ({ on: false, corners: true }));
+vi.mock("../useFloatingPanes", () => ({
+  useFloatingPanes: () => floating.on && floating.corners,
+  useFloatingLayout: () => floating.on,
+}));
 
 function setup({
   single = false,
@@ -115,6 +119,7 @@ beforeEach(() => {
 
 afterEach(() => {
   floating.on = false;
+  floating.corners = true;
   resetAppPanes();
   cleanup();
   // A title bar a failed case left would shift every later case's rows.
@@ -697,17 +702,24 @@ describe("SplitPanesLayout: a floating pane's title grip", () => {
     expect(onMovePane).toHaveBeenCalledOnce();
   });
 
-  it("only focuses the pane from a press beside its title, never lifting or dragging it", () => {
-    const { onMovePane, focus } = setup();
-    press("a", 300);
-    fireEvent.mouseDown(row("a"), { button: 0, clientX: 300, clientY: 10 });
-    expect(held("a")).toBe(false);
-    moveTo(700, 300);
-    release(700, 300);
-    expect(onMovePane).not.toHaveBeenCalled();
-    expect(dropShown()).toBeUndefined();
-    expect(focus.a).toHaveBeenCalled();
-  });
+  it.each([
+    ["floating panes", true],
+    ["sharp corners", false],
+  ])(
+    "with %s, only focuses the pane from a press beside its title, never lifting or dragging it",
+    (_, corners) => {
+      floating.corners = corners;
+      const { onMovePane, focus } = setup();
+      press("a", 300);
+      fireEvent.mouseDown(row("a"), { button: 0, clientX: 300, clientY: 10 });
+      expect(held("a")).toBe(false);
+      moveTo(700, 300);
+      release(700, 300);
+      expect(onMovePane).not.toHaveBeenCalled();
+      expect(dropShown()).toBeUndefined();
+      expect(focus.a).toHaveBeenCalled();
+    },
+  );
 
   it("maximizes on a double-click beside the title, and not on it", () => {
     const toggleZoom = vi.fn();

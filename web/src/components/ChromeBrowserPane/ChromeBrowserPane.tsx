@@ -1,7 +1,22 @@
 /** Live canvas and input for Chrome on the session host. */
 
-import { ChevronLeftIcon, ChevronRightIcon, RotateCwIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronLeftIcon, ChevronRightIcon, EllipsisIcon, RotateCwIcon } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Select,
   SelectContent,
@@ -9,21 +24,48 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useSessionLabel } from "@/hooks/useSessionLabel";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import {
+  type ChromeBrowserTabsReport,
+  onChromeBrowserRailRequest,
+  takeChromeBrowserCloses,
+  takeChromeBrowserNewTabs,
+} from "@/lib/chromeBrowserCommands";
+import { onChromeBrowserLinkQueued, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { randomUUID } from "@/lib/randomUUID";
+import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { openLinkOutsideChromeBrowser } from "@/lib/openLinkInApp";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
 import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { getSessionHost, isHostKeyless, markHostKeyless } from "@/lib/sessionHost";
 import { cn } from "@/lib/utils";
 import {
+  ChromeBrowserSetupCard,
+  SERVER_SETUP_NOT_SUPPORTED_TEXT,
+  SETUP_NOT_SUPPORTED_TEXT,
+} from "./ChromeBrowserSetupCard";
+import { ChromeBrowserAddSignInsDialog, type SignInMethod } from "./ChromeBrowserAddSignInsDialog";
+import { ChromeBrowserNotConfiguredHint } from "./ChromeBrowserNotConfiguredHint";
+import { ChromeBrowserStartScreen } from "./ChromeBrowserStartScreen";
+import {
+  CopyingSignInsCard,
+  CopyRefusedCard,
+  CopySignInsBanner,
+} from "./ChromeBrowserCopyFromChrome";
+import {
   decodeFrame,
   fitPage,
   frameMatchesImage,
+  isSettingUpClose,
   keyMessage,
   modifierMask,
   mouseButtonName,
   pagePoint,
   parseServerMessage,
   chromeBrowserAttachPath,
+  isNewTabUrl,
   isRunnerOfflineClose,
   offlineRedialDelay,
   stopReasonForClose,
@@ -33,17 +75,115 @@ import {
   type ChromeBrowserState,
   type ChromeBrowserStopReason,
 } from "./chromeBrowserProtocol";
+import {
+  type ChromeBrowserSetupResult,
+  type CopySignInsResult,
+  cancelChromeBrowserSetup,
+  chromeBrowserMenuOptions,
+  copySignIns,
+  getChromeBrowserSetup,
+  previewCopySignIns,
+  resetChromeBrowser,
+  startChromeBrowserSetup,
+} from "./chromeBrowserSetupApi";
+import {
+  actsOnPage,
+  chromeBrowserDesignTabId,
+  isChromeBrowserDrawing,
+  useChromeBrowserDrawing,
+} from "./chromeBrowserDrawing";
+import { ChromeBrowserDesignChannel } from "./chromeBrowserDesignChannel";
+import { ChromeBrowserDesignTools } from "./LazyChromeBrowserDesignTools";
 
 type Status =
-  "connecting" | "live" | "reconnecting" | "offline" | "unroutable" | ChromeBrowserStopReason;
+  | "connecting"
+  | "live"
+  | "reconnecting"
+  | "offline"
+  | "unroutable"
+  | "setting-up"
+  | ChromeBrowserStopReason;
 
 /** Wait this long after the pane stops resizing before asking Chrome to lay out again. */
 const RESIZE_SETTLE_MS = 150;
 const NOTICE_MS = 6_000;
 /** Pixels per wheel "line", for mice that report lines instead of pixels. */
 const WHEEL_LINE_PX = 16;
+/** How often to try attaching again while the host's browser setup runs. */
+const SETUP_RETRY_MS = 2_000;
+/** The host may still report setup running for a moment after its tabs come back. */
+const SETUP_FINISH_POLLS = 5;
+const SETUP_FINISH_POLL_MS = 1_000;
+/** How long a page opened from elsewhere waits for this tab, and then for a sign-in to show. */
+const LINK_WAIT_MS = 10_000;
+/** Drops without the setting-up close still read as setup, while the host stops or restarts Chrome. */
+const SETUP_PLAIN_DROPS = 2;
 
-const STATUS_TEXT: Record<Exclude<Status, "live">, string> = {
+/** A setup started from this pane, waiting for its result. */
+interface PendingSetup {
+  /** The page to reopen if it signs the browser in. */
+  returnUrl: string | null;
+  /** The host's last setup completion before this one started. */
+  baseline: string | null;
+  /** The user's page-action count when it started; any later action keeps them where they are. */
+  userActions: number;
+  /** The chosen start page from the Add sign-ins dialog; absent for the host's configured setup. */
+  startUrl?: string;
+}
+
+/** Why a setup started at a chosen start page failed, and that page, which Try again reuses. */
+interface SignInFailure {
+  message: string;
+  startUrl: string;
+}
+
+/** A copy of cookies started from this pane: running, or how it ended. */
+type CopyState =
+  | { kind: "copying" }
+  | { kind: "copied"; result: CopySignInsResult }
+  | { kind: "refused"; result: CopySignInsResult };
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/** The host's setup state, asked again while it still says running or the call fails. */
+async function settledSetup(
+  sessionId: string,
+  pollsLeft: number,
+): Promise<ChromeBrowserSetupResult> {
+  const setup = await getChromeBrowserSetup(sessionId);
+  if ((setup.status !== "running" && setup.status !== "error") || pollsLeft <= 1) return setup;
+  await delay(SETUP_FINISH_POLL_MS);
+  return settledSetup(sessionId, pollsLeft - 1);
+}
+
+/**
+ * The typed address to reopen after setup, or null when the user has since moved
+ * on: only the sign-in page it bounced to may have come after it.
+ */
+function pageAskedFor(
+  typedUrl: string | null,
+  shownSinceTyped: ReadonlySet<string>,
+  currentUrl: string,
+): string | null {
+  if (typedUrl === null) return null;
+  for (const url of shownSinceTyped) if (url !== currentUrl) return null;
+  return typedUrl;
+}
+
+/** Chrome reports pages in canonical form, so compare a typed address the same way. */
+function canonicalUrl(url: string): string {
+  try {
+    return new URL(url).href;
+  } catch {
+    return url;
+  }
+}
+
+const STATUS_TEXT: Record<Exclude<Status, "live" | "setting-up">, string> = {
   connecting: "Connecting to the Chrome browser…",
   reconnecting: "Reconnecting to the Chrome browser…",
   "not-configured": "No Chrome browser is set up on this session's host.",
@@ -54,7 +194,24 @@ const STATUS_TEXT: Record<Exclude<Status, "live">, string> = {
   unroutable: "Can't reach this session's host from here.",
 };
 
-/** What the pane shows instead of the page while the Chrome profile can't open it. */
+/** The card over the page while the profile can't open it; never for view-only viewers. */
+function setupCardProfile(
+  status: Status,
+  profile: ChromeBrowserProfile,
+  viewOnly: boolean,
+  dismissedUrl: string | null,
+  pageUrl: string,
+): ChromeBrowserProfile | null {
+  if (viewOnly) return null;
+  if (status === "setting-up") {
+    return profile.status === "setting_up" ? profile : { status: "setting_up" };
+  }
+  if (status !== "live" || profile.status === "ready") return null;
+  if (profile.status !== "setting_up" && dismissedUrl === pageUrl) return null;
+  return profile;
+}
+
+/** What a view-only pane shows instead of the page while the Chrome profile can't open it. */
 function profileText(profile: ChromeBrowserProfile): string | null {
   switch (profile.status) {
     case "needs_setup":
@@ -68,6 +225,38 @@ function profileText(profile: ChromeBrowserProfile): string | null {
   }
 }
 
+/** The address bar shows a blank page as empty, ready for a URL, as a new browser tab does. */
+function shownAddress(url: string): string {
+  return isNewTabUrl(url) ? "" : url;
+}
+
+/** Longest a focus waits for the menu that opened the tab to close. */
+const MENU_CLOSE_WAIT_MS = 2_000;
+
+/**
+ * Run *focus* now, or once the menu holding focus closes: an open menu keeps focus inside it,
+ * and this one lets it fall to the page on close. Focus moved anywhere else meanwhile stays.
+ */
+function focusAfterMenu(focus: () => void): void {
+  const menu = document.activeElement?.closest('[role="menu"]');
+  if (!menu) {
+    focus();
+    return;
+  }
+  // Menus portal into the body or an app root inside it, so watch the whole tree, briefly.
+  const observer = new MutationObserver(() => {
+    if (menu.isConnected) return;
+    stop();
+    if (document.activeElement === null || document.activeElement === document.body) focus();
+  });
+  const timer = setTimeout(() => stop(), MENU_CLOSE_WAIT_MS);
+  function stop() {
+    observer.disconnect();
+    clearTimeout(timer);
+  }
+  observer.observe(document.body, { childList: true, subtree: true });
+}
+
 const TOOLBAR_BUTTON =
   "flex size-6 items-center justify-center rounded text-foreground hover:bg-muted disabled:pointer-events-none disabled:opacity-40";
 
@@ -78,6 +267,54 @@ export interface ChromeBrowserPaneProps {
   /** Whether the pane is on screen; an inactive pane holds no connection. */
   active?: boolean;
   className?: string;
+  /** The tab the user picked in the workspace rail; null keeps whatever the host shows. */
+  pickedTabId?: string | null;
+  /**
+   * Reports host tabs; supported hosts delegate tab controls to the rail. The pane sends queued
+   * opens and persisted closes.
+   */
+  onTabsChange?: (report: ChromeBrowserTabsReport) => void;
+  /** The rail's queued new tabs were dropped: the host can't open them. */
+  onNewTabsDropped?: () => void;
+  /** The rail's new tab with *requestId* went to the host. */
+  onNewTabSent?: (requestId: string) => void;
+  /**
+   * Once the page shows, put the cursor in the address bar if the tab is new, then call
+   * `onFocused`; a tab with a page open keeps focus where it is.
+   */
+  focusAddress?: boolean;
+  onFocused?: () => void;
+}
+
+/** What one connection has told the host, and heard back, of the rail's requests. */
+interface RailConnection {
+  ready: boolean;
+  /**
+   * Whether the rail lists the host's tabs: it opens and closes them, and answers each new tab
+   * by its request id. An older host gets one rail tab, and the pane's dropdown.
+   */
+  railTabs: boolean;
+  /**
+   * Whether this connection has sent the session's state. Until then the pane's state is the
+   * last connection's, which may list tabs the host has since lost.
+   */
+  stateSeen: boolean;
+  /** Whether the rail has heard this connection's first report. */
+  reported: boolean;
+  /** The pick sent to the host. */
+  pickSent: string | null;
+  closesSent: Set<string>;
+}
+
+function newRailConnection(): RailConnection {
+  return {
+    ready: false,
+    railTabs: false,
+    stateSeen: false,
+    reported: false,
+    pickSent: null,
+    closesSent: new Set(),
+  };
 }
 
 function attachUrl(conversationId: string, readOnly: boolean, keyless: boolean): string {
@@ -95,10 +332,19 @@ export function ChromeBrowserPane({
   readOnly = false,
   active = true,
   className,
+  pickedTabId = null,
+  onTabsChange,
+  onNewTabsDropped,
+  onNewTabSent,
+  focusAddress = false,
+  onFocused,
 }: ChromeBrowserPaneProps) {
+  const info = useServerInfo();
   const [status, setStatus] = useState<Status>("connecting");
   const [browser, setBrowser] = useState<ChromeBrowserState | null>(null);
   const [viewOnly, setViewOnly] = useState(readOnly);
+  // Whether the host opens and closes tabs; an older one only switches between them.
+  const [tabControls, setTabControls] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [profile, setProfile] = useState<ChromeBrowserProfile>({ status: "ready" });
   const [address, setAddress] = useState("");
@@ -106,8 +352,47 @@ export function ChromeBrowserPane({
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   // Bumped by Retry to dial again at once.
   const [attempt, setAttempt] = useState(0);
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setupNotSupported, setSetupNotSupported] = useState(false);
+  // The page whose sign-in card the user put away with "Not now".
+  const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  // Whether the host can open a sign-in window at a chosen start page, asked on each connect.
+  const [signInAvailable, setSignInAvailable] = useState(false);
+  const [signInOpen, setSignInOpen] = useState(false);
+  // A failed setup started from the Add sign-ins dialog; without a setting the runner shows none.
+  const [signInFailure, setSignInFailure] = useState<SignInFailure | null>(null);
+  // Whether the host can copy sign-ins from the owner's everyday Chrome, asked with the above.
+  const [copySignInsAvailable, setCopySignInsAvailable] = useState(false);
+  // The "Add sign-ins…" choice picked when the dialog opens; the first offered when null.
+  const [signInMethod, setSignInMethod] = useState<SignInMethod | null>(null);
+  // What the dialog's copy would use, or why it can't run; null while the host is asked.
+  const [copyPreview, setCopyPreview] = useState<CopySignInsResult | null>(null);
+  const [copyState, setCopyState] = useState<CopyState | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
+  const addressBarRef = useRef<HTMLInputElement | null>(null);
+  // As in a new browser tab, the address bar takes the first keystrokes, from empty.
+  const focusEmptyAddressBar = useCallback(() => {
+    setAddress("");
+    addressBarRef.current?.focus();
+  }, []);
+  // Rail state the socket's handlers read without reconnecting when it changes.
+  const pickedTabRef = useRef(pickedTabId);
+  pickedTabRef.current = pickedTabId;
+  const onTabsChangeRef = useRef(onTabsChange);
+  onTabsChangeRef.current = onTabsChange;
+  const onNewTabsDroppedRef = useRef(onNewTabsDropped);
+  onNewTabsDroppedRef.current = onNewTabsDropped;
+  const onNewTabSentRef = useRef(onNewTabSent);
+  onNewTabSentRef.current = onNewTabSent;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const railRef = useRef(newRailConnection());
+  // Set once the pane stops dialing for good, until the next attempt (Retry, or remounting).
+  const stoppedDialingRef = useRef(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const addressEditingRef = useRef(false);
@@ -118,15 +403,127 @@ export function ChromeBrowserPane({
   const moveFrameRef = useRef<number | null>(null);
   const stopTrackingPressRef = useRef<(() => void) | null>(null);
   const heldKeysRef = useRef(new Map<string, KeyboardEvent>());
+  // Each mouse button held down on the page, by the press that sent it.
+  const heldButtonsRef = useRef(new Map<string, ChromeBrowserClientMessage>());
+  const browserRef = useRef<ChromeBrowserState | null>(null);
+  // A sign-in redirect leaves no trace of the page asked for, so remember what was
+  // typed, and every page shown after it.
+  const typedUrlRef = useRef<string | null>(null);
+  const shownSinceTypedRef = useRef(new Set<string>());
+  const cardRef = useRef<HTMLElement | null>(null);
+  const pendingSetupRef = useRef<PendingSetup | null>(null);
+  // Set while the host's setup runs, so the next ready profile can finish it.
+  const setupSeenRef = useRef(false);
+  const setupDropsLeftRef = useRef(0);
+  // Counts the user's page actions, so a late setup result doesn't take them off a page.
+  const userActionsRef = useRef(0);
+  // The session this pane shows now; async setup calls stop when it changes.
+  const sessionRef = useRef(conversationId);
+  // A page opened here from a link or another part of the app, until it has loaded.
+  /** A link to open here; `requestId` names the new tab it went to, with a host that lists tabs. */
+  const linkRef = useRef<{ url: string; navigated: boolean; requestId?: string } | null>(null);
+  const linkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveRef = useRef(false);
+  // A page this tab couldn't open, offered as a link where nothing else can take it.
+  const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
 
-  const send = useCallback((message: ChromeBrowserClientMessage) => {
+  /**
+   * Send on the current connection; false when there is none open to take it. While a design
+   * tool is open nothing that acts on the page goes, whatever asks; only `settling` (letting go
+   * of keys and buttons held as it opened, or the open tool's own wheel turns) does.
+   */
+  const send = useCallback((message: ChromeBrowserClientMessage, settling = false): boolean => {
+    if (!settling && actsOnPage(message) && isChromeBrowserDrawing(sessionRef.current)) {
+      return false;
+    }
     const socket = socketRef.current;
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(message));
+    return true;
   }, []);
+
+  // Annotate's questions to the host about its page; the open tool's own input goes too.
+  const design = useMemo(
+    () => new ChromeBrowserDesignChannel((message) => send(message, true)),
+    [send],
+  );
+
+  /** Tell the rail the session's tabs, once the host has said whether it opens and closes them. */
+  const reportTabs = useCallback((failed?: ChromeBrowserTabsReport["failed"]) => {
+    const state = browserRef.current;
+    const rail = railRef.current;
+    if (!rail.ready || !rail.stateSeen || state === null) return;
+    const firstOfConnection = !rail.reported;
+    rail.reported = true;
+    onTabsChangeRef.current?.({
+      tabs: state.tabs,
+      shownTabId: state.tabId,
+      tabControls: rail.railTabs,
+      firstOfConnection,
+      requests: state.requests ?? { opened: {}, failed: [] },
+      ...(failed && { failed }),
+    });
+  }, []);
+
+  /**
+   * Drop the rail's queued new tabs, which this host or viewer can't open. Once the pane stops
+   * dialing for good, the ones already sent can't be answered either, so the rail hears of it.
+   */
+  const dropNewTabs = useCallback((stoppedDialing = false) => {
+    if (stoppedDialing) stoppedDialingRef.current = true;
+    const dropped = takeChromeBrowserNewTabs(sessionRef.current).length > 0;
+    if (dropped || stoppedDialing) onNewTabsDroppedRef.current?.();
+  }, []);
+
+  /** Send what the rail asked of the host: its pick, its new tabs, then its closes. */
+  const sendRailCommands = useCallback(() => {
+    const state = browserRef.current;
+    const rail = railRef.current;
+    // Nothing connects again until the next attempt, so a request made meanwhile can't go.
+    if (stoppedDialingRef.current) {
+      dropNewTabs();
+      return;
+    }
+    if (!rail.ready || !rail.stateSeen || state === null || !onTabsChangeRef.current) return;
+    if (!liveRef.current || !rail.railTabs) {
+      dropNewTabs();
+      return;
+    }
+    // Draw holds a still of the page on screen: what the rail asked waits until it closes.
+    if (isChromeBrowserDrawing(sessionRef.current)) return;
+    const listed = (id: string) => state.tabs.some((tab) => tab.id === id);
+    const picked = pickedTabRef.current;
+    if (picked !== null && picked !== state.tabId && picked !== rail.pickSent && listed(picked)) {
+      rail.pickSent = picked;
+      send({ type: "select_tab", id: picked });
+    }
+    for (const { url, requestId } of takeChromeBrowserNewTabs(sessionRef.current)) {
+      userActionsRef.current += 1;
+      send({ type: "new_tab", ...(url !== undefined && { url }), request_id: requestId });
+      onNewTabSentRef.current?.(requestId);
+      if (url === undefined && activeRef.current) {
+        setAddress("");
+        focusAfterMenu(focusEmptyAddressBar);
+      }
+    }
+    // Closes come straight from the rail, and from the session's state for ones a past
+    // connection didn't get to send.
+    const closing = new Set([
+      ...takeChromeBrowserCloses(sessionRef.current),
+      ...(readSessionWorkspaceState(sessionRef.current).closingChromeBrowserTabs ?? []),
+    ]);
+    for (const id of closing) {
+      if (rail.closesSent.has(id) || !listed(id)) continue;
+      rail.closesSent.add(id);
+      send({ type: "close_tab", id });
+    }
+  }, [dropNewTabs, send, focusEmptyAddressBar]);
 
   const sendViewport = useCallback(() => {
     const { width, height } = stageSizeRef.current;
-    if (width > 0 && height > 0) send({ type: "resize", width, height });
+    if (width > 0 && height > 0) {
+      send({ type: "resize", width, height, device_scale_factor: window.devicePixelRatio || 1 });
+    }
   }, [send]);
 
   const drawFrame = useCallback(async (buffer: ArrayBuffer, source: WebSocket) => {
@@ -165,6 +562,134 @@ export function ChromeBrowserPane({
   }, []);
 
   useEffect(() => {
+    sessionRef.current = conversationId;
+    // A confirmation or reset asked for one session's host never acts on another's.
+    setResetConfirmOpen(false);
+    setResetBusy(false);
+    setSignInAvailable(false);
+    setSignInOpen(false);
+    setSignInFailure(null);
+    setCopySignInsAvailable(false);
+    setSignInMethod(null);
+    setCopyPreview(null);
+    setCopyState(null);
+    setSetupBusy(false);
+    setSetupError(null);
+    setSetupNotSupported(false);
+    setDismissedUrl(null);
+    typedUrlRef.current = null;
+    shownSinceTypedRef.current = new Set();
+    pendingSetupRef.current = null;
+    setupSeenRef.current = false;
+    setupDropsLeftRef.current = 0;
+    setFallbackUrl(null);
+  }, [conversationId]);
+
+  const clearLink = useCallback(() => {
+    linkRef.current = null;
+    if (linkTimerRef.current !== null) clearTimeout(linkTimerRef.current);
+    linkTimerRef.current = null;
+  }, []);
+
+  // This tab can't open the page: the in-app browser or system browser does, or a link offers it.
+  const fallBackFromLink = useCallback(() => {
+    const link = linkRef.current;
+    clearLink();
+    if (link === null) return;
+    if (openLinkOutsideChromeBrowser(sessionRef.current, link.url)) {
+      setNotice("This page couldn't open in the Chrome browser, so it opened in another browser.");
+    } else {
+      setFallbackUrl(link.url);
+    }
+  }, [clearLink]);
+
+  const openLinkHere = useCallback(() => {
+    const link = linkRef.current;
+    if (link === null || link.navigated) return;
+    // Draw holds a still of this page, so the link opens elsewhere rather than moving it.
+    if (isChromeBrowserDrawing(sessionRef.current)) {
+      fallBackFromLink();
+      return;
+    }
+    if (!liveRef.current) return;
+    // A host that lists its tabs opens it in a new tab, shown once it opens, so no tab switch
+    // can hide it; an older host's tab on screen navigates. Counts as opened only once a live
+    // connection took it; else the next ready opens it.
+    const requestId = railRef.current.railTabs ? randomUUID() : undefined;
+    const message: ChromeBrowserClientMessage =
+      requestId === undefined
+        ? { type: "navigate", url: link.url }
+        : { type: "new_tab", url: link.url, request_id: requestId };
+    if (!send(message)) return;
+    link.navigated = true;
+    link.requestId = requestId;
+    // The user asked for this page, so a setup finishing later doesn't take them off it.
+    userActionsRef.current += 1;
+    // Remembered like a typed address, so a sign-in it needs reopens it after setup.
+    typedUrlRef.current = link.url;
+    shownSinceTypedRef.current = new Set();
+    // A sign-in the page needs shows soon after; past that the page counts as opened.
+    if (linkTimerRef.current !== null) clearTimeout(linkTimerRef.current);
+    linkTimerRef.current = setTimeout(clearLink, LINK_WAIT_MS);
+  }, [clearLink, fallBackFromLink, send]);
+
+  useEffect(() => {
+    const take = () => {
+      const url = takeChromeBrowserLink(conversationId);
+      if (url === null) return;
+      clearLink();
+      setFallbackUrl(null);
+      linkRef.current = { url, navigated: false };
+      // Not live in time, e.g. a host that never answers: open it elsewhere.
+      linkTimerRef.current = setTimeout(fallBackFromLink, LINK_WAIT_MS);
+      openLinkHere();
+    };
+    take();
+    const unsubscribe = onChromeBrowserLinkQueued(conversationId, take);
+    return () => {
+      unsubscribe();
+      clearLink();
+    };
+  }, [conversationId, clearLink, fallBackFromLink, openLinkHere]);
+
+  const noteSetupRunning = useCallback(() => {
+    setupSeenRef.current = true;
+    setupDropsLeftRef.current = SETUP_PLAIN_DROPS;
+  }, []);
+
+  // After the host's setup ends: reopen the page asked for, if it signed the browser in.
+  const finishSetup = useCallback(async () => {
+    // Only a setup started here has a known baseline; otherwise success can't be told.
+    const pending = pendingSetupRef.current;
+    if (pending === null) return;
+    const session = conversationId;
+    setSetupError(null);
+    // Asks the host, so it holds across a server restart or host reconnect during setup.
+    const setup = await settledSetup(session, SETUP_FINISH_POLLS);
+    if (sessionRef.current !== session || pendingSetupRef.current !== pending) return;
+    // No answer yet: keep it, so the next ready profile asks again.
+    if (setup.status === "error" || setup.status === "running") return;
+    pendingSetupRef.current = null;
+    if (setup.status === "failed" && pending.startUrl !== undefined) {
+      setSignInFailure({
+        message: setup.error ?? "Browser setup didn't finish.",
+        startUrl: pending.startUrl,
+      });
+      return;
+    }
+    const signedIn =
+      setup.status === "idle" &&
+      setup.setupCompletedAt !== undefined &&
+      setup.setupCompletedAt !== pending.baseline;
+    if (!signedIn) return;
+    const reopen = pending.returnUrl !== null && userActionsRef.current === pending.userActions;
+    setNotice(
+      reopen ? "The browser is signed in. Opening your page again." : "The browser is signed in.",
+    );
+    if (reopen && pending.returnUrl !== null) send({ type: "navigate", url: pending.returnUrl });
+  }, [conversationId, send]);
+
+  useEffect(() => {
     if (!active) return;
     let disposed = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -178,7 +703,10 @@ export function ChromeBrowserPane({
       socketRef.current = socket;
       drawnSequenceRef.current = 0;
       let ready = false;
-      setProfile({ status: "ready" });
+      railRef.current = newRailConnection();
+      stoppedDialingRef.current = false;
+      // Keep the host's setup message across the attaches made while setup runs.
+      if (!setupSeenRef.current) setProfile({ status: "ready" });
 
       socket.addEventListener("message", (event) => {
         if (typeof event.data !== "string") {
@@ -192,23 +720,97 @@ export function ChromeBrowserPane({
           failedAttempts = 0;
           setStatus("live");
           setViewOnly(message.readOnly);
+          // The rail settles new tabs only by the host's answers, so it needs a host that gives
+          // them; one that opens tabs without them gets the dropdown, which only switches.
+          const railTabs = message.tabControls && message.tabRequests;
+          setTabControls(railTabs);
+          design.connect(message.designOps);
+          railRef.current.ready = true;
+          railRef.current.railTabs = railTabs;
+          // The profile was reset on connect; the runner may have reported it before ready.
           sendViewport();
+          liveRef.current = !message.readOnly;
+          if (message.readOnly) fallBackFromLink();
+          else openLinkHere();
+          // The host sends its first state before ready, so the rail hears it now; else once it
+          // comes.
+          reportTabs();
+          sendRailCommands();
         } else if (message.type === "state") {
+          browserRef.current = message.state;
+          railRef.current.stateSeen = true;
+          // The host couldn't open a link's new tab: the page goes elsewhere, as when it can't
+          // be shown here at all.
+          const linkRequest = linkRef.current?.requestId;
+          if (linkRequest !== undefined && message.state.requests?.failed.includes(linkRequest)) {
+            fallBackFromLink();
+          }
+          const shownUrl = message.state.url;
+          if (
+            typedUrlRef.current !== null &&
+            shownUrl !== typedUrlRef.current &&
+            shownUrl !== "" &&
+            shownUrl !== "about:blank"
+          ) {
+            shownSinceTypedRef.current.add(shownUrl);
+          }
           setBrowser(message.state);
-          if (!addressEditingRef.current) setAddress(message.state.url);
+          if (!addressEditingRef.current) setAddress(shownAddress(message.state.url));
+          const rail = railRef.current;
+          const shownId = message.state.tabId;
+          // The pick reached the host; should a new tab take its place, it is sent again.
+          if (shownId !== null && shownId === rail.pickSent) rail.pickSent = null;
+          reportTabs();
+          sendRailCommands();
+        } else if (message.type === "design_result") {
+          design.answer(message);
         } else if (message.type === "profile") {
           setProfile(message.profile);
+          // The page needs a sign-in this profile lacks: open it elsewhere, and keep the card.
+          const blocksLink =
+            message.profile.status === "needs_setup" || message.profile.status === "setup_failed";
+          if (blocksLink && linkRef.current?.navigated) fallBackFromLink();
+          // A newer setup, or a ready profile no setup of this pane waits on, supersedes
+          // an earlier sign-in failure.
+          if (
+            message.profile.status === "setting_up" ||
+            (message.profile.status === "ready" && pendingSetupRef.current === null)
+          ) {
+            setSignInFailure(null);
+          }
+          if (message.profile.status === "setting_up") {
+            noteSetupRunning();
+          } else if (setupSeenRef.current || pendingSetupRef.current !== null) {
+            setupSeenRef.current = false;
+            void finishSetup();
+          }
         } else {
           setNotice(message.message);
+          const { failed } = message;
+          if (failed !== undefined) {
+            const rail = railRef.current;
+            // The rail may ask again: for a close, once the user closes the tab again.
+            if (failed.action === "close_tab" && failed.tabId) rail.closesSent.delete(failed.tabId);
+            if (failed.action === "select_tab" && failed.tabId === rail.pickSent) {
+              rail.pickSent = null;
+            }
+            reportTabs(failed);
+          }
         }
       });
       socket.addEventListener("close", (event) => {
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
+        liveRef.current = false;
+        design.disconnect();
+        // Not ready until the next connection says so: rail requests wait for it meanwhile.
+        railRef.current.ready = false;
         if (event.code === WS_CLOSE_WRONG_REPLICA && isDatabricksWorkspace()) {
           // Keyless also reached the wrong replica: the host is unreachable from here, so stop.
           if (keyless) {
+            fallBackFromLink();
             setStatus("unroutable");
+            dropNewTabs(true);
             return;
           }
           keyless = true;
@@ -219,8 +821,30 @@ export function ChromeBrowserPane({
           return;
         }
         const stopReason = stopReasonForClose(event.code, ready);
+        // Setup stops the host's Chrome, which drops the stream before attaches get the
+        // setting-up close. Neither is a failure: keep asking at a steady pace. Only a few
+        // plain drops count, so a host that never comes back falls to the usual backoff.
+        const settingUpClose = isSettingUpClose(event.code);
+        const setupDrop =
+          !settingUpClose &&
+          stopReason === null &&
+          setupSeenRef.current &&
+          setupDropsLeftRef.current > 0;
+        // A page waiting for this tab goes elsewhere when the tab can't be used soon.
+        if (stopReason !== null || isRunnerOfflineClose(event.code) || settingUpClose) {
+          fallBackFromLink();
+        }
+        if (settingUpClose || setupDrop) {
+          if (setupDrop) setupDropsLeftRef.current -= 1;
+          else noteSetupRunning();
+          setStatus("setting-up");
+          retryTimer = setTimeout(connect, SETUP_RETRY_MS);
+          return;
+        }
         if (stopReason !== null) {
           setStatus(stopReason);
+          // This pane won't connect again, so nothing it waits to send will go.
+          dropNewTabs(true);
           return;
         }
         failedAttempts += 1;
@@ -238,11 +862,40 @@ export function ChromeBrowserPane({
     connect();
     return () => {
       disposed = true;
+      liveRef.current = false;
+      design.disconnect();
+      railRef.current.ready = false;
       if (retryTimer !== null) clearTimeout(retryTimer);
       socketRef.current?.close(1000);
       socketRef.current = null;
     };
-  }, [active, attempt, conversationId, readOnly, drawFrame, sendViewport]);
+  }, [
+    active,
+    attempt,
+    conversationId,
+    readOnly,
+    drawFrame,
+    sendViewport,
+    finishSetup,
+    noteSetupRunning,
+    fallBackFromLink,
+    openLinkHere,
+    reportTabs,
+    sendRailCommands,
+    dropNewTabs,
+    design,
+  ]);
+
+  // A new pick is a new request, even of a tab the host refused before.
+  useEffect(() => {
+    railRef.current.pickSent = null;
+    sendRailCommands();
+  }, [pickedTabId, sendRailCommands]);
+  // The rail asked for a new tab or recorded a close: a live pane sends it now.
+  useEffect(
+    () => onChromeBrowserRailRequest(conversationId, sendRailCommands),
+    [conversationId, sendRailCommands],
+  );
 
   // Lay the remote page out at the size of the space it is shown in.
   useEffect(() => {
@@ -260,8 +913,21 @@ export function ChromeBrowserPane({
       settleTimer = setTimeout(sendViewport, RESIZE_SETTLE_MS);
     });
     observer.observe(stage);
+    // Moving the window to a screen of another density changes it without a resize.
+    let density: MediaQueryList | null = null;
+    const watchDensity = () => {
+      density?.removeEventListener("change", onDensityChange);
+      density = window.matchMedia?.(`(resolution: ${window.devicePixelRatio || 1}dppx)`) ?? null;
+      density?.addEventListener("change", onDensityChange);
+    };
+    const onDensityChange = () => {
+      watchDensity();
+      sendViewport();
+    };
+    watchDensity();
     return () => {
       observer.disconnect();
+      density?.removeEventListener("change", onDensityChange);
       if (settleTimer !== null) clearTimeout(settleTimer);
     };
   }, [sendViewport]);
@@ -272,7 +938,90 @@ export function ChromeBrowserPane({
     return () => clearTimeout(timer);
   }, [notice]);
 
-  const interactive = status === "live" && !viewOnly;
+  const runnerCardProfile = setupCardProfile(
+    status,
+    profile,
+    viewOnly,
+    dismissedUrl,
+    browser?.url ?? "",
+  );
+  // An older server has no setup routes, so it offers neither setup nor reset.
+  const serverHasSetup = info !== "loading" && info.chrome_browser_profile_setup === true;
+  const canAskSignIn = status === "live" && !viewOnly && !readOnly && serverHasSetup;
+  // Asked each time the stream goes live, so a reconnected or upgraded host is asked again.
+  useEffect(() => {
+    if (!canAskSignIn) return;
+    const session = conversationId;
+    void chromeBrowserMenuOptions(session).then((options) => {
+      // No answer (offline, timeout) keeps what's known; the next connection asks again.
+      if (sessionRef.current !== session || options === null) return;
+      setSignInAvailable(options.signIn);
+      setCopySignInsAvailable(options.copySignIns);
+    });
+  }, [canAskSignIn, conversationId]);
+
+  const cardProfile: ChromeBrowserProfile | null =
+    runnerCardProfile ??
+    (signInFailure !== null && status === "live" && !viewOnly
+      ? { status: "setup_failed", message: signInFailure.message }
+      : null);
+  // A copy shows its own card while it runs or after it was refused.
+  const copyCovers = copyState !== null && copyState.kind !== "copied";
+  const shownProfile: ChromeBrowserProfile =
+    status === "setting-up" && profile.status !== "setting_up" ? { status: "setting_up" } : profile;
+  const profileMessage =
+    viewOnly && (status === "live" || status === "setting-up") ? profileText(shownProfile) : null;
+  // The live page, with no card or message over it.
+  const pageVisible =
+    status === "live" && cardProfile === null && !copyCovers && profileMessage === null;
+  // Draw holds a still of the page, so nothing reaches the page until it closes.
+  const drawing = useChromeBrowserDrawing(conversationId);
+  useEffect(() => {
+    if (!drawing) return;
+    // Opening Draw is the user acting on this page, so a setup finishing later doesn't offer
+    // to reopen another (send() wouldn't let it go).
+    userActionsRef.current += 1;
+  }, [drawing]);
+  // Input reaches the page only while it's visible, editable and not held still by Draw.
+  const interactive = pageVisible && !viewOnly && !drawing;
+  // A blank tab the user or the host opened. A page can write into a blank pop-up without
+  // changing its address or title, and an older host doesn't say who opened the tab.
+  const onNewTab =
+    browser !== null &&
+    browser.openedByPage === false &&
+    isNewTabUrl(browser.url) &&
+    (browser.title === "" || browser.title === "about:blank");
+  // Chrome's new tab is an empty white page; the pane says what to do instead. It stays off
+  // while a page loads, so a typed address shows its progress at once.
+  const startScreen = pageVisible && !drawing && onNewTab && !browser?.loading;
+  const onFocusedRef = useRef(onFocused);
+  onFocusedRef.current = onFocused;
+  useEffect(() => {
+    if (!focusAddress || !active) return;
+    // Wait for the page; a pane that can't show one drops the ask.
+    if (status === "connecting" || status === "reconnecting" || status === "setting-up") return;
+    if (status === "live" && browser === null) return;
+    const focused = document.activeElement;
+    const typingElsewhere =
+      focused instanceof HTMLElement &&
+      (focused.isContentEditable || focused.matches("input, textarea, select"));
+    if (onNewTab && interactive && !typingElsewhere) focusAfterMenu(focusEmptyAddressBar);
+    onFocusedRef.current?.();
+  }, [focusAddress, active, status, browser, onNewTab, interactive, focusEmptyAddressBar]);
+  // What the rail asked while Draw was open goes once it closes.
+  useEffect(() => {
+    if (!drawing) sendRailCommands();
+  }, [drawing, sendRailCommands]);
+
+  // Move focus off the hidden page onto the card, unless the user is typing elsewhere.
+  const cardStatus = cardProfile?.status ?? null;
+  useEffect(() => {
+    if (cardStatus === null) return;
+    const focused = document.activeElement;
+    if (focused === null || focused === document.body || focused === canvasRef.current) {
+      cardRef.current?.focus();
+    }
+  }, [cardStatus]);
 
   const pointFor = useCallback((event: { clientX: number; clientY: number }) => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -314,19 +1063,30 @@ export function ChromeBrowserPane({
     pendingMoveRef.current = null;
   };
 
+  // Sends what the user does to the page, and notes it.
+  const sendUserAction = (message: ChromeBrowserClientMessage) => {
+    userActionsRef.current += 1;
+    send(message);
+  };
+
   const sendButton = (event: MouseEvent | React.MouseEvent, kind: "down" | "up") => {
     event.preventDefault();
+    if (kind === "down") userActionsRef.current += 1;
     // A queued move must land before the press it led up to.
     flushPendingMove();
-    send({
+    const button = mouseButtonName(event.button);
+    const message: ChromeBrowserClientMessage = {
       type: "mouse",
       event: kind,
       ...pointFor(event),
-      button: mouseButtonName(event.button),
+      button,
       buttons: event.buttons,
       modifiers: modifierMask(event),
       click_count: Math.min(Math.max(event.detail, 1), 3),
-    });
+    };
+    if (kind === "down") heldButtonsRef.current.set(button, message);
+    else heldButtonsRef.current.delete(button);
+    send(message);
   };
 
   const sendMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
@@ -367,6 +1127,7 @@ export function ChromeBrowserPane({
     // Let the local paste shortcut through, so its paste event carries this machine's clipboard.
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "v") return;
     event.preventDefault();
+    if (kind === "down") userActionsRef.current += 1;
     if (kind === "down") heldKeysRef.current.set(event.code, event.nativeEvent);
     else heldKeysRef.current.delete(event.code);
     send(keyMessage(event.nativeEvent, kind));
@@ -374,25 +1135,154 @@ export function ChromeBrowserPane({
 
   // Release keys still held when focus leaves, so no modifier stays stuck in Chrome.
   const releaseHeldKeys = useCallback(() => {
-    for (const held of heldKeysRef.current.values()) send(keyMessage(held, "up"));
+    for (const held of heldKeysRef.current.values()) send(keyMessage(held, "up"), true);
     heldKeysRef.current.clear();
   }, [send]);
 
+  // When input stops (Draw, a card), buttons still held are let go now, and their later
+  // release isn't sent: nothing stays pressed in Chrome, and nothing reaches it after.
+  const releaseHeldButtons = useCallback(() => {
+    stopTrackingPressRef.current?.();
+    for (const press of heldButtonsRef.current.values()) {
+      send({ ...press, event: "up", buttons: 0 } as ChromeBrowserClientMessage, true);
+    }
+    heldButtonsRef.current.clear();
+  }, [send]);
+
   useEffect(() => {
-    if (!interactive) releaseHeldKeys();
-  }, [interactive, releaseHeldKeys]);
+    if (interactive) return;
+    releaseHeldKeys();
+    releaseHeldButtons();
+  }, [interactive, releaseHeldKeys, releaseHeldButtons]);
 
   useEffect(() => () => stopTrackingPressRef.current?.(), []);
 
   const submitAddress = () => {
     if (!interactive) return;
     const typed = address.trim();
-    if (typed) send({ type: "navigate", url: normalizeTypedUrl(typed) });
+    if (!typed) return;
+    const url = canonicalUrl(normalizeTypedUrl(typed));
+    typedUrlRef.current = url;
+    shownSinceTypedRef.current = new Set();
+    sendUserAction({ type: "navigate", url });
+  };
+
+  /** Start setup, at *startUrl* when given; resolves true once it runs. */
+  const startSetup = async (startUrl?: string): Promise<boolean> => {
+    const session = conversationId;
+    const returnUrl = pageAskedFor(
+      typedUrlRef.current,
+      shownSinceTypedRef.current,
+      browserRef.current?.url ?? "",
+    );
+    const userActions = userActionsRef.current;
+    setSetupBusy(true);
+    setSetupError(null);
+    // The last completion before this setup, to tell afterwards whether it signed in.
+    const before = await getChromeBrowserSetup(session);
+    if (sessionRef.current !== session) return false;
+    if (before.status === "error") {
+      setSetupBusy(false);
+      setSetupError(before.error ?? "Browser setup couldn't start.");
+      return false;
+    }
+    const result = await (startUrl === undefined
+      ? startChromeBrowserSetup(session)
+      : startChromeBrowserSetup(session, startUrl));
+    if (sessionRef.current !== session) return false;
+    setSetupBusy(false);
+    if (result.status === "started" || result.status === "already_running") {
+      pendingSetupRef.current = {
+        returnUrl,
+        baseline: before.setupCompletedAt ?? null,
+        userActions,
+        startUrl,
+      };
+      setSignInFailure(null);
+      noteSetupRunning();
+      if (result.status === "started") {
+        setProfile({
+          status: "setting_up",
+          startedBySession: session,
+          ...(result.closeWhenDone ? { closeWhenDone: true } : {}),
+        });
+      }
+      return true;
+    }
+    if (result.status === "not_supported" && startUrl === undefined) {
+      setSetupNotSupported(true);
+    } else {
+      setSetupError(result.error ?? "Browser setup couldn't start.");
+    }
+    return false;
+  };
+
+  const signIn = async (startUrl: string) => {
+    if (await startSetup(startUrl)) setSignInOpen(false);
+  };
+
+  const openAddSignIns = (method: SignInMethod | null = null) => {
+    const session = conversationId;
+    setSetupError(null);
+    setSignInMethod(method);
+    setSignInOpen(true);
+    setCopyPreview(null);
+    // Reads only Chrome's Local State on the host; the Keychain waits for the copy itself.
+    if (copySignInsAvailable) {
+      void previewCopySignIns(session).then((preview) => {
+        if (sessionRef.current === session) setCopyPreview(preview);
+      });
+    }
+  };
+
+  const copySignInsHere = async (domains: string[]) => {
+    const session = conversationId;
+    setSignInOpen(false);
+    setCopyState({ kind: "copying" });
+    const result = await copySignIns(session, domains);
+    if (sessionRef.current !== session) return;
+    setCopyState(result.status === "ok" ? { kind: "copied", result } : { kind: "refused", result });
+  };
+
+  const cancelSetup = async () => {
+    const session = conversationId;
+    setSetupBusy(true);
+    setSetupError(null);
+    const result = await cancelChromeBrowserSetup(session);
+    if (sessionRef.current !== session) return;
+    setSetupBusy(false);
+    if (result.status === "ok") pendingSetupRef.current = null;
+    else setSetupError(result.error ?? "Browser setup couldn't be cancelled.");
+  };
+
+  const resetBrowser = async () => {
+    const session = conversationId;
+    setResetBusy(true);
+    const result = await resetChromeBrowser(session);
+    if (sessionRef.current !== session) return;
+    setResetBusy(false);
+    setResetConfirmOpen(false);
+    if (result.status === "ok") {
+      setDismissedUrl(null);
+      setSignInFailure(null);
+      typedUrlRef.current = null;
+      pendingSetupRef.current = null;
+      setNotice("The browser was signed out and its profile deleted.");
+    } else if (result.status === "not_supported") {
+      setNotice(SETUP_NOT_SUPPORTED_TEXT);
+    } else {
+      setNotice(result.error ?? "The browser couldn't be reset.");
+    }
   };
 
   const drawn = fitPage(pageSize, stageSize);
-  const profileMessage = status === "live" ? profileText(profile) : null;
+  let setupUnsupportedText: string | null = null;
+  if (!serverHasSetup) setupUnsupportedText = SERVER_SETUP_NOT_SUPPORTED_TEXT;
+  else if (setupNotSupported) setupUnsupportedText = SETUP_NOT_SUPPORTED_TEXT;
   const tabs = browser?.tabs ?? [];
+  const startedBy = cardProfile?.startedBySession ?? null;
+  const startedHere = startedBy === conversationId;
+  const startedByLabel = useSessionLabel(startedHere ? null : startedBy, conversationId);
 
   return (
     <div
@@ -402,7 +1292,7 @@ export function ChromeBrowserPane({
       <div className="flex shrink-0 items-center gap-1 border-border border-b bg-card px-2 py-1.5">
         <button
           type="button"
-          onClick={() => send({ type: "back" })}
+          onClick={() => sendUserAction({ type: "back" })}
           disabled={!interactive || !browser?.canGoBack}
           aria-label="Go back"
           className={TOOLBAR_BUTTON}
@@ -411,7 +1301,7 @@ export function ChromeBrowserPane({
         </button>
         <button
           type="button"
-          onClick={() => send({ type: "forward" })}
+          onClick={() => sendUserAction({ type: "forward" })}
           disabled={!interactive || !browser?.canGoForward}
           aria-label="Go forward"
           className={TOOLBAR_BUTTON}
@@ -420,7 +1310,7 @@ export function ChromeBrowserPane({
         </button>
         <button
           type="button"
-          onClick={() => send({ type: "reload" })}
+          onClick={() => sendUserAction({ type: "reload" })}
           disabled={!interactive}
           aria-label="Reload"
           className={TOOLBAR_BUTTON}
@@ -428,6 +1318,7 @@ export function ChromeBrowserPane({
           <RotateCwIcon className={cn("size-4", browser?.loading && "animate-spin")} />
         </button>
         <input
+          ref={addressBarRef}
           type="text"
           value={address}
           spellCheck={false}
@@ -452,10 +1343,10 @@ export function ChromeBrowserPane({
           }}
           className="h-6 min-w-0 flex-1 rounded-md border border-input bg-transparent px-2 text-foreground text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring dark:bg-input"
         />
-        {tabs.length > 1 && (
+        {tabs.length > 1 && !(tabControls && onTabsChange) && (
           <Select
             value={browser?.tabId ?? undefined}
-            onValueChange={(id) => send({ type: "select_tab", id })}
+            onValueChange={(id) => sendUserAction({ type: "select_tab", id })}
             disabled={!interactive}
           >
             <SelectTrigger size="sm" aria-label="Browser tab" className="h-6 max-w-40 text-xs">
@@ -470,16 +1361,115 @@ export function ChromeBrowserPane({
             </SelectContent>
           </Select>
         )}
+        <ChromeBrowserDesignTools
+          tabId={chromeBrowserDesignTabId(conversationId)}
+          url={browser?.url ?? ""}
+          page={`${browser?.tabId ?? ""} ${browser?.url ?? ""}`}
+          frame={canvasRef}
+          stage={stageRef}
+          pageSize={pageSize}
+          design={viewOnly ? null : design}
+          usable={pageVisible && pageSize.width > 0}
+          active={active}
+        />
         {status === "live" && viewOnly && (
           <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs">
             View only
           </span>
         )}
+        {!readOnly &&
+          !viewOnly &&
+          serverHasSetup &&
+          (status === "live" || status === "setting-up") && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button type="button" aria-label="Browser menu" className={TOOLBAR_BUTTON}>
+                  <EllipsisIcon className="size-4" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {(signInAvailable || copySignInsAvailable) && status === "live" && (
+                  <DropdownMenuItem
+                    onSelect={() => openAddSignIns()}
+                    disabled={copyState?.kind === "copying"}
+                  >
+                    Add sign-ins…
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={() => setResetConfirmOpen(true)}
+                  disabled={copyState?.kind === "copying"}
+                >
+                  Reset browser…
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
       </div>
+      <ChromeBrowserAddSignInsDialog
+        open={signInOpen && !viewOnly && status === "live"}
+        onOpenChange={(open) => {
+          setSignInOpen(open);
+          if (!open) setSetupError(null);
+        }}
+        currentUrl={browser?.url ?? ""}
+        busy={setupBusy}
+        error={setupError}
+        windowAvailable={signInAvailable}
+        copyAvailable={copySignInsAvailable}
+        initialMethod={signInMethod ?? undefined}
+        copyPreview={copyPreview}
+        onOpenWindow={(startUrl) => void signIn(startUrl)}
+        onCopy={(domains) => void copySignInsHere(domains)}
+      />
+      <Dialog
+        open={resetConfirmOpen && !viewOnly}
+        onOpenChange={(open) => !resetBusy && setResetConfirmOpen(open)}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Sign this browser out and delete its profile?</DialogTitle>
+            <DialogDescription>
+              Every session on this host loses the signed-in browser, and its open pages close. You
+              can set it up again later.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setResetConfirmOpen(false)}
+              disabled={resetBusy}
+            >
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={() => void resetBrowser()} disabled={resetBusy}>
+              Reset browser
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {fallbackUrl !== null && (
+        <p role="status" className="shrink-0 border-border border-b px-2 py-1 text-xs">
+          This page couldn&apos;t open in the Chrome browser.{" "}
+          <a
+            href={fallbackUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline"
+            onClick={() => setFallbackUrl(null)}
+          >
+            Open it in a new tab
+          </a>
+        </p>
+      )}
       {notice !== null && (
         <p role="status" className="shrink-0 border-border border-b px-2 py-1 text-xs">
           {notice}
         </p>
+      )}
+      {copyState?.kind === "copied" && (
+        <CopySignInsBanner result={copyState.result} onDismiss={() => setCopyState(null)} />
       )}
       <div
         ref={stageRef}
@@ -508,14 +1498,58 @@ export function ChromeBrowserPane({
               : undefined
           }
         />
+        {startScreen && <ChromeBrowserStartScreen viewOnly={viewOnly} />}
         {profileMessage !== null && (
           <div className="absolute inset-0 flex items-center justify-center bg-muted px-6 text-center text-muted-foreground text-sm">
             <p role="status">{profileMessage}</p>
           </div>
         )}
-        {status !== "live" && (
+        {copyState?.kind === "copying" && !viewOnly && <CopyingSignInsCard />}
+        {copyState?.kind === "refused" && !viewOnly && (
+          <CopyRefusedCard
+            result={copyState.result}
+            onDone={() => setCopyState(null)}
+            onUseWindow={
+              signInAvailable
+                ? () => {
+                    setCopyState(null);
+                    openAddSignIns("window");
+                  }
+                : undefined
+            }
+          />
+        )}
+        {cardProfile !== null && !copyCovers && (
+          <ChromeBrowserSetupCard
+            profile={cardProfile}
+            startedHere={startedHere}
+            startedByTitle={startedByLabel?.title ?? null}
+            busy={setupBusy}
+            unsupportedText={setupUnsupportedText}
+            error={setupError}
+            onStart={() =>
+              // A failure of this pane's chosen-page setup retries at that page.
+              void startSetup(
+                cardProfile.status === "setup_failed" ? signInFailure?.startUrl : undefined,
+              )
+            }
+            onDismiss={() => {
+              setDismissedUrl(browser?.url ?? "");
+              setSignInFailure(null);
+            }}
+            onCancel={() => void cancelSetup()}
+            focusRef={cardRef}
+          />
+        )}
+        {status !== "live" && status !== "setting-up" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground text-sm">
             <p role="status">{STATUS_TEXT[status]}</p>
+            {status === "not-configured" && !viewOnly && (
+              <ChromeBrowserNotConfiguredHint
+                sessionId={conversationId}
+                onRetry={() => setAttempt((count) => count + 1)}
+              />
+            )}
             {status === "offline" && (
               <button
                 type="button"

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import functools
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -22,6 +23,7 @@ import pytest
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
+import omnigent.git_providers.github as github_provider
 from omnigent.runner import create_runner_app, pr_resource
 from omnigent.runner import github_resource as github
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
@@ -29,7 +31,7 @@ from omnigent.runner.slow_io import run_slow_io
 from omnigent.workspace_fs import WorkspaceReader
 from tests._helpers.polling import poll_until, poll_until_async
 from tests.budgets import budget
-from tests.runner.helpers import NullServerClient
+from tests.runner.helpers import NullServerClient, gh_argument_hosts
 
 A = "https://github.com/example/one/pull/42"
 B = "https://github.com/example/two/pull/42"
@@ -352,9 +354,10 @@ def test_title_retries_do_not_starve_queued_prs_after_backoff_expires(
 
 
 @pytest.mark.parametrize("command_seconds", [0.6, 3])
-def test_title_deadline_is_shared_across_enterprise_auth_and_view(
+def test_title_deadline_is_shared_across_enterprise_token_and_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_seconds: float
 ) -> None:
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "github.example.org")
     clock = 10.0
     timeouts: list[float] = []
     monkeypatch.setattr(github.time, "monotonic", lambda: clock)
@@ -365,8 +368,7 @@ def test_title_deadline_is_shared_across_enterprise_auth_and_view(
         nonlocal clock
         timeouts.append(timeout)
         clock += command_seconds
-        if argv[1:3] == ["auth", "status"]:
-            return 0, '{"hosts": {"github.example.org": [{"login": "work"}]}}', ""
+        assert argv[1:3] != ["auth", "status"], "a configured host needs no sign-in check"
         if argv[1:3] == ["auth", "token"]:
             return 0, "test-token", ""
         return 0, '{"title": "Enterprise PR"}', ""
@@ -385,7 +387,7 @@ def test_title_deadline_is_shared_across_enterprise_auth_and_view(
         github._gh_timed_out.reset(timeout_token)
         github._gh_deadline.reset(token)
     if command_seconds == 0.6:
-        assert timeouts == pytest.approx([2.0, 1.4, 0.8])
+        assert timeouts == pytest.approx([2.0, 1.4])
         assert result == {"title": "Enterprise PR"}
         assert timed_out is False
     else:
@@ -603,6 +605,38 @@ async def test_changes_route_pins_revision_and_reports_truncation(
     assert result["warning"] == "The provider lists at most 3000 files; 1 files are not shown."
     assert partial.status_code == 400
     assert partial.json()["detail"] == "Expected full head and base commit SHAs"
+
+
+@pytest.mark.parametrize(
+    ("query", "on"),
+    [({}, True), ({"github_read_budget": "true"}, True), ({"github_read_budget": "false"}, False)],
+    ids=["older-server", "on", "off"],
+)
+async def test_the_runner_app_reads_github_under_each_requests_read_budget(
+    tracked: str, monkeypatch: pytest.MonkeyPatch, query: dict[str, str], on: bool
+) -> None:
+    """Reads and writes alike: the server relays a write's stamp in its query too."""
+    seen: list[bool] = []
+
+    def gh(*_args: object, **_kwargs: object) -> tuple[int, str, str]:
+        seen.append(pr_resource.github_read_budget_on())
+        return 0, json.dumps({"labels": []}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        path = "/v1/sessions/session/resources/github"
+        await client.get(f"{path}/labels", params={"pr_url": B, **query})
+        await client.post(
+            f"{path}/labels", params=query, json={"pr_url": B, "add": ["bug"], "remove": []}
+        )
+
+    assert seen and set(seen) == {on}
 
 
 @pytest.mark.parametrize("bad_sha", ["", "abc", "A" * 40, "a" * 39, "a" * 41])
@@ -1681,6 +1715,113 @@ def test_manual_attach_and_exclusion(tracked: str, monkeypatch: pytest.MonkeyPat
     assert url not in {entry.url for entry in SessionPrRegistry("session").list()}
 
 
+def test_an_association_attach_makes_only_the_access_check(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check's one read also carries the title and state, which the reply and cache keep."""
+    url = B.replace("42", "99")
+    calls: list[list[str]] = []
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        calls.append(args)
+        answer = {"number": 99, "url": url, "title": " Faster links ", "state": "OPEN"}
+        return 0, json.dumps(answer), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    reply = pr_resource.update_session_pr(tracked, "session", url, "attach", reply="association")
+    assert calls == [
+        [
+            "pr",
+            "view",
+            "99",
+            "-R",
+            "github.com/example/two",
+            "--json",
+            "number,url,title,state,isDraft",
+        ]
+    ]
+    assert reply["reply"] == "association"
+    assert reply["selected_pr_url"] == url
+    assert "pr" not in reply
+    listed = {entry["url"]: entry for entry in reply["prs"]}
+    assert set(listed) == {A, B, url}
+    assert (listed[url]["title"], listed[url]["state"], listed[url]["is_draft"]) == (
+        "Faster links",
+        "OPEN",
+        False,
+    )
+    # The panel's next read takes the title from the cache rather than asking gh again.
+    cached = {entry.url: entry for entry in SessionPrRegistry("session").list()}[url]
+    assert cached.title == "Faster links"
+    assert cached.title_checked_at > 0
+
+
+def test_an_association_attach_still_refuses_a_pr_the_host_cannot_read(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = B.replace("42", "99")
+    monkeypatch.setattr(github, "_gh", lambda *_args, **_kwargs: (1, "", "Not Found"))
+    with pytest.raises(ValueError, match="Cannot access this pull request"):
+        pr_resource.update_session_pr(tracked, "session", url, "attach", reply="association")
+    assert url not in {entry.url for entry in SessionPrRegistry("session").list()}
+
+
+def test_an_association_remove_never_calls_the_provider(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        github, "_gh", lambda *args, **_kwargs: pytest.fail(f"unexpected gh call {args}")
+    )
+    monkeypatch.setattr(github, "_git", lambda *args, **_kwargs: pytest.fail("unexpected git"))
+    reply = pr_resource.update_session_pr(tracked, "session", A, "remove", reply="association")
+    assert reply["reply"] == "association"
+    assert "selected_pr_url" not in reply
+    assert [entry["url"] for entry in reply["prs"]] == [B]
+    assert [entry.url for entry in SessionPrRegistry("session").list()] == [B]
+
+
+def test_an_unknown_reply_reads_the_whole_panel(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the one known value narrows the answer, so a typo can't skip a read silently."""
+    reads: list[str | None] = []
+    monkeypatch.setattr(
+        pr_resource,
+        "pr_info",
+        lambda _root, *, session_id=None, pr_url=None: reads.append(pr_url) or {"prs": []},
+    )
+    pr_resource.update_session_pr(tracked, "session", A, "remove", reply="associations")
+    assert reads == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["association", None])
+async def test_the_runner_route_passes_the_reply_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str | None
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    received: list[str | None] = []
+
+    def update(_root: str, *, session_id: str, url: str, action: str, reply: str | None):
+        received.append(reply)
+        return {"prs": [], "session": session_id, "url": url, "action": action}
+
+    monkeypatch.setattr(pr_resource, "update_session_pr", update)
+    app = create_runner_app(
+        runner_workspace=tmp_path,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        response = await client.post(
+            "/v1/sessions/session/resources/github/prs",
+            json={"url": A, "action": "remove", **({"reply": reply} if reply else {})},
+        )
+    assert response.status_code == 200, response.text
+    assert received == [reply]
+
+
 def test_default_selection_matches_metadata_and_all_pages(
     tracked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1709,9 +1850,10 @@ def test_default_selection_matches_metadata_and_all_pages(
     ] == ["a.py", "b.py"]
 
 
-def test_enterprise_without_auth_retains_selection(
+def test_an_enterprise_host_never_set_up_retains_selection_without_gh(
     tracked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "dummy-enterprise-token")
     url = A.replace("github.com", "github.example.org")
     SessionPrRegistry("session").record(
         [PullRequestRef.from_url(url)], relationship="created", source="test"
@@ -1719,8 +1861,7 @@ def test_enterprise_without_auth_retains_selection(
     monkeypatch.setattr(github, "_list_accounts", lambda _: (True, []))
 
     def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-        if args == ["auth", "status", "-h", "github.example.org"]:
-            return 1, "", "You are not logged into any accounts on github.example.org"
+        assert "github.example.org" not in gh_argument_hosts(args), args
         assert args[args.index("-R") + 1] in {
             "github.com/example/one",
             "github.com/example/two",
@@ -1737,12 +1878,15 @@ def test_enterprise_without_auth_retains_selection(
     assert len(info["prs"]) == 3
 
 
+@pytest.mark.parametrize("setting", ["GH_HOST", "OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS"])
 @pytest.mark.parametrize(
     "json_supported", [True, False], ids=["listing_omits_host", "gh_without_json"]
 )
-def test_enterprise_host_signed_in_only_when_named_can_attach_and_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, json_supported: bool
+def test_a_set_up_enterprise_host_missing_from_gh_listing_can_attach_and_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, json_supported: bool, setting: str
 ) -> None:
+    """The user named the host, so it's read without asking gh about it first."""
+    monkeypatch.setenv(setting, "github.example.org")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(github.shutil, "which", lambda _: "/bin/gh")
     monkeypatch.setattr(github._config, "github_account_preference", lambda _: None)
@@ -1756,8 +1900,7 @@ def test_enterprise_host_signed_in_only_when_named_can_attach_and_read(
             return 1, "", "unknown flag: --json"
         if args == ["auth", "status"]:
             return 0, "Logged in to github.com account octocat", ""
-        if args == ["auth", "status", "-h", "github.example.org"]:
-            return 0, "Logged in to github.example.org account octocat", ""
+        assert args[:3] != ["auth", "status", "-h"], args
         if args[:2] == ["pr", "view"]:
             assert args[args.index("-R") + 1] == "github.example.org/example/one"
             return 0, json.dumps({"number": 42, "url": url, "title": "Enterprise PR"}), ""
@@ -1773,3 +1916,70 @@ def test_enterprise_host_signed_in_only_when_named_can_attach_and_read(
     assert info["pr"]["title"] == "Enterprise PR"
     files = github.github_changed_files(str(tmp_path), session_id="session", pr_url=url)
     assert [entry["path"] for entry in files["data"]] == ["enterprise.py"]
+
+
+# A gh that logs each call and the names of the token variables it saw, never their values.
+# Its ``auth status -h`` accepts any host, as a gh signed in through an environment token does.
+_LOGGING_GH = """#!/bin/sh
+printf '%s' "$*" >> "$GH_CALL_LOG"
+for name in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; do
+  eval "value=\\${$name:-}"
+  [ -n "$value" ] && printf ' [%s]' "$name" >> "$GH_CALL_LOG"
+done
+printf '\\n' >> "$GH_CALL_LOG"
+case "$*" in
+  "auth status --json hosts") echo '{"hosts": {}}' ;;
+  "auth status"*) exit 0 ;;
+  *) echo '{}' ;;
+esac
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake gh is a shell script")
+@pytest.mark.parametrize(
+    ("host", "gh_host"), [("pr-host.example", None), ("ghe.example", "ghe.example")]
+)
+def test_a_linked_pr_reaches_gh_only_on_a_host_the_user_set_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str, gh_host: str | None
+) -> None:
+    """Through real processes: with only an enterprise token, a linked PR on an unknown host
+    makes no gh call; on GH_HOST it's read as before."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(_LOGGING_GH, encoding="utf-8")
+    fake_gh.chmod(0o755)
+    call_log = tmp_path / "gh-calls.log"
+    call_log.touch()
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_REPO", "GH_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", raising=False)
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "dummy-enterprise-token")
+    if gh_host:
+        monkeypatch.setenv("GH_HOST", gh_host)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GH_CALL_LOG", str(call_log))
+    (tmp_path / "gh-config").mkdir()
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(github_provider, "_hosts_cache", None)
+    monkeypatch.setattr(github, "_in_sandbox", lambda: False)
+    monkeypatch.setattr(github._config, "github_account_preference", lambda _: None)
+    url = f"https://{host}/example/one/pull/7"
+    # The way an agent's gh output links a PR.
+    SessionPrRegistry("session").record(
+        [PullRequestRef.from_url(url)], relationship="worked_on", source="test"
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    info = github.github_info(str(workspace), session_id="session", pr_url=url)
+
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert info["selected_pr_url"] == url
+    if gh_host is None:
+        assert calls == []
+        assert info["authenticated"] is False
+    else:
+        assert any(call.startswith(f"pr view 7 -R {host}/example/one ") for call in calls)
+        assert not [call for call in calls if call.startswith("auth status -h")]

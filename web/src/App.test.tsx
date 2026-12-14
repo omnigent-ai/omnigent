@@ -520,6 +520,11 @@ describe("Automation routes", () => {
     renderRoute("/tasks/st_1", { automations_v2: true });
     expect(await screen.findByText("task detail page")).toBeInTheDocument();
   });
+  it("registers /tasks/:taskId while Factory is on and automations_v2 is off", async () => {
+    renderRoute("/tasks/st_1", { factory: true, automations_v2: false });
+    expect(await screen.findByText("task detail page")).toBeInTheDocument();
+    expect(screen.queryByText("not found")).toBeNull();
+  });
 });
 
 describe("Settings routes", () => {

@@ -63,6 +63,18 @@ service WorkspaceService {
   // Streams a file's content at a commit, as ReadFile streams a working file.
   rpc ReadBaseFile(ReadBaseFileRequest) returns (stream ReadBaseFileResponse);
 
+  // Streams the patch between two commits of a comparison, one file at a time, in
+  // pages: the files ListWorkingCopyChanges lists for them, beneath the same folder.
+  // A working-copy comparison's head is its snapshot commit.
+  rpc ReadComparisonPatch(ReadComparisonPatchRequest) returns (stream ReadComparisonPatchResponse);
+
+  // Captures the working copy as a snapshot, or joins the capture already
+  // running, and streams its state until it finishes. Closing the stream never
+  // stops the capture, which other callers and the host's own refresh share.
+  // Feature "comparison.working_copy_snapshot"; a host lists the method only
+  // with snapshots on.
+  rpc CaptureWorkingCopy(CaptureWorkingCopyRequest) returns (stream CaptureWorkingCopyResponse);
+
   // Reads a symlink's own text, without following it.
   rpc ReadLinkText(ReadLinkTextRequest) returns (ReadLinkTextResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
@@ -746,6 +758,62 @@ message WorkingCopySnapshot {
   uint32 skipped_files = 4;
 }
 
+message CaptureWorkingCopyRequest {
+  // The repository whose working copy to capture, as ListWorkingCopyChanges
+  // names it: a directory relative to the workspace root, or empty for the
+  // workspace's own repository.
+  string repository = 1;
+}
+
+enum CapturePhase {
+  CAPTURE_PHASE_UNSPECIFIED = 0;
+  // Waiting for a background slot or a store.
+  CAPTURE_PHASE_QUEUED = 1;
+  CAPTURE_PHASE_READING_HEAD = 2;
+  // Asking Git which files differ; on a very large checkout this can take minutes.
+  CAPTURE_PHASE_SCANNING = 3;
+  CAPTURE_PHASE_RECORDING = 4;
+  CAPTURE_PHASE_PUBLISHING = 5;
+  CAPTURE_PHASE_DONE = 6;
+  CAPTURE_PHASE_FAILED = 7;
+}
+
+enum CaptureProblem {
+  CAPTURE_PROBLEM_UNSPECIFIED = 0;
+  // Snapshots are off on this host, or its store can't be kept for this workspace.
+  CAPTURE_PROBLEM_UNAVAILABLE = 1;
+  // The capture ran out of time; `retry_at` says when the next may start.
+  CAPTURE_PROBLEM_TIMED_OUT = 2;
+  CAPTURE_PROBLEM_GIT_FAILED = 3;
+  CAPTURE_PROBLEM_NOT_A_REPOSITORY = 4;
+  // Too many captures or callers at once; ask again later, or list without one.
+  CAPTURE_PROBLEM_BUSY = 5;
+}
+
+message CaptureWorkingCopyResponse {
+  // Opaque and per host; changes when the stream follows a newer capture.
+  string capture_id = 1;
+  CapturePhase phase = 2;
+  // The capture was already running when this call joined it.
+  bool joined = 3;
+  // When the capture began; unset when the answer needed none.
+  google.protobuf.Timestamp started_at = 4;
+  // On DONE: the latest snapshot. A `reused` answer gives the one finished
+  // seconds ago without checking it again, so if HEAD moved or its store was
+  // removed since, the next listing reads as pending and captures again.
+  WorkingCopySnapshot snapshot = 5;
+  // On FAILED: why.
+  CaptureProblem problem = 6;
+  // On DONE: no capture of this call's state ran, e.g. the last one finished
+  // seconds ago or HEAD kept moving, so `snapshot` is the latest one.
+  bool reused = 7;
+  // The stream reached its time limit while the capture runs on; call again
+  // to keep following it.
+  bool still_running = 8;
+  // On TIMED_OUT: the earliest time the next capture may start.
+  google.protobuf.Timestamp retry_at = 9;
+}
+
 message ResolveWorkingCopyBaseRequest {
   Comparison comparison = 1;
 
@@ -830,6 +898,17 @@ message WorkingFileMetadata {
   uint64 device = 5;
 }
 
+// How a snapshot listing answers for an untracked repository under the folder.
+enum NestedRepositoryHandling {
+  // As NESTED_REPOSITORY_HANDLING_AS_GITLINK.
+  NESTED_REPOSITORY_HANDLING_UNSPECIFIED = 0;
+  // List the snapshot, with the repository as one changed entry.
+  NESTED_REPOSITORY_HANDLING_AS_GITLINK = 1;
+  // Answer MULTIPLE_REPOSITORIES, as the working-tree listing does, for a
+  // client that lists such a workspace another way.
+  NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES = 2;
+}
+
 message ListWorkingCopyChangesRequest {
   Comparison comparison = 1;
 
@@ -848,6 +927,10 @@ message ListWorkingCopyChangesRequest {
   // ReadBaseFile. Without it the working tree is listed, as before. Feature
   // "comparison.working_copy_snapshot"; a host without it ignores the field.
   bool from_snapshot = 3;
+
+  // With `from_snapshot`: how to answer when the snapshot holds an untracked
+  // repository under the folder.
+  NestedRepositoryHandling nested_repositories = 4;
 }
 
 // Files sorted by path, by byte value; at most 10,000.
@@ -891,6 +974,60 @@ message ReadBaseFileResponse {
 
   // The next part of the content. Concatenate every message's `data`.
   bytes data = 2;
+}
+
+// The patch between `base` and `head`, as `git diff` writes it, for the files a
+// listing of those two commits names beneath the folder. INVALID_ARGUMENT for a
+// malformed name, path or cursor; NOT_FOUND when the clone lacks either commit;
+// FAILED_PRECONDITION when a snapshot head is no longer kept, so the client lists
+// the comparison again.
+message ReadComparisonPatchRequest {
+  // As ReadBaseFileRequest's `repository`. Paths are relative to that folder.
+  string repository = 1;
+
+  // Full commit names, e.g. a WorkingCopyBase's `base`, and its `snapshot.commit`
+  // or committed `head`.
+  string base = 2;
+  string head = 3;
+
+  // Only these of the comparison's files, at most 1,000; empty for all of them.
+  repeated string paths = 4;
+
+  // A page's `next_start_after`: the files after it.
+  string start_after = 5;
+
+  // Ignore whitespace when comparing lines, as `git diff -w`.
+  bool ignore_whitespace = 6;
+
+  // Patch bytes a page holds at most; 0 means the server's limit. Larger values
+  // are lowered to it. A page always holds at least one file.
+  uint64 maximum_bytes = 7;
+}
+
+// Each file in order, then one `page`.
+message ReadComparisonPatchResponse {
+  oneof part {
+    FilePatch file = 1;
+    PatchPage page = 2;
+  }
+}
+
+message FilePatch {
+  // As the listing names it.
+  string path = 1;
+
+  // The file's `diff --git` block, or two for a type change. Empty when Git
+  // shows no change for it, e.g. one in whitespace alone with `ignore_whitespace`.
+  bytes patch = 2;
+
+  // None is sent: its patch is over the server's limit for one file, or one of
+  // its blobs is over ReadBaseFile's read limit and Git isn't asked for it.
+  bool too_large = 3;
+}
+
+message PatchPage {
+  // Set when files remain: ask again with it as `start_after`.
+  string next_start_after = 1;
 }
 
 // FAILED_PRECONDITION when the path isn't a symlink.

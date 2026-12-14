@@ -9,10 +9,12 @@
 import type * as TerminalSessionModule from "./TerminalSession";
 import type * as TerminalsModule from "@/lib/terminals";
 
+import { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, act, useMemo, useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
@@ -20,7 +22,10 @@ import { resetTerminalLocalPathsForTests } from "@/lib/terminalLocalPaths";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import { toast } from "sonner";
+import { prefetchSessionHostChain } from "@/hooks/useSession";
+import { setSessionHostResolver } from "@/lib/identity";
 import * as host from "@/lib/host";
+import { clientRoutingKey } from "@/lib/routingKey";
 import { isHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { lastTerminalInputAt, resetTerminalInputTimes } from "@/lib/terminalInputTimes";
 import { resolveInitialAttachUrl, setTerminalLaunching, watchDirectUpgrade } from "@/lib/terminals";
@@ -97,6 +102,9 @@ const terminalSessionMock = vi.hoisted(() => ({
     setClipboardEnabled: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
     pasteCommand: ReturnType<typeof vi.fn>;
+    find: ReturnType<typeof vi.fn>;
+    clearFind: ReturnType<typeof vi.fn>;
+    findResults: ((results: { index: number; count: number }) => void) | null;
   }[],
 }));
 
@@ -112,6 +120,15 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     pasteCommand = vi.fn((_text: string, onResult: (error: string | null) => void) => {
       onResult(null);
       return vi.fn();
+    });
+    find = vi.fn();
+    clearFind = vi.fn();
+    onFindResults = vi.fn((listener: (results: { index: number; count: number }) => void) => {
+      const instance = terminalSessionMock.instances.find((entry) => entry.find === this.find);
+      if (instance) instance.findResults = listener;
+      return () => {
+        if (instance?.findResults === listener) instance.findResults = null;
+      };
     });
 
     constructor(
@@ -143,6 +160,9 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         setClipboardEnabled: this.setClipboardEnabled,
         focus: this.focus,
         pasteCommand: this.pasteCommand,
+        find: this.find,
+        clearFind: this.clearFind,
+        findResults: null,
       });
     }
   },
@@ -1450,6 +1470,221 @@ describe("shell command paste", () => {
   );
 });
 
+describe("find in terminal", () => {
+  function stubPlatform(platform: "MacIntel" | "Linux x86_64") {
+    vi.stubGlobal("navigator", { ...navigator, platform, userAgentData: undefined });
+  }
+
+  // A connected terminal with focus in it, as xterm's input textarea holds it.
+  async function focusedTerminal(props: { active?: boolean; directAttachUrl?: string } = {}) {
+    const view = render(
+      <TooltipProvider>
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" {...props} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const session = terminalSessionMock.instances[0]!;
+    act(() => session.onState({ kind: "connected" }));
+    const input = document.createElement("textarea");
+    session.container.appendChild(input);
+    input.focus();
+    return { view, session, input };
+  }
+
+  const findBar = () => screen.queryByRole("search", { name: "Find in terminal" });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("opens on ⌘F, searches as you type, steps with Enter, and closes with Esc", async () => {
+    stubPlatform("MacIntel");
+    const { session, input } = await focusedTerminal();
+
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(true);
+    const field = within(findBar()!).getByRole("textbox", { name: "Find in terminal" });
+    expect(field).toHaveFocus();
+
+    fireEvent.change(field, { target: { value: "build" } });
+    expect(session.find).toHaveBeenLastCalledWith(
+      "build",
+      expect.objectContaining({ caseSensitive: false, regex: false, incremental: true }),
+      "previous",
+    );
+    // An option toggle searches again in place, as typing does.
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Match case" }));
+    expect(session.find).toHaveBeenLastCalledWith(
+      "build",
+      expect.objectContaining({ caseSensitive: true, incremental: true }),
+      "previous",
+    );
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Match case" }));
+    act(() => session.findResults?.({ index: 2, count: 3 }));
+    expect(screen.getByTestId("terminal-find-status")).toHaveTextContent("3 of 3");
+
+    // Enter and Shift+Enter move to another match, so they don't search in place.
+    const lastOptions = () => session.find.mock.calls.at(-1)![1] as { incremental?: boolean };
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(session.find).toHaveBeenLastCalledWith("build", expect.anything(), "next");
+    expect(lastOptions().incremental).toBeUndefined();
+    fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
+    expect(session.find).toHaveBeenLastCalledWith("build", expect.anything(), "previous");
+    expect(lastOptions().incremental).toBeUndefined();
+
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Use regular expression" }));
+    fireEvent.change(field, { target: { value: "build (" } });
+    expect(screen.getByTestId("terminal-find-status")).toHaveTextContent("Invalid expression");
+    expect(session.find).not.toHaveBeenLastCalledWith("build (", expect.anything(), "previous");
+
+    session.clearFind.mockClear();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    expect(session.focus).toHaveBeenCalled();
+  });
+
+  // Opens find on a focused, connected terminal and searches for "build".
+  async function searchingTerminal(props: { directAttachUrl?: string } = {}) {
+    stubPlatform("MacIntel");
+    const terminal = await focusedTerminal(props);
+    act(() => {
+      terminal.input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const field = within(findBar()!).getByRole("textbox", { name: "Find in terminal" });
+    fireEvent.change(field, { target: { value: "build" } });
+    expect(field).toHaveFocus();
+    terminal.session.clearFind.mockClear();
+    return { ...terminal, field };
+  }
+
+  it("closes and clears find when the connection drops, and the reconnect leaves it shut", async () => {
+    const { session, input } = await searchingTerminal();
+
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    // The field is gone, and find hands the keyboard to nothing that's about to go away.
+    expect(document.activeElement).toBe(document.body);
+    expect(session.focus).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2), {
+      timeout: RECONNECT_BACKOFF_MS[0] + 1000,
+    });
+    const reconnected = terminalSessionMock.instances[1]!;
+    act(() => reconnected.onState({ kind: "connected" }));
+    expect(findBar()).toBeNull();
+    expect(reconnected.find).not.toHaveBeenCalled();
+
+    // ⌘F opens a fresh find on the reconnected terminal.
+    reconnected.container.append(input);
+    input.focus();
+    act(() => {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(within(findBar()!).getByRole("textbox", { name: "Find in terminal" })).toHaveValue("");
+  });
+
+  it("closes find when a new attach replaces a live one", async () => {
+    let upgrade: ((upgraded: boolean) => void) | undefined;
+    vi.mocked(resolveInitialAttachUrl).mockImplementationOnce(async (_direct, relay) => relay);
+    vi.mocked(watchDirectUpgrade).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          upgrade = resolve;
+        }),
+    );
+    const { session } = await searchingTerminal({
+      directAttachUrl: "ws://127.0.0.1:54321/attach?token=t",
+    });
+
+    await act(async () => upgrade!(true));
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    expect(terminalSessionMock.instances[1]!.find).not.toHaveBeenCalled();
+  });
+
+  it("leaves the session's find alone when the connection drops with find shut", async () => {
+    stubPlatform("MacIntel");
+    const { session } = await focusedTerminal();
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(session.clearFind).not.toHaveBeenCalled();
+    expect(findBar()).toBeNull();
+  });
+
+  it("leaves focus where the user moved it when the connection drops", async () => {
+    const { session } = await searchingTerminal();
+    const composer = document.createElement("textarea");
+    document.body.append(composer);
+    composer.focus();
+
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(findBar()).toBeNull();
+    expect(composer).toHaveFocus();
+    expect(session.focus).not.toHaveBeenCalled();
+    composer.remove();
+  });
+
+  it("claims the ⌘F the desktop menu replays at the window", async () => {
+    stubPlatform("MacIntel");
+    await focusedTerminal();
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(true);
+    expect(findBar()).not.toBeNull();
+  });
+
+  it("leaves Ctrl+F to the shell off the Mac", async () => {
+    stubPlatform("Linux x86_64");
+    const { input } = await focusedTerminal();
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(false);
+    expect(findBar()).toBeNull();
+  });
+
+  it("offers no find while the terminal is hidden", async () => {
+    stubPlatform("MacIntel");
+    const { input } = await focusedTerminal({ active: false });
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(false);
+    expect(findBar()).toBeNull();
+  });
+});
+
 describe("hidden pre-warmed surface", () => {
   it("keeps one live session across an active flip and focuses on reveal", async () => {
     // Mount hidden (a pre-warmed attach behind the chat view): the
@@ -2051,6 +2286,168 @@ describe("automatic reconnect", () => {
     await act(async () => {});
     expect(terminalSessionMock.instances).toHaveLength(1);
     expect(screen.getByText("Bridge closed: code 4405")).toBeInTheDocument();
+  });
+});
+
+/** A session snapshot read made by the host resolver, held until the test answers it. */
+interface HeldSnapshotLookup {
+  /** Answers with the session's host; null is a hostless session. */
+  answer: (hostId: string | null) => void;
+  /** Answers with a server error, so the lookup rejects. */
+  fail: () => void;
+}
+
+/**
+ * The host resolver learns a session's host from its snapshot GET. Answering that
+ * read at `fetch` keeps the real discovery path in the test, so a host reaches the
+ * dial only through it.
+ */
+function holdSessionSnapshotLookups(): HeldSnapshotLookup[] {
+  const lookups: HeldSnapshotLookup[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      (input: RequestInfo | URL) =>
+        new Promise<Response>((resolve) => {
+          const sessionId = decodeURIComponent(
+            String(input).match(/\/v1\/sessions\/([^/?#]+)/)?.[1] ?? "",
+          );
+          lookups.push({
+            answer: (hostId) =>
+              resolve(
+                Response.json({
+                  id: sessionId,
+                  host_id: hostId,
+                  labels: {},
+                  parent_session_id: null,
+                }),
+              ),
+            fail: () => resolve(Response.json({ error: { code: "internal" } }, { status: 500 })),
+          });
+        }),
+    ),
+  );
+  return lookups;
+}
+
+/** Registers the app's host resolver as main.tsx does, over a test QueryClient. */
+function registerProductionHostResolver(): void {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setSessionHostResolver((sessionId, options) =>
+    prefetchSessionHostChain(queryClient, sessionId, options),
+  );
+}
+
+describe("first dial on a host-routed attach", () => {
+  afterEach(() => {
+    setSessionHostResolver(null);
+    vi.unstubAllGlobals();
+    for (const sessionId of [
+      "conv_host_first_dial",
+      "conv_host_off",
+      "conv_host_warm",
+      "conv_host_superseded",
+      "conv_host_hostless",
+      "conv_host_lookup_failed",
+    ]) {
+      setSessionHost(sessionId, null);
+    }
+  });
+
+  it("waits for the session host before the first dial when host routing is on", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    // The host is unknown at mount. The first dial must wait for the lookup so
+    // it carries the key; an unkeyed dial to the wrong replica costs a handshake.
+    render(<TerminalView sessionId="conv_host_first_dial" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(lookups).toHaveLength(1));
+    expect(terminalSessionMock.instances).toHaveLength(0);
+
+    await act(async () => lookups[0].answer("host_oss"));
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe("host_oss");
+  });
+
+  it("does not consult the host resolver when host routing is off", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "false");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    render(<TerminalView sessionId="conv_host_off" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+
+    expect(lookups).toHaveLength(0);
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.has("omnigent_slice_key"),
+    ).toBe(false);
+  });
+
+  it("dials keyed at once, without a lookup, when the host is already known", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    setSessionHost("conv_host_warm", "host_warm");
+    registerProductionHostResolver();
+    // A held lookup never settles on its own, so any lookup would also hold the dial.
+    const lookups = holdSessionSnapshotLookups();
+
+    render(<TerminalView sessionId="conv_host_warm" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+
+    expect(lookups).toHaveLength(0);
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe("host_warm");
+  });
+
+  it("does not dial when the view unmounts while the host lookup is pending", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    const { unmount } = render(
+      <TerminalView sessionId="conv_host_superseded" terminalId="terminal_bash_s1" />,
+    );
+    await waitFor(() => expect(lookups).toHaveLength(1));
+
+    unmount();
+    // The lookup still finds a host; the unmounted view must not dial on it.
+    await act(async () => lookups[0].answer("host_superseded"));
+    expect(terminalSessionMock.instances).toHaveLength(0);
+  });
+
+  it("falls back to the client's own key when the lookup settles without finding a host", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    render(<TerminalView sessionId="conv_host_hostless" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(lookups).toHaveLength(1));
+    await act(async () => lookups[0].answer(null));
+
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe(clientRoutingKey());
+  });
+
+  it("still attaches with the client's own key when the session lookup fails", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    render(<TerminalView sessionId="conv_host_lookup_failed" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(lookups).toHaveLength(1));
+    await act(async () => lookups[0].fail());
+
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe(clientRoutingKey());
   });
 });
 

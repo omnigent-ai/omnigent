@@ -241,6 +241,10 @@ class ErrorCode:
         indistinguishable from a completed enumeration, so the caller
         silently loses the remaining rows. The caller's remedy is to
         restart the enumeration without the cursor.
+    :cvar RATE_LIMITED: The server rate limited work done for this request
+        for longer than the work could wait, e.g. the runner's read of a
+        native terminal's launch config (HTTP 429). Retrying once the limit
+        lifts succeeds.
     """
 
     UNAUTHORIZED = "unauthorized"
@@ -269,6 +273,7 @@ class ErrorCode:
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
+    RATE_LIMITED = "rate_limited"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -333,6 +338,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # succeed — the fix is to restart the enumeration without the cursor. The
     # distinct code is what a paging client keys that restart off.
     ErrorCode.STALE_CURSOR: 400,
+    # 429, so the caller's rate-limit handling waits and retries.
+    ErrorCode.RATE_LIMITED: 429,
 }
 
 
@@ -381,6 +388,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # A stale reference: the cursor row was deleted (often by the same user
     # in another client) between two page fetches.
     ErrorCode.STALE_CURSOR: ErrorCategory.USER,
+    # The caller's traffic went over its limit; the limit is working as designed.
+    ErrorCode.RATE_LIMITED: ErrorCategory.USER,
 }
 
 
@@ -413,12 +422,13 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
     # Self-healing: a session state that resumes on reconnect, a routing
-    # artifact the client re-addresses, and an upstream cancellation a retry
-    # outlives. No progress is lost.
+    # artifact the client re-addresses, and an upstream cancellation or a rate
+    # limit a retry outlives. No progress is lost.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorImpact.TRANSIENT,
     ErrorCode.HOST_OFFLINE: ErrorImpact.TRANSIENT,
     ErrorCode.WRONG_REPLICA: ErrorImpact.TRANSIENT,
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
+    ErrorCode.RATE_LIMITED: ErrorImpact.TRANSIENT,
     # A single rejected request; the session stays healthy and usable.
     ErrorCode.FORBIDDEN: ErrorImpact.BENIGN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorImpact.BENIGN,
@@ -477,6 +487,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.UPSTREAM_CANCELLED: ErrorPhase.UNKNOWN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorPhase.UNKNOWN,
     ErrorCode.STALE_CURSOR: ErrorPhase.REQUEST,
+    # Context-driven: work at any stage can be rate limited.
+    ErrorCode.RATE_LIMITED: ErrorPhase.UNKNOWN,
 }
 
 
@@ -506,6 +518,7 @@ class OmnigentError(Exception):
         category: ErrorCategory | None = None,
         impact: ErrorImpact | None = None,
         phase: ErrorPhase | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         """
         Create a new application error.
@@ -524,10 +537,13 @@ class OmnigentError(Exception):
         :param phase: Lifecycle-phase override. Defaults to the mapping for
             ``code`` (see :func:`phase_for_code`); pass it where the raise site
             knows the stage better than the code does.
+        :param details: Optional structured data a client can act on, sent as
+            ``error.details``; omitted from the response when unset.
         """
         super().__init__(message)
         self.code = code
         self.message = message
+        self.details = details
         self._category_override = category
         self._impact_override = impact
         self._phase_override = phase
@@ -663,11 +679,34 @@ class WrongReplicaError(OmnigentError):
     :param host_id: The host whose tunnel serves the request, e.g.
         ``"a1b2c3d4..."``. Stored in the bare-hex form the host dials with,
         since ingress routes on the literal key.
+    :param replay_safe: Whether this refusal is certified to precede every write.
     """
 
-    def __init__(self, message: str, *, host_id: str) -> None:
+    def __init__(self, message: str, *, host_id: str, replay_safe: bool = False) -> None:
         super().__init__(message, code=ErrorCode.WRONG_REPLICA)
         self.host_id = normalize_uuid(host_id)
+        self.replay_safe = replay_safe
+
+
+class RateLimitedError(OmnigentError):
+    """Work for a request was rate limited for longer than it could wait (HTTP 429).
+
+    :param message: What was limited, e.g. ``"Native Codex terminal couldn't start:
+        rate limited by the server."``.
+    :param retry_after_s: Seconds the limit's own ``Retry-After`` asked for, e.g.
+        ``1.0``; ``None`` when it gave none. The HTTP error handler passes it on.
+    :param phase: Lifecycle-phase override, as for :class:`OmnigentError`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_s: float | None = None,
+        phase: ErrorPhase | None = None,
+    ) -> None:
+        super().__init__(message, code=ErrorCode.RATE_LIMITED, phase=phase)
+        self.retry_after_s = retry_after_s
 
 
 # Full-enumeration attempts before a persistently stale cursor propagates.

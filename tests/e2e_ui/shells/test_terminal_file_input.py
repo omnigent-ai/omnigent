@@ -97,12 +97,27 @@ def _evidence_dir() -> Path | None:
     return Path(folder) if folder else None
 
 
-def _framed_words(page: Page, terminal: Locator, capture: Path, kind: str, text: str) -> str:
+def _wait_for_words(capture: Path, expected: re.Pattern[str], *, timeout_s: float = 30) -> str:
+    """Wait for complete shell words, with optional bracketed-paste framing."""
+
+    def words() -> str:
+        received = capture.read_text()
+        if received.startswith("^[[200~") and received.endswith("^[[201~"):
+            return received.removeprefix("^[[200~").removesuffix("^[[201~")
+        return received
+
+    try:
+        poll_until(lambda: expected.fullmatch(words()), timeout_s=timeout_s, interval_s=0.05)
+    except AssertionError as error:
+        raise AssertionError(f"{error}; terminal capture: {capture.read_text()!r}") from error
+    return words()
+
+
+def _staged_words(page: Page, terminal: Locator, capture: Path, kind: str, text: str) -> str:
     """Fire a file gesture at a non-canonical ``cat`` and return the one paste it received."""
     textarea = terminal.locator(_INPUT)
     textarea.focus()
-    # Non-canonical, so each typed byte reaches the file at once, with no Enter. Bracketed paste
-    # stays on for ``cat``, so the typed words always come framed, as at a shell prompt.
+    # The browser may not yet have applied the shell's bracketed-paste mode when the path arrives.
     page.keyboard.insert_text(
         f"stty -icanon min 1 -echo; printf '\\033[?2004h'; cat -v > {capture.name}"
     )
@@ -110,14 +125,12 @@ def _framed_words(page: Page, terminal: Locator, capture: Path, kind: str, text:
     poll_until(capture.exists, timeout_s=10, interval_s=0.05)
     selector = _INPUT if kind == "paste" else _SCREEN
     page.evaluate(_GESTURE, [kind, selector, text])
-    poll_until(lambda: capture.read_text().endswith("^[[201~"), timeout_s=30, interval_s=0.05)
+    words = _wait_for_words(capture, _STAGED_WORD)
     textarea.focus()
     page.keyboard.press("Control+C")
     page.keyboard.insert_text("stty sane; clear")
     page.keyboard.press("Enter")
-    framed = capture.read_text()
-    assert framed.startswith("^[[200~") and framed.endswith("^[[201~"), framed
-    return framed.removeprefix("^[[200~").removesuffix("^[[201~")
+    return words
 
 
 # A staged path as typed: one shell word, the space in its name escaped, then a space.
@@ -145,7 +158,7 @@ def test_terminal_takes_file_pastes_and_drops(
 
     # A browser's Finder copy carries the file and its bare name; the file goes, not the name.
     pasted = _staged_file(
-        _framed_words(page, terminal, tmp_path / "finder.cap", "paste", "shot one.png")
+        _staged_words(page, terminal, tmp_path / "finder.cap", "paste", "shot one.png")
     )
     assert pasted.read_bytes() == bytes([137, 80, 78, 71])
     assert stat.S_IMODE(pasted.stat().st_mode) == 0o600
@@ -155,7 +168,7 @@ def test_terminal_takes_file_pastes_and_drops(
     expect(terminal.get_by_test_id("file-drop-overlay")).to_contain_text("Drop to add the file")
     if evidence is not None:
         terminal.screenshot(path=str(evidence / "after-drag.png"))
-    dropped = _staged_file(_framed_words(page, terminal, tmp_path / "drop.cap", "drop", ""))
+    dropped = _staged_file(_staged_words(page, terminal, tmp_path / "drop.cap", "drop", ""))
     expect(terminal.get_by_test_id("file-drop-overlay")).to_have_count(0)
     # Every gesture gets its own drop dir; nothing is reused.
     assert dropped.parent != pasted.parent
@@ -268,8 +281,7 @@ def test_terminal_types_the_own_paths_of_items_dropped_on_this_machine(
 
     textarea = terminal.locator(_INPUT)
     typed = tmp_path / "typed.txt"
-    # Non-canonical, so each typed byte reaches the file at once, with no Enter. Bracketed paste
-    # stays on for ``cat``, so the typed word always comes framed, as at a shell prompt.
+    # The browser may not yet have applied the shell's bracketed-paste mode when the path arrives.
     textarea.focus()
     page.keyboard.insert_text(
         f"stty -icanon min 1 -echo; printf '\\033[?2004h'; cat -v > {typed.name}"
@@ -280,9 +292,7 @@ def test_terminal_types_the_own_paths_of_items_dropped_on_this_machine(
     assert claimed == {"dragenter": False, "dragover": True, "drop": True}
 
     expected = "/tmp/drops/it\\'s\\ \\$HOME\\;\\(x\\)\\ shot.png "
-    # The word arrives as one paste, inside xterm's own bracketed-paste framing.
-    framed = f"^[[200~{expected}^[[201~"
-    poll_until(lambda: typed.read_text() == framed, timeout_s=10, interval_s=0.05)
+    words = _wait_for_words(typed, re.compile(re.escape(expected)), timeout_s=10)
     textarea.focus()
     page.keyboard.press("Control+C")
     page.keyboard.insert_text("stty sane")
@@ -290,7 +300,7 @@ def test_terminal_types_the_own_paths_of_items_dropped_on_this_machine(
 
     # The shell reads each typed word back as exactly the path the desktop shell answered.
     word = tmp_path / "word.txt"
-    word.write_text(typed.read_text().removeprefix("^[[200~").removesuffix("^[[201~"))
+    word.write_text(words)
     printed = tmp_path / "printed.txt"
     page.keyboard.insert_text(f"eval \"printf '[%s]\\\\n' $(cat {word.name})\" > {printed.name}")
     page.keyboard.press("Enter")

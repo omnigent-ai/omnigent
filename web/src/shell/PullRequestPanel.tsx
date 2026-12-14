@@ -46,6 +46,7 @@ import {
   CircleDotIcon,
   CircleMinusIcon,
   CircleXIcon,
+  Columns3Icon,
   DownloadIcon,
   ExternalLinkIcon,
   GitBranchIcon,
@@ -69,6 +70,7 @@ import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
+  DropdownMenuCheckboxItem,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
@@ -97,6 +99,7 @@ import {
   useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { useSandboxStarting } from "@/hooks/useSessionReconnect";
+import { useMenuGuardedTooltip } from "@/hooks/useMenuGuardedTooltip";
 import {
   sessionPullRequestsKey,
   type StoredPullRequests,
@@ -107,6 +110,13 @@ import {
 } from "@/hooks/useSessionPullRequests";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { gitProviderCopy, type GitProviderCopy } from "@/lib/gitProviders";
+import {
+  PULL_REQUEST_PANEL_FIELDS,
+  type PullRequestPanelField,
+  type PullRequestPanelFields,
+  usePullRequestPanelFields,
+  writePullRequestPanelFields,
+} from "@/lib/pullRequestPanelFieldPreferences";
 import { NO_REMOTE_COPY } from "@/lib/codeHostRecovery";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
@@ -820,12 +830,21 @@ function PullRequestCommentsTab({
   );
 }
 
-/** A PR's picker label, in its own provider's copy (else the session's). */
-function pullRequestLabel(pr: PullRequestAssociation, sessionProvider?: string | null): string {
+/** A PR's repository and number, in its own provider's copy (else the session's). */
+function pullRequestIdentityParts(pr: PullRequestAssociation, sessionProvider?: string | null) {
   const copy = gitProviderCopy(pr.provider ?? sessionProvider, undefined, pr.provider_display);
   const host = pr.host === copy.defaultHost ? "" : `${pr.host}/`;
-  const inferred = pr.relationship === "inferred" ? " (from branch)" : "";
-  const identity = `${host}${pr.repository} ${copy.prNumberPrefix}${pr.number}${inferred}`;
+  return {
+    repository: `${host}${pr.repository}`,
+    number: `${copy.prNumberPrefix}${pr.number}`,
+    inferred: pr.relationship === "inferred" ? "(from branch)" : "",
+  };
+}
+
+/** A PR's picker label: its full identity, then its title. */
+function pullRequestLabel(pr: PullRequestAssociation, sessionProvider?: string | null): string {
+  const { repository, number, inferred } = pullRequestIdentityParts(pr, sessionProvider);
+  const identity = [repository, number, inferred].filter(Boolean).join(" ");
   const title = pr.title?.trim();
   return title ? `${identity} — ${title}` : identity;
 }
@@ -865,6 +884,7 @@ function PullRequestListRow({
   unlinkPending,
   hostOffline,
   sandboxAsleep,
+  fields,
 }: {
   conversationId: string;
   info: PullRequestInfoQuery;
@@ -874,6 +894,7 @@ function PullRequestListRow({
   unlinkPending: boolean;
   hostOffline: boolean;
   sandboxAsleep: boolean;
+  fields: PullRequestPanelFields;
 }) {
   const sandboxStarting = useSandboxStarting(conversationId);
   const canEdit = useCanEdit(conversationId);
@@ -897,6 +918,15 @@ function PullRequestListRow({
   const title = (pr?.title ?? association.title)?.trim();
   const identity = pullRequestLabel({ ...association, title: null });
   const label = title ? `${identity} — ${title}` : identity;
+  const identityParts = pullRequestIdentityParts(association);
+  // The from-branch marker says why the PR is listed, so no field toggle hides it.
+  const shownIdentity = [
+    fields.repository && identityParts.repository,
+    fields.number && identityParts.number,
+    identityParts.inferred,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const providerCopy = gitProviderCopy(
     association.provider,
     undefined,
@@ -927,12 +957,20 @@ function PullRequestListRow({
                   : "text-red-500",
           )}
         />
-        <span className="truncate">
-          <span className="text-muted-foreground">{identity}</span>
-          {title && (
+        {/* The title keeps its width; a long identity after it truncates first. */}
+        <span className="flex min-w-0 items-baseline gap-1.5 overflow-hidden">
+          <span
+            className={cn(
+              "max-w-full shrink-0 truncate",
+              title ? "font-medium" : "text-muted-foreground",
+            )}
+          >
+            {title || identity}
+          </span>
+          {title && shownIdentity && (
             <>
               {" "}
-              · <span className="font-medium">{title}</span>
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">{shownIdentity}</span>
             </>
           )}
         </span>
@@ -940,12 +978,13 @@ function PullRequestListRow({
       <div className="flex max-w-[45%] shrink-0 flex-wrap items-center justify-end gap-1 text-xs text-muted-foreground">
         {offline ? (
           <>
-            {association.state && (
+            {fields.status && association.state && (
               <PullRequestStatus
                 state={association.state}
                 isDraft={association.is_draft === true}
               />
             )}
+            {/* Shown even with Status hidden: it says why the row's details are stale. */}
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -964,7 +1003,7 @@ function PullRequestListRow({
               </Tooltip>
             </TooltipProvider>
           </>
-        ) : ready && pr ? (
+        ) : !fields.status ? null : ready && pr ? (
           (checksUnavailable || !!checks?.failing || !!checks?.pending) && checkStatus
         ) : info.error ? (
           <span title={String(info.error)}>Status unavailable</span>
@@ -1116,6 +1155,64 @@ function PullRequestStatusFilter({
             option(lifecycle, PULL_REQUEST_LIFECYCLE_LABELS[lifecycle], counts[lifecycle]),
           )}
         </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+const PULL_REQUEST_PANEL_FIELD_LABELS: Record<PullRequestPanelField, string> = {
+  number: "Number",
+  repository: "Repository",
+  status: "Status",
+};
+
+/** Chooses which fields the list rows show; the title always shows. */
+function PullRequestFieldMenu({
+  fields,
+  onChange,
+}: {
+  fields: PullRequestPanelFields;
+  onChange: (next: PullRequestPanelFields) => void;
+}) {
+  const label = "Show fields";
+  const [menuOpen, setMenuOpen] = useState(false);
+  // Closing the menu hands focus back to the trigger, which would otherwise reopen the tooltip.
+  const tooltip = useMenuGuardedTooltip(menuOpen);
+  return (
+    <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+      <Tooltip open={tooltip.open} onOpenChange={tooltip.onOpenChange}>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={label}
+              className="shrink-0 text-muted-foreground"
+              {...tooltip.triggerProps}
+            >
+              <Columns3Icon className="size-3.5" aria-hidden="true" />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent align="end" className="min-w-40 [&_[role=menuitemcheckbox]]:text-ui">
+        <DropdownMenuLabel className="text-sm text-muted-foreground">{label}</DropdownMenuLabel>
+        <DropdownMenuCheckboxItem className="mobile-touch-target" checked disabled>
+          Title
+        </DropdownMenuCheckboxItem>
+        {PULL_REQUEST_PANEL_FIELDS.map((field) => (
+          <DropdownMenuCheckboxItem
+            key={field}
+            className="mobile-touch-target"
+            checked={fields[field]}
+            // Keep the menu open so several fields can be toggled in one go.
+            onSelect={(event) => event.preventDefault()}
+            onCheckedChange={(checked) => onChange({ ...fields, [field]: checked })}
+          >
+            {PULL_REQUEST_PANEL_FIELD_LABELS[field]}
+          </DropdownMenuCheckboxItem>
+        ))}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -1437,6 +1534,7 @@ export function PullRequestPanel({
   const showsList =
     (listedPrs.length > 1 || (!!onOpenPullRequest && listedPrs.length > 0)) && !showingDetails;
   // Row details stay polled while filtered out, so a PR moves between filters as its state changes.
+  const rowFields = usePullRequestPanelFields();
   const listInfos = usePullRequestInfos(
     conversationId,
     showsList ? listedPrs.map((pr) => pr.url) : [],
@@ -1477,6 +1575,9 @@ export function PullRequestPanel({
           total={listRows.length}
           onChange={(next) => updateView({ statusFilter: next })}
         />
+      )}
+      {listRows.length > 0 && (
+        <PullRequestFieldMenu fields={rowFields} onChange={writePullRequestPanelFields} />
       )}
       <IconButton label="Refresh" disabled={refreshing} onClick={refresh}>
         {refreshIcon}
@@ -1594,6 +1695,7 @@ export function PullRequestPanel({
                 association={association}
                 hostOffline={hostOffline}
                 sandboxAsleep={sandboxAsleep}
+                fields={rowFields}
                 unlinkPending={unlink.isPending}
                 onUnlink={
                   associations?.tracking_available && !branchPr && !ownerOnlyChanges
