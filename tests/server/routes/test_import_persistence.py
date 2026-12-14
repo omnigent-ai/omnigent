@@ -309,11 +309,12 @@ async def test_cancelled_replacement_of_a_native_session_keeps_the_native_row(
 # ── 5. Shutdown cancels the write itself: the row is left alone ─────────────────
 
 
-async def test_write_cancelled_by_shutdown_is_left_in_place(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("user", [None, "bob@example.com"], ids=["auth-off", "auth-on"])
+async def test_write_cancelled_by_shutdown_is_left_until_its_importer_forces_it(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, user: str | None
 ) -> None:
     gate = _Gate(SqlAlchemyConversationStore, "append", monkeypatch)
-    app = _app(db_uri)
+    app = _app(db_uri, user_id=(lambda _request: user) if user is not None else None)
     conversation_id = _import_conversation_id("claude", "ext-shutdown")
     async with _client(app) as http:
         task = asyncio.ensure_future(http.post("/v1/imports", json=_body("ext-shutdown", "a")))
@@ -333,10 +334,17 @@ async def test_write_cancelled_by_shutdown_is_left_in_place(
         assert _texts(store, conversation_id) == ["a"]  # no item without its conversation
 
         again = await http.post("/v1/imports", json=_body("ext-shutdown", "b"))
-    # Not repaired: the next import is the conflict for a row that never finished.
-    assert again.status_code == 409, again.text
-    assert "did not finish" in again.json()["error"]["message"]
-    assert _texts(SqlAlchemyConversationStore(db_uri), conversation_id) == ["a"]
+        # Not repaired: the next import is the conflict for a row that never finished.
+        assert again.status_code == 409, again.text
+        assert "did not finish" in again.json()["error"]["message"]
+        assert _texts(store, conversation_id) == ["a"]
+        # The importer already owns the row, so --force replaces it even with auth on.
+        forced = await http.post("/v1/imports", json=_body("ext-shutdown", "b", force=True))
+    assert forced.status_code == 201, forced.text
+    assert forced.json()["session_id"] == conversation_id
+    assert _texts(SqlAlchemyConversationStore(db_uri), conversation_id) == ["b"]
+    if user is not None:
+        assert SqlAlchemyPermissionStore(db_uri).check_access(user, conversation_id, LEVEL_OWNER)
 
 
 # ── 6. A row a crash left is a conflict until --force replaces it ──────────────
@@ -465,6 +473,35 @@ async def test_an_exception_mid_write_rolls_the_row_back(
     assert response.status_code == 500, response.text
     (row_id,) = created
     assert store.get_conversation(row_id) is None
+
+
+@pytest.mark.parametrize("fault", ["cancelled", "exception"])
+async def test_an_undone_import_leaves_no_owner_grant(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """The owner grant is written before the items, and the rollback removes it too."""
+    app = _app(db_uri, user_id=lambda _request: "bob@example.com")
+    conversation_id = _import_conversation_id("claude", "ext-undone")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    gate = _Gate(SqlAlchemyConversationStore, "append", monkeypatch)
+    if fault == "exception":
+
+        def failing_labels(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("storage backend went away")
+
+        monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", failing_labels)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        task = asyncio.ensure_future(http.post("/v1/imports", json=_body("ext-undone", "a")))
+        await gate.wait_entered()
+        assert permissions.check_access("bob@example.com", conversation_id, LEVEL_OWNER)
+        if fault == "cancelled":
+            await _cancel(task, then=gate.release.set)
+        else:
+            gate.release.set()
+            assert (await task).status_code == 500
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(conversation_id) is None
+    assert not permissions.has_any_grants(conversation_id)
 
 
 async def test_cancelled_import_rolls_back_the_store_assigned_id(

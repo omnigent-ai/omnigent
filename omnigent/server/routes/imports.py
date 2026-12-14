@@ -438,7 +438,7 @@ def create_imports_router(
         replace_conversation_id: str | None = None,
         request_headers: Mapping[str, str] | None = None,
     ) -> tuple[str, str | None]:
-        """Create the conversation, append items, stamp import labels, grant owner.
+        """Create the conversation, grant owner, append items, stamp import labels.
 
         Shared by ``/imports`` (client-normalized items) and ``/imports/local``
         (server-read transcripts). ``native_title`` is the harness's own title
@@ -533,6 +533,16 @@ def create_imports_router(
                     code=ErrorCode.CONFLICT,
                 ) from exc
             created.append(conversation.id)
+            # Owned before the items, so the importer can replace with --force a row
+            # that a crash or shutdown leaves mid-import.
+            if permission_store is not None and user_id is not None:
+                await asyncio.to_thread(permission_store.ensure_user, user_id)
+                await asyncio.to_thread(
+                    permission_store.grant,
+                    user_id,
+                    conversation.id,
+                    LEVEL_OWNER,
+                )
             await asyncio.to_thread(
                 conversation_store.append, conversation.id, _anchor_compactions(items)
             )
@@ -548,14 +558,6 @@ def create_imports_router(
                     conversation_store.update_conversation_with_changes,
                     conversation.id,
                     archived=True,
-                )
-            if permission_store is not None and user_id is not None:
-                await asyncio.to_thread(permission_store.ensure_user, user_id)
-                await asyncio.to_thread(
-                    permission_store.grant,
-                    user_id,
-                    conversation.id,
-                    LEVEL_OWNER,
                 )
             # Last: the external id is the dedupe key, so the source session only
             # counts as imported once everything above has landed.
