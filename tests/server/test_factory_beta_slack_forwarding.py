@@ -1092,3 +1092,82 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
         assert refused.status_code == 403, refused.text
     finally:
         await runner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lead", ["idle-terminal", "starting", "unstartable", "archived", "closed"]
+)
+async def test_a_forward_reaches_the_lead_as_a_persons_message_would(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, lead: str
+) -> None:
+    """An idle terminal Lead the server hasn't set up since restarting is set up for a forward,
+    and a forward sent while the Lead starts waits for it, even past a failed launch. Only an
+    archived or closed Lead refuses, with an audit record, and so does one that can't be
+    started, before anything is saved, so the watcher retries it."""
+    from omnigent.factory.beta.store import day_of
+    from omnigent.server.startup_inputs import session_inputs
+    from omnigent.stores.conversation_store import STARTUP_LABEL
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+    from tests._helpers.polling import poll_until_async
+    from tests.server.helpers import register_test_runner
+
+    env = manager
+    sent: list[dict[str, Any]] = []
+    runner = _fake_runner(monkeypatch, sent)
+    if lead in ("idle-terminal", "unstartable"):
+        env.conversations.update_conversation(env.router, harness_override="claude-native")
+    if lead == "unstartable":
+        from omnigent.server.routes import sessions
+
+        async def no_runner(*_: Any, **__: Any) -> None:
+            return None
+
+        # The Lead's host is gone and its runner never comes back.
+        monkeypatch.setattr(sessions, "_get_runner_client", no_runner)
+        monkeypatch.setattr(sessions, "_HOST_RECONNECT_GRACE_S", 0.05)
+        monkeypatch.setattr(sessions, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.05)
+        env.conversations.set_host_id(env.router, uuid.uuid4().hex, workspace="/home/owner")
+    elif lead == "starting":
+        env.conversations.set_labels(env.router, {STARTUP_LABEL: "pending"})
+    elif lead == "archived":
+        env.conversations.update_conversation(env.router, archived=True)
+    elif lead == "closed":
+        env.conversations.set_labels(env.router, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+
+    def delivered() -> bool:
+        return any("Please investigate." in json.dumps(body) for body in sent)
+
+    try:
+        response = await env.client.post(
+            "/v1/sessions/lead/events",
+            headers=env.headers,
+            json={"type": "session_message", "data": {"message": "Please investigate."}},
+        )
+        if lead in ("unstartable", "archived", "closed"):
+            assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+            today = day_of(time.time())
+            audit = env.beta.read_events(
+                env.project, slack_link.AUDIT_STREAM, first_day=today, last_day=today
+            ).items
+            assert [event.payload["action"] for event in audit][-1] == "forwarding_refused"
+            assert not env.conversations.list_pending_inputs(env.router) and not sent
+            return
+        assert response.is_success and "rejected" not in response.json(), response.text
+        if lead == "starting":
+            assert "pending_id" in response.json() and not delivered()
+            inputs = session_inputs(env.app)
+            assert inputs is not None
+            await inputs.record_launch_failure(env.router, "The sandbox didn't start")
+            [kept] = env.conversations.list_pending_inputs(env.router)
+            assert kept.status == "in_progress"
+            # The next start is up: its runner delivers the forward.
+            env.conversations.set_labels(env.router, {STARTUP_LABEL: "ready"})
+            runner_id = env.conversations.get_conversation(env.router).runner_id or "lead-runner"
+            env.conversations.set_runner_id(env.router, runner_id)
+            register_test_runner(env.app, runner_id)
+            assert await inputs.deliver_pending(env.app, env.router)
+            await poll_until_async(delivered, timeout_s=5)
+        assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
+    finally:
+        await runner.aclose()

@@ -2249,7 +2249,8 @@ def register_events_routes(
         )
 
         async def refuse_forwarding_unavailable() -> None:
-            # Refuse before persisting: older startup drainers cannot revalidate Slack.
+            # A forward whose Lead couldn't be started is refused before it's saved, so the
+            # watcher retries it on a later poll instead of losing it.
             if forwarding_source_id is not None:
                 current_source = await asyncio.to_thread(
                     require_orchestration_source,
@@ -2279,7 +2280,6 @@ def register_events_routes(
                 return None
             if not await startup.accepts(current, request.app):
                 return None
-            await refuse_forwarding_unavailable()
             if peer_message:
                 current_source = await asyncio.to_thread(
                     require_orchestration_source,
@@ -3943,20 +3943,6 @@ def register_events_routes(
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 ) from exc
             return {"queued": True, "item_id": body.data["call_id"]}
-        if forwarding_source_id is not None:
-            forwarding_client = await _get_runner_client(session_id, runner_router)
-            if forwarding_client is None:
-                await _raise_if_runner_on_another_replica(
-                    conv, request.app.state, conversation_store
-                )
-                await refuse_forwarding_unavailable()
-            forwarding_initializer = getattr(request.app.state, "runner_session_initializer", None)
-            if (
-                await native_terminal(conv)
-                and forwarding_initializer is not None
-                and not forwarding_initializer.is_initialized(conv, forwarding_client)
-            ):
-                await refuse_forwarding_unavailable()
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In
         # that case the session-init handshake may still be racing the first
@@ -3964,16 +3950,12 @@ def register_events_routes(
         # a replacement.
         _runner_needs_session_init = False
         # Item event (message, function_call_output, etc.).
-        if (
-            forwarding_source_id is None
-            and conv.host_id is not None
-            and await _maybe_wake_stale_resumable_managed_sandbox(
-                session_id=session_id,
-                conv=conv,
-                app_state=request.app.state,
-                conversation_store=conversation_store,
-                request=request,
-            )
+        if conv.host_id is not None and await _maybe_wake_stale_resumable_managed_sandbox(
+            session_id=session_id,
+            conv=conv,
+            app_state=request.app.state,
+            conversation_store=conversation_store,
+            request=request,
         ):
             # A resumable managed wake may have re-launched the runner and
             # updated liveness while this handler was holding an old row.
@@ -3986,8 +3968,6 @@ def register_events_routes(
             conv = conv_after_wake
             _runner_needs_session_init = True
         runner_client = await _get_runner_client(session_id, runner_router)
-        if runner_client is None:
-            await refuse_forwarding_unavailable()
         # Managed-launch rendezvous: a ``host_type="managed"`` create
         # returns before the sandbox exists, so the first message (the
         # Web UI auto-sends the composer prompt right after navigate)
@@ -4250,6 +4230,7 @@ def register_events_routes(
                         # of reflecting arbitrary host-provided text.
                         host_error = _workspace_missing_message(conv.workspace)
                     if host_error_code is not None:
+                        await refuse_forwarding_unavailable()
                         if isinstance(request, StartupInputContext):
                             raise OmnigentError(
                                 host_error or "The host refused to launch the session",
@@ -4356,6 +4337,7 @@ def register_events_routes(
             # different: no launch verdict exists, so refuse without recording
             # the input and let the caller retry it after reconnect.
             if body.type == "message" and await native_terminal(conv):
+                await refuse_forwarding_unavailable()
                 exit_cause = (
                     runner_exit_reports.get(conv.runner_id)
                     if runner_exit_reports is not None and conv.runner_id is not None

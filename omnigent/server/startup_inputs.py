@@ -31,7 +31,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
-from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, looks_forwarded
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
@@ -114,6 +114,14 @@ def _unlinked_manager_input(app: Any, conv: Any) -> bool:
     # Factory switched off while the sandbox started: the prompt is failed, and the next poll
     # with Factory on replaces the session so its first start carries any saved record.
     return task is None or task.state == "deleted" or manager_factory(app.state, task) is None
+
+
+def _kept_on_failed_start(item: ConversationItem) -> bool:
+    """Whether a failed start leaves *item* queued for the next one: a Slack forward, whose
+    watcher never resends a message it was told is queued."""
+    data = item.data
+    text = data.content[0].get("text") if isinstance(data, MessageData) and data.content else None
+    return isinstance(text, str) and looks_forwarded(text)
 
 
 class _StartupStopped(Exception):
@@ -833,8 +841,9 @@ class ManagedStartupInputs:
         Mark a failed launch on the session, for replicas without its tracker.
 
         No sandbox is left to deliver the saved inputs, so they are failed and
-        the transcript says why. A deferred reason is resolved only after queued
-        inputs are failed, so diagnostic I/O cannot race their delivery. Returns
+        the transcript says why. Slack forwards stay queued for the next start. A
+        deferred reason is resolved only after queued inputs are failed, so
+        diagnostic I/O cannot race their delivery. Returns
         the resolved reason for callers recording the same failure elsewhere.
 
         :param move_claim: The claim of the move whose launch failed, which it
@@ -850,7 +859,7 @@ class ManagedStartupInputs:
             for item in await asyncio.to_thread(
                 self.conversations.list_pending_inputs, session_id
             ):
-                if item.status == "in_progress":
+                if item.status == "in_progress" and not _kept_on_failed_start(item):
                     undelivered |= await asyncio.to_thread(
                         self.conversations.transition_pending_input,
                         session_id,
@@ -877,7 +886,8 @@ class ManagedStartupInputs:
         The session keeps running where it is (its old host, or one that took
         it before the sandbox was ready). Messages held for the sandbox were
         never sent: they are failed with *message* so the user can send them
-        again. The startup becomes :data:`STARTUP_WITHDRAWN` first, so later
+        again. Slack forwards stay queued, since their watcher won't resend
+        them. The startup becomes :data:`STARTUP_WITHDRAWN` first, so later
         messages reach that host and one admitted meanwhile settles itself.
 
         :param session_id: The session the launch was for.
@@ -893,7 +903,7 @@ class ManagedStartupInputs:
             await asyncio.to_thread(self.conversations.set_labels, session_id, labels)
         undelivered = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            if item.status == "in_progress":
+            if item.status == "in_progress" and not _kept_on_failed_start(item):
                 undelivered |= await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
