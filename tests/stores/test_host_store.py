@@ -2734,3 +2734,98 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+def test_list_owned_external_hosts_bounds_scan_and_filters_sandboxes(db_uri):
+    """Explicit-host discovery paginates O(limit) rows across filtered windows."""
+    from tests._helpers.statements import recorded_statements
+
+    store = HostStore(db_uri)
+    now = now_epoch()
+    h_zeta = uuid.uuid4().hex
+    h_alpha = uuid.uuid4().hex
+    h_beta = uuid.uuid4().hex
+    h_managed = uuid.uuid4().hex
+    h_deleted = uuid.uuid4().hex
+    h_bob = uuid.uuid4().hex
+
+    store.upsert_on_connect(h_zeta, "zeta-box", "alice", configured_harnesses={"codex": True})
+    store.upsert_on_connect(
+        h_alpha,
+        "alpha-mac",
+        "alice",
+        configured_harnesses={"claude-sdk": True, "codex": "needs-auth"},
+    )
+    store.upsert_on_connect(h_beta, "beta-linux", "alice")
+    store.register_managed_host(
+        host_id=h_managed,
+        name="00-managed-0001",
+        user_id="alice",
+        token="tok-1",
+        provider="modal",
+        sandbox_id="sb-1",
+        token_expires_at=now + 600,
+    )
+    store.register_managed_host(
+        host_id=h_deleted,
+        name="01-deleted-0002",
+        user_id="alice",
+        token="tok-2",
+        provider="modal",
+        sandbox_id="sb-2",
+        token_expires_at=now + 600,
+    )
+    store.delete_host(h_deleted)
+    store.upsert_on_connect(h_bob, "bob-host", "bob", configured_harnesses={"codex": True})
+
+    with pytest.raises(ValueError, match="limit must be positive"):
+        store.list_owned_external_hosts("alice", limit=0)
+    for bad_cursor in ("", "not-base64!", "e30=", "eyJuYW1lIjoiYSIsImlkIjoibm90LWEtdXVpZCJ9"):
+        with pytest.raises(ValueError, match="Invalid host_cursor"):
+            store.list_owned_external_hosts("alice", cursor=bad_cursor, limit=10)
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        listed, exhausted = store.list_owned_external_hosts("alice", limit=50)
+    assert [(h.host_id, h.name) for h in listed] == [
+        (h_alpha, "alpha-mac"),
+        (h_beta, "beta-linux"),
+        (h_zeta, "zeta-box"),
+    ]
+    assert exhausted is None
+    assert listed[0].configured_harnesses == {"claude-sdk": True, "codex": "needs-auth"}
+    assert all(h.user_id == "alice" and h.sandbox_provider is None for h in listed)
+
+    selects = [s for s in statements if "FROM hosts" in s.replace('"', "").replace("`", "")]
+    assert len(selects) == 1
+    normalized = selects[0].replace('"', "").replace("`", "")
+    where_tail = normalized.split("WHERE", 1)[1]
+    assert "ORDER BY hosts.name ASC, hosts.host_id ASC" in where_tail
+    assert "LIMIT" in where_tail
+    assert "sandbox_provider" not in where_tail
+    assert "deleted_at" not in where_tail
+
+    # Full leading window of excluded rows returns an empty page that stays resumable.
+    page1, cursor1 = store.list_owned_external_hosts("alice", limit=2)
+    assert page1 == []
+    assert cursor1 is not None
+
+    with recorded_statements(engines=[store._engine]) as resumed_statements:
+        page2, cursor2 = store.list_owned_external_hosts("alice", cursor=cursor1, limit=2)
+    assert [(h.host_id, h.name) for h in page2] == [
+        (h_alpha, "alpha-mac"),
+        (h_beta, "beta-linux"),
+    ]
+    assert cursor2 is not None
+    resumed_selects = [
+        s for s in resumed_statements if "FROM hosts" in s.replace('"', "").replace("`", "")
+    ]
+    assert len(resumed_selects) == 1
+    resumed_tail = resumed_selects[0].replace('"', "").replace("`", "").split("WHERE", 1)[1]
+    assert "ORDER BY hosts.name ASC, hosts.host_id ASC" in resumed_tail
+    assert "LIMIT" in resumed_tail
+    assert "sandbox_provider" not in resumed_tail
+    assert "deleted_at" not in resumed_tail
+
+    page3, cursor3 = store.list_owned_external_hosts("alice", cursor=cursor2, limit=2)
+    assert [(h.host_id, h.name) for h in page3] == [(h_zeta, "zeta-box")]
+    assert cursor3 is None
