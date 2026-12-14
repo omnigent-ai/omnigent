@@ -7,7 +7,17 @@ import { showToast } from "@/components/ui/toast";
 import { useVoiceDictationHotkey, VOICE_DICTATION_KEYS } from "@/hooks/useVoiceDictationHotkey";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { DictationBusyError, DictationSession } from "@/lib/dictation";
-import { isElectronShell, startSystemDictation, supportsSystemDictation } from "@/lib/nativeBridge";
+import {
+  isElectronShell,
+  nativeDictationBridge,
+  startSystemDictation,
+  supportsSystemDictation,
+} from "@/lib/nativeBridge";
+import {
+  NativeDictationSession,
+  NativeDictationUnavailableError,
+  type NativeDictationSessionEvents,
+} from "@/lib/nativeDictation";
 import { cn } from "@/lib/utils";
 import { Loader2Icon, MicIcon, SquareIcon } from "lucide-react";
 import { type RefObject, memo, useCallback, useEffect, useRef, useState } from "react";
@@ -40,6 +50,9 @@ interface SpeechRecognitionErrorEventLike extends Event {
 }
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+type StreamingSession = Pick<DictationSession, "stop" | "cancel">;
+type StartStreamingSession = (events: NativeDictationSessionEvents) => Promise<StreamingSession>;
 
 const getRecognitionCtor = (): SpeechRecognitionCtor | null => {
   if (typeof window === "undefined") return null;
@@ -131,7 +144,11 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // "network" falls back to the server for that take only (see handleError).
   // Electron has the constructor but never a backend, so there only the server can serve,
   // and on macOS a server without dictation hands the take to macOS Dictation.
+  // The iOS app's on-device transcriber, where present, comes before all of them.
   const [Ctor] = useState(getRecognitionCtor);
+  const [nativeDictation] = useState(() => nativeDictationBridge() !== undefined);
+  // Set once the device can't transcribe a take (its language), so later takes skip it.
+  const nativeUnavailableRef = useRef(false);
   const electron = isElectronShell();
   const [systemDictationBridge] = useState(supportsSystemDictation);
   const serverInfo = useServerInfo();
@@ -142,19 +159,20 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     inputRef !== undefined &&
     serverInfo !== "loading" &&
     !serverAvailable;
-  const canDictate = serverAvailable || (Ctor !== null && !electron) || systemDictation;
+  const canDictate =
+    nativeDictation || serverAvailable || (Ctor !== null && !electron) || systemDictation;
   // Mirrored into a ref so the mount-time recognition handlers (closed
   // over [Ctor, lang]) see the current probe result.
   const serverAvailableRef = useRef(serverAvailable);
   serverAvailableRef.current = serverAvailable;
   const [isListening, setIsListening] = useState(false);
-  // Server-path only: the take has started but audio isn't flowing yet (the
-  // first take cold-loads the model, up to ~40s). Shows a spinner so the click
+  // Server or on-device take only: started but audio isn't flowing yet (the
+  // first take loads the model, up to ~40s). Shows a spinner so the click
   // isn't a dead-looking button until it flips to listening.
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const sessionRef = useRef<DictationSession | null>(null);
+  const sessionRef = useRef<StreamingSession | null>(null);
   // Refs so handlers aren't re-attached on every parent re-render.
   const onTranscriptRef = useRef(onTranscript);
   onTranscriptRef.current = onTranscript;
@@ -191,6 +209,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // Lets the mount-time Web Speech error handler start the fallback take
   // without closing over toggleServer's identity.
   const toggleServerRef = useRef<() => Promise<void>>(async () => {});
+  // Lets a failed on-device start retry the same tap with browser recognition.
+  const toggleRef = useRef<() => void>(() => {});
   // Latest server partial for the current take, so a crash can preserve what
   // was spoken instead of blanking it. Set on each partial, cleared on final,
   // and reset when a take starts so a stale partial can't resurrect.
@@ -384,6 +404,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // hides its audio buffer. Chrome batches the permission to one prompt.
   useEffect(() => {
     if (!isListening) return;
+    // The iOS transcriber holds the microphone; a second capture would contend for it.
+    if (nativeDictation && !nativeUnavailableRef.current) return;
     let cancelled = false;
     let stream: MediaStream | null = null;
     let audioCtx: AudioContext | null = null;
@@ -446,83 +468,107 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         if (el) el.style.transform = `scaleY(${BAR_BASELINE})`;
       }
     };
-  }, [isListening]);
+  }, [isListening, nativeDictation]);
 
-  // Server-dictation toggle. Start resolves only once the mic + socket
-  // handshake are up, so isListening flips exactly when audio flows.
-  const toggleServer = useCallback(async () => {
-    if (serverBusyRef.current) return;
-    serverBusyRef.current = true;
-    const session = sessionRef.current;
-    if (session) {
-      sessionRef.current = null;
-      const tail = (await session.stop()).trim();
-      if (!disabledRef.current) {
-        // A non-empty tail supersedes the pending interim via
-        // onTranscript; an empty one just clears the interim region.
-        if (tail) onTranscriptRef.current(tail);
-        else onInterimRef.current?.("");
+  // Server or on-device dictation toggle. Start resolves only once audio
+  // flows, so isListening flips exactly then.
+  const toggleStreaming = useCallback(
+    async (start: StartStreamingSession) => {
+      if (serverBusyRef.current) return;
+      serverBusyRef.current = true;
+      const session = sessionRef.current;
+      if (session) {
+        sessionRef.current = null;
+        const tail = (await session.stop()).trim();
+        if (!disabledRef.current) {
+          // A non-empty tail supersedes the pending interim via
+          // onTranscript; an empty one just clears the interim region.
+          if (tail) onTranscriptRef.current(tail);
+          else onInterimRef.current?.("");
+        }
+        setIsListening(false);
+        serverBusyRef.current = false;
+        return;
       }
-      setIsListening(false);
-      serverBusyRef.current = false;
-      return;
-    }
-    try {
-      // Snapshot point: let the parent record the text so Esc can revert to it.
-      discardingRef.current = false;
-      interimRef.current = "";
-      setConnecting(true);
-      onVoiceStartRef.current?.();
-      const next = await DictationSession.start({
-        onPartial: (text) => {
-          // Drop late partials after an Esc discard — they'd repopulate the
-          // composer the parent just reverted.
-          if (!disabledRef.current && !discardingRef.current) {
-            interimRef.current = text;
-            onInterimRef.current?.(text);
-          }
-        },
-        onFinal: (text) => {
-          interimRef.current = "";
-          const trimmed = text.trim();
-          if (trimmed && !disabledRef.current && !discardingRef.current) {
-            onTranscriptRef.current(trimmed);
-          }
-        },
-        onError: () => {
-          sessionRef.current = null;
-          // Preserve anything spoken but not yet finalized: pin the pending
-          // partial as a final rather than blanking it, so a crash mid-take
-          // doesn't discard the user's words.
-          const pending = interimRef.current.trim();
-          interimRef.current = "";
-          if (pending && !disabledRef.current && !discardingRef.current) {
-            onTranscriptRef.current(pending);
-          } else {
+      try {
+        // Snapshot point: let the parent record the text so Esc can revert to it.
+        discardingRef.current = false;
+        interimRef.current = "";
+        setConnecting(true);
+        onVoiceStartRef.current?.();
+        const next = await start({
+          onPartial: (text) => {
+            // Drop late partials after an Esc discard — they'd repopulate the
+            // composer the parent just reverted.
+            if (!disabledRef.current && !discardingRef.current) {
+              interimRef.current = text;
+              onInterimRef.current?.(text);
+            }
+          },
+          onFinal: (text) => {
+            interimRef.current = "";
+            const trimmed = text.trim();
+            if (trimmed && !disabledRef.current && !discardingRef.current) {
+              onTranscriptRef.current(trimmed);
+            }
+          },
+          onError: () => {
+            sessionRef.current = null;
+            // Preserve anything spoken but not yet finalized: pin the pending
+            // partial as a final rather than blanking it, so a crash mid-take
+            // doesn't discard the user's words.
+            const pending = interimRef.current.trim();
+            interimRef.current = "";
+            if (pending && !disabledRef.current && !discardingRef.current) {
+              onTranscriptRef.current(pending);
+            } else {
+              onInterimRef.current?.("");
+            }
+            reportError("Voice input failed. Please try again.");
+            setIsListening(false);
+          },
+          onEnded: () => {
+            sessionRef.current = null;
+            interimRef.current = "";
             onInterimRef.current?.("");
-          }
-          reportError("Voice input failed. Please try again.");
-          setIsListening(false);
-        },
-      });
-      sessionRef.current = next;
-      setError(null);
-      setIsListening(true);
-    } catch (startError) {
-      reportError(
-        startError instanceof DictationBusyError
-          ? "Voice input is busy. Please try again shortly."
-          : isPermissionError(startError)
-            ? "Microphone access denied. Allow access and try again."
-            : "Voice input isn't available on this device.",
-      );
-      setIsListening(false);
-    }
-    // Reached only by the start path (the stop branch returns earlier), so this
-    // clears the handshake spinner on both success and failure.
-    setConnecting(false);
-    serverBusyRef.current = false;
-  }, [reportError]);
+            setIsListening(false);
+          },
+        });
+        sessionRef.current = next;
+        setError(null);
+        setIsListening(true);
+      } catch (startError) {
+        if (startError instanceof NativeDictationUnavailableError) {
+          nativeUnavailableRef.current = true;
+          setConnecting(false);
+          serverBusyRef.current = false;
+          toggleRef.current();
+          return;
+        }
+        reportError(
+          startError instanceof DictationBusyError
+            ? "Voice input is busy. Please try again shortly."
+            : isPermissionError(startError)
+              ? "Microphone access denied. Allow access and try again."
+              : "Voice input isn't available on this device.",
+        );
+        setIsListening(false);
+      }
+      // Reached only by the start path (the stop branch returns earlier), so this
+      // clears the handshake spinner on both success and failure.
+      setConnecting(false);
+      serverBusyRef.current = false;
+    },
+    [reportError],
+  );
+  const toggleServer = useCallback(
+    () => toggleStreaming((events) => DictationSession.start(events)),
+    [toggleStreaming],
+  );
+  const toggleNative = useCallback(
+    () => toggleStreaming((events) => NativeDictationSession.start(events, lang)),
+    [toggleStreaming, lang],
+  );
   toggleServerRef.current = toggleServer;
 
   // macOS owns this take: its own indicator shows listening, and its text
@@ -542,6 +588,10 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     // whichever mode started it.
     if (sessionRef.current || serverBusyRef.current) {
       void toggleServer();
+      return;
+    }
+    if (nativeDictation && !nativeUnavailableRef.current) {
+      void toggleNative();
       return;
     }
     // Electron's SpeechRecognition has no backend, so a Web Speech take there
@@ -581,11 +631,14 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     isListening,
     Ctor,
     electron,
+    nativeDictation,
     serverAvailable,
     systemDictation,
     startMacDictation,
+    toggleNative,
     toggleServer,
   ]);
+  toggleRef.current = toggle;
 
   // ⌘⌥V toggles dictation from anywhere — same as clicking the button. Enabled
   // only while a dictation path can run and the composer isn't disabled, so

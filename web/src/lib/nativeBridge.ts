@@ -113,7 +113,7 @@ export interface BadgeActivation {
  * Kept intentionally tiny and string/number only so it survives bridge
  * serialization.
  */
-interface NativeShellApi {
+interface NativeShellApi extends Partial<NativeDictationBridge> {
   /** Discriminator so feature detection is unambiguous. */
   kind: "electron" | "ios" | "android";
   /**
@@ -207,6 +207,22 @@ interface NativeShellApi {
 
 export type ThemeSource = "light" | "dark" | "system";
 export type NativeNotificationMode = "when-away" | "always";
+
+/** An event from the iOS shell's on-device dictation, tagged with the take's id. */
+export interface NativeDictationEvent {
+  id: string;
+  type: "started" | "partial" | "final" | "stopped" | "error";
+  text?: string;
+  code?: "busy" | "not-allowed" | "unsupported" | "failed";
+}
+
+/** The iOS shell's on-device dictation; the shell exposes it only where the device can run it. */
+export interface NativeDictationBridge {
+  startDictation: (id: string, lang: string) => void;
+  stopDictation: (id: string) => void;
+  cancelDictation: (id: string) => void;
+  onDictation: (callback: (event: NativeDictationEvent) => void) => () => void;
+}
 
 /** Footprints (CSS px) of the native floating bars, reported by the shell. */
 export interface NativeInsets {
@@ -1133,6 +1149,15 @@ export async function openDesktopSessionWindow(sessionId: string): Promise<boole
     console.warn("[nativeBridge] openSessionWindow failed:", err);
     return false;
   }
+}
+
+/** The shell's on-device dictation, or undefined where there is none. */
+export function nativeDictationBridge(): NativeDictationBridge | undefined {
+  const api = nativeApi();
+  if (!api?.startDictation || !api.stopDictation || !api.cancelDictation || !api.onDictation) {
+    return undefined;
+  }
+  return api as NativeDictationBridge;
 }
 
 /** True when the desktop shell can hand dictation to macOS Dictation. */
