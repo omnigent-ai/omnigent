@@ -175,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
         return observe_main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "permission-request":
         return _main_permission_request(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "elicitation":
+        return _main_mcp_elicitation(raw_argv[1:])
     if raw_argv and raw_argv[0] == "ask-user-question":
         # Retired PreToolUse forwarder: settings written before the upgrade
         # still name it until the terminal restarts. Exit 0 with no output so
@@ -1030,6 +1032,46 @@ def _permission_hook_reauth(
         return mint()
 
     return reauth
+
+
+def _main_mcp_elicitation(argv: list[str]) -> int:
+    """Forward an MCP elicitation to the session and return its verdict to Claude."""
+    args = _parse_permission_args(argv)
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    bridge_dir = Path(args.bridge_dir)
+    session_id = read_active_session_id(bridge_dir)
+    config = read_permission_hook_config(bridge_dir)
+    server_url = args.omnigent_server_url or config.get("ap_server_url")
+    if not session_id or not isinstance(server_url, str) or not server_url:
+        return 0
+    headers = _parse_headers(args.omnigent_auth_headers_json)
+    started_from: object = None
+    if not headers:
+        raw_headers = config.get("ap_auth_headers")
+        if isinstance(raw_headers, dict):
+            headers = {str(key): str(value) for key, value in raw_headers.items()}
+            started_from = raw_headers
+    _merge_identity_headers(headers, server_url)
+    url = (
+        f"{server_url.rstrip('/')}/v1/sessions/"
+        f"{url_component(session_id)}/hooks/claude-elicitation"
+    )
+    response = _post_hook_with_reattach(
+        url,
+        headers,
+        payload,
+        "claude elicitation",
+        reauth=_permission_hook_reauth(bridge_dir, server_url, headers, started_from),
+        wait_marker=approval_wait_marker_path(session_id, bridge_dir=bridge_dir),
+    )
+    if response is not None and response.content:
+        sys.stdout.write(response.text)
+    return 0
 
 
 def _main_permission_request(argv: list[str]) -> int:

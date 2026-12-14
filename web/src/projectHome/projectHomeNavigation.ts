@@ -52,7 +52,7 @@ export function projectTicketChatSearch(
   return `?${next}`;
 }
 
-/** The Factory project home's query parameter naming its open tool: Files or Team. */
+/** The Factory project home's query parameter naming its open tool. */
 export const PROJECT_TOOL_PARAM = "tool";
 
 const SESSION_PANEL_CLOSES = [

@@ -9262,6 +9262,10 @@ describe("Composer workflow entry point", () => {
             headers: { "Content-Type": "application/json" },
           }),
       );
+      const stopRequests = () =>
+        fetchMessage.mock.calls.filter(
+          ([url, options]) => url === "/v1/sessions/conv_test/events" && options?.method === "POST",
+        );
       onTestFinished(() => {
         fetchMessage.mockRestore();
         localStorage.clear();
@@ -9291,7 +9295,7 @@ describe("Composer workflow entry point", () => {
       await waitFor(() =>
         expect(usePlanStops.getState().requests.conv_test).toMatchObject({ sent: true }),
       );
-      expect(JSON.parse(fetchMessage.mock.calls[0]![1]!.body as string)).toMatchObject({
+      expect(JSON.parse(stopRequests()[0]![1]!.body as string)).toMatchObject({
         type: "message",
         data: { role: "user", content: [{ type: "input_text", text: stopPlanMessage(null) }] },
       });
@@ -9309,7 +9313,7 @@ describe("Composer workflow entry point", () => {
       expect(error).toHaveBeenCalledWith(
         "The session is offline. Reconnect it to stop the workflow.",
       );
-      expect(fetchMessage).toHaveBeenCalledOnce();
+      expect(stopRequests()).toHaveLength(1);
       expect(onStop).not.toHaveBeenCalled();
       error.mockRestore();
     },

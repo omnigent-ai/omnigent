@@ -3,6 +3,7 @@ import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
 import { TicketPullRequestLink } from "./TicketPullRequestLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
+import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 
 /** Output payloads remain untrusted even when an older server served them. */
 export function FactoryTicketOutputLink({
@@ -26,6 +27,22 @@ export function FactoryTicketOutputLink({
         fileId={payload.file_id}
         alt={typeof payload.filename === "string" ? payload.filename : "Image"}
       />
+    );
+  }
+  if (
+    projectId &&
+    payload.type === "file" &&
+    typeof payload.file_id === "string" &&
+    /^[0-9a-f]{32}$/.test(payload.file_id)
+  ) {
+    // Saved links carry their title; files fall back to their filename.
+    const label = [payload.title, payload.filename].find(
+      (value): value is string => typeof value === "string" && value.trim() !== "",
+    );
+    return (
+      <FactoryTicketFileLink projectId={projectId} fileId={payload.file_id}>
+        {label ?? "File"}
+      </FactoryTicketFileLink>
     );
   }
   if (typeof payload.url !== "string") return null;

@@ -721,6 +721,8 @@ class PersistentTaskScheduler:
         self._recovery: asyncio.Task[None] | None = None
         self._startups: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._last_observed_due: LRUCache[tuple[int, str], int] = LRUCache(maxsize=4096)
+        # Rules that passed validation. A rule's verdict never changes.
+        self._valid_rules: LRUCache[str, None] = LRUCache(maxsize=4096)
         # (occurrence, window, claimable at) of occurrences waiting out their stagger offset.
         self._stagger_deferred: LRUCache[tuple[int, str], tuple[int, float, int]] = LRUCache(
             maxsize=4096
@@ -1449,13 +1451,14 @@ class PersistentTaskScheduler:
             if task.kind == "timer":
                 # A timer keeps its own whole-second interval, not an automation's minimum.
                 timer_interval(task.rrule)
-            else:
+            elif task.rrule not in self._valid_rules:
                 await asyncio.to_thread(
                     validate_rrule,
                     task.rrule,
                     # COUNT counts from creation here, so a one-time rule fires once.
                     allow_single_fire=True,
                 )
+                self._valid_rules[task.rrule] = None
         except RRuleSearchError:
             raise
         except RRuleValidationError:

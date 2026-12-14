@@ -54,6 +54,8 @@ and `factory_ticket_id` together. The upload uses the versioned image route,
 `POST /v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1`, and returns
 a file ID, URL and image Markdown for a description or comment. Uploading alone
 records the image as a ticket output.
+An agent's non-image file output or saved link shows in the ticket's activity as a
+row named by its title, or its filename, that opens the file in the shared viewer.
 
 ### Completed-ticket final update
 
