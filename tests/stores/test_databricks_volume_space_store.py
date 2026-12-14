@@ -31,6 +31,30 @@ from tests.stores.fake_databricks_files import (
 ALICE = "alice@example.com"
 
 
+@pytest.fixture(autouse=True)
+def _real_locks_on_postgres(request: pytest.FixtureRequest):  # type: ignore[no-untyped-def]
+    """On the PostgreSQL lane, every store this module's helpers make takes
+    real advisory locks; the in-process double runs everywhere else."""
+    from tests.stores import fake_databricks_files as fake_module
+
+    if "coordination" in request.fixturenames:
+        yield  # The case chooses its own coordination.
+        return
+    import sqlalchemy
+
+    db_uri = request.getfixturevalue("db_uri")
+    if sqlalchemy.engine.make_url(db_uri).get_backend_name() != "postgresql":
+        yield
+        return
+    fake_module.LOCK_DATABASE[:] = [db_uri]
+    try:
+        yield
+    finally:
+        fake_module.LOCK_DATABASE.clear()
+        while fake_module.LOCK_ENGINES:
+            fake_module.LOCK_ENGINES.pop().dispose()
+
+
 def _space_with_files(store: SpaceStore, count: int) -> str:
     space = store.create(ALICE, "Board")
     files = store.space_files(space.id)
@@ -63,15 +87,7 @@ def _holder(
 
 def make_volume_space_store_with_flag(maintain):  # type: ignore[no-untyped-def]
     """A volume store whose maintenance reads a live flag, passed to its constructor."""
-    files = FakeDatabricksFiles()
-    locks = InProcessLocks()
-    store = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI,
-        lock_coordinator=locks,
-        workspace_client=FakeWorkspaceClient(files),
-        maintain=maintain,
-    )
-    return store, files, locks
+    return make_volume_space_store(maintain=maintain)
 
 
 def _real_lock_stores(db_uri: str, *, count: int = 1, maintain: bool = True):  # type: ignore[no-untyped-def]
@@ -300,10 +316,10 @@ def test_a_page_racing_a_create_keeps_the_new_spaces_marker(
     # when the create is slow past the marker grace period: the create holds
     # the owner lock across its whole publication, and a page's repair takes
     # that lock and rechecks the metadata first. Age is only the trigger.
-    monkeypatch.setattr(volume_module, "_MARKER_GRACE_MS", 0)
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.5)
     store, files_api, engine = _real_lock_stores(db_uri, maintain=False)
     try:
-        store.create(ALICE, "Existing")
+        existing = store.create(ALICE, "Existing")
         arrived, resume = files_api.gate_calls("files")
         gated_once = {"seen": False}
 
@@ -324,6 +340,18 @@ def test_a_page_racing_a_create_keeps_the_new_spaces_marker(
         thread = threading.Thread(target=creator)
         thread.start()
         assert arrived.wait(10)
+        # Age the paused create's marker far past the grace, so the page must
+        # take the owner lock and recheck rather than skip a young marker.
+        paused = [
+            entry
+            for path, entry in files_api.tree().items()
+            if "/owners/" in path
+            and not entry.is_directory
+            and volume_module._valid_space_id(path.rsplit("/", 1)[-1])
+            and not path.endswith(f"/{existing.id}")
+        ]
+        assert len(paused) == 1, "the paused create's marker"
+        paused[0].last_modified_ms = 1
         assert [space.name for space in store.list_owned_page(ALICE, limit=10)[0]] == ["Existing"]
         resume.set()
         thread.join(10)
@@ -334,6 +362,90 @@ def test_a_page_racing_a_create_keeps_the_new_spaces_marker(
         assert names == ["Existing", "New"]
     finally:
         engine.dispose()
+
+
+def test_a_page_of_owned_spaces_lists_at_most_two_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The head names where the owner's marker segments start and end, so a
+    # page lists only the segments it reads — at most two — and a page over
+    # emptied segments comes back short and still continues.
+    monkeypatch.setattr(volume_module, "_OWNER_SEGMENT_SIZE", 3)
+    store, files, _ = make_volume_space_store(maintain=False)
+    made = [store.create(ALICE, f"Board {n}").id for n in range(10)]
+    owner_dir = f"{VOLUME_ROOT}/{store._owner_dir(ALICE, None)}"
+
+    def segment_listings() -> list[str]:
+        return [
+            call.rsplit("/", 1)[-1]
+            for call in files.calls
+            if call.startswith(f"list:{owner_dir}/s")
+        ]
+
+    def children() -> list[str]:
+        return sorted(
+            path.rsplit("/", 1)[-1]
+            for path in files.tree()
+            if path.startswith(f"{owner_dir}/") and "/" not in path[len(owner_dir) + 1 :]
+        )
+
+    assert children() == ["head.json", "s00000000", "s00000001", "s00000002", "s00000003"]
+    files.reset_calls()
+    page, cursor = store.list_owned_page(ALICE, limit=2)
+    assert segment_listings() == ["s00000000"] and len(page) == 2 and cursor
+    for space_id in made[3:9]:
+        store.delete(space_id)
+    files.reset_calls()
+    page, cursor = store.list_owned_page(ALICE, limit=2, after=cursor)
+    assert len(segment_listings()) <= 2 and cursor is not None
+    seen = []
+    cursor = None
+    while True:
+        page, cursor = store.list_owned_page(ALICE, limit=2, after=cursor)
+        seen.extend(space.id for space in page)
+        if cursor is None:
+            break
+    assert sorted(seen) == sorted([*made[:3], made[9]])
+    # The emptied segments are gone, so later pages don't list them again.
+    assert children() == ["head.json", "s00000000", "s00000003"]
+
+
+def test_retiring_a_first_segment_probes_a_bounded_number_of_missing_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The first segment stays while many after it fill and empty; when it
+    # finally empties, one request skips at most _HEAD_PROBES_PER_CALL
+    # missing segments and records how far it got, and pages carry on.
+    monkeypatch.setattr(volume_module, "_OWNER_SEGMENT_SIZE", 1)
+    store, files, _ = make_volume_space_store(maintain=False)
+    first = store.create(ALICE, "First").id
+    passing = [store.create(ALICE, f"Passing {n}").id for n in range(30)]
+    kept = store.create(ALICE, "Kept").id
+    for space_id in passing:
+        store.delete(space_id)
+    owner_dir = store._owner_dir(ALICE, None)
+    prefix = f"get_directory_metadata:{VOLUME_ROOT}/{owner_dir}/s"
+
+    def probes() -> int:
+        return sum(1 for call in files.calls if call.startswith(prefix))
+
+    files.reset_calls()
+    store.delete(first)
+    assert probes() <= volume_module._HEAD_PROBES_PER_CALL
+    first_after, last, _ = store._read_head(owner_dir)
+    assert 0 < first_after < last
+    seen: list[str] = []
+    most = 0
+    cursor = None
+    while True:
+        files.reset_calls()
+        page, cursor = store.list_owned_page(ALICE, limit=10, after=cursor)
+        most = max(most, probes())
+        seen.extend(space.id for space in page)
+        if cursor is None:
+            break
+    assert seen == [kept]
+    assert most <= volume_module._HEAD_PROBES_PER_CALL
 
 
 def test_an_empty_owner_listing_never_waits_behind_the_owner_index(coordination: dict) -> None:
@@ -1121,15 +1233,8 @@ def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
     # The document store's listing reads its pages through the volume
     # store's batch hooks, so a page's record downloads fly together.
     from omnigent.spaces.documents import ImmutableDocumentStore
-    from tests.stores.fake_databricks_files import FakeWorkspaceClient
 
-    files_api = FakeDatabricksFiles()
-    locks = InProcessLocks()
-    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
-
-    store = DatabricksVolumeSpaceStore(
-        VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files_api)
-    )
+    store, files_api, _ = make_volume_space_store(maintain=False)
     files = store.space_files(store.create(ALICE, "Board").id)
     documents = ImmutableDocumentStore(files, "data")
     for number in range(12):
@@ -1167,12 +1272,14 @@ def test_independent_record_creates_in_one_collection_all_land(
             time.sleep(self.delay_s)
             super()._gated(path)
 
-    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
+    # Each operation's own locks last a few delayed calls, well inside the
+    # wait; a lock held for a whole record write lasts many times longer.
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 1.0)
     files_api = SlowFiles()
     store, _ = _store_on(coordination, files=files_api)
     documents = ImmutableDocumentStore(store.space_files(store.create(ALICE, "Board").id), "data")
     documents.create("cards", "seed", {"title": "Seed"}, "o-seed", ALICE)
-    files_api.delay_s = 0.02  # From here each call takes a while, as it does remotely.
+    files_api.delay_s = 0.04  # From here each call takes a while, as it does remotely.
     start = threading.Barrier(3)
     failures: list[BaseException] = []
 
@@ -2123,6 +2230,36 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped(
     assert json.loads(kept_shape) == shaped
     victim_stands()
 
+    # Notes whose identity would build a path out of their scope — a `..`
+    # part, a user key that is no key — are refused before their commit
+    # record is read, so they never fail a step, and a valid deletion
+    # queued behind them drains.
+    traversing = {
+        "traversing-part": {
+            "kind": "dir",
+            "scope": f"spaces/{victim.id}/files",
+            "parts": [".."],
+            "generation": 0,
+            "doomed": other_root,
+        },
+        "traversing-key": {"kind": "user", "key": "../x", "generation": 0, "doomed": other_root},
+    }
+    for name, plan in traversing.items():
+        files.write_raw(f"{VOLUME_ROOT}/.trash/{name}", json.dumps(plan).encode("utf-8"))
+    tail = store.create("lee@example.com", "Tail")
+    tail_files = store.space_files(tail.id)
+    tail_files.mkdirs("cards")
+    tail_files.create_json("cards/x.json", {"n": 1})
+    tail_files.delete_tree("cards")
+    for _ in range(10):
+        if not trash_notes():
+            break
+        store._drain_step()
+    for name, plan in traversing.items():
+        assert json.loads(files.tree()[f"{VOLUME_ROOT}/.trash-kept/{name}"].content) == plan
+    assert not [path for path in files.tree() if f"/spaces/{tail.id}/files/cards" in path]
+    victim_stands()
+
     # Fairness: a rejected prefix spanning many listing pages, under a small
     # call budget. Each step moves aside what it reaches, so the queue
     # shrinks and a valid deletion behind the prefix still drains.
@@ -2180,9 +2317,20 @@ def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched() -> None
         {"kind": "other"},
         {"doomed": None},
         {"scope": 1},
+        {"parts": [".."]},  # a parent component, before any commit-record I/O
+        {"parts": ["data", ".p"]},  # a reserved segment
+        {"parts": ["data/old"]},  # a separator inside one part
+        {"parts": []},
+        {"scope": "spaces/../files"},
+        {"scope": "../x"},
+        {"scope": "users/not-a-key"},
     ]
     for change in shapes:
         assert not volume_module._plan_well_formed({**genuine, **change}), change
+    user_note = {"kind": "user", "key": "0" * 32, "generation": 0, "doomed": doomed}
+    assert volume_module._plan_well_formed(user_note)
+    for key in ("../x", "A" * 32, "0" * 31, 7):
+        assert not volume_module._plan_well_formed({**user_note, "key": key}), key
 
     targets = [
         {"doomed": elsewhere},  # another scope's tree

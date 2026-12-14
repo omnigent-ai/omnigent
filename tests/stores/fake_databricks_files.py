@@ -29,7 +29,7 @@ import posixpath
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -544,17 +544,24 @@ VOLUME_URI = "dbfs:/Volumes/test/main/spaces"
 VOLUME_ROOT = "/Volumes/test/main/spaces"
 
 
+# The PostgreSQL test database a run provides, if any. Volume stores the
+# helper below makes without an explicit database take real advisory locks on
+# it, and the engines they open are disposed after each test.
+LOCK_DATABASE: list[str] = []
+LOCK_ENGINES: list[Engine] = []
+
+
 def make_volume_space_store(
     *,
-    maintain: bool = True,
+    maintain: bool | Callable[[], bool] = True,
     upload_conflict_raises: type[Exception] | None = None,
     db_uri: str | None = None,
 ) -> tuple[DatabricksVolumeSpaceStore, FakeDatabricksFiles, InProcessLocks | Engine]:
     """A volume space store over the fake Files API.
 
-    Locks coordinate in-process by default; with a Postgres *db_uri* (the
-    stores-postgres lane), through the real advisory locks on an engine the
-    caller disposes. Returns ``(store, files, coordinator-or-engine)``.
+    Locks are real advisory locks on a Postgres *db_uri*, or on the run's
+    :data:`LOCK_DATABASE` (the stores-postgres lane); otherwise the
+    in-process double. Returns ``(store, files, coordinator-or-engine)``.
     """
 
     from omnigent.stores.space_store.databricks_volume import (
@@ -562,11 +569,16 @@ def make_volume_space_store(
     )
 
     files = FakeDatabricksFiles(upload_conflict_raises=upload_conflict_raises)
+    owned = db_uri is None
+    if owned and LOCK_DATABASE:
+        db_uri = LOCK_DATABASE[0]
     if db_uri is not None:
         import sqlalchemy
 
         if sqlalchemy.engine.make_url(db_uri).get_backend_name() == "postgresql":
             engine = sqlalchemy.create_engine(db_uri)
+            if owned:
+                LOCK_ENGINES.append(engine)
             store = _VolumeSpaceStore(
                 VOLUME_URI,
                 engine=engine,

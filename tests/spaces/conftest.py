@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -45,6 +46,9 @@ from tests.stores.fake_databricks_files import (
     FakeWorkspaceClient,
     InProcessLocks,
 )
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Engine
 
 READ = SpacePermissions(read=True)
 DATA_EDIT = SpacePermissions(read=True, write_data=True)
@@ -254,10 +258,12 @@ class StoreLayout:
         root: Path | None = None,
         fake: FakeDatabricksFiles | None = None,
         locks: InProcessLocks | None = None,
+        engine: Engine | None = None,
     ) -> None:
         self.root = root
         self.fake = fake
         self.locks = locks
+        self.engine = engine
 
     def snapshot(self) -> dict[str, bytes]:
         """Every stored file, keyed by its raw store-relative path.
@@ -368,11 +374,16 @@ class Fixture:
         if isinstance(self.store, LocalSpaceStore):
             assert self.layout.root is not None
             return LocalSpaceStore(str(self.layout.root))
-        assert self.layout.fake is not None and self.layout.locks is not None
+        assert self.layout.fake is not None
+        coordination: dict[str, object] = (
+            {"engine": self.layout.engine}
+            if self.layout.engine is not None
+            else {"lock_coordinator": self.layout.locks}
+        )
         return DatabricksVolumeSpaceStore(
             VOLUME_URI,
-            lock_coordinator=self.layout.locks,
             workspace_client=FakeWorkspaceClient(self.layout.fake),
+            **coordination,  # type: ignore[arg-type]
         )
 
 
@@ -385,15 +396,26 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
         # The Databricks extra is needed only for the volume cases; local
         # cases collect and run without it.
         pytest.importorskip("databricks.sdk")
+        import sqlalchemy
+
         files = FakeDatabricksFiles()
-        locks = InProcessLocks()
-        store = HookedVolumeStore(
-            VOLUME_URI,
-            lock_coordinator=locks,
-            workspace_client=FakeWorkspaceClient(files),
-        )
-        layout = StoreLayout(fake=files, locks=locks)
+        # Real advisory locks on the Postgres test database, else the double.
+        db_uri = request.getfixturevalue("db_uri")
+        if sqlalchemy.engine.make_url(db_uri).get_backend_name() == "postgresql":
+            engine = sqlalchemy.create_engine(db_uri)
+            store = HookedVolumeStore(
+                VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
+            )
+            layout = StoreLayout(fake=files, engine=engine)
+        else:
+            locks = InProcessLocks()
+            store = HookedVolumeStore(
+                VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
+            )
+            layout = StoreLayout(fake=files, locks=locks)
     yield Fixture(store, layout)
+    if layout.engine is not None:
+        layout.engine.dispose()
 
 
 # The volume store runs where a scenario exercises store behavior: the write,

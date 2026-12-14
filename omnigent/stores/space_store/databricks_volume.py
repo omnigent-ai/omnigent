@@ -109,6 +109,9 @@ _SPACE_ID = SPACE_ID_PATTERN
 _OWNER_CURSOR = re.compile(rf"(s[0-9]{{8}})/((?:{SPACE_ID_PATTERN.pattern})?)")
 _GENERATION_SUFFIX = re.compile(r"\.g(\d+)$")
 _POINTER_VALUE = re.compile(r"[0-9]+")
+_USER_KEY = re.compile(r"[0-9a-f]{32}")
+_SPACE_FILES_SCOPE = re.compile(r"spaces/([^/]+)/files")
+_USER_SCOPE = re.compile(r"users/([^/]+)")
 
 
 def _canonical_path(path: str) -> bool:
@@ -145,18 +148,46 @@ def _plan_well_formed(plan: dict) -> bool:
     if not text("doomed") or not strings("frontier") or not number(plan.get("generation")):
         return False
     if kind == "space":
-        return text("space_id")
+        return _valid_space_id(plan.get("space_id"))
     if kind == "user":
-        return text("key")
+        return _valid_user_key(plan.get("key"))
     if kind == "dir":
         resolved = plan.get("resolved")
         return (
-            text("scope")
-            and strings("parts")
+            _valid_note_scope(plan.get("scope"))
+            and _valid_logical_parts(plan.get("parts"))
             and number(plan.get("root"))
             and (resolved is None or (isinstance(resolved, list) and all(map(number, resolved))))
         )
     return False
+
+
+def _valid_user_key(value: object) -> bool:
+    """A user scope's directory key, as :func:`_user_key` makes it."""
+    return isinstance(value, str) and _USER_KEY.fullmatch(value) is not None
+
+
+def _valid_note_scope(value: object) -> bool:
+    """A files scope a deletion runs in: a space's files or a user's scope."""
+    if not isinstance(value, str):
+        return False
+    space = _SPACE_FILES_SCOPE.fullmatch(value)
+    if space is not None:
+        return _valid_space_id(space.group(1))
+    user = _USER_SCOPE.fullmatch(value)
+    return user is not None and _valid_user_key(user.group(1))
+
+
+def _valid_logical_parts(value: object) -> bool:
+    """Logical path segments a store operation would accept, none reserved."""
+    if not isinstance(value, list) or not value:
+        return False
+    if not all(isinstance(part, str) and "/" not in part for part in value):
+        return False
+    try:
+        return list(_validate_segments("/".join(value))) == value
+    except InvalidInput:
+        return False
 
 
 def _with_ancestors(stack: Sequence[str], root: str) -> list[str]:
@@ -1534,7 +1565,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             committed = self._note_committed(plan)
         except _BudgetSpent:
             return 0, False, False  # Unvalidated: the note stays for the next step.
-        except CorruptData:
+        except (CorruptData, InvalidInput):
             # A commit record that names no positive generation is
             # corruption, not a busy deletion: the note is kept aside.
             _LOG.warning("A cleanup note's commit record is corrupt; it is kept aside")
