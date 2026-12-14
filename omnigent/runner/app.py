@@ -237,7 +237,7 @@ from omnigent.runner.subagent_work import (
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
 )
-from omnigent.runtime import routing_stamp, set_remote_routing_available
+from omnigent.runtime import pending_elicitations, routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.prompt import (
     GATED_COMPOSED_INSTRUCTION_HARNESSES,
@@ -2226,6 +2226,7 @@ def create_runner_app(
 
     def _publish_event(session_id: str, event: Mapping[str, object]) -> None:
         event_body = cast(_JsonObject, event)
+        pending_elicitations.record_publish(session_id, event_body)
         if not str(event_body.get("type", "")).startswith("session."):
             _last_event_published_at[0] = time.monotonic()
         queue = _session_event_queues.get(session_id)
@@ -4321,6 +4322,10 @@ def create_runner_app(
                 _session_event_queues[session_id] = queue
             heartbeat_frame = b'data: {"type": "session.heartbeat"}\n\n'
             yield heartbeat_frame
+            # The server may have restarted while a harness still awaits an answer.
+            # Replaying only live prompts restores its index without replaying turns.
+            for pending in pending_elicitations.snapshot_for(session_id):
+                yield _encode_sse_event(pending)
             while True:
                 # Held input-only reports go only to a server that accepts them; one
                 # that does not leaves them held (and the watchdog with them).
@@ -4597,6 +4602,8 @@ def create_runner_app(
             _binding.relay.close()
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
+        for pending in pending_elicitations.snapshot_for(session_id):
+            pending_elicitations.resolve(session_id, pending["elicitation_id"])
         if torn_down_event_queue := _session_event_queues.pop(session_id, None):
             # A suspended event stream may still re-put its event on cancellation.
             retire_bounded_queue(torn_down_event_queue)

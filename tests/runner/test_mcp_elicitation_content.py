@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -439,6 +442,93 @@ async def test_runner_approval_content_and_decline_interrupt_ownership(
         assert harness_client.patched_events[-1]["content"] == {"answer": "prod"}
     finally:
         pending_approvals.cleanup(elicitation_id)
+
+
+async def test_reconnecting_session_stream_replays_only_unanswered_forms() -> None:
+    from omnigent.runner import create_runner_app
+    from omnigent.runtime import pending_elicitations
+    from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
+    from tests.runner.helpers import NullServerClient
+
+    requested, resolve, resolved, finish = (asyncio.Event() for _ in range(4))
+    prompt = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_claude_mcp_reconnect",
+        "params": {"mode": "form", "message": "Choose", "requestedSchema": ENV_SCHEMA},
+    }
+
+    # Hold the harness boundary while the real runner's server subscriber changes.
+    class HeldHarness(_ScriptedHarnessClient):
+        @asynccontextmanager
+        async def stream(self, *_args: Any, **_kwargs: Any) -> Any:
+            async def frames() -> Any:
+                yield _sse({"type": "response.created", "response": {"id": "resp_form"}})
+                yield _sse(prompt)
+                requested.set()
+                await resolve.wait()
+                yield _sse(
+                    {
+                        "type": "response.elicitation_resolved",
+                        "elicitation_id": prompt["elicitation_id"],
+                    }
+                )
+                resolved.set()
+                await finish.wait()
+                yield _sse(
+                    {
+                        "type": "response.completed",
+                        "response": {"id": "resp_form", "status": "completed"},
+                    }
+                )
+
+            yield SimpleNamespace(status_code=200, aiter_text=frames)
+
+    app = create_runner_app(
+        process_manager=cast(Any, _FakeProcessManager(HeldHarness([]))),
+        server_client=cast(Any, NullServerClient()),
+    )
+    endpoint = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream"
+    )
+    pending_elicitations.reset_for_tests()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        turn = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{SESSION}/events?stream=true",
+                json={"type": "message", "role": "user", "model": "fixture", "content": "Ask"},
+            )
+        )
+        try:
+            async with asyncio.timeout(5):
+                await requested.wait()
+                queue = app.state.session_event_queues[SESSION]
+                delivered = []
+                while not queue.empty():
+                    delivered.append(queue.get_nowait())
+                assert prompt in delivered
+                # The original server consumed the prompt, then lost its in-memory index.
+                reconnected = (await endpoint(SESSION)).body_iterator
+                await anext(reconnected)
+                frame = await anext(reconnected)
+                assert json.loads(frame.decode().removeprefix("data: ")) == prompt
+                await reconnected.aclose()
+                resolve.set()
+                await resolved.wait()
+                while not queue.empty():
+                    queue.get_nowait()
+                app.state.drain_session_streams()
+                after_answer = (await endpoint(SESSION)).body_iterator
+                await anext(after_answer)
+                assert await anext(after_answer) == b"data: [DONE]\n\n"
+                await after_answer.aclose()
+        finally:
+            resolve.set()
+            finish.set()
+            await asyncio.wait_for(turn, timeout=5)
+            pending_elicitations.reset_for_tests()
 
 
 async def _elicit_with_schema(schema: dict[str, Any], resolve: Any) -> Any:
