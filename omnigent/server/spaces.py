@@ -63,6 +63,8 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.spaces.access import (
     SpaceAccess,
+    account_registrations,
+    one_registration_read,
     workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
@@ -301,9 +303,8 @@ SPACE_MAX_LIFETIME_ENV = "OMNIGENT_SPACES_SOCKET_LIFETIME_SECONDS"
 # Bounds on what a client may ask for in one subscribe.
 SPACE_UPDATES_MAX_MESSAGE_BYTES = 4096
 SPACE_UPDATES_MAX_COLLECTIONS = 64
-SPACE_UPDATES_MAX_LIMIT = 500
-# The store's list maximum: a collection asking for more gets a per-collection error.
-SPACE_UPDATES_MAX_LIST = StoreLimits().max_list_limit
+# The store's list maximum: a subscribe asking one collection for more is refused (1008).
+SPACE_UPDATES_MAX_LIMIT = StoreLimits().max_list_limit
 SPACE_UPDATES_MAX_SNAPSHOT_ITEMS = 2000
 # Changed ids one collection may carry in a frame before the frame asks for a re-read.
 SPACE_UPDATES_MAX_IDS_PER_COLLECTION = 256
@@ -1211,7 +1212,7 @@ def create_spaces_router(
         # Scoped to the request's workspace, so the same user ID in another workspace is
         # someone else.
         raw = (
-            permission_store.account_registrations([user_id]).get(user_id)
+            account_registrations(permission_store, [user_id]).get(user_id)
             if permission_store is not None
             else None
         )
@@ -1318,9 +1319,11 @@ def create_spaces_router(
         _start_access_pass(space_id, lambda: space_owner_cache_enabled(request.app.state))
 
     def _user_gone(user_id: str) -> None:
-        # A deleted account or a revoked session on this process: the user's sockets are
-        # closed with revocation semantics, so none outlives its authentication.
-        hub.revoke_user_sockets(user_id)
+        # A deleted account or a revoked session on this process: the account's sockets are
+        # closed with revocation semantics, so none outlives its authentication. Called in the
+        # ending request's workspace, which names the account; the same user ID in another
+        # workspace is another account.
+        hub.revoke_user_sockets(user_id, current_workspace_id())
 
     if user_invalidations is not None:
         user_invalidations.append(_user_gone)
@@ -1985,37 +1988,46 @@ def create_spaces_router(
             if ownership.owns(app_id) is False:
                 await websocket.close(code=CLOSE_MOVED, reason=_routing_key(app_id))
                 return
-            try:
-                viewer = await asyncio.to_thread(_viewer, user_id or RESERVED_USER_LOCAL)
-            except OmnigentError:
-                await websocket.close(code=4403)
-                return
 
             # Authorized before the socket is registered: a watcher and its logs pin
             # capacity, and a viewer that cannot read the space must not pin any. An
             # agent's connection must come from the caller's own private session, as every
-            # agent HTTP read must. Off the loop, as every account and store read here is.
-            def may_subscribe() -> bool:
-                try:
-                    require_named_source_private(
-                        websocket,
-                        viewer.user_id,
-                        conversation_store,
-                        permission_store,
-                        owner_private=True,
-                    )
-                except (OmnigentError, ValueError, NotFound):
-                    return False
-                return SpaceService(
-                    space_store, space_access, viewer, None, _display_names
-                ).can_read(app_id)
+            # agent HTTP read must. Off the loop, as every account and store read here is, and
+            # in one hop: the identity check and the access check share one registration read.
+            def admit() -> tuple[SpaceViewer | None, bool]:
+                with one_registration_read():
+                    try:
+                        viewer = _viewer(user_id or RESERVED_USER_LOCAL)
+                    except OmnigentError:
+                        return None, False
+                    try:
+                        require_named_source_private(
+                            websocket,
+                            viewer.user_id,
+                            conversation_store,
+                            permission_store,
+                            owner_private=True,
+                        )
+                    except (OmnigentError, ValueError, NotFound):
+                        return viewer, False
+                    readable = SpaceService(
+                        space_store, space_access, viewer, None, _display_names
+                    ).can_read(app_id)
+                    return viewer, readable
 
-            if not await asyncio.to_thread(may_subscribe):
+            admitted, readable = await asyncio.to_thread(admit)
+            if admitted is None:
+                await websocket.close(code=4403)  # the account is gone
+                return
+            if not readable:
                 await websocket.close(code=4404)
                 return
+            viewer = admitted
             # Registered after authorization, and before the next await, so a loss during
             # the rest of the handshake finds this socket and closes it.
-            subscriber = hub.subscribe(app_id, viewer.user_id, viewer.key)
+            subscriber = hub.subscribe(
+                app_id, viewer.user_id, viewer.key, workspace_id=current_workspace_id()
+            )
             if subscriber is None:
                 await websocket.close(code=CLOSE_TOO_MANY)
                 return
@@ -2143,12 +2155,13 @@ def create_spaces_router(
             )
 
         def read_collections(service: SpaceService) -> dict[str, Any]:
+            # The revision and its data.read approval are checked before anything is read, as a
+            # data call checks them: a subscription is never active on a revision the viewer may
+            # not read records through, whatever its collections answer.
+            service.require_data_read(app_id, revision_id)
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
-                if limit > SPACE_UPDATES_MAX_LIST:
-                    errors[name] = InvalidInput.__name__
-                    continue
                 try:
                     answers[name] = _collection_records(
                         service, app_id, revision_id, name, limit, feature_on
@@ -2312,8 +2325,11 @@ def create_spaces_router(
             try:
                 answer, cursor = await raced(load())
             except (NotFound, SpaceError, Conflict):
-                # The space or its published revision is gone; the client resubscribes.
+                # The space or its published revision is gone, or the revision does not approve
+                # data.read; the client resubscribes.
                 raise _Close(4404) from None
+            except InvalidInput:
+                raise _Close(1008) from None  # not a revision ID
             except StoreError:
                 raise _Close(1011) from None
             if state["generation"] != generation:

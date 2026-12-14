@@ -903,6 +903,21 @@ class SpaceService:
             return False
         return True
 
+    def require_data_read(self, app_id: str, revision_id: Any) -> None:
+        """Check, as a ``data.v1`` read call does, that the viewer may read records of *app_id*
+        through *revision_id*: the space is readable, *revision_id* is its published revision,
+        and that revision declares and has approved ``data.read``.
+
+        :raises InvalidInput: *revision_id* is not a revision ID.
+        :raises NotFound: The space is missing, unreadable, or not published.
+        :raises FrontendRevisionChanged: Another revision is published.
+        :raises SpaceError: ``PERMISSION_DENIED`` (403) without an approved ``data.read``.
+        """
+        _space, _permissions, revision, publication = self._active(
+            app_id, _revision_id(revision_id)
+        )
+        _require_approved(revision, publication, "data.read")
+
     def _resolve_uncached(self, app_id: str) -> tuple[Space, SpacePermissions]:
         space = self._record(app_id)
         if space is None:

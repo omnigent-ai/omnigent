@@ -23,10 +23,12 @@ folder permissions grants nothing on those folders.
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
@@ -106,11 +108,49 @@ def workspace_registration(registration: str | None) -> str | None:
     return f"w{workspace}" if registration is None else f"w{workspace}:{registration}"
 
 
+# Within :func:`one_registration_read`: each user's registration as read so far, or
+# ``_UNREGISTERED`` for one read with none. A user absent from it has not been read.
+_registration_reads: ContextVar[dict[str, object] | None] = ContextVar(
+    "space_registration_reads", default=None
+)
+_UNREGISTERED: Final = object()
+
+
+@contextlib.contextmanager
+def one_registration_read() -> Iterator[None]:
+    """Read each user's account registration from the store at most once in the block, so one
+    admission's identity check and its access check share the answer (no registration
+    included) instead of reading it twice. Each block starts afresh."""
+    token = _registration_reads.set({})
+    try:
+        yield
+    finally:
+        _registration_reads.reset(token)
+
+
+def account_registrations(store: PermissionStore, user_ids: Sequence[str]) -> dict[str, str]:
+    """:meth:`PermissionStore.account_registrations`, reading only users the enclosing
+    :func:`one_registration_read` has not read yet."""
+    reads = _registration_reads.get()
+    if reads is None:
+        return store.account_registrations(user_ids)
+    unread = [user_id for user_id in dict.fromkeys(user_ids) if user_id not in reads]
+    if unread:
+        found = store.account_registrations(unread)
+        for user_id in unread:
+            reads[user_id] = found.get(user_id, _UNREGISTERED)
+    return {
+        user_id: registration
+        for user_id in user_ids
+        if isinstance(registration := reads[user_id], str)
+    }
+
+
 def workspace_registrations(
     store: PermissionStore | None, user_ids: Sequence[str]
 ) -> dict[str, str | None]:
     """:func:`workspace_registration` for each of *user_ids*, from *store*'s accounts."""
-    found = store.account_registrations(user_ids) if store is not None else {}
+    found = account_registrations(store, user_ids) if store is not None else {}
     return {user_id: workspace_registration(found.get(user_id)) for user_id in user_ids}
 
 

@@ -115,6 +115,9 @@ class Subscriber:
     registered_at: float = 0.0
     # The viewer's log key (its registration, not only its username); the user ID by default.
     viewer_key: str = ""
+    # The workspace the socket's account belongs to: one user ID names a different account in
+    # each workspace, so ending one account must not reach another's sockets.
+    workspace_id: int = 0
     revoked: bool = False
     closed: int | None = None
     notice: asyncio.Event = field(default_factory=asyncio.Event)
@@ -144,9 +147,10 @@ class SpaceUpdateHub:
         self._by_user: dict[tuple[str, str], set[Subscriber]] = {}
         # Sockets per (space, viewer key): a viewer log is released when its last one leaves.
         self._by_viewer: dict[tuple[str, str], set[Subscriber]] = {}
-        # The spaces a user has a socket on, so one user's invalidation visits only those.
-        self._spaces_of_user: dict[str, set[str]] = {}
-        self._per_user: dict[str, int] = {}
+        # The spaces an account, (workspace ID, user ID), has a socket on, so one account's
+        # invalidation visits only those; and its socket count, for the per-viewer cap.
+        self._spaces_of_user: dict[tuple[int, str], set[str]] = {}
+        self._per_user: dict[tuple[int, str], int] = {}
 
     # -- handing work to the loop (any thread) --------------------------------------------
 
@@ -167,9 +171,11 @@ class SpaceUpdateHub:
         """Tell a user's sockets on *space_id* that their access ended. Any thread."""
         self._to_loop(self._revoke, space_id, user_id)
 
-    def revoke_user_sockets(self, user_id: str) -> None:
-        """Tell a user's sockets on every space that their access ended. Any thread."""
-        self._to_loop(self._revoke_user_sockets, user_id)
+    def revoke_user_sockets(self, user_id: str, workspace_id: int = 0) -> None:
+        """Tell the account's sockets on every space that their access ended: *user_id* in
+        *workspace_id* only, never the same user ID's account in another workspace. Any
+        thread."""
+        self._to_loop(self._revoke_user_sockets, user_id, workspace_id)
 
     def watching_users(self, space_id: str) -> list[str]:
         """The distinct users with a live socket on *space_id*. Any thread, off the loop.
@@ -200,12 +206,15 @@ class SpaceUpdateHub:
         """The distinct users with a live socket on *space_id*. Loop only."""
         return sorted({subscriber.user_id for subscriber in self._by_space.get(space_id, ())})
 
-    def _revoke_user_sockets(self, user_id: str) -> None:
+    def _revoke_user_sockets(self, user_id: str, workspace_id: int) -> None:
         """Revoke the user's sockets on every space they hold, by the user's own index.
 
         Loop only; the index holds at most the user's socket cap of spaces."""
-        for space_id in tuple(self._spaces_of_user.get(user_id, ())):
-            self._revoke(space_id, user_id)
+        for space_id in tuple(self._spaces_of_user.get((workspace_id, user_id), ())):
+            for subscriber in tuple(self._by_user.get((space_id, user_id), ())):
+                if subscriber.workspace_id == workspace_id:
+                    subscriber.revoked = True
+                    subscriber.notice.set()
 
     def reconnect_space(self, space_id: str) -> None:
         """Close every socket on *space_id* with 4409 so each re-subscribes and is re-checked.
@@ -259,24 +268,34 @@ class SpaceUpdateHub:
         return Cursor(space=log, viewer=viewer, seq=log.counter)
 
     def subscribe(
-        self, space_id: str, user_id: str, viewer_key: str | None = None
+        self,
+        space_id: str,
+        user_id: str,
+        viewer_key: str | None = None,
+        workspace_id: int = 0,
     ) -> Subscriber | None:
-        """Register a socket; ``None`` when the user is at their cap. *viewer_key* names the
-        viewer log the socket reads (the user ID when omitted)."""
+        """Register a socket; ``None`` when the account is at its cap. *viewer_key* names the
+        viewer log the socket reads (the user ID when omitted); *workspace_id* is the account's
+        workspace."""
         self._loop = asyncio.get_running_loop()
-        if self._per_user.get(user_id, 0) >= self._max_per_viewer:
+        account = (workspace_id, user_id)
+        if self._per_user.get(account, 0) >= self._max_per_viewer:
             return None
         if len(self._by_space.get(space_id, ())) >= self._max_subscribers_per_space:
             # Bounds the sockets one close or revocation walks.
             return None
         subscriber = Subscriber(
-            space_id, user_id, registered_at=time.monotonic(), viewer_key=viewer_key or user_id
+            space_id,
+            user_id,
+            registered_at=time.monotonic(),
+            viewer_key=viewer_key or user_id,
+            workspace_id=workspace_id,
         )
         self._by_space.setdefault(space_id, set()).add(subscriber)
         self._by_viewer.setdefault((space_id, subscriber.viewer_key), set()).add(subscriber)
         self._by_user.setdefault((space_id, user_id), set()).add(subscriber)
-        self._spaces_of_user.setdefault(user_id, set()).add(space_id)
-        self._per_user[user_id] = self._per_user.get(user_id, 0) + 1
+        self._spaces_of_user.setdefault(account, set()).add(space_id)
+        self._per_user[account] = self._per_user.get(account, 0) + 1
         self._watchers[space_id] = self._watchers.get(space_id, 0) + 1
         return subscriber
 
@@ -287,18 +306,20 @@ class SpaceUpdateHub:
             spaces.discard(subscriber)
             if not spaces:
                 del self._by_space[subscriber.space_id]
+        account = (subscriber.workspace_id, subscriber.user_id)
         key = (subscriber.space_id, subscriber.user_id)
         users = self._by_user.get(key)
         if users is not None:
             users.discard(subscriber)
             if not users:
                 del self._by_user[key]
-                # The user's last socket on the space left: nothing left to invalidate there.
-                spaces = self._spaces_of_user.get(subscriber.user_id)
+            if not any(other.workspace_id == subscriber.workspace_id for other in users):
+                # The account's last socket on the space left: nothing to invalidate there.
+                spaces = self._spaces_of_user.get(account)
                 if spaces is not None:
                     spaces.discard(subscriber.space_id)
                     if not spaces:
-                        del self._spaces_of_user[subscriber.user_id]
+                        del self._spaces_of_user[account]
         viewer_key = (subscriber.space_id, subscriber.viewer_key)
         viewers = self._by_viewer.get(viewer_key)
         if viewers is not None:
@@ -310,11 +331,11 @@ class SpaceUpdateHub:
                 if viewer is not None:
                     viewer.evicted = True
                     self._wake(viewer)
-        remaining = self._per_user.get(subscriber.user_id, 0) - 1
+        remaining = self._per_user.get(account, 0) - 1
         if remaining > 0:
-            self._per_user[subscriber.user_id] = remaining
+            self._per_user[account] = remaining
         else:
-            self._per_user.pop(subscriber.user_id, None)
+            self._per_user.pop(account, None)
         left = self._watchers.get(subscriber.space_id, 0) - 1
         if left > 0:
             self._watchers[subscriber.space_id] = left
