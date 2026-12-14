@@ -8,6 +8,7 @@ import json
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -38,7 +39,7 @@ from omnigent.onboarding.configure_models import build_gateway_provider_entry
 # `authenticate`, the machine tool name in `name` beside display text in `title`,
 # a string permission id, and a failed turn reported as message text.
 _FAKE_AGY = r"""
-import json, sys
+import json, sys, time
 
 record = open(sys.argv[1], "a")
 agy_version = sys.argv[2] if len(sys.argv) > 2 else "1.5.30"
@@ -111,6 +112,13 @@ for line in sys.stdin:
                      else "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n")
             update("agy-1", {"sessionUpdate": "agent_message_chunk", "content": {
                 "type": "text", "text": reply}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if "linger" in text:
+            # The final answer comes after the last update, once the executor is waiting.
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": "lingering reply"}})
+            time.sleep(0.3)
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
         if "plain" in text:
@@ -218,6 +226,24 @@ async def test_a_refused_steer_runs_as_the_next_prompt_of_the_same_turn(tmp_path
     assert [e.text for e in events if isinstance(e, TextChunk)] == ["working", "plain reply"]
     assert isinstance(events[-1], TurnComplete)
     assert _prompt_texts(record) == ["hold the first turn", "refuse plain", "refuse plain"]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_ends_as_soon_as_its_last_prompt_answers(tmp_path: Path) -> None:
+    """A turn ends on its final response, not on the executor's 2 s queue poll."""
+    executor, _record = _wire_executor(tmp_path)
+    try:
+        # Spawn and handshake first, so the timed turn measures only the turn itself.
+        await _run(executor, "plain warm-up")
+        started = time.monotonic()
+        events = await _run(executor, "linger timed")
+        elapsed = time.monotonic() - started
+    finally:
+        await executor.close()
+
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "lingering reply"
+    assert elapsed < 1.0, f"turn took {elapsed:.2f}s after its answer"
 
 
 @pytest.mark.asyncio
