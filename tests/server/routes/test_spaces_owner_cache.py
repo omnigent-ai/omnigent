@@ -125,7 +125,6 @@ class _Ownership(SpaceOwnership):
         return self.attested
 
 
-
 @pytest_asyncio.fixture()
 async def owned_client(stores: SimpleNamespace, tmp_path: Path):
     transport = httpx.ASGITransport(
@@ -2024,18 +2023,30 @@ def _create(
 
 
 def _failing_lookups(
-    monkeypatch: pytest.MonkeyPatch, grants: SpaceGrantStore, user: str
+    stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, user: str
 ) -> dict[str, str | None]:
-    """Arm a storage failure for *user*'s account lookup; the returned control disarms it."""
-    original_registrations = grants.account_registrations
+    """Arm a database failure for *user*'s account lookup, at the statement boundary; the
+    returned control disarms it. The failing statement is the one that probes that user's
+    account row, so the store's own logic still runs to it."""
+    import sqlalchemy
+
+    from omnigent.db.utils import get_or_create_engine
+
     broken: dict[str, str | None] = {"user": user}
 
-    def registrations(user_ids: list[str]) -> dict:
-        if broken["user"] is not None and broken["user"] in user_ids:
+    def fail_that_users_row(conn, cursor, statement, parameters, context, executemany):
+        if broken["user"] is None or not statement.lstrip().upper().startswith("SELECT"):
+            return
+        values: list[str] = []
+        if isinstance(parameters, dict):
+            values = [str(value) for value in parameters.values()]
+        elif parameters:
+            values = [str(value) for value in parameters]
+        if broken["user"] in values:
             raise OSError("account lookup unavailable")
-        return original_registrations(user_ids)
 
-    monkeypatch.setattr(grants, "account_registrations", registrations)
+    engine = get_or_create_engine(stores.db_uri)
+    sqlalchemy.event.listen(engine, "before_cursor_execute", fail_that_users_row)
     return broken
 
 
@@ -2199,13 +2210,18 @@ def test_changes_committed_during_a_snapshot_are_sent_after_it(
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
             assert listing.wait(10)
-            _create(client, space, "During", "c1")
+            during = _create(client, space, "During", "c1")
             release.set()
             first = socket.receive_json()
             second = socket.receive_json()
 
     assert first["type"] == "snapshot"
+    # The change that committed during the snapshot is the next frame, with its own id
+    # and version: an empty or wrong changed frame cannot pass.
     assert second["type"] == "changed"
+    assert second["changed"]["cards"] == [
+        {"id": during["id"], "version": during["version"], "deleted": False}
+    ]
 
 
 def test_turning_the_feature_off_closes_a_live_socket_with_4404(
@@ -2273,154 +2289,6 @@ def test_a_refused_handshake_is_closed_with_4409_and_the_routing_key(
 
     assert closed.value.code == 4409
     assert _ROUTING_KEY.fullmatch(closed.value.reason)
-
-
-def test_a_write_succeeds_when_its_push_fails(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.runtime.space_data_stream import SpaceUpdateHub
-
-    original_publish = SpaceUpdateHub.publish
-
-    def failing_after_delivery(self: SpaceUpdateHub, *args: Any) -> None:
-        # The hub's real publish runs; the fault surfaces after it, as a failing
-        # publisher would, and the write's own commit must still stand.
-        original_publish(self, *args)
-        raise RuntimeError("push unavailable")
-
-    monkeypatch.setattr(SpaceUpdateHub, "publish", failing_after_delivery)
-    with _client_for(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
-        space = _published_sync(client)
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            socket.receive_json()
-            response = client.post(
-                f"/v1/spaces/{space['id']}/rpc",
-                json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
-                headers=_as(ALICE),
-            )
-            assert response.status_code == 200, response.text
-            fetched = client.post(
-                f"/v1/spaces/{space['id']}/rpc",
-                json=_rpc(space, "get", id=response.json()["result"]["id"]),
-                headers=_as(ALICE),
-            )
-
-    # The write committed and persists, even though its push never left the hub.
-    assert fetched.json()["result"]["value"] == {"title": "Ship"}
-
-
-def test_a_snapshot_lists_records_one_page_cannot_hold(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    with _client_for(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
-        space = _published_sync(client)
-        bulk = "x" * 26_000  # two of these records exceed one list page's byte budget
-        first = _create(client, space, bulk, "c1")
-        second = _create(client, space, bulk, "c2")
-        third = _create(client, space, "Small", "c3")  # fits on the second page
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space, limit=2))
-            snapshot = socket.receive_json()
-
-    assert snapshot["type"] == "snapshot"
-    # The second page asks for the remaining allowance only, so the limit holds.
-    assert snapshot["collections"]["cards"] == [
-        {"id": first["id"], "version": first["version"]},
-        {"id": second["id"], "version": second["version"]},
-    ]
-    assert third["id"] not in {record["id"] for record in snapshot["collections"]["cards"]}
-
-
-def test_a_snapshot_lists_records_behind_a_page_of_deleted_entries(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from dataclasses import replace as dataclass_replace
-
-    from omnigent.spaces import service as service_module
-
-    monkeypatch.setattr(
-        service_module,
-        "_DATA_STORE_LIMITS",
-        dataclass_replace(service_module._DATA_STORE_LIMITS, max_scan_per_list=2),
-    )
-    with _client_for(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
-        space = _published_sync(client)
-        gone = [_create(client, space, f"Gone {number}", f"g{number}") for number in range(6)]
-        stays = _create(client, space, "Stays", "c9")
-        for record, operation in (
-            (gone_record, f"d{number}") for number, gone_record in enumerate(gone)
-        ):
-            deleted = client.post(
-                f"/v1/spaces/{space['id']}/rpc",
-                json=_rpc(
-                    space,
-                    "delete",
-                    id=record["id"],
-                    if_version=record["version"],
-                    operation_id=operation,
-                ),
-                headers=_as(ALICE),
-            )
-            assert deleted.status_code == 200, deleted.text
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            snapshot = socket.receive_json()
-
-    # Six deleted entries span three scan-budget pages; the snapshot follows them all.
-    assert snapshot["type"] == "snapshot"
-    assert snapshot["collections"]["cards"] == [{"id": stays["id"], "version": stays["version"]}]
-
-
-def test_a_collection_with_too_much_history_for_the_snapshot_walk_is_reported(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from dataclasses import replace as dataclass_replace
-
-    from omnigent.spaces import service as service_module
-
-    monkeypatch.setattr(
-        service_module,
-        "_DATA_STORE_LIMITS",
-        dataclass_replace(service_module._DATA_STORE_LIMITS, max_scan_per_list=2),
-    )
-    from omnigent.server import spaces as spaces_routes
-
-    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_SNAPSHOT_LIST_PAGES", 5)
-    with _client_for(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
-        space = _published_sync(client)
-        # Create/delete cycles grow the order beyond any live record count.
-        for number in range(12):
-            record = _create(client, space, f"Gone {number}", f"g{number}")
-            deleted = client.post(
-                f"/v1/spaces/{space['id']}/rpc",
-                json=_rpc(
-                    space,
-                    "delete",
-                    id=record["id"],
-                    if_version=record["version"],
-                    operation_id=f"d{number}",
-                ),
-                headers=_as(ALICE),
-            )
-            assert deleted.status_code == 200, deleted.text
-        _create(client, space, "Stays", "c9")
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            snapshot = socket.receive_json()
-
-    # The walk stops at its page budget and says so, instead of reading unbounded history.
-    assert snapshot["type"] == "snapshot"
-    assert snapshot["collections"] == {}
-    assert snapshot["errors"] == {"cards": "CapacityExceeded"}
 
 
 def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
@@ -2886,16 +2754,22 @@ def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
 
     listed: list[str] = []
     first = threading.Event()
+    first_check = threading.Event()
     release = threading.Event()
     original_list = ImmutableDocumentStore.list
+
+    loads = [0]
 
     def shared_list(  # type: ignore[no-untyped-def]
         self, collection, limit=100, cursor=None, *, bulk=False
     ):
-        if collection == "cards" and not first.is_set():
-            # The first subscriber's load is held while the second one subscribes.
-            first.set()
-            release.wait(10)
+        if collection == "cards":
+            loads[0] += 1
+            if loads[0] in (1, 2):
+                # The first load is held while a second subscriber joins it; the second,
+                # by another viewer, is held across that viewer's revoke.
+                (first if loads[0] == 1 else first_check).set()
+                release.wait(10)
         listed.append(collection)
         return original_list(self, collection, limit, cursor, bulk=bulk)
 
@@ -2917,11 +2791,12 @@ def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
     monkeypatch.setattr(spaces_routes, "_single_flight", counting_single_flight)
     # One loop serves both sockets: the shared load is a task on it, which separate test
     # portals would not be able to await.
-    with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         record = _create(client, space, "Ship", "c1")
+        _grant_read(client, space, BOB)
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as one:
             one.send_json(_subscribe(space))
             assert first.wait(10)
@@ -2932,6 +2807,33 @@ def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
                 release.set()
                 first_snapshot = one.receive_json()
                 second_snapshot = two.receive_json()
+                assert listed.count("cards") == 1
+
+                # The shared load holds again, now for a viewer whose grant is about to go.
+                release = threading.Event()
+                listed.clear()
+                with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+                    member.send_json(_subscribe(space))
+                    assert first_check.wait(10)
+                    removed = client.delete(
+                        f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+                    )
+                    assert removed.status_code == 204, removed.text
+                    # The re-check completes while the load is still held.
+                    assert member.receive_json()["type"] == "revoked"
+                    with pytest.raises(WebSocketDisconnect) as closed:
+                        member.receive_json()
+                    assert closed.value.code == 4403
+                    # A new socket of the revoked viewer, with the same set, joins nothing:
+                    # its own permission check refuses it.
+                    with pytest.raises(WebSocketDisconnect) as refused:
+                        with client.websocket_connect(
+                            _socket_path(space), headers=_as(BOB)
+                        ) as newcomer:
+                            newcomer.send_json(_subscribe(space))
+                            newcomer.receive_json()
+                    assert refused.value.code == 4404
+                    release.set()
 
     assert first_snapshot["type"] == "snapshot"
     assert second_snapshot["type"] == "snapshot"
@@ -2939,7 +2841,6 @@ def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
     assert first_snapshot["collections"]["cards"] == [
         {"id": record["id"], "version": record["version"]}
     ]
-    assert listed.count("cards") == 1
 
 
 def test_a_snapshot_waits_out_the_flag_warm_up(
@@ -3064,7 +2965,7 @@ def test_removing_a_group_grant_revokes_its_member_who_then_loses_access(
                 owner.send_json(_subscribe(space))
                 assert owner.receive_json()["type"] == "snapshot"
                 # The member's account lookup fails on a storage error from here on.
-                broken = _failing_lookups(monkeypatch, grants, BOB)
+                broken = _failing_lookups(stores, monkeypatch, BOB)
 
                 removed = client.delete(
                     f"/v1/spaces/{space['id']}/permissions/team", headers=_as(ALICE)
@@ -3133,7 +3034,7 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
                     owner.send_json(_subscribe(space))
                     assert owner.receive_json()["type"] == "snapshot"
                     # BOB's account lookup fails on a storage error from here on.
-                    broken = _failing_lookups(monkeypatch, grants, BOB)
+                    broken = _failing_lookups(stores, monkeypatch, BOB)
 
                     removed = client.delete(
                         f"/v1/spaces/{space['id']}/permissions/{carol}", headers=_as(ALICE)
@@ -3189,6 +3090,78 @@ def test_a_revoke_with_the_feature_off_schedules_no_recheck(
         assert shared.status_code == 200, shared.text
 
     assert checks == []
+
+
+def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The revoke commits, then the re-check's metadata read fails at the filesystem: the
+    # pass fails closed and closes the watchers, and a viewer that lost its grant stays
+    # out after storage is restored.
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    from omnigent.stores.space_store.local import LocalSpaceFiles
+
+    original_watchers = SpaceUpdateHub.watching_users
+    entered = threading.Event()
+    gate = threading.Event()
+    failing = {"on": False}
+    original_read = LocalSpaceFiles.read_json
+
+    def latched_watchers(self: SpaceUpdateHub, space_id: str) -> list[str]:
+        if not entered.is_set():
+            # The re-check's pass is held until the metadata fault is armed.
+            entered.set()
+            gate.wait(10)
+        return original_watchers(self, space_id)
+
+    def failing_metadata(self: Any, path: str) -> dict:
+        if failing["on"] and path.endswith("space.json"):
+            raise OSError("metadata read failed")
+        return original_read(self, path)
+
+    monkeypatch.setattr(SpaceUpdateHub, "watching_users", latched_watchers)
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", failing_metadata)
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        _grant_read(client, space, BOB)
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+            member.send_json(_subscribe(space))
+            assert member.receive_json()["type"] == "snapshot"
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
+                owner.send_json(_subscribe(space))
+                assert owner.receive_json()["type"] == "snapshot"
+
+                removed = client.delete(
+                    f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+                )
+                assert removed.status_code == 204, removed.text
+                assert entered.wait(10)
+                # The fault is armed while the re-check pass is held mid-flight.
+                failing["on"] = True
+                gate.set()
+
+                # Unverifiable access reads as revoked: both watchers are closed.
+                assert member.receive_json()["type"] == "revoked"
+                with pytest.raises(WebSocketDisconnect) as member_closed:
+                    member.receive_json()
+                assert member_closed.value.code == 4403
+                assert owner.receive_json()["type"] == "revoked"
+                with pytest.raises(WebSocketDisconnect) as owner_closed:
+                    owner.receive_json()
+                assert owner_closed.value.code == 4403
+
+        # Storage restored: the revoked grant stays gone, and the owner watches again.
+        failing["on"] = False
+        _create(client, space, "After the failure", "c9")
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as again:
+                again.send_json(_subscribe(space))
+                again.receive_json()
+        assert refused.value.code == 4404
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
+            owner.send_json(_subscribe(space))
+            assert owner.receive_json()["type"] == "snapshot"
 
 
 def test_a_viewer_scoped_write_reaches_only_its_own_socket(

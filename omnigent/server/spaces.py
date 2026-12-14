@@ -821,6 +821,9 @@ def create_spaces_router(
     )
     max_socket_lifetime = _socket_lifetime_seconds(socket_lifetime_seconds)
     inflight_snapshots: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
+    # Overflow re-reads in flight, keyed as snapshots are: one per space, revision,
+    # collection and viewer, so a burst reaches each distinct reload once.
+    inflight_overflows: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 
     def _space_gone(space_id: str) -> None:
         """A deleted space drops its cached state and closes its push sockets: none of them can
@@ -1123,9 +1126,14 @@ def create_spaces_router(
         loads the space once and checks each viewer once: one account lookup and one
         permission check per viewer. It reads stores, so it runs off the event loop.
         """
-        space = space_store.get(space_id)
+        try:
+            space = space_store.get(space_id)
+        except Exception:  # noqa: BLE001 - unverifiable reads as revoked: fail closed
+            # A failed lookup cannot establish anyone's access: every watcher is revoked,
+            # rather than the pass stopping before it has checked anyone.
+            space = None
         if space is None:
-            # The space is gone: every watcher lost access, and none can resubscribe to it.
+            # The space is gone, or its metadata cannot be read: every watcher lost access.
             for user_id in hub.watching_users(space_id):
                 hub.revoke_user(space_id, user_id)
             return
@@ -1904,10 +1912,11 @@ def create_spaces_router(
         """The first records of each collection as ``{id, version}``, and the cursor they reflect.
 
         The cursor is taken before the records are read, so every change at or below it is in
-        them. One service answers every collection, so the viewer's access is resolved once. With
-        *shared*, concurrent subscribes with the same set share one load. A page can stop before
-        its limit (a byte or scan budget, deleted entries), so the pages are followed until the
-        collection's limit or its end.
+        them. With *shared*, concurrent subscribes with the same set share one collection read;
+        each subscriber still establishes its own permission, before it joins the shared read
+        and again before the snapshot is delivered, so a revoke cannot be bypassed by joining
+        another subscriber's load. A page can stop before its limit (a byte or scan budget,
+        deleted entries), so the pages are followed until the collection's limit or its end.
         """
 
         # The cursor is taken on the loop, before the store is read, so the snapshot covers it.
@@ -1917,7 +1926,14 @@ def create_spaces_router(
             # Every logged space is watched: this process cannot take another socket.
             raise _Close(CLOSE_TOO_MANY) from None
 
-        def load() -> tuple[dict[str, Any], Cursor]:
+        def may_read() -> bool:
+            # A fresh service each time: a revoke between the checks must be seen, not a
+            # memoized answer from before it.
+            return SpaceService(space_store, space_access, viewer, None, _display_names).can_read(
+                app_id
+            )
+
+        def read_collections() -> dict[str, Any]:
             service = SpaceService(
                 space_store,
                 space_access,
@@ -1927,10 +1943,6 @@ def create_spaces_router(
                 cache=cache,
                 memoize_access=True,
             )
-            if not service.can_read(app_id):
-                # Missing and unreadable answer a new subscriber alike, so a subscribe cannot
-                # probe whether a space exists; 4403 ends an established subscription.
-                raise _Close(4404)
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
@@ -1947,14 +1959,28 @@ def create_spaces_router(
                     # More history than one snapshot may read: the client re-reads the
                     # collection itself, which its own watch of it notices.
                     errors[name] = CapacityExceeded.__name__
-            return {"collections": answers, "errors": errors}, cursor
+            return {"collections": answers, "errors": errors}
 
-        if not shared:
-            return await asyncio.to_thread(load)
-        key = (app_id, viewer.key, revision_id, tuple(collections))
-        return await asyncio.shield(
-            _single_flight(inflight_snapshots, key, lambda: asyncio.to_thread(load))
-        )
+        async def load() -> tuple[dict[str, Any], Cursor]:
+            # Each subscriber establishes its own permission before it joins a shared read.
+            if not await asyncio.to_thread(may_read):
+                # Missing and unreadable answer a new subscriber alike, so a subscribe cannot
+                # probe whether a space exists; 4403 ends an established subscription.
+                raise _Close(4404)
+            if not shared:
+                return await asyncio.to_thread(read_collections), cursor
+            key = (app_id, viewer.key, revision_id, tuple(collections))
+            answer = await asyncio.shield(
+                _single_flight(
+                    inflight_snapshots, key, lambda: asyncio.to_thread(read_collections)
+                )
+            )
+            # A revoke that lands while the shared read is held stops delivery here.
+            if not await asyncio.to_thread(may_read):
+                raise _Close(4404)
+            return answer, cursor
+
+        return await load()
 
     async def _serve_space_updates(
         websocket: WebSocket, app_id: str, viewer: SpaceViewer, subscriber: Subscriber
@@ -2176,8 +2202,14 @@ def create_spaces_router(
                                 "type": "snapshot",
                                 "incarnation": cursor.space.incarnation,
                                 "seq": head,
-                                "collections": await raced(
-                                    asyncio.to_thread(current_records_of, name)
+                                "collections": await asyncio.shield(
+                                    _single_flight(
+                                        inflight_overflows,
+                                        (app_id, state["revision_id"], name, viewer.key),
+                                        lambda bound_name=name: asyncio.to_thread(
+                                            current_records_of, bound_name
+                                        ),
+                                    )
                                 ),
                                 "errors": {},
                             }

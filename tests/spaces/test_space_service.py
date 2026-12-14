@@ -1492,6 +1492,43 @@ def _put(service: SpaceService, app: dict, collection: str, record_id: str, valu
     )
 
 
+def test_a_cascaded_delete_reaches_the_commit_publisher(spaces: Fixture) -> None:
+    # The commit publisher is a caller-supplied callback: a delete that cascades reports
+    # both its own committed change and the dependent's, in commit order.
+    pushed: list[tuple[str, bool]] = []
+
+    def record(space_id: str, scope: str, change: dict, user_id: str) -> None:
+        pushed.append((change["id"], change["deleted"]))
+
+    service = SpaceService(
+        spaces.store, spaces.access, SpaceViewer(person(1)), None, publish=record
+    )
+    rule = {
+        "name": "item_parent",
+        "kind": "reference",
+        "collection": "items",
+        "field": "parent",
+        "target": "parents",
+        "on_delete": "cascade",
+    }
+    app = _publish_any_board(service, [rule], _ITEMS_WITH_PARENT)
+    parent = _put(service, app, "parents", "p", {"name": "P"}, "p")
+    _put(service, app, "items", "i", {"parent": "p", "n": 1}, "i")
+    pushed.clear()
+
+    rpc(
+        service,
+        app,
+        "delete",
+        collection="parents",
+        id="p",
+        if_version=parent["version"],
+        operation_id="p-del",
+    )
+
+    assert pushed == [("p", True), ("i", True)]
+
+
 @pytest.mark.parametrize("on_delete", ["restrict", "cascade", "unset"])
 def test_a_reference_to_a_record_whose_value_is_null_follows_its_delete_rule(
     spaces: Fixture, on_delete: str
