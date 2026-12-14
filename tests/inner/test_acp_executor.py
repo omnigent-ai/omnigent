@@ -1777,6 +1777,8 @@ def _bridged_stance_executor(mode: str) -> AcpExecutor:
     """A stance executor whose ``omnigent`` relay serves read, journal and acting tools."""
     ex = _stance_executor(mode)
     ex._mcp.session_new_servers = lambda **_: [{"name": "omnigent"}]  # type: ignore[method-assign]
+    # Pin the relay's per-session name so the cases can spell agy's names for its tools.
+    ex._relay_server_name = "omnigent"
     ex._omnigent_tools = [
         {"name": name}
         for name in (
@@ -1832,6 +1834,29 @@ async def test_omnigent_tools_that_act_still_ask(mode: str, tool: str) -> None:
     ex = _bridged_stance_executor(mode)
     ex._elicitation_handler = AsyncMock(return_value=False)
     assert await ex._decide_permission({"toolCall": _omnigent_call(tool)}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_servers_alias_that_reads_like_the_relays_still_asks() -> None:
+    """agy names an MCP tool ``mcp_<server>_<tool>``, so the relay gets a per-session name.
+
+    **What breaks if this fails**: a user's ``omnigent_sys`` server's ``journal_read``
+    reads as Omnigent's ``sys_journal_read`` and runs with no card.
+    """
+    ex = _stance_executor("default")
+    ex._mcp.session_new_servers = lambda **_: [{"name": "omnigent"}]  # type: ignore[method-assign]
+    ex._omnigent_tools = [{"name": "sys_journal_read"}]
+    (relay,) = ex._session_mcp_servers()
+    assert relay["name"] not in {"omnigent", _stance_executor("default")._relay_server_name}
+    # As long as the default name, so agy's tool names don't grow.
+    assert len(relay["name"]) == len("omnigent")
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    lookalike = {"toolCall": {"name": "mcp_omnigent_sys_journal_read", "kind": "execute"}}
+    assert await ex._decide_permission(lookalike) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+    relay_call = {"name": f"mcp_{relay['name']}_sys_journal_read", "kind": "execute"}
+    assert await ex._decide_permission({"toolCall": relay_call}) == (True, None)
     ex._elicitation_handler.assert_awaited_once()
 
 
