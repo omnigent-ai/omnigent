@@ -463,7 +463,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `saved-send-waiting`: a message the server accepted and saved but the agent
   hasn't taken yet stays in place after the agent's turn ends, marked "Will be
   delivered when the agent is ready". It shows the same way after a reload or on
-  another device, and becomes a normal message once the agent takes it.
+  another device, becomes a normal message once the agent takes it, and goes
+  away when Stop cancels it.
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.

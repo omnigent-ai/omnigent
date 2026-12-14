@@ -771,6 +771,26 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       );
     });
 
+    it("drops a replayed send that Stop cancelled, when idle follows the interrupt", () => {
+      // Tab B reloaded while the send was queued; the snapshot replays it by its server id.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        sessionStatus: "running",
+        status: "streaming",
+        pendingUserMessages: [
+          {
+            tempId: "pending_cancelled",
+            content: [{ type: "input_text" as const, text: "queued" }],
+            replayed: true,
+          },
+        ],
+      });
+      // Another tab pressed Stop: the server deleted the unsent input and emitted no receipt.
+      handleSessionEvent({ type: "session_interrupted", requestedAt: 0 });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    });
+
     it.each([
       {
         agentName: "claude-native-ui (fork ag_old) (switch ag_current)",

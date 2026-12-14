@@ -10315,6 +10315,11 @@ function contentKeyOf(content: MessageContentBlock[]): string {
  *
  * No-op for events outside the `session.*` family.
  */
+/** A send the server saved: sent with a pending id, or replayed from the snapshot. */
+function isSavedSend(p: PendingUserMessage): boolean {
+  return p.pendingId !== undefined || p.replayed === true;
+}
+
 export function handleSessionEvent(event: StreamEvent, streamConversationId?: string): void {
   // Routing is by DELIVERING STREAM, not by event payload: several events
   // (`session.input.consumed`, `session.interrupted`, `session.resource.created`)
@@ -10873,7 +10878,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // until its consumed event or a failed-input receipt settles it, past a turn end.
           const keepsBubble = (p: PendingUserMessage) =>
             p.initialDraft ||
-            ((p.pendingId !== undefined || p.replayed === true) &&
+            (isSavedSend(p) &&
               !s.failedInputs.some((input) => input.pendingId === (p.pendingId ?? p.tempId)));
           const survivors = s.isNativeTerminalSession
             ? s.pendingUserMessages
@@ -11282,6 +11287,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // the responses-API path emits. Sets the active response's
       // state to `cancelled`; the response_end branch of the pump
       // becomes a no-op when it sees the existing terminal state.
+      // Stop deletes the saved sends the agent has not taken, with no
+      // receipt, so drop their bubbles here (as the Stop tab does).
+      applyToConversation((s) => {
+        if (s.isNativeTerminalSession || !s.pendingUserMessages.some(isSavedSend)) return {};
+        return {
+          pendingUserMessages: s.pendingUserMessages.filter(
+            (p) => p.initialDraft || !isSavedSend(p),
+          ),
+        };
+      });
       if (event.responseId !== undefined) {
         const interruptedResponseId = event.responseId;
         applyToConversation((s) => {
