@@ -1504,3 +1504,44 @@ def test_mrtr_response_no_session_id_stays_form(monkeypatch: pytest.MonkeyPatch)
     params = body["result"]["inputRequests"]["elicit_abc"]["params"]
     assert params["mode"] == "form"
     assert "url" not in params
+
+
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_claude_mcp_form_returns_the_users_verdict(
+    client: httpx.AsyncClient, action: str
+) -> None:
+    agent = await create_test_agent(client, "claude-mcp-form")
+    session_id = await _create_session(client, agent["id"])
+    subscribed = asyncio.Event()
+    event_task = asyncio.create_task(
+        _drain_until_elicitation_event(session_id, subscribed=subscribed)
+    )
+    await subscribed.wait()
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string", "enum": ["dev", "prod"]}},
+    }
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/claude-elicitation",
+            json={"mode": "form", "message": "Choose environment", "requested_schema": schema},
+            timeout=10,
+        )
+    )
+    try:
+        event = await event_task
+        assert event["params"]["requestedSchema"] == schema
+        verdict: dict[str, Any] = {"action": action}
+        if action == "accept":
+            verdict["content"] = {"answer": "prod"}
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
+            json=verdict,
+        )
+        assert response.status_code == 202
+        result = await asyncio.wait_for(hook_task, 5)
+        assert result.json() == {"hookSpecificOutput": {"hookEventName": "Elicitation", **verdict}}
+    finally:
+        if not hook_task.done():
+            hook_task.cancel()
+            await asyncio.gather(hook_task, return_exceptions=True)
