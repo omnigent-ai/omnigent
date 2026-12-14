@@ -5653,6 +5653,7 @@ def _publish_status(
     persist_live_status: bool = True,
     scheduled_run_outcome: Literal["auto", "failed"] = "auto",
     failure_origin: str | None = None,
+    failure_detail: ErrorDetail | None = None,
     failure_context: object = None,
     failure_intake: Mapping[str, str] | None = None,
     disconnect_evidence: Mapping[str, str] | None = None,
@@ -5698,6 +5699,8 @@ def _publish_status(
         server-side failure logs one ERROR from here, so without it the
         dozen unrelated causes that reach this function are one
         undifferentiated signature. Ignored for non-failed edges.
+    :param failure_detail: Log-only reason when a failed edge has no wire error.
+        This detail is never forwarded to the status event or scheduled-run record.
     :param failure_context: Untrusted optional native evidence, normalized at
         the failure-log boundary. Malformed values cannot reject the status edge.
     :param failure_intake: Content-free observations from the failed-status intake path.
@@ -5887,14 +5890,15 @@ def _publish_status(
         # the session was leaving. The message keeps its "session turn failed
         # for <id>: <detail>" shape so existing detail-matching stays valid.
         origin = failure_origin or "unattributed"
-        failure_code = error.code if error is not None else "none"
+        logged_error = error if error is not None else failure_detail
+        failure_code = logged_error.code if logged_error is not None else "none"
         _logger.error(
             "session turn failed for %s (origin=%s code=%s prev=%s): %s",
             session_id,
             origin,
             failure_code,
             previous_status or "unknown",
-            _failure_log_detail(error),
+            _failure_log_detail(logged_error),
             extra=debug_event(
                 "session_turn_failed",
                 session_id=session_id,
