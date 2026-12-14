@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -252,9 +254,88 @@ async def probe(client):
     # custom-lint: disable-next=server-call-retry -- must fail fast
     await client.get("/v1/me")
     await client.get("/v1/hosts")  # custom-lint: disable=server-call-retry
+    await client.get("/v1/a")  # custom-lint: disable=server-call-retry,sleep-then-assert -- probe
+    await client.get("/v1/b")  # custom-lint: disable=sleep-then-assert, server-call-retry -- probe
+    await client.get("/v1/c")  # custom-lint: disable=server-call-retry,sleep-then-assert
 """
-    # The reasonless opt-out silences its call but is itself reported.
-    assert _flagged(source) == [5]
+    # Every opt-out silences its call; the two without a reason are reported on their own.
+    assert _flagged(source) == []
+    assert lint.opt_outs_without_reason(source) == [5, 8]
+
+
+def test_a_reasonless_opt_out_is_reported_even_within_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    module = tmp_path / "omnigent" / "runner" / "example.py"
+    module.parent.mkdir(parents=True)
+    module.write_text(
+        "async def two(client):\n"
+        '    await client.get("/v1/info")\n'
+        '    await client.get("/v1/me")  # custom-lint: disable=server-call-retry\n'
+    )
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    baseline = tmp_path / "baseline.json"
+    # Two grandfathered calls: silencing one without a reason must not pass.
+    baseline.write_text(json.dumps({"omnigent/runner/example.py": 2}))
+    monkeypatch.setattr(lint, "BASELINE", baseline)
+    monkeypatch.chdir(tmp_path)
+    violations = lint.check()
+    assert [v.split(": ", 1)[0] for v in violations] == [
+        "omnigent/runner/example.py:3",
+        "omnigent/runner/example.py",
+    ]
+    assert "needs a reason" in violations[0]
+    assert "lower its count" in violations[1]
+
+
+def test_coverage_belongs_to_one_definition_not_its_name() -> None:
+    source = """\
+from omnigent.util.http_retry import wait_out_rate_limits
+
+
+class Safe:
+    async def fetch(self, client):
+        return await wait_out_rate_limits(lambda: client.get("/v1/info"))
+
+
+class Unsafe:
+    async def fetch(self, client):
+        return await client.get("/v1/info")
+
+
+async def send(client):
+    return await client.get("/v1/me")
+
+
+class Other:
+    async def send(self, client):
+        return await client.get("/v1/hosts")
+
+
+async def run(client):
+    await wait_out_rate_limits(lambda: send(client))
+"""
+    # Unsafe.fetch isn't covered by Safe.fetch; `send` has two definitions, so neither is
+    # covered by name.
+    assert _flagged(source) == [11, 15, 20]
+
+
+def test_an_unaliased_canonical_import_covers_only_that_module() -> None:
+    source = """\
+import omnigent.sdk_rate_limit
+import omnigent.util.http_retry
+
+
+async def unrelated(client):
+    omnigent.unrelated()
+    return await client.get("/v1/info")
+
+
+async def retried(client):
+    return await omnigent.util.http_retry.wait_out_rate_limits(lambda: client.get("/v1/me"))
+"""
+    assert _flagged(source) == [7]
 
 
 def test_the_sdk_flags_only_calls_that_bypass_its_client() -> None:

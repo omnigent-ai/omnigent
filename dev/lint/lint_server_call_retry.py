@@ -48,7 +48,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
-from dev.lint._framework import disabled_rules_by_line
+from dev.lint._framework import _DISABLE_RE, disabled_rules_by_line
 
 RULE_NAME = "server-call-retry"
 HINT = (
@@ -82,7 +82,7 @@ _MENTIONS_CANONICAL = re.compile(r"http_retry|sdk_rate_limit|server_rejection")
 # are not the server's: ``await process_manager.get_client(...)`` and the like.
 _LOCAL_CLIENT_FACTORIES = frozenset({"get_client", "_running_harness_client"})
 _LOCAL_CLIENT_NAMES = frozenset({"runner_client"})
-_REASON = re.compile(r"custom-lint:\s*disable(?:-next)?=[a-z0-9,\s-]*\bserver-call-retry\b(.*)")
+_REASON = re.compile(r"\s*--\s*\S")
 
 
 def _module_name(path: str) -> str:
@@ -102,7 +102,7 @@ def _imported_module(node: ast.ImportFrom, module: str, path: str) -> str:
 
 
 def _canonical_names(tree: ast.AST, module: str, path: str) -> tuple[set[str], set[str]]:
-    """Return names bound to canonical members, and aliases bound to canonical modules."""
+    """Return names bound to canonical members, and dotted names of canonical modules."""
     names: set[str] = set()
     modules: set[str] = set()
     for node in ast.walk(tree):
@@ -117,8 +117,8 @@ def _canonical_names(tree: ast.AST, module: str, path: str) -> tuple[set[str], s
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name in CANONICAL_MODULES:
-                    # ``import a.b.c`` binds ``a``; ``import a.b.c as m`` binds ``m``.
-                    modules.add(alias.asname or alias.name.split(".")[0])
+                    # ``import a.b.c as m`` binds ``m``; ``import a.b.c`` is used as ``a.b.c``.
+                    modules.add(alias.asname or alias.name)
     return names, modules
 
 
@@ -138,12 +138,21 @@ def _uses(node: ast.AST, names: set[str], modules: set[str]) -> bool:
         if isinstance(child, ast.Name) and child.id in names:
             return True
         if isinstance(child, ast.Attribute):
-            root = child
-            while isinstance(root, ast.Attribute):
-                root = root.value
-            if isinstance(root, ast.Name) and root.id in modules:
+            dotted = _dotted(child.value)
+            if dotted is not None and dotted in modules:
                 return True
     return False
+
+
+def _dotted(node: ast.AST) -> str | None:
+    """``a.b.c`` for a chain of names, else None."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([node.id, *reversed(parts)])
 
 
 def _url_text(node: ast.AST) -> str | None:
@@ -303,52 +312,65 @@ def _walk(
 
 def _covered_functions(
     tree: ast.AST, sites: list[_Site], passed: set[str], names: set[str], modules: set[str]
-) -> set[str]:
-    """Names of functions whose server calls a retry covers.
+) -> set[int]:
+    """Identities (``id``) of the function nodes whose server calls a retry covers.
 
     A function is covered when it lexically uses a canonical name or is passed to one. A
     helper defined in the file is also covered when it has call sites in the file and every
     one is wrapped by a retry, or sits inside a function passed to one or already covered as
     a helper. A bare mention of a canonical name does not cover a helper's callers.
+
+    Coverage belongs to one definition, so a retrying ``Safe.fetch`` never covers an
+    ``Unsafe.fetch`` in the same file. Names resolve conservatively: a function passed by
+    name, or a helper found through its call sites, counts only when the file defines that
+    name once.
     """
     functions = [
         node
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
-    direct = {
-        node.name for node in functions if node.name in passed or _uses(node, names, modules)
-    }
+    by_name: dict[str, list[ast.AST]] = {}
+    for node in functions:
+        by_name.setdefault(node.name, []).append(node)
+    unique = {name: nodes[0] for name, nodes in by_name.items() if len(nodes) == 1}
+    passed_ids = {id(unique[name]) for name in passed if name in unique}
+    direct = {id(node) for node in functions if _uses(node, names, modules)} | passed_ids
     callers: dict[str, list[_Site]] = {}
-    defined = {node.name for node in functions}
     for site in sites:
         callee = _local_callee(site.call)
-        if callee in defined:
+        if callee in unique:
             callers.setdefault(callee, []).append(site)
-    helpers: set[str] = set()
+    helpers: set[int] = set()
     changed = True
     while changed:
         changed = False
         for name, calls in callers.items():
-            if name in helpers or not calls or name in direct:
+            helper = id(unique[name])
+            if helper in helpers or helper in direct or not calls:
                 continue
             if all(
-                site.wrapped or any(f.name in passed or f.name in helpers for f in site.functions)
+                site.wrapped
+                or any(id(f) in passed_ids or id(f) in helpers for f in site.functions)
                 for site in calls
             ):
-                helpers.add(name)
+                helpers.add(helper)
                 changed = True
     return direct | helpers
 
 
-def _opt_outs_without_reason(source: str) -> list[int]:
+def opt_outs_without_reason(source: str) -> list[int]:
+    """Lines of ``server-call-retry`` opt-outs with no ``-- <reason>`` after the rule list."""
     lines = []
     try:
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             if token.type != tokenize.COMMENT:
                 continue
-            match = _REASON.search(token.string)
-            if match is not None and not re.match(r"\s*--\s*\S", match.group(1)):
+            match = _DISABLE_RE.search(token.string)
+            if match is None:
+                continue
+            rules = {rule.strip() for rule in match.group(2).split(",")}
+            if RULE_NAME in rules and not _REASON.match(token.string[match.end() :]):
                 lines.append(token.start[0])
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
@@ -391,7 +413,8 @@ def unretried_server_calls(
         relative imports resolve and whether SDK rules apply.
     :param factories: Retrying factory names from :func:`retrying_factories`, pre-passed
         over the whole scanned tree.
-    :returns: Sorted line numbers, plus the line of any opt-out that lacks a reason.
+    :returns: Sorted line numbers. Opt-outs that lack a reason are reported separately by
+        :func:`opt_outs_without_reason`, outside the baseline count.
     """
     tree = ast.parse(source)
     names, modules = _canonical_names(tree, _module_name(path), path)
@@ -411,14 +434,13 @@ def unretried_server_calls(
             and call.func.value.id in httpx_aliases
         ):
             continue  # The SDK's own client sends through its caller's transport.
-        if any(function.name in covered for function in functions):
+        if any(id(function) in covered for function in functions):
             continue
         if _to_local_client(call, functions):
             continue  # A runner-to-harness or runner-local route, not the server's.
         if RULE_NAME in disabled.get(call.lineno, ()):
             continue
         lines.add(call.lineno)
-    lines.update(_opt_outs_without_reason(source))
     return sorted(lines)
 
 
@@ -461,11 +483,17 @@ def _read(name: str) -> str | None:
 
 def scan() -> dict[str, list[int]]:
     """Map each scanned file with unretried server calls to their lines."""
+    return _scan()[0]
+
+
+def _scan() -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    """Unretried server calls, and opt-outs without a reason, per scanned file."""
     output = subprocess.check_output(["git", "ls-files", "-z", *SCANNED_ROOTS])
     names = sorted(name for name in output.decode().split("\0") if name and _scanned(name))
     sources = {name: source for name in names if (source := _read(name)) is not None}
     factories = retrying_factories(sources)
     found = {}
+    reasonless = {}
     for name, source in sources.items():
         # Most modules never name a /v1 route; skip parsing them.
         if "/v1" not in source and RULE_NAME not in source:
@@ -476,12 +504,24 @@ def scan() -> dict[str, list[int]]:
             continue
         if lines:
             found[name] = lines
-    return found
+        if RULE_NAME in source and (bare := opt_outs_without_reason(source)):
+            reasonless[name] = bare
+    return found, reasonless
 
 
 def check() -> list[str]:
-    """Compare every scanned file's unretried server calls with the baseline."""
-    return compare_with_baseline(scan(), json.loads(BASELINE.read_text()))
+    """Compare every scanned file's unretried server calls with the baseline.
+
+    An opt-out without a reason is always reported, whatever the file's grandfathered count.
+    """
+    found, reasonless = _scan()
+    messages = [
+        f"{name}:{line}: a server-call-retry opt-out needs a reason: "
+        "`# custom-lint: disable=server-call-retry -- <reason>`"
+        for name, lines in sorted(reasonless.items())
+        for line in lines
+    ]
+    return messages + compare_with_baseline(found, json.loads(BASELINE.read_text()))
 
 
 if __name__ == "__main__":
