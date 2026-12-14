@@ -565,7 +565,7 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
         "threshold",
     ],
 )
-async def test_stall_exclusion_grid(scan_board, excluded):
+async def test_stall_exclusion_grid(scan_board, excluded, monkeypatch):
     # Explicit waits and human ownership must never produce automatic stall work.
     board, clock = scan_board
     project = board.project()
@@ -618,9 +618,21 @@ async def test_stall_exclusion_grid(scan_board, excluded):
             user_id=OWNER,
             config={"reliability": {"enabled": excluded != "disabled", "stall_minutes": 60}},
         )
+    opened: list[object] = []
+    if excluded == "disabled":
+        from omnigent.factory import board_scan
+
+        # Opening sealed settings can call the key service, so reminders that are off skip it.
+        real_settings = board_scan.factory_settings
+        monkeypatch.setattr(
+            board_scan,
+            "factory_settings",
+            lambda config: opened.append(config) or real_settings(config),
+        )
     clock.now += 1801
     await board.worker._board_scan.maybe_scan(leased=False)
     assert _reminders(board, project, ticket) == []
+    assert not opened
 
 
 @pytest.mark.asyncio
