@@ -4367,20 +4367,13 @@ describe("NewChatLandingScreen", () => {
     const landingContent = screen.getByTestId("new-chat-landing").firstElementChild;
 
     expect(screen.getByTestId("new-chat-landing")).toHaveClass(
+      "new-session-home",
       "min-h-0",
-      "items-stretch",
-      "md:items-center",
-      "md:pb-24",
+      "items-start",
+      "overflow-y-auto",
     );
-    expect(screen.getByTestId("new-chat-landing")).not.toHaveClass("pb-24");
-    expect(landingContent).toHaveClass(
-      "min-h-0",
-      "max-w-[800px]",
-      "px-4",
-      "pb-[max(16px,env(safe-area-inset-bottom))]",
-      "md:pb-16",
-    );
-    expect(landingContent?.firstElementChild).toHaveClass("flex-1", "md:flex-none");
+    expect(landingContent).toHaveClass("min-h-0", "new-session-home-content");
+    expect(landingContent?.firstElementChild).toHaveClass("new-session-home-heading");
     expect(composerSurface.firstElementChild).toBe(workspaceControls);
     expect(workspaceControls).toContainElement(workspace);
     expect(workspaceControls.nextElementSibling).toBe(composer.closest("form"));
@@ -8702,11 +8695,29 @@ describe("NewChatLandingScreen", () => {
     renderLanding();
 
     await screen.findByTestId("new-chat-landing-input");
-    expect(screen.getByRole("heading", { name: "What should we build?" })).toHaveClass(
-      "text-[28px]",
+    expect(screen.getByRole("heading", { name: /What should we build\?/ })).toHaveClass(
+      "text-3xl",
+      "font-normal",
     );
     expect(screen.queryByTestId("new-chat-landing-project-chip")).toBeNull();
   });
+
+  it.each(["Welcome to your workspace", ""])(
+    "respects an explicit deployment heading %j",
+    async (heading) => {
+      renderLanding({
+        branding: {
+          app_name: null,
+          heading,
+          logos: { main: null, loading: null, favicon: null },
+          powered_by: false,
+        },
+      });
+      await screen.findByTestId("new-chat-landing-input");
+      if (heading) expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(heading);
+      else expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+    },
+  );
 
   it("sends the background-title opt-out header on direct session creation", async () => {
     localStorage.setItem(BACKGROUND_SESSION_TITLES_STORAGE_KEY, "off");

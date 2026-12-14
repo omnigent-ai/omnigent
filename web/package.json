@@ -41,6 +41,7 @@
     "@lobehub/fluent-emoji": "^4.1.0",
     "@lobehub/icons": "^5.23.0",
     "@monaco-editor/react": "^4.7.0",
+    "@omnitar/pixel": "file:vendor/omnitar-pixel-0.9.0-omni.1.tgz",
     "@opentelemetry/api": "^1.9.1",
     "@opentelemetry/context-zone": "^2.12.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.223.0",

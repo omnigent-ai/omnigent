@@ -40,8 +40,9 @@ import type * as HostWorktreesModule from "@/hooks/useHostWorktrees";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
+import userEvent from "@testing-library/user-event";
 
 import type { Host } from "@/hooks/useHosts";
 import { useHosts } from "@/hooks/useHosts";
@@ -182,6 +183,7 @@ function reloadPage() {
 }
 
 beforeEach(() => {
+  serverInfo.factory_available = false;
   vi.mocked(useHosts).mockReturnValue({
     data: [{ host_id: "host_1", name: "box", owner: "me", status: "online" } as Host],
   } as ReturnType<typeof useHosts>);
@@ -268,6 +270,70 @@ async function submitWhenReady() {
 }
 
 describe("embedded prompt link", () => {
+  // Choosing an idea must not let a host remount restore an older linked prompt.
+  it.each([true, false])(
+    "replaces the draft and survives a host remount (linked prompt: %s)",
+    async (linked) => {
+      if (!linked) searchParams = new URLSearchParams();
+      serverInfo.factory_available = true;
+      const { rerender } = renderLanding();
+      fireEvent.change(composer(), { target: { value: "My existing draft" } });
+      fireEvent.click(await screen.findByRole("button", { name: /^Build a feature/ }));
+      expect(composer()).toHaveValue(
+        "Build a feature. Turn an idea into working code, from the first plan to a feature ready to ship." +
+          "\n\nHelp me scope the work and make a plan before making changes.",
+      );
+      fireEvent.click(screen.getByRole("button", { name: /^Explore codebase/ }));
+      const draft = (composer() as HTMLTextAreaElement).value;
+      expect(draft).toBe(
+        "Explore codebase. Find your way around a repo and understand how the pieces fit together." +
+          "\n\nHelp me scope the work and make a plan before making changes.",
+      );
+      expect(composer()).toHaveFocus();
+      rerender(<Landing visit={2} />);
+      expect(composer()).toHaveValue(draft);
+    },
+  );
+
+  it("keeps the composer usable when Factory is unavailable", () => {
+    renderLanding();
+    expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    fireEvent.change(composer(), { target: { value: "My own project idea" } });
+    expect(composer()).toHaveValue("My own project idea");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeVisible();
+  });
+
+  it("keeps hidden category panels out of keyboard navigation and switches tabs with arrows", async () => {
+    serverInfo.factory_available = true;
+    renderLanding();
+    const user = userEvent.setup();
+    const engineering = await screen.findByRole("tab", { name: "Engineering" });
+    const panels = screen.getAllByRole("tabpanel", { hidden: true });
+    expect(panels).toHaveLength(6);
+    expect(
+      panels.flatMap((panel) => within(panel).getAllByRole("button", { hidden: true })),
+    ).toHaveLength(25);
+    for (const panel of panels.filter(
+      (candidate) => candidate.getAttribute("data-state") === "inactive",
+    )) {
+      expect(panel).toHaveAttribute("aria-hidden", "true");
+      expect(panel).toHaveAttribute("inert");
+      expect(panel).toHaveAttribute("tabindex", "-1");
+      for (const card of within(panel).getAllByRole("button", { hidden: true })) {
+        expect(card).toHaveAttribute("tabindex", "-1");
+      }
+    }
+    engineering.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Research" })).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "Research" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).not.toHaveAttribute("inert");
+    await user.tab();
+    await user.tab();
+    expect(screen.getByRole("button", { name: /^Research & pitch/ })).toHaveFocus();
+  });
+
   it("keeps the prompt when the host remounts the composer in the same commit", () => {
     const { rerender } = renderLanding();
     expect(composer()).toHaveValue("hello_world");

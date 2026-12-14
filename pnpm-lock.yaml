@@ -219,6 +219,9 @@ importers:
       '@monaco-editor/react':
         specifier: ^4.7.0
         version: 4.7.0(monaco-editor@0.55.1)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      '@omnitar/pixel':
+        specifier: file:vendor/omnitar-pixel-0.9.0-omni.1.tgz
+        version: file:web/vendor/omnitar-pixel-0.9.0-omni.1.tgz(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       '@opentelemetry/api':
         specifier: ^1.9.1
         version: 1.9.1
@@ -2077,6 +2080,14 @@ packages:
   '@nodelib/fs.walk@1.2.8':
     resolution: {integrity: sha512-oGB+UxlgWcgQkgwo8GcEGwemoTFt3FIO9ababBmaGwXIoBKZ+GTy0pP185beGg7Llih/NSHSV2XAs1lnznocSg==}
     engines: {node: '>= 8'}
+
+  '@omnitar/pixel@file:web/vendor/omnitar-pixel-0.9.0-omni.1.tgz':
+    resolution: {integrity: sha512-1l/H0oJKlcAm5EQD3MOzNq3a7FX7ABn/Lak24zF4YpvNsik0wG5GAGBhzbMk9D+s9Phzvg9s3P/OmdthfSC7Mg==, tarball: file:web/vendor/omnitar-pixel-0.9.0-omni.1.tgz}
+    version: 0.9.0-omni.1
+    engines: {node: '>=22'}
+    peerDependencies:
+      react: ^18.2.0
+      react-dom: ^18.2.0
 
   '@open-draft/deferred-promise@2.2.0':
     resolution: {integrity: sha512-CecwLWx3rhxVQF6V4bAgPS5t+So2sTbPgAzafKkVizyi7tlwpcFpdFqq+wqF2OwNBmqFuu6tOyouTuxgpMfzmA==}
@@ -11930,6 +11941,11 @@ snapshots:
     dependencies:
       '@nodelib/fs.scandir': 2.1.5
       fastq: 1.20.3
+
+  '@omnitar/pixel@file:web/vendor/omnitar-pixel-0.9.0-omni.1.tgz(react-dom@18.3.1(react@18.3.1))(react@18.3.1)':
+    dependencies:
+      react: 18.3.1
+      react-dom: 18.3.1(react@18.3.1)
 
   '@open-draft/deferred-promise@2.2.0':
     optional: true
