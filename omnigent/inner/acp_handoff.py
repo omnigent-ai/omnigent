@@ -65,22 +65,31 @@ class _Turn:
         return [step for step in self.steps if isinstance(step, _ToolUse)]
 
 
-def render_handoff(prior: Sequence[Message], tool_names: frozenset[str] = frozenset()) -> str:
+def render_handoff(
+    prior: Sequence[Message],
+    tool_names: frozenset[str] = frozenset(),
+    session_id: str | None = None,
+) -> str:
     """Render *prior* messages as a handoff document within :data:`HANDOFF_BUDGET_BYTES`.
 
     :param prior: The messages before the new user message, tool calls and results included.
     :param tool_names: Omnigent tools the agent can call; the full transcript is offered
         when :data:`HISTORY_TOOL` is among them.
+    :param session_id: The Omnigent session the history is from, e.g. ``"conv_abc123"``,
+        named so the agent can ask :data:`HISTORY_TOOL` for it.
     :returns: The Markdown handoff.
     """
     turns = _split_turns(prior)
     first = next((turn for turn in turns if turn.request is not None), None)
     head = ["# Earlier in this Omnigent session", "", HANDOFF_BANNER]
     if HISTORY_TOOL in tool_names:
+        call = f"call `{HISTORY_TOOL}`" + (
+            f" with conversation_id `{session_id}`" if session_id else ""
+        )
         head += [
             "",
-            f"Older turns and long outputs may be shortened here; Omnigent's `{HISTORY_TOOL}` "
-            "tool returns the full transcript.",
+            f"Older turns and long outputs may be shortened here; for the full transcript, "
+            f"{call}.",
         ]
     if first is not None and first.request is not None:
         head += ["", "## First request", "", _truncate(first.request, _FIRST_REQUEST_BYTES)]
