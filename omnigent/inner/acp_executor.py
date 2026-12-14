@@ -59,7 +59,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
@@ -1050,6 +1050,26 @@ def _resolve_policy_cwd(
             raise HarnessSandboxValidationError(str(exc), reason="cwd_unavailable") from exc
 
 
+def _inside_workspace(path: object, workspace: Path) -> bool:
+    """Whether *path* (relative to *workspace*, or a ``file://`` URI) resolves inside it.
+
+    Anything under a ``.git`` directory, in any case, counts as outside.
+    """
+    if not isinstance(path, str) or not path:
+        return False
+    if path.startswith("file://"):
+        path = unquote(urlparse(path).path)
+    elif "://" in path:
+        return False
+    try:
+        target = (workspace / Path(path).expanduser()).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if not target.is_relative_to(workspace):
+        return False
+    return all(part.casefold() != ".git" for part in target.relative_to(workspace).parts)
+
+
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
@@ -1170,9 +1190,10 @@ class AcpExecutor(Executor):
         self._pending_targets: dict[str, list[str] | None] = {}
         self._tool_owners: dict[str, str] = {}
         self._tool_owner_collisions: set[str] = set()
-        # The agent's own ``name`` and ``kind`` per announced call, so a bare permission
-        # request is judged like a full one.
+        # The agent's own ``name`` and ``kind`` per announced call, and the files it
+        # names, so a bare permission request is judged like a full one.
         self._tool_fields: dict[str, dict[str, str]] = {}
+        self._tool_locations: dict[str, list[object]] = {}
 
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
@@ -2038,7 +2059,28 @@ class AcpExecutor(Executor):
         kind = self._announced(tool_call, "kind")
         if kind in _READ_TOOL_KINDS or (kind is None and agent_name in stance.read_tool_names):
             return True
-        return kind == _EDIT_TOOL_KIND and mode in stance.auto_edit_modes
+        return (
+            kind == _EDIT_TOOL_KIND
+            and mode in stance.auto_edit_modes
+            and self._edits_stay_in_workspace(tool_call, args, stance)
+        )
+
+    def _edits_stay_in_workspace(
+        self, tool_call: _AcpJsonObject, args: _AcpJsonObject, stance: AcpPermissionStance
+    ) -> bool:
+        """Whether an edit names files, all inside the session's cwd and outside ``.git``.
+
+        Paths come from ACP's ``locations`` and the stance's path arguments, with
+        symlinks resolved. An edit naming no file, or any file elsewhere, keeps its card.
+        """
+        locations = tool_call.get("locations")
+        if not isinstance(locations, list):
+            call_id = tool_call.get("toolCallId")
+            locations = self._tool_locations.get(call_id, []) if isinstance(call_id, str) else []
+        paths = [entry.get("path") if isinstance(entry, dict) else None for entry in locations]
+        paths += [args[key] for key in stance.edit_path_arguments if key in args]
+        workspace = Path(self._cwd or os.getcwd()).resolve()
+        return bool(paths) and all(_inside_workspace(path, workspace) for path in paths)
 
     def _omnigent_tool(self, agent_name: str | None, args: _AcpJsonObject) -> str | None:
         """The relay tool a permission request calls, judged only by names the agent gives.
@@ -2522,6 +2564,7 @@ class AcpExecutor(Executor):
         self._bridge_tool_aliases = frozenset()
         self._bridge_tool_names.clear()
         self._tool_fields.clear()
+        self._tool_locations.clear()
         self._bridge_servers = frozenset()
         self._bridge_tools = frozenset()
 
@@ -2632,6 +2675,7 @@ class AcpExecutor(Executor):
         self._tool_kinds.pop(call_id, None)
         self._tool_machines.pop(call_id, None)
         self._tool_fields.pop(call_id, None)
+        self._tool_locations.pop(call_id, None)
         self._pending_targets.pop(call_id, None)
         if call_id not in self._tool_owner_collisions:
             self._tool_unresolvable.discard(call_id)
@@ -2706,6 +2750,9 @@ class AcpExecutor(Executor):
                     for key in ("name", "kind")
                     if isinstance(value := update.get(key), str) and value
                 }
+                locations = update.get("locations")
+                if isinstance(locations, list):
+                    self._tool_locations[call_id] = locations
                 metadata: _AcpJsonObject = {"call_id": call_id}
                 if not self._is_bridge_tool_call(str(name), update):
                     metadata["internally_executed"] = True

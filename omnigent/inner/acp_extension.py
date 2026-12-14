@@ -60,12 +60,16 @@ class AcpPermissionStance:
     :param read_tool_names: The agent's names for tools that only read, allowed in every
         mode the stance serves when the request has no kind. ACP's ``read``, ``search``
         and ``think`` kinds count too.
-    :param auto_edit_modes: Omnigent modes that also allow requests of kind ``edit``.
+    :param auto_edit_modes: Omnigent modes that also allow requests of kind ``edit`` whose
+        every target lies inside the session's cwd and outside ``.git``.
+    :param edit_path_arguments: The agent's ``rawInput`` keys naming the file an edit
+        writes, e.g. ``"TargetFile"``, checked beside ACP's ``locations``.
     """
 
     session_modes: Mapping[str, str] = field(default_factory=dict)
     read_tool_names: frozenset[str] = frozenset()
     auto_edit_modes: frozenset[str] = frozenset()
+    edit_path_arguments: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

@@ -89,6 +89,8 @@ for line in sys.stdin:
         authenticated = True
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/new":
+        # agy names the file an edit writes by its absolute path in the session's cwd.
+        edit_tool["rawInput"]["TargetFile"] = params["cwd"] + "/a.txt"
         if not authenticated:
             send({"jsonrpc": "2.0", "id": mid,
                   "error": {"code": -32000, "message": "Authentication required"}})
