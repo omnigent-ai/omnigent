@@ -878,6 +878,60 @@ describe("ApprovalCard — Codex MCP persistence choices", () => {
   });
 });
 
+describe("ApprovalCard — Claude MCP URL consent", () => {
+  it.each(
+    [
+      ["Allow link", "accept"],
+      ["Decline", "decline"],
+      ["Cancel", "cancel"],
+    ].flatMap(([label, action]) =>
+      ["claude_native_mcp_elicitation", "claude_sdk_mcp_elicitation"].map((policyName) => [
+        label,
+        action,
+        policyName,
+      ]),
+    ),
+  )("sends %s as %s without opening the URL for %s", (label, action, policyName) => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_url"
+        message="Authorize the fixture"
+        phase="mcp_elicitation"
+        policyName={policyName}
+        contentPreview=""
+        requestedSchema={{}}
+        url="https://example.com/authorize"
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    const link = screen.getByRole("link", { name: /open approval page/i });
+    expect(link).toHaveAttribute("href", "https://example.com/authorize");
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(submit).toHaveBeenCalledWith("elic_url", action);
+  });
+
+  it("does not alter other external URL cards", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_other"
+        message="Authorize"
+        phase="mcp_elicitation"
+        policyName="other"
+        contentPreview=""
+        requestedSchema={{}}
+        url="https://example.com/authorize"
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByRole("link", { name: /open approval page/i })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Allow link" })).toBeNull();
+  });
+});
+
 describe("ApprovalCard — MCP multi-select", () => {
   it.each([
     [{ type: "string", enum: ["basic", "pro"] }, [], {}],

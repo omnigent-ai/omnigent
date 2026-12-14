@@ -34,6 +34,7 @@
 
 import type { ApprovalSendFailure } from "@/lib/approvalSendFailure";
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
+import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
 import {
   type ComponentProps,
   createContext,
@@ -655,6 +656,7 @@ export function ApprovalCard({
   // external MCP server, etc.) — show a link. Our own /approve/...
   // paths are handled inline with approve/reject buttons.
   const isExternalUrl = typeof url === "string" && url.length > 0 && !url.startsWith("/approve/");
+  const isClaudeMcpUrl = isExternalUrl && isClaudeMcpUrlConsent(policyName, url);
   // What the header's "· <tag>" slot shows. Native bridges stamp a synthetic
   // `policy_name` (provenance, not a policy anyone wrote), so name the product
   // that asked — and show nothing when the stamp names no vendor. A real policy
@@ -1060,6 +1062,9 @@ export function ApprovalCard({
     } else if (acceptedPersist === "always") {
       icon = <CheckIcon className="size-4 text-success" />;
       label = "Always allowed";
+    } else if (accepted && isClaudeMcpUrl) {
+      icon = <CheckIcon className="size-4 text-success" />;
+      label = "Link allowed";
     } else if (accepted) {
       icon = <CheckIcon className="size-4 text-success" />;
       label = isExitPlanMode ? "Plan approved" : "Approved";
@@ -1283,12 +1288,35 @@ export function ApprovalCard({
               </>
             ) : isExternalUrl ? (
               <div className={cn("flex flex-wrap gap-2 pt-1", MOBILE_CHOICE_LIST_CLASS)}>
+                {isClaudeMcpUrl && (
+                  <p className="w-full text-sm text-muted-foreground">
+                    Allowing the link gives consent to open it. Complete authorization on the
+                    external page.
+                  </p>
+                )}
                 <Button size="sm" className={MOBILE_CHOICE_CLASS} asChild>
                   <a href={url!} target="_blank" rel="noopener noreferrer">
                     <ExternalLinkIcon className="mr-1 size-3.5" />
                     Open approval page
                   </a>
                 </Button>
+                {isClaudeMcpUrl && (
+                  <>
+                    <Button size="sm" variant="outline" onClick={() => submitBinary("accept")}>
+                      Allow link
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => submitBinary("decline")}>
+                      Decline
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => submit(elicitationId, "cancel")}
+                    >
+                      Cancel
+                    </Button>
+                  </>
+                )}
               </div>
             ) : isSchemaForm ? (
               <ElicitationSchemaForm
