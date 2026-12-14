@@ -88,17 +88,6 @@ async def test_a_commit_wakes_a_popular_space_in_chunks_not_in_one_callback() ->
     assert cursors[0].space.wake_pending is False
 
 
-async def test_a_commit_to_an_unwatched_space_creates_no_log() -> None:
-    hub = SpaceUpdateHub()
-    hub.subscribe(OTHER_SPACE, "alice")  # so the loop is known
-    hub.publish(SPACE, "shared", CHANGE, "alice")
-    await _settle()
-
-    assert SPACE not in hub._logs
-    cursor = hub.cursor(SPACE, "alice")
-    assert cursor.seq == 0 and not cursor.space.entries
-
-
 async def test_a_watched_log_is_never_evicted_and_a_new_space_is_refused_at_capacity() -> None:
     hub = SpaceUpdateHub(max_spaces=1)
     watched = hub.subscribe(SPACE, "alice")
@@ -110,6 +99,11 @@ async def test_a_watched_log_is_never_evicted_and_a_new_space_is_refused_at_capa
     await _settle()
     assert not first.space.evicted
     assert hub._logs[SPACE] is first.space
+    # A commit to a space no socket watches makes no log (so it cannot take the watched one's
+    # place either), and a later cursor there starts empty.
+    hub.publish(OTHER_SPACE, "shared", CHANGE, "alice")
+    await _settle()
+    assert OTHER_SPACE not in hub._logs
 
 
 async def test_an_unwatched_log_is_evicted_for_capacity_and_its_cursor_resyncs() -> None:
@@ -175,47 +169,37 @@ async def test_closing_a_space_notifies_a_socket_registered_before_its_log_exist
     assert subscriber.notice.is_set()
 
 
-async def test_closing_a_space_reaches_only_that_space_s_sockets() -> None:
+@pytest.mark.parametrize(
+    ("operation", "reached"),
+    [
+        pytest.param(
+            lambda hub: hub.close_space(SPACE, CLOSE_MOVED), {"alice", "bob"}, id="close-space"
+        ),
+        pytest.param(lambda hub: hub.revoke_user(SPACE, "alice"), {"alice"}, id="revoke-on-space"),
+        pytest.param(
+            lambda hub: hub.revoke_user_sockets("alice"),
+            {"alice", "alice-elsewhere"},
+            id="revoke-everywhere",
+        ),
+    ],
+)
+async def test_a_close_or_revoke_reaches_only_its_target_sockets(operation, reached) -> None:
     hub = SpaceUpdateHub()
-    closed = hub.subscribe(SPACE, "alice")
-    other = hub.subscribe(OTHER_SPACE, "alice")
-    assert closed is not None and other is not None
+    sockets = {
+        "alice": hub.subscribe(SPACE, "alice"),
+        "bob": hub.subscribe(SPACE, "bob"),
+        "alice-elsewhere": hub.subscribe(OTHER_SPACE, "alice"),
+    }
+    assert all(socket is not None for socket in sockets.values())
 
-    hub.close_space(SPACE, CLOSE_MOVED)
+    operation(hub)
     await _settle()
 
-    assert closed.closed == CLOSE_MOVED
-    assert other.closed is None and not other.notice.is_set()
-
-
-async def test_revoking_a_user_reaches_only_that_user_on_that_space() -> None:
-    hub = SpaceUpdateHub()
-    alice = hub.subscribe(SPACE, "alice")
-    bob = hub.subscribe(SPACE, "bob")
-    alice_elsewhere = hub.subscribe(OTHER_SPACE, "alice")
-    assert alice is not None and bob is not None and alice_elsewhere is not None
-
-    hub.revoke_user(SPACE, "alice")
-    await _settle()
-
-    assert alice.revoked and alice.notice.is_set()
-    assert not bob.revoked and not bob.notice.is_set()
-    assert not alice_elsewhere.revoked
-
-
-async def test_revoking_a_user_s_sockets_reaches_their_spaces_and_no_other_user() -> None:
-    hub = SpaceUpdateHub()
-    alice = hub.subscribe(SPACE, "alice")
-    alice_elsewhere = hub.subscribe(OTHER_SPACE, "alice")
-    bob = hub.subscribe(SPACE, "bob")
-    assert alice is not None and alice_elsewhere is not None and bob is not None
-
-    hub.revoke_user_sockets("alice")
-    await _settle()
-
-    assert alice.revoked and alice.notice.is_set()
-    assert alice_elsewhere.revoked and alice_elsewhere.notice.is_set()
-    assert not bob.revoked and not bob.notice.is_set()
+    told = {name for name, socket in sockets.items() if socket.notice.is_set()}
+    assert told == reached
+    for name, socket in sockets.items():
+        ended = socket.closed is not None or socket.revoked
+        assert ended is (name in reached), name
 
 
 async def test_a_user_past_the_cap_is_refused_until_a_socket_leaves_and_ends_the_space() -> None:

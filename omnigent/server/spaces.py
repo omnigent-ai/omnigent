@@ -23,7 +23,7 @@ import logging
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -287,13 +287,9 @@ class _OwnerDecision:
 
 # How long a socket waits after a change before it sends the frame, so a burst is one frame.
 SPACE_UPDATES_COALESCE_SECONDS = 0.25
-# Keepalive interval; a heartbeat does no store I/O.
+# Keepalive interval, and the socket's only recurring timer. A heartbeat does no store I/O; it
+# also re-reads the feature flag, which has no change notification, and wakes a readiness wait.
 SPACE_UPDATES_HEARTBEAT_SECONDS = 30.0
-# How often a socket re-reads the feature flag, so it closes soon after the flag turns off.
-SPACE_UPDATES_FLAG_CHECK_SECONDS = 1.0
-# How often a socket waiting on readiness re-checks it. A waiting socket costs one such in-memory
-# check per interval, plus the flag watcher above: no store I/O, no timer while the feature is off.
-SPACE_UPDATES_READY_CHECK_SECONDS = 0.25
 # How long a socket may stay open before it is closed with 4409 and re-authenticated as a new
 # subscriber, so an access change this process never sees is bounded in time. Each socket's
 # lifetime is spread by up to the jitter below, so sockets do not all reconnect at once.
@@ -324,6 +320,23 @@ class _Close(Exception):
         super().__init__(code)
         self.code = code
         self.reason = reason
+
+
+def _client_message(raw: str) -> dict[str, Any] | None:
+    """A client frame as an object, or ``None`` for one that is not (it is ignored).
+
+    :raises _Close: 1009 for a frame over :data:`SPACE_UPDATES_MAX_MESSAGE_BYTES`.
+    """
+    # Characters bound bytes from below, so the encode runs only on a short message.
+    if len(raw) > SPACE_UPDATES_MAX_MESSAGE_BYTES or (
+        len(raw.encode()) > SPACE_UPDATES_MAX_MESSAGE_BYTES
+    ):
+        raise _Close(1009)
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        return None
+    return message if isinstance(message, dict) else None
 
 
 def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]]]:
@@ -728,6 +741,37 @@ def _limit(request: Request, default: int) -> int:
 SPACE_OWNERSHIP_CHANGES_PER_CALLBACK = 64
 
 
+class _SpaceSignals:
+    """Per-space events a waiting socket sleeps on, set when something that decides whether the
+    space is ready for a snapshot changes. Loop only; an entry lives while a socket waits on it."""
+
+    def __init__(self) -> None:
+        self._events: dict[str, asyncio.Event] = {}
+        self._waiting: dict[str, int] = {}
+
+    def signal(self, space_id: str) -> None:
+        event = self._events.pop(space_id, None)
+        if event is not None:
+            event.set()
+
+    @contextlib.contextmanager
+    def waiting(self, space_id: str) -> Iterator[asyncio.Event]:
+        event = self._events.get(space_id)
+        if event is None:
+            event = self._events[space_id] = asyncio.Event()
+        self._waiting[space_id] = self._waiting.get(space_id, 0) + 1
+        try:
+            yield event
+        finally:
+            left = self._waiting[space_id] - 1
+            if left:
+                self._waiting[space_id] = left
+            else:
+                del self._waiting[space_id]
+                if self._events.get(space_id) is event:
+                    del self._events[space_id]
+
+
 class _OwnershipInbox:
     """Ownership changes posted from any thread, applied on the event loop in bounded batches.
 
@@ -935,6 +979,8 @@ def create_spaces_router(
     clock = time.monotonic
     # Spaces with an uncached request in flight. Only the event loop reads or changes this count.
     uncached_requests: dict[str, int] = {}
+    # What a socket waiting for its space to be ready sleeps on (see _until_warm).
+    readiness = _SpaceSignals()
 
     def _track_uncached(space_id: str) -> Callable[[], Awaitable[None]]:
         """Count an uncached request on *space_id* until its release runs: the cache then drops
@@ -964,6 +1010,7 @@ def create_spaces_router(
             uncached_requests[space_id] = remaining
         else:
             uncached_requests.pop(space_id, None)
+            readiness.signal(space_id)  # a socket waiting for its writes to end may go on
 
     def _effective_epoch(enabled: bool) -> int | None:
         """The cache epoch this request should serve under: 0 while the feature is off. With the
@@ -1231,6 +1278,8 @@ def create_spaces_router(
                     done.set_exception(error)
                 else:
                     done.set_result(retired)
+        # Whatever changed decides whether a socket waiting on this space may snapshot it now.
+        readiness.signal(change[1])
 
     def _start_catch_up(space_id: str, generation: int) -> Awaitable[bool]:
         """Reset a newly owned space's cache, so its first read after the grace reads the store.
@@ -2043,8 +2092,10 @@ def create_spaces_router(
         Close codes: 4404 when the feature is off, or the space is unknown or unreadable to a
         new subscriber, 4403 when an established subscription's read access ends, 4409 when this
         process loses the space (reconnect with the routing key), and 4429 past the per-viewer
-        socket cap. Revoking a grant or changing the share mode revokes only the viewers who
-        can no longer read the space; other sockets stay connected. Every socket is also closed
+        socket cap. Revoking a grant revokes only the viewers who can no longer read the space;
+        other sockets stay connected. A publish reconnects the space's sockets (the new
+        revision's capabilities decide), and ending an account or its sessions closes that
+        account's sockets on this process. Every socket is also closed
         with 4409 after a bounded lifetime (ten minutes by default, spread by up to a minute),
         so its viewer is re-checked as a new subscriber: an access change this process never
         sees is bounded by that lifetime.
@@ -2129,36 +2180,52 @@ def create_spaces_router(
         if change is not None:
             _apply(change)
 
-    async def _until_warm(app_id: str, feature_on: Callable[[], bool]) -> SpaceCache | None:
+    async def _until_warm(
+        app_id: str, feature_on: Callable[[], bool], tick: asyncio.Event
+    ) -> SpaceCache | None:
         """Waits until this process may snapshot the space for a stream, then returns its cache.
 
         A snapshot needs ownership known and held, and the acquisition grace over — for a
         provider without a cache epoch too, since a former owner's in-flight write may commit
         after an earlier snapshot and reach only its own hub. The flag warm-up and a pending
-        catch-up are waited out as well. Checks the feature live at each step, so a snapshot or
-        catch-up stops once it is off.
+        catch-up are waited out as well. Nothing polls: a wait ends when the space's ownership
+        or catch-up changes, its last uncached request ends, a known deadline (the grace's or
+        the warm-up's end) passes, or the socket's heartbeat *tick*s, which also covers changes
+        no event reports (a provider's answer, the flag). The feature is checked at each step.
         """
         _socket_entered_loop(app_id)
+
+        async def until_changed(deadline: float | None = None) -> None:
+            with readiness.waiting(app_id) as changed:
+                timeout = None if deadline is None else max(0.0, deadline - clock())
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(_wait_for(changed, tick), timeout)
+            tick.clear()
+
         while True:
             if not feature_on():
                 raise _Close(4404)
             owns = ownership.owns(app_id)
             if owns is False:
                 raise _Close(CLOSE_MOVED)
+            if owns is None:
+                # Ownership may still settle to this process.
+                await until_changed()
+                continue
             acquired = acquired_at.get(app_id)
-            if owns is None or (
-                acquired is not None
-                and (clock() - acquired[1] < owner_grace_seconds or app_id in catching_up)
-            ):
-                # Ownership may still settle to this process, or a former owner's write may
-                # still commit; a snapshot taken now could miss either.
-                await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
+            if acquired is not None and app_id in catching_up:
+                # A catch-up is under way; its report wakes this wait.
+                await until_changed()
+                continue
+            if acquired is not None and clock() - acquired[1] < owner_grace_seconds:
+                # A former owner's write may still commit; a snapshot taken now could miss it.
+                await until_changed(acquired[1] + owner_grace_seconds)
                 continue
             if uncached_requests.get(app_id):
                 # An admitted write may still commit without a publisher — one admitted
                 # before the feature turned on carries none — whatever this provider's
                 # cache eligibility: a snapshot beside it would miss it.
-                await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
+                await until_changed()
                 continue
             decision = _decide(True, app_id)
             if decision.routing_key is not None:
@@ -2176,21 +2243,15 @@ def create_spaces_router(
                 # this socket is cancelled first, so the reservation is never stranded.
                 if await decision.catch_up(app_id):
                     return decision.cache
-                await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
-                continue
+                continue  # the acquisition it was for has ended: decide again
             if decision.flag_warming:
-                # The warm-up's end is known, so this waits until it instead of re-checking.
+                # The warm-up's end is known: the wait ends there at the latest.
                 started = flag_on_since[0]
-                remaining = warmup_seconds - (clock() - started) if started is not None else 0.0
-                await asyncio.sleep(max(remaining, SPACE_UPDATES_READY_CHECK_SECONDS))
+                await until_changed(started + warmup_seconds if started is not None else None)
                 continue
-            if decision.unknown:
-                # Ownership moved under the decision; wait until it is known again.
-                await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
-                continue
-            if not decision.warming:
+            if not decision.unknown and not decision.warming:
                 return decision.cache
-            await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
+            await until_changed()
 
     async def _snapshot_of(
         app_id: str,
@@ -2306,6 +2367,8 @@ def create_spaces_router(
             "generation": 0,
         }
         wake = asyncio.Event()
+        # Set by each heartbeat: a readiness wait wakes to re-check what no event reports.
+        tick = asyncio.Event()
 
         async def send(frame: dict[str, Any]) -> None:
             # Encoded off the loop: a snapshot can be hundreds of kilobytes.
@@ -2391,7 +2454,7 @@ def create_spaces_router(
             collections = list(state["collections"])
 
             async def load() -> tuple[dict[str, Any], Cursor]:
-                cache = await _until_warm(app_id, feature_on)
+                cache = await _until_warm(app_id, feature_on, tick)
                 return await _snapshot_of(
                     app_id,
                     viewer,
@@ -2443,17 +2506,8 @@ def create_spaces_router(
 
         async def reader() -> None:
             while True:
-                raw = await websocket.receive_text()
-                # Characters bound bytes from below, so the encode runs only on a short message.
-                if len(raw) > SPACE_UPDATES_MAX_MESSAGE_BYTES or (
-                    len(raw.encode()) > SPACE_UPDATES_MAX_MESSAGE_BYTES
-                ):
-                    raise _Close(1009)
-                try:
-                    message = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(message, dict):
+                message = _client_message(await websocket.receive_text())
+                if message is None:
                     continue
                 if message.get("type") == "unsubscribe":
                     state.update(
@@ -2482,6 +2536,8 @@ def create_spaces_router(
         async def sender() -> None:
             while True:
                 await honor_notice()
+                if not feature_on():
+                    raise _Close(4404)  # seen at a wake; an idle socket sees it at a heartbeat
                 if state["revision_id"] is None:
                     wake.clear()
                     await _wait_for(wake, subscriber.notice)
@@ -2526,6 +2582,11 @@ def create_spaces_router(
                     for log in (cursor.space, cursor.viewer)
                     for event in _entries_after(log, cursor.seq)
                 ]
+                if not batch:
+                    # Another viewer's own change woke the space: nothing here is this viewer's,
+                    # so the cursor moves on without a worker hop.
+                    state["cursor"] = Cursor(space=cursor.space, viewer=cursor.viewer, seq=head)
+                    continue
                 # The batch belongs to this subscription: a replace or unsubscribe that
                 # lands during the awaits below retires the batch instead of indexing the
                 # new set with the old collection names.
@@ -2611,18 +2672,14 @@ def create_spaces_router(
                 )
 
         async def keepalive() -> None:
+            # The socket's one recurring timer. The flag has no change notification, so each
+            # heartbeat re-reads it, and wakes a readiness wait to re-check what no event reports.
             while True:
                 await asyncio.sleep(SPACE_UPDATES_HEARTBEAT_SECONDS)
-                await send({"type": "heartbeat"})
-
-        async def flag_watch() -> None:
-            while True:
-                await asyncio.sleep(SPACE_UPDATES_FLAG_CHECK_SECONDS)
-                if not (
-                    spaces_enabled(websocket.app.state)
-                    and space_owner_cache_enabled(websocket.app.state)
-                ):
+                if not feature_on():
                     raise _Close(4404)
+                tick.set()
+                await send({"type": "heartbeat"})
 
         async def expire() -> None:
             # No process sees every access change; the bound makes the client reconnect and
@@ -2632,9 +2689,7 @@ def create_spaces_router(
             )
             raise _Close(CLOSE_MOVED)
 
-        tasks = [
-            asyncio.create_task(run()) for run in (reader, sender, keepalive, flag_watch, expire)
-        ]
+        tasks = [asyncio.create_task(run()) for run in (reader, sender, keepalive, expire)]
         done: set[asyncio.Task[Any]] = set()
         try:
             done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
