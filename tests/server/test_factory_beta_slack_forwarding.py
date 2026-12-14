@@ -1095,21 +1095,34 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lead", ["idle-terminal", "starting", "unstartable", "archived"])
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "idle-terminal",
+        "starting",
+        "managed-starting",
+        "waking",
+        "wake-fails",
+        "unstartable",
+        "archived",
+    ],
+)
 async def test_a_forward_reaches_the_lead_as_a_persons_message_would(
     manager: Any, monkeypatch: pytest.MonkeyPatch, lead: str
 ) -> None:
     """A forward sets up an idle terminal Lead, and reaches a starting one once it's up. A Lead
     that's starting, archived or can't start refuses it, audited and unsaved, for a retry."""
     from omnigent.factory.beta.store import day_of
+    from omnigent.server import managed_hosts
     from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.conversation_store import STARTUP_LABEL
 
     env, sent = manager, []
     runner = _fake_runner(monkeypatch, sent)
     if lead in ("idle-terminal", "unstartable"):
         env.conversations.update_conversation(env.router, harness_override="claude-native")
-    if lead == "unstartable":
+    if lead in ("unstartable", "managed-starting"):
 
         async def no_runner(*_: Any, **__: Any) -> None:
             return None
@@ -1119,15 +1132,42 @@ async def test_a_forward_reaches_the_lead_as_a_persons_message_would(
         monkeypatch.setattr(sessions, "_HOST_RECONNECT_GRACE_S", 0.05)
         monkeypatch.setattr(sessions, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.05)
         env.conversations.set_host_id(env.router, uuid.uuid4().hex, workspace="/home/owner")
+    if lead == "managed-starting":
+        # The Lead's managed sandbox is still being provisioned, and the forward doesn't wait.
+        env.conversations.set_host_id(env.router, None)
+        env.app.state.managed_launches.begin(env.router)
+    elif lead in ("waking", "wake-fails"):
+
+        def sandbox_status(*_: Any) -> bool:
+            if lead == "wake-fails":
+                raise RuntimeError("The sandbox provider is unavailable")
+            return False  # Paused: the wake starts in the background.
+
+        async def resume_slowly(*_: Any, **__: Any) -> None:
+            await asyncio.sleep(60)  # The provider takes longer than the watcher waits.
+
+        monkeypatch.setattr(managed_hosts, "resume_managed_host", resume_slowly)
+        monkeypatch.setattr(
+            env.app.state.host_registry, "deregister", lambda *_: None, raising=False
+        )
+        monkeypatch.setattr(env.app.state, "sandbox_config", object(), raising=False)
+        monkeypatch.setattr(orchestration, "host_resume_supported", lambda *_: True)
+        monkeypatch.setattr(orchestration, "host_sandbox_is_running", sandbox_status)
+        managed = uuid.uuid4().hex
+        env.app.state.host_store.reserve_sandbox_host(
+            host_id=managed, name="lead-sandbox", user_id=ALICE, provider="example"
+        )
+        env.conversations.set_host_id(env.router, managed, workspace="/home/owner")
     elif lead == "starting":
         env.conversations.set_labels(env.router, {STARTUP_LABEL: "pending"})
     elif lead == "archived":
         env.conversations.update_conversation(env.router, archived=True)
     event = {"type": "session_message", "data": {"message": "Please investigate."}}
     try:
-        response = await env.client.post(
-            "/v1/sessions/lead/events", headers=env.headers, json=event
-        )
+        async with asyncio.timeout(10):
+            response = await env.client.post(
+                "/v1/sessions/lead/events", headers=env.headers, json=event
+            )
         if lead != "idle-terminal":
             assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
             today = day_of(time.time())

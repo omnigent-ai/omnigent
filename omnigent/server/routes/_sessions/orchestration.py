@@ -6263,6 +6263,7 @@ async def _maybe_relaunch_managed_sandbox(
     request: Any = None,
     keyed_wake: bool | None = None,
     unattended: bool = False,
+    wait_for_launch: bool = True,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -6297,6 +6298,8 @@ async def _maybe_relaunch_managed_sandbox(
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
+    :param wait_for_launch: ``False`` raises ``runner_unavailable`` instead of waiting
+        for a launch still running, for a sender that retries later.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
@@ -6375,6 +6378,11 @@ async def _maybe_relaunch_managed_sandbox(
             )
         launch = tracker.get(session_id)
     if launch is not None:
+        if not wait_for_launch and not launch.settled.is_set():
+            raise OmnigentError(
+                "The session's sandbox is still starting; retry shortly.",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
         await _await_settled_managed_launch(launch)
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
@@ -6571,6 +6579,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     unattended: bool = False,
+    wait_for_launch: bool = True,
 ) -> bool:
     """
     Wake a resumable managed host whose persisted liveness has gone stale.
@@ -6588,6 +6597,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param unattended: Whether no user is waiting on the wake; see
         :func:`_maybe_relaunch_managed_sandbox`.
+    :param wait_for_launch: See :func:`_maybe_relaunch_managed_sandbox`.
     :returns: ``True`` when a managed wake ran and settled.
     """
     host_store = getattr(app_state, "host_store", None)
@@ -6658,6 +6668,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         conversation_store=conversation_store,
         keyed_wake=_managed_wake_is_keyed(conv, request),
         unattended=unattended,
+        wait_for_launch=wait_for_launch,
     )
 
 
@@ -7619,6 +7630,7 @@ async def _ensure_runner_session_initialized(
     *,
     suppress_recovery_turn: bool = False,
     require_success: bool = False,
+    raise_on_failure: bool = False,
     trigger: str = "session_ensure",
 ) -> bool:
     """
@@ -7670,6 +7682,8 @@ async def _ensure_runner_session_initialized(
         finishes.
     :param require_success: Raise ``runner_unavailable`` when the handshake
         fails instead of using the message path's best-effort fallback.
+    :param raise_on_failure: Raise as *require_success* does, but leave descendant
+        restoration scheduled, for a sender that retries instead of waiting.
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
@@ -7708,7 +7722,7 @@ async def _ensure_runner_session_initialized(
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.
-            if require_success or conv.inference_snapshot is not None:
+            if require_success or raise_on_failure or conv.inference_snapshot is not None:
                 raise _agent_removed()
             return False
         if not runner_inference_verified(conv, resp):
@@ -7729,7 +7743,7 @@ async def _ensure_runner_session_initialized(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        if require_success or conv.inference_snapshot is not None:
+        if require_success or raise_on_failure or conv.inference_snapshot is not None:
             raise OmnigentError(
                 "The recovered runner did not finish session initialization.",
                 code=ErrorCode.RUNNER_UNAVAILABLE,

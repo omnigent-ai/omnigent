@@ -2274,9 +2274,14 @@ def register_events_routes(
             """Run a start a person's message would wait on, refusing a forward it fails."""
             try:
                 return await attempt
+            except WrongReplicaError:
+                raise  # The sender re-addresses the replica that holds the host.
             except OmnigentError as error:
-                if error.code == ErrorCode.RUNNER_UNAVAILABLE:
+                if error.http_status >= 500:
                     await refuse_forwarding_unavailable()
+                raise
+            except Exception:
+                await refuse_forwarding_unavailable()
                 raise
 
         async def wait_for_startup(current: Conversation) -> dict[str, Any] | None:
@@ -3970,6 +3975,7 @@ def register_events_routes(
                 conversation_store=conversation_store,
                 request=request,
                 unattended=forwarding_source_id is not None,
+                wait_for_launch=forwarding_source_id is None,
             )
         ):
             # A resumable managed wake may have re-launched the runner and
@@ -4183,6 +4189,7 @@ def register_events_routes(
                             conversation_store=conversation_store,
                             request=request,
                             unattended=forwarding_source_id is not None,
+                            wait_for_launch=forwarding_source_id is None,
                         )
                     ):
                         conv_after_relaunch = await asyncio.to_thread(
@@ -4641,7 +4648,7 @@ def register_events_routes(
                     initializer=initializer,
                     suppress_recovery_turn=True,
                     # A forward is refused for a retry, not saved as a failed turn.
-                    require_success=forwarding_source_id is not None,
+                    raise_on_failure=forwarding_source_id is not None,
                     trigger="web_message",
                 )
             )
