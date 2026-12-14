@@ -12021,6 +12021,53 @@ async def test_retry_session_keeps_error_actionable_when_runner_is_unavailable(
     assert snapshot.json()["items"] == []
 
 
+async def test_retry_session_names_an_almost_full_host_disk_when_runner_init_fails(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reconnect says to free disk space when the runner fails to start on a full host."""
+    import time
+
+    from omnigent.host.frames import HostDiskStatusFrame, HostDiskVolume
+    from omnigent.server.routes.sessions import routes_events
+
+    host_id = "4c2f1e0b9a8d7c6b5a4f3e2d1c0b9a8d"
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(session["id"], host_id=host_id, workspace="/tmp/disk-full")
+    store.replace_runner_id(session["id"], "disk-full-runner")
+    host = app.state.host_registry.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="disk-host"),
+        owner="owner@example.com",
+    )
+    host.disk_status = HostDiskStatusFrame(
+        [HostDiskVolume(path="/home", free_bytes=20 * 1024**2, total_bytes=1650 * 1024**3)]
+    )
+    host.disk_checked_at = time.time()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
+        base_url="http://runner",
+    ) as runner:
+        monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=runner))
+        monkeypatch.setattr(app.state, "host_session_recoverer", Mock(), raising=False)
+        response = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={"type": "retry_session", "data": {}},
+        )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["message"] == (
+        "The recovered runner did not finish session initialization. The host's disk is "
+        "almost full (20 MB free on /home), which can stop Omnigent from refreshing "
+        "credentials and saving session state. Free up disk space on the host, then try again."
+    )
+
+
 @pytest.mark.parametrize(
     "failure_mode",
     [

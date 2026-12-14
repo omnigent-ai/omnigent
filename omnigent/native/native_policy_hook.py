@@ -511,6 +511,26 @@ def evaluation_response_to_hook_output(
     return None
 
 
+def _host_disk_full_note() -> str | None:
+    try:
+        # Loaded only when a verdict is unavailable, keeping the hook's normal import light.
+        from omnigent.host.disk_status import disk_full_message, host_disk_paths, read_disk_volumes
+
+        return disk_full_message(read_disk_volumes(host_disk_paths()))
+    except Exception:  # noqa: BLE001 — the note is advisory; the fail-closed output must not fail
+        return None
+
+
+def _unavailable_reason(reason: str, detail: str | None) -> str:
+    """*reason* plus a note when the host's disk is almost full, then *detail* if given."""
+    parts = [reason]
+    if disk_note := _host_disk_full_note():
+        parts.append(disk_note)
+    if detail:
+        parts.append(f"Detail: {detail}")
+    return " ".join(parts)
+
+
 def fail_closed_hook_output(
     hook_event: str, detail: str | None = None
 ) -> dict[str, object] | None:
@@ -543,6 +563,9 @@ def fail_closed_hook_output(
       OPEN → ``None``. By the result phase the tool has already executed, so
       denying would only block an already-incurred side effect.
 
+    The reason also says so when the host's disk is almost full, since a full
+    disk stops credentials from being refreshed and looks like an auth failure.
+
     :param hook_event: Hook event name, e.g. ``"PreToolUse"``.
     :param detail: Optional short diagnostic string appended to the reason
         shown in the UI, e.g. a reauth failure message from
@@ -552,26 +575,18 @@ def fail_closed_hook_output(
         ``PreToolUse``; a ``decision: "block"`` output for
         ``UserPromptSubmit``; ``None`` for every other event (fail open).
     """
-    tool_reason = (
-        f"{_EVAL_UNAVAILABLE_REASON} Detail: {detail}" if detail else _EVAL_UNAVAILABLE_REASON
-    )
-    request_reason = (
-        f"{_EVAL_UNAVAILABLE_REQUEST_REASON} Detail: {detail}"
-        if detail
-        else _EVAL_UNAVAILABLE_REQUEST_REASON
-    )
     if hook_event == _PRE_TOOL_USE:
         return {
             "hookSpecificOutput": {
                 "hookEventName": _PRE_TOOL_USE,
                 "permissionDecision": "deny",
-                "permissionDecisionReason": tool_reason,
+                "permissionDecisionReason": _unavailable_reason(_EVAL_UNAVAILABLE_REASON, detail),
             },
         }
     if hook_event == _USER_PROMPT_SUBMIT:
         return {
             "decision": "block",
-            "reason": request_reason,
+            "reason": _unavailable_reason(_EVAL_UNAVAILABLE_REQUEST_REASON, detail),
         }
     return None
 
@@ -637,16 +652,13 @@ def fail_ask_hook_output(hook_event: str, detail: str | None = None) -> dict[str
     if hook_event == _PRE_TOOL_USE:
         if policy_unavailable_action() == "deny":
             return fail_closed_hook_output(hook_event, detail)
-        ask_reason = (
-            f"{_EVAL_UNAVAILABLE_ASK_REASON} Detail: {detail}"
-            if detail
-            else _EVAL_UNAVAILABLE_ASK_REASON
-        )
         return {
             "hookSpecificOutput": {
                 "hookEventName": _PRE_TOOL_USE,
                 "permissionDecision": "ask",
-                "permissionDecisionReason": ask_reason,
+                "permissionDecisionReason": _unavailable_reason(
+                    _EVAL_UNAVAILABLE_ASK_REASON, detail
+                ),
             },
         }
     return fail_closed_hook_output(hook_event, detail)

@@ -42,11 +42,29 @@ def format_size(size: int) -> str:
     return f"{size / _GIB:.0f} GB" if size >= _GIB else f"{size / 1024**2:.0f} MB"
 
 
+def disk_full_message(volumes: Iterable[HostDiskVolume]) -> str | None:
+    """A note telling people to free space when one of *volumes* is almost full, else ``None``."""
+    critical = [v for v in volumes if disk_level(v.free_bytes, v.total_bytes) == DISK_CRITICAL]
+    if not critical:
+        return None
+    fullest = min(critical, key=lambda volume: volume.free_bytes)
+    return (
+        f"The host's disk is almost full ({format_size(fullest.free_bytes)} free on "
+        f"{fullest.path}), which can stop Omnigent from refreshing credentials and saving "
+        "session state. Free up disk space on the host, then try again."
+    )
+
+
 def host_disk_paths() -> list[Path]:
     """The host's home, data and temp directories: where worktrees, logs and builds land."""
     from omnigent.process_logging import data_dir
 
-    return [Path.home(), data_dir(), Path(tempfile.gettempdir())]
+    paths = [Path.home(), data_dir()]
+    try:
+        paths.append(Path(tempfile.gettempdir()))
+    except OSError:  # Finding the temp directory writes a probe file, which a full disk refuses.
+        _logger.debug("No temp directory for disk status", exc_info=True)
+    return paths
 
 
 def _mount_point(path: Path) -> Path:

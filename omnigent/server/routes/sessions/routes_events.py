@@ -1002,6 +1002,7 @@ async def _recover_retry_session(
         suppress_recovery_turn=was_connected or bool(saved_inputs),
         require_success=True,
         trigger="retry_session",
+        host_registry=getattr(request.app.state, "host_registry", None),
     )
 
     if await _NativeTerminalCheck()(conv):
@@ -2594,6 +2595,7 @@ def register_events_routes(
                 initializer=getattr(_app_state, "runner_session_initializer", None),
                 suppress_recovery_turn=True,
                 trigger="native_control",
+                host_registry=getattr(_app_state, "host_registry", None),
             )
             await _ensure_runner_relay_ready(
                 session_id,
@@ -4637,6 +4639,7 @@ def register_events_routes(
                 initializer=initializer,
                 suppress_recovery_turn=True,
                 trigger="web_message",
+                host_registry=getattr(request.app.state, "host_registry", None),
             )
         await _ensure_runner_relay_ready(
             session_id,

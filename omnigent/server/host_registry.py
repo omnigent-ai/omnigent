@@ -41,6 +41,7 @@ from omnigent.db.account_authority import (
 from omnigent.db.db_models import InvalidUuidError, current_workspace_id, uuid_to_bytes
 from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
+from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
     HostDiskStatusFrame,
@@ -676,6 +677,14 @@ class HostConnection:
     pending_import_local: dict[str, asyncio.Queue[tuple[str, dict[str, Any]]]] = field(
         default_factory=dict,
     )
+
+    def fresh_disk_status(self) -> HostDiskStatusFrame | None:
+        """The host's latest disk report, or ``None`` when it has none or it is out of date."""
+        if self.disk_status is None or self.disk_checked_at is None:
+            return None
+        if time.time() - self.disk_checked_at > 2 * DISK_STATUS_INTERVAL_S:
+            return None
+        return self.disk_status
 
     def enqueue(self, data: str, *, app_ping_ts: int | None = None) -> None:
         """Queue a frame on the socket loop, retaining local timing metadata."""
