@@ -311,7 +311,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     """The project's mandate and stages, and the identity this session works as."""
     project = call.caller.project
     tickets.require_level(call.caller, LEVEL_READ)
-    settings = factory_settings(project.config)
+    settings = await asyncio.to_thread(factory_settings, project.config)
     mandate = settings.get("mandate")
     identity_id = (call.conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
     identity = (
@@ -641,9 +641,9 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "identity_update",
-        "Rename an identity an agent created, or change its project-specific instructions "
-        "or overrides (Manager). The Lead, the router and the reviewers are the owner's to "
-        "edit, in person. Running sessions keep the old instructions until they're "
+        "Rename an identity, or change its project-specific instructions or overrides "
+        "(Manager). The Lead, the router and the reviewers are the owner's to edit, in "
+        "person. Running sessions keep the old instructions until they're "
         "updated." + _SCOPE,
         _IdentityUpdate,
         _in_thread(identities.update_identity, "identity_id"),

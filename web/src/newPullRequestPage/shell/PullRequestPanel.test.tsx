@@ -26,6 +26,7 @@ import {
 import { toast } from "sonner";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type * as CapabilitiesModule from "@/lib/capabilities";
 
 import type * as StackReadModule from "@/pullRequestPage/usePullRequestStack";
 import type * as StackDiffModule from "@/pullRequestPage/stackDiff/usePullRequestStackDiff";
@@ -154,6 +155,12 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "alice" }));
+// The server's `github_read_budget` flag; off unless a test turns it on, as before server info loads.
+const readBudget = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  githubReadBudgetEnabled: () => readBudget.on,
+}));
 
 // The commit list reads for real; it also notes where the page's secondary reads wait now.
 
@@ -2720,6 +2727,37 @@ describe("PullRequestPanel", () => {
       expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
       expect(document.body.innerHTML).not.toContain("<b>x</b>");
       expect(document.body).not.toHaveTextContent("<b>x</b>");
+    },
+  );
+
+  it.each([1, 2])(
+    "says GitHub is rate limiting a first read, with the account picker for %i accounts",
+    (count) => {
+      readBudget.on = true;
+      onTestFinished(() => {
+        readBudget.on = false;
+      });
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = false;
+      info.pr_read = "no_answer";
+      info.pr_read_reason = "rate_limited";
+      info.rate_limited = { kind: "primary", host: "github.com" };
+      info.accounts = ["personal", "work"].slice(0, count).map((login) => ({
+        login,
+        active: login === "personal",
+        state: "success",
+        host: "github.com",
+      }));
+      info.selected_account = "personal";
+      renderPanel();
+      const emptyState = screen.getByText(
+        "GitHub is rate limiting the session’s host",
+      ).parentElement!;
+      expect(emptyState).toHaveTextContent("Pull requests load again shortly.");
+      const account = screen.queryByRole("combobox", { name: "GitHub account" });
+      if (count > 1) expect(emptyState).toContainElement(account);
+      else expect(account).toBeNull();
     },
   );
 

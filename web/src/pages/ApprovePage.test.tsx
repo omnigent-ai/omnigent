@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApprovePage } from "./ApprovePage";
 import * as identity from "@/lib/identity";
+import { resetRateLimitWindowForTests, runRateLimitRecoveries } from "@/lib/throttleWindow";
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
@@ -43,6 +44,7 @@ function renderPage(sessionId = "sess_1", elicitationId = "eli_1") {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetRateLimitWindowForTests();
 });
 
 describe("ApprovePage states", () => {
@@ -191,6 +193,53 @@ describe("ApprovePage states", () => {
     );
     renderPage();
     expect(await screen.findByText("Server error: 500")).toBeInTheDocument();
+  });
+
+  it("waits out a rate-limited load and loads again through the page's recovery", async () => {
+    // WHY: a 429 isn't the request's answer. The page keeps showing it's loading,
+    // and the page's rate-limit recovery loads it again once the limit lets it.
+    vi.mocked(identity.authenticatedFetch)
+      .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 429 }))
+      .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }));
+    renderPage();
+    await waitFor(() => expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Loading elicitation…")).toBeInTheDocument();
+    expect(screen.queryByText(/Server error/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      await runRateLimitRecoveries();
+    });
+    expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
+    // Loaded, so the recovery has nothing left to retry.
+    await act(async () => {
+      await runRateLimitRecoveries();
+    });
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the page open until the server accepts the verdict, which retries a rate limit", async () => {
+    // WHY: a rate-limited verdict is retried from this page. Until the server accepts
+    // it, closing the page would drop the retry, so the page mustn't say it's safe to.
+    let accept!: (res: Response) => void;
+    vi.mocked(identity.authenticatedFetch)
+      .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
+      .mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          accept = resolve;
+        }),
+      );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    const post = vi
+      .mocked(identity.authenticatedFetch)
+      .mock.calls.find(([, init]) => init?.method === "POST");
+    expect(post?.[1]).toMatchObject({ retryRateLimited: true });
+    expect(screen.getByText(/Keep this page open/)).toBeInTheDocument();
+    expect(screen.queryByText("You can close this page.")).not.toBeInTheDocument();
+
+    await act(async () => accept(jsonResponse({ queued: false })));
+    expect(await screen.findByText("You can close this page.")).toBeInTheDocument();
+    expect(screen.getByText("Approved")).toBeInTheDocument();
   });
 
   it("surfaces a load error when the GET rejects", async () => {

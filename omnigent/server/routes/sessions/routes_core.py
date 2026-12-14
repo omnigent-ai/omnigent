@@ -31,6 +31,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
+from starlette.websockets import WebSocketState
 
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
@@ -246,6 +247,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_cost_control_mode_override,
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
+    tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
     HOST_OFFLINE_HOLD_S,
@@ -542,6 +544,12 @@ async def _refuse_role_project_move(
         await _require_access(
             user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
         )
+    # Deleting a project archives and unfiles each family: a role session archived by this
+    # request may leave, but unfiling moves the whole family, so no other live role may.
+    if body.archived is True and not body.project_id:
+        others = [member for member in members if member.id != session_id and not member.archived]
+        await _require_role_sessions_stay(factory, project_store, others, None)
+        return members
     await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
     return members
 
@@ -2403,13 +2411,14 @@ def register_core_routes(
                     initializer = getattr(request.app.state, "runner_session_initializer", None)
                     try:
                         send = _rc.post("/v1/sessions", json=init_body, timeout=10.0)
-                        if initializer is None or not enveloped:
-                            # An id-only fallback isn't a full setup, so it isn't recorded.
-                            await send
-                        else:
+                        # An id-only fallback isn't a full setup, so it isn't recorded.
+                        if initializer is not None and enveloped:
                             # Recorded for the runner's tunnel, so recovering the parent's tree
                             # joins this setup instead of resuming the session's first turn again.
-                            await initializer.record(conv, _rc, send)
+                            send = initializer.record(conv, _rc, send)
+                        # A tunnel-backed runner client ignores httpx timeouts, so the
+                        # deadline is enforced here. A slow init goes on in the runner.
+                        await asyncio.wait_for(send, 10.0)
                     except Exception:  # The notify is best effort: it never fails the create.
                         _logger.warning(
                             "Failed to notify runner about session %s",
@@ -3687,7 +3696,9 @@ def register_core_routes(
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
                 conv_ids
             )
-            pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
+            pull_requests = _pull_requests_from_summaries(
+                batch.pull_request_summaries, batch.conversations
+            )
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
             await _settle_orphaned_running_rows(
@@ -3808,7 +3819,7 @@ def register_core_routes(
             return {}
 
     async def _pull_requests_for(
-        conv_ids: list[str],
+        conversations: list[Conversation],
     ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
         """
         Batch-fetch each session's first linked pull request in one query.
@@ -3819,27 +3830,40 @@ def register_core_routes(
         server hasn't imported, or whose first open PR is stale, are
         refreshed from their runner or host in the background.
 
-        :param conv_ids: Session ids to summarize, e.g. ``["conv_abc123"]``.
+        :param conversations: Sessions to summarize, e.g. from a list page.
         :returns: Map from session id to its first PR (or ``None``) and whether
             it is synced; the map is empty without PR storage.
         """
-        summaries = await asyncio.to_thread(_pull_request_summaries_sync, conv_ids)
-        return _pull_requests_from_summaries(summaries)
+        summaries = await asyncio.to_thread(
+            _pull_request_summaries_sync, [conv.id for conv in conversations]
+        )
+        return _pull_requests_from_summaries(summaries, conversations)
 
     def _pull_requests_from_summaries(
         summaries: dict[str, SessionSummary],
+        conversations: Sequence[Conversation],
     ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
         """Shape store summaries for list items, requesting refreshes of stale ones.
 
+        A refresh only reads from the session's runner or host, so one is
+        requested only when this replica holds that tunnel. Otherwise the
+        refresh would read the session and return, once per listed row.
+
         :param summaries: Output of :func:`_pull_request_summaries_sync`.
+        :param conversations: The sessions the summaries describe.
         :returns: Map from session id to its first PR (or ``None``) and whether
             it is synced.
         """
         now = time.time()
         if pull_request_refresher is not None:
-            for conv_id, summary in summaries.items():
-                if server_prs.needs_refresh(summary, now=now):
-                    pull_request_refresher.request(conv_id)
+            for conv in conversations:
+                summary = summaries.get(conv.id)
+                if (
+                    summary is not None
+                    and server_prs.needs_refresh(summary, now=now)
+                    and tunnel_is_local(conv, host_registry)
+                ):
+                    pull_request_refresher.request(conv.id)
         return {
             conv_id: (
                 SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
@@ -3954,7 +3978,7 @@ def register_core_routes(
                 conv_ids,
             ),
             _comments_fingerprints_for(conv_ids),
-            _pull_requests_for(conv_ids),
+            _pull_requests_for(convs),
         )
         agent_names_by_id, harnesses_by_id = agent_metadata
         pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
@@ -4353,8 +4377,16 @@ def register_core_routes(
                 "session-updates stream disconnected",
                 extra=debug_event("session_updates", phase="disconnected"),
             )
-            with contextlib.suppress(RuntimeError):
-                await websocket.close()
+            # A close to a client that already left has no receiver. When the
+            # client drops before uvicorn's legacy websockets protocol finishes
+            # its handshake, close() raises AttributeError on the missing
+            # transfer_data_task; that is teardown noise, not a failed stream.
+            if (
+                websocket.client_state != WebSocketState.DISCONNECTED
+                and websocket.application_state != WebSocketState.DISCONNECTED
+            ):
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    await websocket.close()
 
     # ── Codex-native goal controls ───────────────────────────────
 

@@ -4151,8 +4151,11 @@ def test_workflow_inserts_computed_summary_before_secret_scan_and_publication(
     gh.chmod(0o755)
     for name in ("Build review summary", "Post review comment"):
         step = next(step for step in steps if step["name"] == name)
-        script = step["run"].replace(".github/scripts/polly-review-summary.py", str(_SCRIPT))
+        script = step["run"].replace(
+            ".github/scripts/polly-review-summary.py", "__POLLY_REVIEW_SUMMARY_SCRIPT__"
+        )
         script = script.replace("/tmp/", str(tmp_path) + "/")
+        script = script.replace("__POLLY_REVIEW_SUMMARY_SCRIPT__", str(_SCRIPT))
         result = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", script],
             cwd=tmp_path,

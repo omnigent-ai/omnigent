@@ -541,6 +541,40 @@ async def test_shutdown_hands_a_profiled_launch_to_the_host_it_started(
     assert env.catalog.get_host_snapshot(host_id) == snapshot
 
 
+async def test_fire_failing_before_its_launch_settles_the_launch(env, monkeypatch, db_uri):
+    """A fire whose host read fails before the runner launch settles its launch as failed.
+
+    Nothing else settles the tracker entry on that path, so a waiting message would block
+    on a launch that can no longer finish.
+    """
+    deps, task, session_id, host_id = await _new_continue_automation(env, db_uri)
+    published: list[tuple[Any, ...]] = []
+    real_publish = sessions_routes._publish_sandbox_status
+
+    def recording_publish(*args: Any, **kwargs: Any) -> None:
+        published.append(args)
+        real_publish(*args, **kwargs)
+
+    def unreadable_host(_host_id: str) -> None:
+        raise RuntimeError("host store unavailable")
+
+    monkeypatch.setattr(sessions_routes, "_publish_sandbox_status", recording_publish)
+    monkeypatch.setattr(env.hosts, "get_host", unreadable_host)
+    conversation = env.conversations.get_conversation(session_id)
+    assert conversation is not None
+    launching = _make_managed_sandbox_start(deps)(
+        conversation, task, host_id, _STAGED_LAUNCH_ERRORS
+    )
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    with pytest.raises(RuntimeError, match="host store unavailable"):
+        await asyncio.wait_for(launching, timeout=10)
+
+    assert launch.settled.is_set()
+    assert launch.error == "managed sandbox failed to launch: host store unavailable"
+    assert any(args[1] == "failed" for args in published)
+
+
 async def test_registration_timeout_retries_a_run_whose_host_started(env, monkeypatch, db_uri):
     """
     A scheduled run whose started host misses its registration window is retried.
@@ -1645,6 +1679,8 @@ class TestProviderManagedProfiles:
                 agent_id=env.agent_id,
                 execution_target="managed_sandbox",
                 workspace=None,
+                # A failed launch checks whether the task is a Slack manager's first start.
+                prompt="Check the sandbox profile",
             ),
             uuid.uuid4().hex,
             _STAGED_LAUNCH_ERRORS,

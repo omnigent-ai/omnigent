@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from playwright.sync_api import Page, Route, expect
+from playwright.sync_api import Page, Response, Route, expect
 
 from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, run_palette_command
 from tests.e2e_ui.sessions._sidebar_helpers import choose_session_filter
@@ -94,13 +94,23 @@ def test_scope_requests_and_bounded_automatic_pagination(
     def mine():
         return [q for q in requests if q.get("visibility") == ["mine"] and "pinned" not in q]
 
+    def is_mine_sessions_response(response: Response, *, with_after: bool) -> bool:
+        if urlparse(response.url).path != "/v1/sessions":
+            return False
+        params = parse_qs(urlparse(response.url).query)
+        return (
+            params.get("visibility") == ["mine"]
+            and "pinned" not in params
+            and (("after" in params) == with_after)
+        )
+
     assert len(mine()) == 4  # Initial page and three automatic loads.
     assert sum(q.get("visibility") == ["shared"] and "pinned" not in q for q in requests) == 1
     assert sum("pinned" in q for q in requests) == 2
     assert all(q.get("limit") == ["30"] and "visibility" in q for q in requests)
     assert all(q.get("kind") != ["any"] for q in requests)
-    load_more.click()
-    page.wait_for_load_state("networkidle")
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+        load_more.click()
     assert len(mine()) == 5
     expect(load_more).to_be_visible()
 
@@ -108,36 +118,31 @@ def test_scope_requests_and_bounded_automatic_pagination(
     page.clock.pause_at(datetime.now(UTC) + timedelta(seconds=5))
     start_count = len(requests)
     for _ in range(3):
-        page.clock.fast_forward(60_000)
+        with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=False)):
+            page.clock.fast_forward(60_000)
         page.wait_for_load_state("networkidle")
     polls = requests[start_count:]
     assert sum(q.get("visibility") == ["mine"] for q in polls) == 3
     assert sum(q.get("visibility") == ["shared"] for q in polls) == 1
     assert all("after" not in q and "pinned" not in q for q in polls)
     assert all(q["limit"] == ["100"] for q in polls if q["visibility"] == ["mine"])
-    load_more.click()
-    page.wait_for_load_state("networkidle")
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+        load_more.click()
     assert mine()[-1]["after"] == [f"{150:032x}"]
 
     for _ in range(2):
-        load_more.click()
-        page.wait_for_load_state("networkidle")
+        with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+            load_more.click()
+        expect(load_more).to_be_visible()
     page.clock.run_for(100)
     start_count = len(requests)
     # An earlier networkidle event does not wait for this intercepted refresh.
-    with page.expect_response(
-        lambda response: (
-            urlparse(response.url).path == "/v1/sessions"
-            and parse_qs(urlparse(response.url).query).get("visibility") == ["mine"]
-            and "after" not in parse_qs(urlparse(response.url).query)
-            and "pinned" not in parse_qs(urlparse(response.url).query)
-        )
-    ):
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=False)):
         page.clock.fast_forward(60_000)
     assert len(requests[start_count:]) == 1
     assert requests[-1]["limit"] == ["100"]
-    load_more.click()
-    page.wait_for_load_state("networkidle")
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+        load_more.click()
     assert mine()[-1]["after"] == [f"{240:032x}"]
 
     # A manual click during refresh queues one page without consuming another click.
@@ -160,8 +165,8 @@ def test_scope_requests_and_bounded_automatic_pagination(
     expect(page.get_by_role("button", name="Loading…", exact=True)).to_be_visible()
     assert len(mine()) == start_count + 1
     hold_refresh = False
-    respond(held_refreshes.pop())
-    page.wait_for_load_state("networkidle")
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+        respond(held_refreshes.pop())
     page.clock.run_for(100)
     assert len(mine()) == start_count + 2
     assert mine()[-1]["after"] == [f"{270:032x}"]

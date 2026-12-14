@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import time
@@ -405,12 +406,7 @@ class FakeConversationStore:
         return None
 
     def update_scheduled_run_label(
-        self,
-        conversation_id: str,
-        run_id: str,
-        *,
-        action: str,
-        note_continuation: bool = False,
+        self, conversation_id: str, run_id: str, *, action: str
     ) -> None:
         from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 
@@ -4116,12 +4112,7 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
             return conv
 
         def update_scheduled_run_label(
-            self,
-            conversation_id: str,
-            run_id: str,
-            *,
-            action: Any,
-            note_continuation: bool = False,
+            self, conversation_id: str, run_id: str, *, action: Any
         ) -> None:
             if action != "begin" and failure in {"settlement_failure", "abandoned_pending"}:
                 raise RuntimeError("settlement storage unavailable")
@@ -4132,7 +4123,7 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
                     stamp_entered.set()
                     assert stamp_released.wait(10)
             SqlAlchemyConversationStore(db_uri).update_scheduled_run_label(
-                conversation_id, run_id, action=action, note_continuation=note_continuation
+                conversation_id, run_id, action=action
             )
 
     overlapping = failure.startswith("two_before_send")
@@ -4493,21 +4484,39 @@ async def test_a_sandbox_continue_never_reaches_a_runner_outside_its_sandbox(
 
 
 @pytest.mark.asyncio
-async def test_continue_dispatch_failure_records_a_failed_run() -> None:
+@pytest.mark.parametrize("failure", ["unreachable", "runner-unavailable", "unexpected"])
+async def test_continue_dispatch_failure_records_a_failed_run(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
     conv_store = _ExistingConversationStore(_continued_session())
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
 
-    async def _launch(conv: Any, task: Any) -> None:
-        raise RuntimeError("runner never came up")
+    error = {
+        "unreachable": fire_mod._SessionUnreachableError("no runner can be reached or woken"),
+        "runner-unavailable": OmnigentError(
+            "runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+        ),
+        "unexpected": RuntimeError("runner never came up"),
+    }[failure]
 
-    await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
-        0, "task_1"
-    )
-    await _drain()
+    async def _launch(conv: Any, task: Any) -> None:
+        raise error
+
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
+            0, "task_1"
+        )
+        await _drain()
 
     assert [(run["status"], run["error_code"], run["conversation_id"]) for run in store.runs] == [
         ("failed", "launch_failed", "conv_prev")
     ]
+    records = [record for record in caplog.records if record.name == fire_mod._logger.name]
+    expected_level = logging.ERROR if failure == "unexpected" else logging.WARNING
+    assert [record.levelno for record in records] == [expected_level]
+    assert (records[0].exc_info is not None) == (failure == "unexpected")
 
 
 # Whether a runner that never connected makes its startup ``rate_limited``, by the
