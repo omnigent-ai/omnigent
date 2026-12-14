@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from omnigent.stores.space_store import NotFound, SpaceFiles
 from omnigent.stores.space_store import deadline as deadline_module
 from omnigent.stores.space_store import local as local_module
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
@@ -23,56 +24,63 @@ def _files(tmp_path: Path) -> LocalSpaceFiles:
     return LocalSpaceFiles(tmp_path / "space", tmp_path / "tmp")
 
 
-CREATE_FENCE_GRID = [
-    # (fence seconds, ownership answer, refusal reason or None when the create goes through)
-    pytest.param(60.0, lambda: True, None, id="inside-deadline-owned"),
-    pytest.param(-1.0, lambda: True, "deadline", id="past-deadline"),
+def _stored(files: SpaceFiles, path: str) -> bool:
+    try:
+        files.read_json(path)
+    except NotFound:
+        return False
+    return True
+
+
+FENCE_STATES = [
+    # (fence seconds, ownership answer, refusal reason or None when the write commits)
+    pytest.param(60.0, lambda: True, None, id="owned-inside-its-deadline"),
+    pytest.param(-1.0, lambda: True, "deadline", id="past-its-deadline"),
     pytest.param(60.0, lambda: False, "moved", id="ownership-moved"),
     pytest.param(60.0, lambda: None, "ownership_unknown", id="ownership-unknown"),
 ]
 
 
-@pytest.mark.parametrize(("seconds", "owned", "refusal"), CREATE_FENCE_GRID)
-def test_a_create_is_refused_only_past_its_deadline_or_without_confirmed_ownership(
-    tmp_path: Path, seconds: float | None, owned, refusal: str | None
+@pytest.mark.parametrize("operation", ["create", "rename", "delete", "delete_tree"])
+@pytest.mark.parametrize(("seconds", "owned", "refusal"), FENCE_STATES)
+def test_a_storage_write_commits_only_inside_its_deadline_with_ownership_confirmed(
+    tmp_path: Path, operation: str, seconds: float, owned, refusal: str | None
 ) -> None:
-    files = _files(tmp_path)
-    if refusal is None:
-        with write_fence(seconds, owned):
-            files.create_json("a.json", {"x": 1})
-    else:
-        with write_fence(seconds, owned), pytest.raises(WriteDeadlineExceeded) as refused:
-            files.create_json("a.json", {"x": 1})
-        assert refused.value.reason == refusal
-
-    assert (tmp_path / "space" / "a.json").exists() is (refusal is None)
-    assert list((tmp_path / "tmp").iterdir()) == []
-
-
-@pytest.mark.parametrize(
-    ("seconds", "owned", "refused", "name"),
-    [
-        (-1.0, None, True, "Board"),
-        (60.0, False, True, "Board"),
-        (60.0, True, False, "Renamed"),
-    ],
-    ids=["past-its-deadline", "ownership-moved", "inside-its-deadline"],
-)
-def test_a_rename_under_a_fence_is_seen_by_every_replica_only_when_it_may_commit(
-    tmp_path: Path, seconds: float, owned: bool | None, refused: bool, name: str
-) -> None:
-    former_owner = LocalSpaceStore(str(tmp_path / "spaces"))
-    new_owner = LocalSpaceStore(str(tmp_path / "spaces"))
-    space = former_owner.create("alice@example.com", "Board")
-    still_owned = None if owned is None else (lambda: owned)
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    files = store.space_files(space.id)
+    files.mkdirs("data/cards")
+    files.create_json("data/cards/one.json", {"title": "Ship"})
+    writes = {
+        "create": lambda: files.create_json("data/cards/two.json", {"title": "New"}),
+        "rename": lambda: store.rename(space.id, "Renamed"),
+        "delete": lambda: store.delete(space.id),
+        "delete_tree": lambda: files.delete_tree("data/cards"),
+    }
 
     with contextlib.ExitStack() as stack:
-        if refused:
-            stack.enter_context(pytest.raises(WriteDeadlineExceeded))
-        stack.enter_context(write_fence(seconds, still_owned))
-        former_owner.rename(space.id, "Renamed")
+        if refusal is not None:
+            refused = stack.enter_context(pytest.raises(WriteDeadlineExceeded))
+        stack.enter_context(write_fence(seconds, owned))
+        writes[operation]()
+    if refusal is not None:
+        assert refused.value.reason == refusal
 
-    assert new_owner.get(space.id).name == name
+    # Another replica on the same directory sees the write only if it committed.
+    committed = refusal is None
+    replica = LocalSpaceStore(str(tmp_path / "spaces"))
+    seen = replica.get(space.id)
+    assert (seen is None) is (committed and operation == "delete")
+    if seen is not None:
+        assert seen.name == ("Renamed" if committed and operation == "rename" else "Board")
+        replica_files = replica.space_files(space.id)
+        assert _stored(replica_files, "data/cards/two.json") is (
+            committed and operation == "create"
+        )
+        assert _stored(replica_files, "data/cards/one.json") is not (
+            committed and operation == "delete_tree"
+        )
+    assert not any(Path(store._tmp_dir).glob("stage-*"))  # no staged file is left behind
 
 
 def _slow_filesystem_while_staging(monkeypatch: pytest.MonkeyPatch) -> list[float]:
@@ -118,27 +126,6 @@ def test_a_create_whose_deadline_passes_while_staged_leaves_no_file_and_no_temp_
 
     assert not (tmp_path / "space" / "a.json").exists()
     assert list((tmp_path / "tmp").iterdir()) == []
-
-
-@pytest.mark.parametrize("operation", ["delete", "delete_tree"])
-def test_an_expired_fence_stops_a_storage_delete_before_anything_moves(
-    tmp_path: Path, operation: str
-) -> None:
-    # The deadline has already passed when the delete starts: nothing is moved to the trash.
-    store = LocalSpaceStore(str(tmp_path / "spaces"))
-    space = store.create("alice@example.com", "Board")
-    files = store.space_files(space.id)
-    files.mkdirs("data/cards")
-    files.create_json("data/cards/one.json", {"title": "Ship"})
-
-    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
-        if operation == "delete":
-            store.delete(space.id)
-        else:
-            files.delete_tree("data/cards")
-
-    assert store.get(space.id) is not None
-    assert files.read_json("data/cards/one.json") == {"title": "Ship"}
 
 
 def test_a_fence_that_expires_while_a_delete_waits_for_the_metadata_lock_moves_nothing(

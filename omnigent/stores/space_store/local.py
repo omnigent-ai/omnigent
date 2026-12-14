@@ -59,7 +59,11 @@ from omnigent.stores.space_store import (
     SpaceStore,
     validate_relative_path,
 )
-from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, check_write_fence
+from omnigent.stores.space_store.deadline import (
+    WriteDeadlineExceeded,
+    check_write_fence,
+    unfenced,
+)
 
 # Any store's ID form is read; this store creates 32 hex digits.
 _SPACE_ID = SPACE_ID_PATTERN
@@ -539,7 +543,11 @@ class LocalSpaceStore(SpaceStore):
 
     def _write_head(self, owner_dir: Path, first: int, last: int) -> None:
         owner_dir.mkdir(parents=True, exist_ok=True)
-        _replace_file(self._tmp_dir, owner_dir / _OWNER_HEAD, {"first": first, "last": last})
+        # The head belongs to the owner's index, kept under its own lock, not to one space: a
+        # space write's fence does not apply, so retiring a segment after a delete commits can't
+        # fail the delete.
+        with unfenced():
+            _replace_file(self._tmp_dir, owner_dir / _OWNER_HEAD, {"first": first, "last": last})
 
     def _segment_with_room(self, owner_dir: Path) -> str:
         first, last = self._read_head(owner_dir)

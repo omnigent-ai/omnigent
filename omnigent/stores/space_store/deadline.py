@@ -89,8 +89,8 @@ def write_fence(
 
 @contextlib.contextmanager
 def unfenced() -> Iterator[None]:
-    """Run the enclosed cleanup with no deadline or ownership check. Used only for deletions that
-    undo a failed write, so the cleanup can finish even after the deadline has passed."""
+    """Run the enclosed work with no deadline or ownership check: deletions that undo a failed
+    write, and owner-index bookkeeping that is not one space's data."""
     token = _fence.set(None)
     try:
         yield

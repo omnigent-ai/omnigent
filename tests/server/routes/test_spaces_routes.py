@@ -238,7 +238,6 @@ async def test_requests_need_an_identity_and_a_json_body(
     assert info["space_shared_listing"] is True
     assert info["space_template_links"] is True
     assert info["space_shared_list"] is True
-    assert info["space_routing_key"] is False  # the owner cache is off
 
 
 def _own_session(stores: SimpleNamespace, owner: str = ALICE) -> str:

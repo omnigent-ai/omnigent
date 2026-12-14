@@ -342,8 +342,7 @@ class _SpaceRoute(APIRoute):
                     )
                 request.state.space_owner_cache = cache_for_request
                 request.state.space_owner_unknown = decision.unknown
-                # An uncached write may commit without invalidating the cache until it ends. The
-                # The RPC handler starts tracking for its write methods: the method is in its body.
+                # An RPC's method is in its body, so its handler starts write tracking itself.
                 track = decision.track if space_id is not None else None
                 request.state.space_track = track
                 if track is not None and space_id is not None and _may_commit(request):
