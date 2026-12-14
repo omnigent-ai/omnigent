@@ -3711,23 +3711,23 @@ async def test_an_accepted_poll_after_enabling_establishes_the_first_anchor(
     assert parse_accepted(after.get(ACCEPTED_LABEL), GITHUB_FP) == named
 
 
-async def test_a_non_trigger_automation_keeps_the_origin_refusal_behavior(
+async def test_a_non_trigger_automation_records_no_acceptance(
     store, monkeypatch, db_uri: str
 ) -> None:
-    # A continued automation without a trigger header never runs a check, so a
-    # refused prompt keeps the origin outcome even with the flag on: the run
-    # records succeeded, and no accepted label exists.
+    # A continued automation without a trigger header never runs a check, so
+    # an accepted prompt records no coverage even with the flag on: the run
+    # succeeds as before, and no accepted label is written.
     from omnigent.server.routes import sessions as route_sessions
 
     conversation_store, conversation_id = _real_conversation(db_uri)
     _connect(monkeypatch, _Runner(session_id=conversation_id))
     task_id = _task(store, prompt="Send the weekly status digest.", session_id=conversation_id).id
 
-    refused = route_sessions._SessionEventDispatchResult(
-        item_id=None, pending_id=None, accepted=False
+    delivered = route_sessions._SessionEventDispatchResult(
+        item_id="item-1", pending_id=None, accepted=True
     )
     monkeypatch.setattr(
-        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=refused)
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=delivered)
     )
     monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
     monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
@@ -3756,10 +3756,9 @@ async def test_a_non_trigger_automation_keeps_the_origin_refusal_behavior(
     [fire_run] = _occurrence_runs(store, task_id)
     assert fire_run.status == "succeeded"
     assert fire_run.error_code is None
-    saved = conversation_store.get_conversation(
-        conversation_id, label_keys=(ACCEPTED_LABEL,)
-    ).labels
-    assert ACCEPTED_LABEL not in saved
+    accepted_key = trigger_check_accepted_key(task_id)
+    saved = conversation_store.get_conversation(conversation_id, label_keys=(accepted_key,)).labels
+    assert accepted_key not in saved
 
 
 async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
@@ -3878,9 +3877,13 @@ async def test_one_check_reads_the_agent_row_once(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
     # Admission and runtime-compatibility routing share one agent-row read
-    # inside a check's read scope: a real check that runs both consumers hits
-    # the agent store exactly once.
+    # inside a check's read scope: a check routed through the real runner
+    # router, whose runtime check reads the agent row too, hits it once.
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
     conversation_store, conversation_id = _real_conversation(db_uri)
+    conversation_store.set_runner_id(conversation_id, "runner-a")
     reads: list[str] = []
 
     class _CountingAgents:
@@ -3888,7 +3891,28 @@ async def test_one_check_reads_the_agent_row_once(
             reads.append(agent_id)
             return SimpleNamespace(id=agent_id, bundle_location=None, operator_authored=False)
 
-    _connect(monkeypatch, _github_runner('{"total_count": 0, "items": []}', conversation_id))
+    class _Bundles:
+        def load(self, *_args, **_kwargs):
+            spec = AgentSpec(spec_version=1, name="t", executor=ExecutorSpec())
+            return SimpleNamespace(spec=spec)
+
+    runner = _github_runner('{"total_count": 0, "items": []}', conversation_id)
+    # The runner advertises no capabilities, so routing must load the agent to admit it.
+    registry = SimpleNamespace(
+        get=lambda _runner_id: SimpleNamespace(hello=SimpleNamespace(capabilities=()))
+    )
+    agents = _CountingAgents()
+
+    class _Router(RunnerRouter):
+        def _client_for_runner(self, runner_id):
+            return runner
+
+    router = _Router(
+        registry=registry,
+        conversation_store=conversation_store,
+        agent_store=agents,
+        agent_cache=_Bundles(),
+    )
     task = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id)
     conversation_store.set_labels(
         conversation_id,
@@ -3896,14 +3920,16 @@ async def test_one_check_reads_the_agent_row_once(
     )
     deps = FireDeps(
         scheduled_task_store=store,
-        agent_store=_CountingAgents(),
+        agent_store=agents,
         conversation_store=conversation_store,
         permission_store=None,
         host_store=None,
         host_registry=None,
+        runner_router=router,
     )
     outcome = await _build_trigger_check_real(deps)(task, NOW)
     assert outcome is True, "the check answered nothing new"
+    assert runner.calls, "the check reached the routed runner"
     assert reads == [task.agent_id], "one agent-row read for the whole check"
 
 
@@ -4606,12 +4632,15 @@ async def test_a_store_without_conditional_writes_never_checks(
                 )
             },
         )
-        _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
+        runner = _github_runner(_search(ITEM_A), conversation_id)
+        lookup = _connect(monkeypatch, runner)
         store.update(task_id, last_run_at=NOW - 120)
         outcome = await _build_trigger_check_real(_deps(target, task_store=store))(
             store.get(task_id), NOW
         )
         assert outcome is False
+        lookup.assert_not_awaited()
+        assert runner.calls == [], "no runner request was made"
         saved = conversation_store.get_conversation(
             conversation_id,
             label_keys=(*trigger_check_label_keys(task_id), trigger_check_accepted_key(task_id)),
@@ -4671,14 +4700,18 @@ async def test_acceptance_bookkeeping_failure_never_fails_the_delivered_prompt(
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     task = store.get(task_id)
 
-    real_write = conversation_store.set_labels_if
+    accepted_key = trigger_check_accepted_key(task_id)
+    real_write = conversation_store.set_labels
+    attempted: list[str] = []
 
-    def exploding_write(conversation_id_, expected, updates, deletes=()):
-        if SINCE_LABEL in expected or SEEN_LABEL in expected:
+    def exploding_write(conversation_id_, labels, *args, **kwargs):
+        # The acceptance record is a plain label write of the accepted key.
+        if accepted_key in labels:
+            attempted.append(accepted_key)
             raise RuntimeError("bookkeeping exploded")
-        return real_write(conversation_id_, expected, updates, deletes)
+        return real_write(conversation_id_, labels, *args, **kwargs)
 
-    monkeypatch.setattr(conversation_store, "set_labels_if", exploding_write)
+    monkeypatch.setattr(conversation_store, "set_labels", exploding_write)
     accepted = route_sessions._SessionEventDispatchResult(
         item_id="item-1", pending_id=None, accepted=True
     )
@@ -4705,6 +4738,7 @@ async def test_acceptance_bookkeeping_failure_never_fails_the_delivered_prompt(
     assert run is not None
     lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
     await fire_mod.ClaimedRunExecutor(deps).fire(task, lease)
+    assert attempted == [accepted_key], "the acceptance write was reached and failed"
     [delivered] = _occurrence_runs(store, task_id)
     assert delivered.status == "succeeded", "the delivered prompt's run stands"
 
