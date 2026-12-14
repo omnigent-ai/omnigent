@@ -9,6 +9,7 @@ import shlex
 import stat
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -966,24 +967,80 @@ def test_inject_user_message_via_tui_accepts_changed_active_footer(
     inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
 
 
-def test_inject_user_message_via_tui_mid_turn_steers_with_one_alt_m(
+def test_inject_user_message_via_tui_status_line_pane_delivers_without_readiness_wait(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
 ) -> None:
     """
+    A composer whose footer is a status line is ready at once, not after the timeout.
+
+    A user ``statusLine`` replaces agy's footer row in every state, so neither
+    footer marker appears. The mounted prompt box must still count as ready, and
+    the idle turn is submitted with Enter.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "hello from the web"
+    separator = "─" * 80
+    submit_keys: list[str] = []
+    tui = {"pane": f"{separator}\n> \n{separator}\n  Hindsight"}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Status-line footer throughout; the turn starts generating after Enter."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pane"] = f"{separator}\n> {content}\n{separator}\n  Hindsight"
+        if "send-keys" in cmd and cmd[-1] in ("Enter", "M-m"):
+            submit_keys.append(cmd[-1])
+            tui["pane"] = (
+                f"> {content}\n⣾  Generating...\n{separator}\n>\n{separator}\n  Hindsight"
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    readiness_timeout_s = 10.0
+    started = time.monotonic()
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=readiness_timeout_s)
+    assert time.monotonic() - started < readiness_timeout_s / 4
+    assert submit_keys == ["Enter"]
+    # A booting pane with no composer yet is still not ready.
+    assert not _mod._agy_composer_ready("Loading...\n")
+
+
+@pytest.mark.parametrize(
+    "running_pane",
+    [
+        "> {draft}\nesc to cancel",
+        "> {draft}\n  Press up to edit queued messages ... Gemini 4 Neon · high",
+        "⣾  Generating...\n> {draft}\n  Hindsight",
+    ],
+    ids=["active-footer", "queued-footer", "activity-row-under-status-line"],
+)
+def test_inject_user_message_via_tui_mid_turn_steers_with_one_alt_m(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+    running_pane: str,
+) -> None:
+    """
     A follow-up delivered while agy is mid-turn is sent with one Alt+M, never Enter.
 
-    The footer is already ``esc to cancel`` (a turn is running). Enter would only
-    queue the draft until agy's current step ends; Alt+M sends it into the running
-    turn. The delivery must still pass readiness (active footer accepted, not
-    waiting for an idle footer that will not appear), paste, and submit a single
-    best-effort key without spinning the retry budget or raising.
+    A turn is running: the footer is ``esc to cancel``, the queued-message hint
+    that replaces it once a follow-up is queued, or a status line under a
+    ``Generating...`` row. Enter would only queue the draft until agy's current
+    step ends; Alt+M sends it into the running turn. The delivery must still pass
+    readiness (not waiting for an idle footer that will not appear), paste, and
+    submit a single best-effort key without spinning the retry budget or raising.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
     submit_keys: list[str] = []
-    tui = {"pane": "> \nesc to cancel"}
+    tui = {"pane": running_pane.format(draft="")}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """agy stays mid-turn, and the draft clears after the steer key."""
@@ -993,10 +1050,10 @@ def test_inject_user_message_via_tui_mid_turn_steers_with_one_alt_m(
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
-            tui["pane"] = "> steer me\nesc to cancel"
+            tui["pane"] = running_pane.format(draft="steer me")
         if "send-keys" in cmd and cmd[-1] in ("Enter", "M-m"):
             submit_keys.append(cmd[-1])
-            tui["pane"] = "> \nesc to cancel"
+            tui["pane"] = running_pane.format(draft="")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
@@ -1554,6 +1611,27 @@ def test_draft_candidate_lines_keep_prompt_text_with_status_words() -> None:
     assert "? for shortcuts" not in candidates
 
 
+@pytest.mark.parametrize(
+    "chat_line",
+    [
+        "  The build kept Generating... output for a while",
+        "Generating the migration is slow, please fix it",
+        "> Generating... a reply",
+        "● Running command output was empty",
+    ],
+)
+def test_agy_turn_running_ignores_chat_text_mentioning_activity(chat_line: str) -> None:
+    """Chat text that merely mentions an activity word is not a running turn.
+
+    Activity rows count only at the start of a line, after an optional spinner
+    glyph and never on a ``>`` prompt line, so an idle composer still gets Enter.
+    """
+    sep = "─" * 60
+    pane = f"{chat_line}\n{sep}\n>\n{sep}\n  Hindsight"
+    assert not _mod._agy_turn_running(pane)
+    assert _mod._agy_composer_ready(pane)
+
+
 def test_draft_in_input_region_keeps_prompt_text_with_status_words() -> None:
     """A draft whose first line contains 'Generating' is detected, not hard-failed."""
     sep = "─" * 60
@@ -1993,7 +2071,8 @@ def test_seed_isolated_agy_home_copies_real_settings_as_base(
     The real settings carry backend config agy needs at turn time — notably the
     ``gcp`` project/location block for GCP/enterprise logins, without which every
     turn fails server-side with ``invalid location: ""`` while the session still
-    looks logged in.
+    looks logged in. The user's ``statusLine`` is dropped from the copy because it
+    replaces the footer the TUI delivery path reads.
     """
     fake_home = tmp_path / "real-home"
     real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
@@ -2002,12 +2081,14 @@ def test_seed_isolated_agy_home_copies_real_settings_as_base(
         json.dumps(
             {
                 "gcp": {"project": "acme-prod", "location": "global"},
+                "statusLine": {"type": "command", "command": "status-line-script"},
                 "theme": "dark",
                 "trustedWorkspaces": ["/real/repo"],
             }
         ),
         encoding="utf-8",
     )
+    real_bytes = real_settings.read_bytes()
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
 
     bridge_dir = tmp_path / "bridge"
@@ -2023,16 +2104,18 @@ def test_seed_isolated_agy_home_copies_real_settings_as_base(
     assert isolated["theme"] == "dark"
     assert isolated["trustedWorkspaces"] == ["/real/repo"]
     assert str(workspace.resolve()) not in isolated["trustedWorkspaces"]
+    assert "statusLine" not in isolated
     # The real settings file is never modified.
-    assert json.loads(real_settings.read_text(encoding="utf-8"))["trustedWorkspaces"] == [
-        "/real/repo"
-    ]
+    assert real_settings.read_bytes() == real_bytes
 
 
 def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A re-seed keeps the isolated settings file — per-session edits survive."""
+    """A re-seed keeps the isolated settings file — per-session edits survive.
+
+    Only a ``statusLine`` an earlier seed copied is removed from it.
+    """
     fake_home = tmp_path / "real-home"
     real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
     real_settings.parent.mkdir(parents=True)
@@ -2043,12 +2126,16 @@ def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
     bridge_dir.mkdir()
     iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     iso_settings.parent.mkdir(parents=True)
-    iso_settings.write_text(json.dumps({"model": "session-pick"}), encoding="utf-8")
+    iso_settings.write_text(
+        json.dumps({"model": "session-pick", "statusLine": {"command": "status-line-script"}}),
+        encoding="utf-8",
+    )
 
     seed_isolated_agy_home(bridge_dir)
 
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
     assert isolated["model"] == "session-pick"
+    assert "statusLine" not in isolated
     assert "theme" not in isolated
     assert isolated["permissions"]["allow"] == ["mcp(omnigent/*)"]
 

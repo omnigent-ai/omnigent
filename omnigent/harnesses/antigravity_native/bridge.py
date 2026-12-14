@@ -373,6 +373,9 @@ _MCP_SERVER_NAME = "omnigent"
 # ``enabledTools`` in mcp_config.json, which is a visibility allowlist that
 # hides omitted tools). Omnigent's server-side policy/elicitation stays active.
 _AGY_MCP_ALLOW_RULE = f"mcp({_MCP_SERVER_NAME}/*)"
+# User status-line setting, stripped from the isolated copy because it replaces
+# the footer row the TUI delivery path reads (see _strip_isolated_agy_status_line).
+_AGY_STATUS_LINE_SETTING = "statusLine"
 
 # Files copied from the user's real ``~/.gemini`` into the per-session isolated
 # Gemini dir for platforms whose agy auth provider uses file-backed credentials,
@@ -662,6 +665,7 @@ def seed_isolated_agy_home(
             os.chmod(dst, 0o600)
 
     _seed_isolated_agy_settings(real_home, iso_gemini)
+    _strip_isolated_agy_status_line(bridge_dir)
     _seed_isolated_agy_mcp_permissions(bridge_dir)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
@@ -698,13 +702,15 @@ def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
             os.chmod(iso_settings, 0o600)
 
 
-def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
-    """Ensure ``permissions.allow`` in isolated ``settings.json`` permits the Omnigent relay.
+def _load_isolated_agy_settings(bridge_dir: Path) -> tuple[Path, dict[str, object]] | None:
+    """Load the isolated ``settings.json`` object for a merge-only edit.
 
-    Merges :data:`_AGY_MCP_ALLOW_RULE` without disturbing existing permission
-    rules or other keys. Malformed or non-object files are left untouched.
+    Returns ``None`` (leave the file alone) when the path resolves outside the
+    bridge dir or the file is unreadable, malformed, or not a JSON object; an
+    absent or blank file loads as ``{}``.
 
     :param bridge_dir: The session-owned bridge directory.
+    :returns: The settings path and its parsed object, or ``None``.
     """
     iso_gemini = agy_gemini_dir(bridge_dir)
     settings_path = iso_gemini / "antigravity-cli" / "settings.json"
@@ -715,34 +721,98 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
     except (OSError, RuntimeError):
         contained = False
     if not contained:
-        _logger.warning("Skipping agy relay permissions outside the isolated session")
-        return
+        _logger.warning("Skipping agy settings.json outside the isolated session")
+        return None
     data: dict[str, object] = {}
     if settings_path.is_file():
         try:
             raw = settings_path.read_text(encoding="utf-8")
         except (OSError, ValueError):
             _logger.warning(
-                "Could not read agy settings.json at %s; leaving permissions untouched",
+                "Could not read agy settings.json at %s; leaving it untouched",
                 settings_path,
             )
-            return
+            return None
         if raw.strip():
             try:
                 loaded = json.loads(raw)
             except ValueError:
                 _logger.warning(
-                    "Could not parse agy settings.json at %s; leaving permissions untouched",
+                    "Could not parse agy settings.json at %s; leaving it untouched",
                     settings_path,
                 )
-                return
+                return None
             if not isinstance(loaded, dict):
                 _logger.warning(
-                    "agy settings.json at %s is not a JSON object; leaving permissions untouched",
+                    "agy settings.json at %s is not a JSON object; leaving it untouched",
                     settings_path,
                 )
-                return
+                return None
             data = loaded
+    return settings_path, data
+
+
+def _write_isolated_agy_settings(settings_path: Path, data: dict[str, object]) -> None:
+    """Atomically replace the isolated ``settings.json`` (mode 0600) with *data*.
+
+    :param settings_path: Path returned by :func:`_load_isolated_agy_settings`.
+    :param data: The settings object to write.
+    :raises OSError: When the write or replace fails; no temp file is left behind.
+    """
+    settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, settings_path)
+    finally:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+
+
+def _strip_isolated_agy_status_line(bridge_dir: Path) -> None:
+    """Remove ``statusLine`` from the isolated ``settings.json``.
+
+    A custom status line replaces agy's footer row in every state, hiding the idle
+    and running markers the TUI delivery path reads. Only the session's isolated
+    copy is edited; malformed or non-object files are left untouched.
+
+    :param bridge_dir: The session-owned bridge directory.
+    """
+    loaded = _load_isolated_agy_settings(bridge_dir)
+    if loaded is None:
+        return
+    settings_path, data = loaded
+    if _AGY_STATUS_LINE_SETTING not in data:
+        return
+    del data[_AGY_STATUS_LINE_SETTING]
+    try:
+        _write_isolated_agy_settings(settings_path, data)
+    except OSError:
+        _logger.warning(
+            "Could not remove statusLine from agy settings.json at %s",
+            settings_path,
+            exc_info=True,
+        )
+
+
+def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
+    """Ensure ``permissions.allow`` in isolated ``settings.json`` permits the Omnigent relay.
+
+    Merges :data:`_AGY_MCP_ALLOW_RULE` without disturbing existing permission
+    rules or other keys. Malformed or non-object files are left untouched.
+
+    :param bridge_dir: The session-owned bridge directory.
+    """
+    loaded = _load_isolated_agy_settings(bridge_dir)
+    if loaded is None:
+        return
+    settings_path, data = loaded
 
     raw_perms = data.get("permissions")
     if raw_perms is None:
@@ -775,20 +845,7 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
     data["permissions"] = perms
 
     try:
-        settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(tmp_name, 0o600)
-            os.replace(tmp_name, settings_path)
-        finally:
-            with contextlib.suppress(OSError):
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
+        _write_isolated_agy_settings(settings_path, data)
     except OSError:
         _logger.warning(
             "Could not write agy settings.json at %s to allow Omnigent MCP tools",
@@ -1285,6 +1342,16 @@ _AGY_IDLE_MARKER = "? for shortcuts"
 # a mid-turn steer; submission itself is verified by draft disappearance, NOT by
 # this marker (footer text can change across agy builds or be truncated).
 _AGY_ACTIVE_MARKER = "esc to cancel"
+# agy's footer while a follow-up is queued behind the running turn (replaces the
+# active marker) and right after Alt+M sends it.
+_AGY_QUEUED_MARKER = "Press up to edit queued messages"
+_AGY_RUNNING_FOOTER_MARKERS = (_AGY_ACTIVE_MARKER, _AGY_QUEUED_MARKER)
+# Activity rows agy renders while a turn runs, matched at the start of a stripped
+# line after an optional spinner glyph so a ``>`` draft or mid-line chat text never counts.
+_AGY_ACTIVITY_LINE_RE = re.compile(
+    r"^(?:[^\w\s>]\s*)?(?:Generating|Running command|Sending to agent)\.\.\."
+    r"|^▸\s.*\(alt\+m to send immediately"
+)
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
@@ -1595,22 +1662,55 @@ def _agy_input_region(pane: str) -> str:
     up looking for the active prompt box (> ...), properly skipping any background
     task or subagent status widgets below it.
     """
+    prompt_box = _agy_prompt_box(pane)
+    if prompt_box is not None:
+        return prompt_box
     lines = pane.splitlines()
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     if len(separator_indexes) >= 2:
-        for index in range(len(separator_indexes) - 2, -1, -1):
-            start = separator_indexes[index] + 1
-            end = separator_indexes[index + 1]
-            candidate = lines[start:end]
-            if any(
-                line.strip().startswith(">") or _AGY_PASTE_PLACEHOLDER_RE.search(line)
-                for line in candidate
-            ):
-                return "\n".join(candidate)
         start = separator_indexes[-2] + 1
         end = separator_indexes[-1]
         return "\n".join(lines[start:end])
     return "\n".join(lines[-8:])
+
+
+def _agy_prompt_box(pane: str) -> str | None:
+    """Return the bottom-most separator-bounded section holding agy's ``>`` prompt.
+
+    ``None`` means no composer is structurally visible (agy still booting, or a
+    layout this detector does not know).
+    """
+    lines = pane.splitlines()
+    separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
+    for index in range(len(separator_indexes) - 2, -1, -1):
+        candidate = lines[separator_indexes[index] + 1 : separator_indexes[index + 1]]
+        if any(
+            line.strip().startswith(">") or _AGY_PASTE_PLACEHOLDER_RE.search(line)
+            for line in candidate
+        ):
+            return "\n".join(candidate)
+    return None
+
+
+def _agy_turn_running(pane: str) -> bool:
+    """Return whether *pane* shows agy running a turn.
+
+    The footer (``esc to cancel`` or the queued-message hint) is the primary
+    signal; activity rows such as ``Generating...`` cover a footer that a status
+    line or a narrow pane hides.
+    """
+    if any(marker in pane for marker in _AGY_RUNNING_FOOTER_MARKERS):
+        return True
+    return any(_AGY_ACTIVITY_LINE_RE.match(line.strip()) for line in pane.splitlines())
+
+
+def _agy_composer_ready(pane: str) -> bool:
+    """Return whether agy's composer is mounted and can take a paste, idle or mid-turn.
+
+    Accepts the idle footer, a running turn, or a structurally visible prompt box,
+    so a footer replaced by a status line does not stall delivery.
+    """
+    return _AGY_IDLE_MARKER in pane or _agy_turn_running(pane) or _agy_prompt_box(pane) is not None
 
 
 def _agy_separator_line(line: str) -> bool:
@@ -1695,7 +1795,7 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
             if draft:
                 candidates.append(draft)
             continue
-        if _AGY_IDLE_MARKER in line or _AGY_ACTIVE_MARKER in line:
+        if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
             continue
         if "Generating" in line:
             continue
@@ -1705,16 +1805,15 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
 
 def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
     """
-    Best-effort wait until agy's input box is mounted (its footer is rendered).
+    Best-effort wait until agy's input box is mounted.
 
-    Polls ``capture-pane`` for EITHER footer marker: :data:`_AGY_IDLE_MARKER`
-    (ready for a new turn) or :data:`_AGY_ACTIVE_MARKER` (a turn is running). Both
-    mean the input box is mounted and can take a paste — agy accepts a mid-turn
-    paste and the submit step sends it into the running turn — so a steer must NOT wait for
-    the idle footer that will not appear until the active turn ends (that would
-    burn the whole budget). Falls through after *timeout_s* rather than raising:
-    the submit step is the real guard, and a changed footer string in a future
-    agy build must not hard-block delivery.
+    Polls ``capture-pane`` until :func:`_agy_composer_ready` holds: the idle
+    footer, a running turn, or a structurally visible prompt box. Each means the
+    input box can take a paste — agy accepts a mid-turn paste and the submit step
+    sends it into the running turn — so neither a steer nor a footer replaced by a
+    status line waits out the whole budget. Falls through after *timeout_s* rather
+    than raising: the submit step is the real guard, and a changed footer string in
+    a future agy build must not hard-block delivery.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
@@ -1724,7 +1823,7 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
-        if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
+        if _agy_composer_ready(pane):
             return
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
@@ -1772,9 +1871,9 @@ def _submit_and_verify(
     bounded retry budget. ``inject_user_message_via_tui`` fails earlier when a
     text draft never renders into an idle composer.
 
-    **Mid-turn steer.** When agy already shows :data:`_AGY_ACTIVE_MARKER`, a turn
-    is running. Enter would only queue the draft until agy finishes its current
-    step, so :data:`_AGY_STEER_KEY` (Alt+M) sends it into the running turn instead.
+    **Mid-turn steer.** When :func:`_agy_turn_running` sees a running turn, Enter
+    would only queue the draft until agy finishes its current step, so
+    :data:`_AGY_STEER_KEY` (Alt+M) sends it into the running turn instead.
     If a seen draft is still in the composer after :data:`_STEER_VERIFY_TIMEOUT_S`
     (an agy build without Alt+M), one Enter queues it as before. The function never
     re-sends beyond that or hard-fails — the forwarder is the system-of-record for
@@ -1791,7 +1890,7 @@ def _submit_and_verify(
             "the agy terminal exited before the message could be submitted; restart the session"
         )
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
-    if _AGY_ACTIVE_MARKER in _capture_pane(socket_path, tmux_target):
+    if _agy_turn_running(_capture_pane(socket_path, tmux_target)):
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
         if draft_seen and not _draft_left_composer(
             socket_path,
@@ -1865,7 +1964,7 @@ def _account_verification_rejected(socket_path: str, tmux_target: str) -> bool:
     pane = ""
     while True:
         pane = _capture_pane(socket_path, tmux_target) or pane
-        if _AGY_ACTIVE_MARKER in pane:
+        if _agy_turn_running(pane):
             return False
         if time.monotonic() >= deadline:
             return _AGY_VERIFYING_MARKER in pane.lower() and _AGY_IDLE_MARKER in pane
@@ -1938,7 +2037,7 @@ def _paste_and_submit(
     # The render hard-fail below is for the idle/sequential case, where a paste
     # that never lands in the composer (e.g. eaten by an unhooked modal such as
     # the first-run trust gate) must fail loudly instead of vanishing.
-    mid_turn = _AGY_ACTIVE_MARKER in _capture_pane(socket_path, tmux_target)
+    mid_turn = _agy_turn_running(_capture_pane(socket_path, tmux_target))
     draft_seen = False
     last_commit_pane = ""
     commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
@@ -2089,11 +2188,11 @@ def send_interaction_keys_via_tui(
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
-    """Provider ``input_ready_probe``: agy's input footer is rendered (idle or mid-turn).
+    """Provider ``input_ready_probe``: agy's composer is mounted (idle or mid-turn).
 
     :param session_id: Omnigent conversation id (unused; the pane is enough).
     :param instance: The live terminal; the watcher already captured its pane.
     """
     del session_id
     pane = instance.last_pane_text() or ""
-    return _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane
+    return _agy_composer_ready(pane)
