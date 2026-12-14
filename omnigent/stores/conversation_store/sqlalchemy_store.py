@@ -6281,7 +6281,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         cursor_row_values = tuple_(literal(sort_val, sort_col.type), cursor_tiebreaker)
         descending_scan = is_desc if forward else not is_desc
-        return stmt.where(row < cursor_row_values if descending_scan else row > cursor_row_values)
+        # MySQL filters on a row-values comparison instead of seeking with it, reading
+        # every row before the cursor. The bound on the sort column alone, implied by
+        # the comparison, gives it a range to seek.
+        sort_bound = literal(sort_val, sort_col.type)
+        return stmt.where(
+            sort_col <= sort_bound if descending_scan else sort_col >= sort_bound,
+            row < cursor_row_values if descending_scan else row > cursor_row_values,
+        )
 
     def update_conversation_with_changes(
         self,
