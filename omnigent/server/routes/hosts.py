@@ -1061,15 +1061,19 @@ def create_hosts_router(
         # only when auth is disabled entirely — there the single-user
         # server's hosts are owned by the reserved "local" user.
         user_id = require_user(request, auth_provider)
-        # One clock for the whole batch so every host is classified
-        # against a consistent "now" (host_is_live's documented idiom).
-        now = now_epoch()
-        online_since = now - HOST_LIVENESS_TTL_S if status == "online" else None
+        # The filter's cutoff is taken before the read; the filtered path
+        # classifies against that same clock so every row it returns reads
+        # "online".
+        filter_now = now_epoch() if status == "online" else None
         hosts = await asyncio.to_thread(
             host_store.list_hosts,
             "local" if user_id is None else user_id,
-            online_since=online_since,
+            online_since=None if filter_now is None else filter_now - HOST_LIVENESS_TTL_S,
         )
+        # One clock for the whole batch so every host is classified
+        # against a consistent "now" (host_is_live's documented idiom).
+        # The default path samples it after the read, as it always has.
+        now = now_epoch() if filter_now is None else filter_now
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: list[dict[str, Any]] = []
         for host in hosts:

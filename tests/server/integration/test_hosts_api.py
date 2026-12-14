@@ -36,6 +36,7 @@ from omnigent.host.frames import (
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import hosts as hosts_routes
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.hosts import create_hosts_router
@@ -44,7 +45,7 @@ from omnigent.server.sharing_settings import SiblingSessionDestinations
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.sandbox_profile_store import SandboxProfileStore
 from tests.budgets import budget
@@ -324,6 +325,44 @@ async def test_list_hosts_status_online_omits_offline_hosts(
     (connected,) = [h for h in every.json()["hosts"] if h["host_id"] == _HOST_ID]
     assert online.json()["hosts"][0] == connected
     assert bad.status_code == 422, bad.text
+
+
+async def test_list_hosts_liveness_clock_when_ttl_expires_during_read(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A heartbeat that expires while the rows are read is classified per path.
+
+    The default list classifies against a clock read after the store call,
+    so it reports the host offline. ``?status=online`` filters and classifies
+    against its pre-read cutoff, so the host it returns reads online.
+    """
+    app, registry, host_store, _cs = host_api_app
+    _comm = await _connect_host(app, registry)
+    host = host_store.get_host(_HOST_ID)
+    assert host is not None
+    # The last second the heartbeat is still within the TTL.
+    clock = [host.updated_at + HOST_LIVENESS_TTL_S]
+    monkeypatch.setattr(hosts_routes, "now_epoch", lambda: clock[0])
+    real_list_hosts = host_store.list_hosts
+
+    def _list_hosts_then_tick(*args: object, **kwargs: object) -> object:
+        rows = real_list_hosts(*args, **kwargs)
+        # The read finishes one second later, past the TTL.
+        clock[0] += 1
+        return rows
+
+    monkeypatch.setattr(host_store, "list_hosts", _list_hosts_then_tick)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        every = await client.get("/v1/hosts")
+        clock[0] = host.updated_at + HOST_LIVENESS_TTL_S
+        online = await client.get("/v1/hosts", params={"status": "online"})
+
+    assert every.status_code == 200, every.text
+    assert [(h["host_id"], h["status"]) for h in every.json()["hosts"]] == [(_HOST_ID, "offline")]
+    assert online.status_code == 200, online.text
+    assert [(h["host_id"], h["status"]) for h in online.json()["hosts"]] == [(_HOST_ID, "online")]
 
 
 async def test_get_host_returns_details(
