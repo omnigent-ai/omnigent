@@ -3126,6 +3126,73 @@ describe("Factory Summary navigation", () => {
     expect(screen.getByTestId("location").textContent).not.toContain("tab=");
   });
 
+  // Guards hidden-page cancellation and cached selection; missed because refreshes resolved before navigation.
+  it("stops a stale Memory refresh on Board and keeps cached pages when reopened", async () => {
+    const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
+    const page = (later: boolean): Reply => [
+      200,
+      {
+        entries: [{ path: later ? "/project/later" : "/project/notes", snippet: "Saved note" }],
+        next_page_token: later ? null : "next-page",
+      },
+    ];
+    let refreshing = false;
+    let finishRefresh: ((reply: Reply) => void) | undefined;
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path, _body, url) => {
+        if (path === `${memoryBase}/entry`)
+          return [200, { path: "/project/later", text: "Cached later memory" }];
+        if (path !== `${memoryBase}/entries`) return undefined;
+        const later = url.searchParams.has("page_token");
+        if (refreshing && !later)
+          return new Promise<Reply>((resolve) => {
+            finishRefresh = resolve;
+          });
+        return page(later);
+      },
+    });
+    const client = renderHome(true, "/projects/Payments?tab=memory");
+    const views = within(await screen.findByRole("navigation", { name: "Project views" }));
+    fireEvent.click(await screen.findByRole("treeitem", { name: "project" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    fireEvent.click(await screen.findByRole("treeitem", { name: "later" }));
+    expect(await screen.findByText("Cached later memory")).toBeVisible();
+    fireEvent.click(views.getByRole("link", { name: "Board" }));
+    await act(() =>
+      client.invalidateQueries({
+        queryKey: factoryKeys.memoryEntries(PROJECT_ID),
+        refetchType: "none",
+      }),
+    );
+    refreshing = true;
+    fireEvent.click(views.getByRole("link", { name: "Memory" }));
+    await waitFor(() => expect(finishRefresh).toBeTypeOf("function"));
+    fireEvent.click(views.getByRole("link", { name: "Board" }));
+    await act(async () => finishRefresh!(page(false)));
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.memoryEntries(PROJECT_ID))?.fetchStatus).toBe("idle"),
+    );
+    expect(
+      recorded
+        .filter(({ path }) => path.startsWith(`${memoryBase}/entries?`))
+        .map(({ path }) => path),
+    ).toEqual([
+      `${memoryBase}/entries?path_prefix=%2F&page_size=50`,
+      `${memoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
+      `${memoryBase}/entries?path_prefix=%2F&page_size=50`,
+    ]);
+    fireEvent.click(views.getByRole("link", { name: "Memory" }));
+    expect(screen.getByRole("treeitem", { name: "notes" })).toBeVisible();
+    expect(screen.getByRole("treeitem", { name: "later" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByText("Cached later memory")).toBeVisible();
+  });
+
   // Guards canonical selection across pages; missed because collisions arrived before selection.
   it.each([
     { laterPaths: ["/project/a/b"], entryLabel: "a (entry)", collision: false },

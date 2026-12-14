@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { skipToken, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileTree, useFileTree } from "@/components/file-tree/vendored";
 import { FILE_TREE_THEME, WORKSPACE_FILE_TREE_CLASS } from "@/components/file-tree/fileTreeStyle";
 import { Button } from "@/components/ui/button";
@@ -13,6 +13,15 @@ export function FactoryProjectMemory({
   active: boolean;
 }) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (!active) {
+      void queryClient.cancelQueries({
+        queryKey: factoryKeys.memoryEntries(projectId),
+        exact: true,
+      });
+    }
+  }, [active, projectId, queryClient]);
   const entries = useInfiniteQuery({
     queryKey: factoryKeys.memoryEntries(projectId),
     queryFn: ({ pageParam, signal }) => listFactoryMemoryEntries(projectId, pageParam, signal),
