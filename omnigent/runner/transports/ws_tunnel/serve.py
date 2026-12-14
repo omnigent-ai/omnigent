@@ -2203,10 +2203,14 @@ def _start_dispatch(
     :param body: A body reassembled from chunks, if the frame didn't carry it.
     :returns: The dispatch task.
     """
-    task = asyncio.create_task(
-        dispatch_via_asgi(app, frame, send_text, body),
-        name=f"ws-tunnel-dispatch:{frame.id}",
+    # Pass ``body`` only for a chunked request, so an ordinary frame keeps the
+    # three-argument call that existing wrappers of ``dispatch_via_asgi`` expect.
+    coro = (
+        dispatch_via_asgi(app, frame, send_text)
+        if body is None
+        else dispatch_via_asgi(app, frame, send_text, body=body)
     )
+    task = asyncio.create_task(coro, name=f"ws-tunnel-dispatch:{frame.id}")
     dispatch_tasks[frame.id] = task
     task.add_done_callback(_forget_dispatch_task(dispatch_tasks, frame.id))
     return task
