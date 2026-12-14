@@ -1,3 +1,6 @@
+// Tests for the web-transient-retry analyzer (web_transient_retry.mjs): the server requests,
+// TanStack options and sockets it flags or accepts, run through the real analyzer on fixture
+// sources. The Python wrapper and baseline are covered in tests/dev/lint/test_lint_web_transient_retry.py.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { analyzeSource } from "./web_transient_retry.mjs";
@@ -6,7 +9,7 @@ import { analyzeSource } from "./web_transient_retry.mjs";
 const lint = (source, filename = "web/src/feature/example.ts") =>
   analyzeSource(filename, source).map(({ kind, line }) => ({ kind, line }));
 const IDENTITY = `import { authenticatedFetch } from "@/lib/identity";\n`;
-const QUERY = `import { useQuery, useMutation, useQueries, queryOptions } from "@tanstack/react-query";\n`;
+const QUERY = `import { useQuery, useMutation, useQueries, queryOptions, mutationOptions } from "@tanstack/react-query";\n`;
 
 for (const [name, source] of Object.entries({
   "a write that opts into the retry": `${IDENTITY}authenticatedFetch("/v1/x", { method: "POST", retryRateLimited: true });`,
@@ -24,6 +27,11 @@ for (const [name, source] of Object.entries({
   "a query delay from the shared helper": `${QUERY}import { queryRetryDelay } from "../lib/queryRetry";
     useQuery({ queryKey: ["k"], queryFn, retryDelay: queryRetryDelay });`,
   "a mutation that sends once": `${QUERY}useMutation({ mutationFn, retry: false }); useMutation({ mutationFn, retry: 0, retryDelay: 5 });`,
+  "mutation options that send once": `${QUERY}mutationOptions({ mutationFn, retry: false }); mutationOptions({ mutationFn, retry: 0 });`,
+  "options from a const in a sibling scope": `${IDENTITY}function draftInit() { const init = { method: "POST" }; return init; }
+    function send(url, init) { return authenticatedFetch(url, init); }`,
+  "options from a parameter that shadows a const": `${IDENTITY}const init = { method: "POST" };
+    function send(init) { return authenticatedFetch(u, init); }`,
   "a retry key outside TanStack": `const options = { retry: 3 }; other({ retry: false });`,
   "a socket in a module with the shared wait": `import { rateLimitWaitMs } from "@/lib/throttleWindow";
     const ws = new WebSocket(url);`,
@@ -36,15 +44,6 @@ for (const [name, source] of Object.entries({
   test(`accepts ${name}`, () => assert.deepEqual(lint(source), []));
 }
 
-test("accepts the identity module's own calls", () =>
-  assert.deepEqual(
-    lint(
-      `export async function authenticatedFetch() {} authenticatedFetch(u, { method: "POST" });`,
-      "web/src/lib/identity.ts",
-    ),
-    [],
-  ));
-
 test("accepts the transport module's upload XMLHttpRequest", () =>
   assert.deepEqual(
     lint(`const request = new XMLHttpRequest();`, "web/src/lib/host.ts"),
@@ -52,11 +51,6 @@ test("accepts the transport module's upload XMLHttpRequest", () =>
   ));
 
 for (const [name, source, expected] of [
-  [
-    "a write that never says retryRateLimited",
-    `${IDENTITY}authenticatedFetch("/v1/x", {\n  method: "POST",\n  body,\n});`,
-    [{ kind: "write", line: 2 }],
-  ],
   [
     "lowercase and conditional methods",
     `${IDENTITY}authenticatedFetch(u, { method: "delete" });\nauthenticatedFetch(u, { method: flag ? "PUT" : "GET" });`,
@@ -71,6 +65,14 @@ for (const [name, source, expected] of [
     [{ kind: "write", line: 3 }],
   ],
   [
+    "options from consts of the same name, each in its own scope",
+    `${IDENTITY}function a() {\n  const init = { method: "POST" };\n  return authenticatedFetch(u, init);\n}\nfunction b() {\n  const init = { method: "DELETE" };\n  return authenticatedFetch(u, init);\n}`,
+    [
+      { kind: "write", line: 4 },
+      { kind: "write", line: 8 },
+    ],
+  ],
+  [
     "an aliased and a namespace import",
     `import { authenticatedFetch as af } from "../lib/identity";\nimport * as identity from "@/lib/identity";\naf(u, { method: "POST" });\nidentity.authenticatedFetch(u, { method: "POST" });`,
     [
@@ -82,11 +84,6 @@ for (const [name, source, expected] of [
     "a retried setting write that doesn't name what it replaces",
     `${IDENTITY}authenticatedFetch(u, { method: "PUT", retryRateLimited: true });\nauthenticatedFetch(u, { method: "DELETE", retryRateLimited: true });\nauthenticatedFetch(u, { method: "POST", retryRateLimited: true });`,
     [{ kind: "replaces", line: 2 }],
-  ],
-  [
-    "a manager-setup write",
-    `import { managerSetupFetch } from "@/lib/managerRouting";\nmanagerSetupFetch(u, { method: "PATCH" });`,
-    [{ kind: "write", line: 2 }],
   ],
   [
     "a query that overrides retry and retryDelay",
@@ -107,8 +104,19 @@ for (const [name, source, expected] of [
   ],
   [
     "a mutation that re-sends a write",
-    `${QUERY}useMutation({ mutationFn, retry: 3 });`,
-    [{ kind: "mutation", line: 2 }],
+    `${QUERY}useMutation({ mutationFn, retry: 3 });\nmutationOptions({ mutationFn, retry: 2 });`,
+    [
+      { kind: "mutation", line: 2 },
+      { kind: "mutation", line: 3 },
+    ],
+  ],
+  [
+    "a mutation retry built from the query helpers",
+    `${QUERY}import { isRetryableRequestError } from "@/lib/queryRetry";\nuseMutation({ mutationFn, retry: (n, e) => n < 3 && isRetryableRequestError(e) });\nclient.setMutationDefaults(key, { retry: isRetryableRequestError });`,
+    [
+      { kind: "mutation", line: 3 },
+      { kind: "mutation", line: 4 },
+    ],
   ],
   [
     "a QueryClient whose defaults override retry",
@@ -141,11 +149,15 @@ for (const [name, source, expected] of [
   test(`flags ${name}`, () => assert.deepEqual(lint(source), expected));
 }
 
-test("names the helper to use", () => {
-  const [finding] = analyzeSource(
+test("flags a write that never says retryRateLimited, naming the helper", () => {
+  const findings = analyzeSource(
     "web/src/feature/example.ts",
-    `${IDENTITY}authenticatedFetch(u, { method: "POST" });`,
+    `${IDENTITY}authenticatedFetch("/v1/x", {\n  method: "POST",\n  body,\n});`,
   );
-  assert.match(finding.message, /retryRateLimited: true/);
-  assert.match(finding.message, /web\/src\/lib\/identity\.ts/);
+  assert.deepEqual(
+    findings.map(({ kind, line }) => ({ kind, line })),
+    [{ kind: "write", line: 2 }],
+  );
+  assert.match(findings[0].message, /retryRateLimited: true/);
+  assert.match(findings[0].message, /web\/src\/lib\/identity\.ts/);
 });

@@ -6,8 +6,10 @@ The TypeScript analysis itself is covered by ``dev/lint/web_transient_retry.test
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 from dev.lint import custom_lint
@@ -52,6 +54,42 @@ def test_a_file_over_its_count_lists_every_case_with_the_grandfathered_note() ->
         "web/src/kept.ts:5: query (1 grandfathered in this file)",
         "web/src/kept.ts:9: write (1 grandfathered in this file)",
     ]
+
+
+def _scan_with(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, run) -> list[str]:
+    """Run the real wrapper on one scannable file, with ``subprocess.run`` replaced by ``run``."""
+    source = tmp_path / "web/src/feature/example.ts"
+    source.parent.mkdir(parents=True)
+    source.write_text('import { authenticatedFetch } from "@/lib/identity";\n')
+    monkeypatch.setattr(lint.subprocess, "run", run)
+    return lint._check_typescript([str(source)])
+
+
+def _missing_node(*args, **kwargs):
+    raise FileNotFoundError("node")
+
+
+@pytest.mark.parametrize(
+    ("run", "reason"),
+    [
+        (_missing_node, "cannot run web-transient-retry: node; install Node"),
+        (
+            lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "Cannot find 'typescript'"),
+            "web-transient-retry failed: Cannot find 'typescript'; run pnpm install",
+        ),
+        (
+            lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "not json", ""),
+            "invalid web-transient-retry output",
+        ),
+    ],
+    ids=["missing-node", "failed-process", "malformed-output"],
+)
+def test_a_failed_analysis_is_reported_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, run, reason: str
+) -> None:
+    # Compared with the baseline, no findings would ask to lower every grandfathered count.
+    [message] = _scan_with(monkeypatch, tmp_path, run)
+    assert message.startswith("web_transient_retry.mjs:1: " + reason)
 
 
 def test_rule_is_registered_and_its_tests_run_in_the_precommit_hook() -> None:

@@ -4,11 +4,11 @@
  * transient-error retry, the canonical web helpers of the retry standard.
  *
  * Helpers are recognized by the module they come from, not by their names:
- * - Writes: `authenticatedFetch` (web/src/lib/identity) or `managerSetupFetch`
- *   (web/src/lib/managerRouting, which passes its options through) with a
- *   non-GET `method` must say `retryRateLimited`.
+ * - Writes: `authenticatedFetch` (web/src/lib/identity) with a non-GET
+ *   `method` must say `retryRateLimited`.
  * - Reads: TanStack Query options (from @tanstack/react-query) don't override
  *   `retry` or `retryDelay`, unless with a helper from web/src/lib/queryRetry.
+ *   Mutations send once: their retry re-sends a write whatever it's built from.
  * - Sockets and streams: a module that opens a `WebSocket`, `EventSource` or
  *   `XMLHttpRequest` takes its wait from web/src/lib/throttleWindow (or
  *   web/src/lib/reconnectBackoff, which applies it).
@@ -28,10 +28,7 @@ const ts = require("typescript");
 export const RULE = "web-transient-retry";
 const WEB_SRC = fileURLToPath(new URL("../../web/src/", import.meta.url));
 const TANSTACK = "@tanstack/react-query";
-const WRITE_ENTRIES = new Map([
-  ["lib/identity", new Set(["authenticatedFetch"])],
-  ["lib/managerRouting", new Set(["managerSetupFetch"])],
-]);
+const WRITE_HELPER = { module: "lib/identity", name: "authenticatedFetch" };
 const QUERY_RETRY = "lib/queryRetry";
 const WAIT_MODULES = new Set(["lib/throttleWindow", "lib/reconnectBackoff"]);
 // The transport choke point: its XMLHttpRequest (upload progress) runs under authenticatedFetch.
@@ -117,6 +114,70 @@ const nameOf = (node) =>
 
 function propertyOf(object, name) {
   return object.properties.find((property) => nameOf(property.name) === name);
+}
+
+/** Whether a binding (an identifier or a destructuring pattern) declares `text`. */
+function bindsName(name, text) {
+  if (ts.isIdentifier(name)) return name.text === text;
+  return name.elements.some(
+    (element) =>
+      !ts.isOmittedExpression(element) && bindsName(element.name, text),
+  );
+}
+
+/**
+ * The object literal a `const` name holds, looked up through the enclosing
+ * scopes. A name bound some other way (a parameter, a let, a loop variable, a
+ * function) is left unresolved.
+ */
+function constObject(identifier) {
+  const text = identifier.text;
+  for (let scope = identifier.parent; scope; scope = scope.parent) {
+    if (
+      ts.isFunctionLike(scope) &&
+      scope.parameters?.some((parameter) => bindsName(parameter.name, text))
+    )
+      return undefined;
+    const loop =
+      (ts.isForStatement(scope) ||
+        ts.isForOfStatement(scope) ||
+        ts.isForInStatement(scope)) &&
+      scope.initializer;
+    if (
+      loop &&
+      ts.isVariableDeclarationList(loop) &&
+      loop.declarations.some((declaration) => bindsName(declaration.name, text))
+    )
+      return undefined;
+    if (
+      ts.isCatchClause(scope) &&
+      scope.variableDeclaration &&
+      bindsName(scope.variableDeclaration.name, text)
+    )
+      return undefined;
+    for (const statement of scope.statements ?? []) {
+      if (ts.isVariableStatement(statement)) {
+        const declaration = statement.declarationList.declarations.find(
+          (candidate) => bindsName(candidate.name, text),
+        );
+        if (!declaration) continue;
+        return statement.declarationList.flags & ts.NodeFlags.Const &&
+          ts.isIdentifier(declaration.name) &&
+          declaration.initializer &&
+          ts.isObjectLiteralExpression(declaration.initializer)
+          ? declaration.initializer
+          : undefined;
+      }
+      if (
+        (ts.isFunctionDeclaration(statement) ||
+          ts.isClassDeclaration(statement) ||
+          ts.isEnumDeclaration(statement)) &&
+        statement.name?.text === text
+      )
+        return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** The literal strings an expression can be, or undefined when it isn't only literals. */
@@ -209,7 +270,6 @@ export function analyzeSource(filename, source) {
 
   // Comments: opt-outs by the line they apply to, and opt-outs missing a reason.
   const comments = new Map();
-  const consts = new Map();
   const calls = [];
   const opens = [];
   (function index(node) {
@@ -222,19 +282,6 @@ export function analyzeSource(filename, source) {
     }
     if (ts.isCallExpression(node)) calls.push(node);
     if (ts.isNewExpression(node)) opens.push(node);
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
-      ts.isObjectLiteralExpression(node.initializer) &&
-      node.parent.flags & ts.NodeFlags.Const
-    ) {
-      // A name declared twice is ambiguous: leave it unresolved.
-      consts.set(
-        node.name.text,
-        consts.has(node.name.text) ? null : node.initializer,
-      );
-    }
     ts.forEachChild(node, index);
   })(file);
   const disabled = new Set();
@@ -275,50 +322,51 @@ export function analyzeSource(filename, source) {
     if (ts.isAsExpression(node) || ts.isSatisfiesExpression?.(node))
       return objectOf(node.expression);
     if (ts.isObjectLiteralExpression(node)) return node;
-    if (ts.isIdentifier(node)) return consts.get(node.text) ?? undefined;
+    if (ts.isIdentifier(node)) return constObject(node);
     return undefined;
   };
 
   // Writes that don't say retryRateLimited.
-  if (!WRITE_ENTRIES.has(self)) {
-    for (const call of calls) {
-      const helper = helperOf(call.expression);
-      if (!helper || !WRITE_ENTRIES.get(helper.module)?.has(helper.name))
-        continue;
-      const init = objectOf(call.arguments[1]);
-      // Spread options may carry the method or the opt-in: only literal options are judged.
-      if (!init || init.properties.some(ts.isSpreadAssignment)) continue;
-      const method = propertyOf(init, "method");
-      if (!method || !ts.isPropertyAssignment(method)) continue;
-      const methods = literals(method.initializer)
-        ?.map((value) => value.toUpperCase())
-        .filter((value) => !SAFE_METHODS.has(value));
-      if (!methods?.length) continue;
-      const optIn = propertyOf(init, "retryRateLimited");
-      if (optIn) {
-        // A retried write that sets fields names what it replaces (the retry policy's writes rule).
-        const setsFields = methods.filter(
-          (value) => value === "PATCH" || value === "PUT",
-        );
-        if (
-          setsFields.length &&
-          ts.isPropertyAssignment(optIn) &&
-          optIn.initializer.kind === ts.SyntaxKind.TrueKeyword &&
-          !propertyOf(init, "replaces")
-        )
-          report(
-            call,
-            "replaces",
-            MESSAGES.replaces([...new Set(setsFields)].join("/")),
-          );
-        continue;
-      }
-      report(
-        call,
-        "write",
-        MESSAGES.write([...new Set(methods)].join("/"), helper.name),
+  for (const call of calls) {
+    const helper = helperOf(call.expression);
+    if (
+      helper?.module !== WRITE_HELPER.module ||
+      helper.name !== WRITE_HELPER.name
+    )
+      continue;
+    const init = objectOf(call.arguments[1]);
+    // Spread options may carry the method or the opt-in: only literal options are judged.
+    if (!init || init.properties.some(ts.isSpreadAssignment)) continue;
+    const method = propertyOf(init, "method");
+    if (!method || !ts.isPropertyAssignment(method)) continue;
+    const methods = literals(method.initializer)
+      ?.map((value) => value.toUpperCase())
+      .filter((value) => !SAFE_METHODS.has(value));
+    if (!methods?.length) continue;
+    const optIn = propertyOf(init, "retryRateLimited");
+    if (optIn) {
+      // A retried write that sets fields names what it replaces (the retry policy's writes rule).
+      const setsFields = methods.filter(
+        (value) => value === "PATCH" || value === "PUT",
       );
+      if (
+        setsFields.length &&
+        ts.isPropertyAssignment(optIn) &&
+        optIn.initializer.kind === ts.SyntaxKind.TrueKeyword &&
+        !propertyOf(init, "replaces")
+      )
+        report(
+          call,
+          "replaces",
+          MESSAGES.replaces([...new Set(setsFields)].join("/")),
+        );
+      continue;
     }
+    report(
+      call,
+      "write",
+      MESSAGES.write([...new Set(methods)].join("/"), helper.name),
+    );
   }
 
   // TanStack Query options that override retry or retryDelay.
@@ -342,7 +390,7 @@ export function analyzeSource(filename, source) {
       const property = propertyOf(object, key);
       if (!property) continue;
       const value = valueOf(property);
-      if (usesModule(value, QUERY_RETRY)) continue;
+      if (!mutation && usesModule(value, QUERY_RETRY)) continue;
       report(
         property,
         mutation ? "mutation" : "query",
@@ -374,7 +422,11 @@ export function analyzeSource(filename, source) {
       if (helper.name === "useQueries" || helper.name === "useSuspenseQueries")
         for (const query of queriesOf(call.arguments[0]))
           checkOptions(query, false);
-      else checkOptions(call.arguments[0], helper.name === "useMutation");
+      else
+        checkOptions(
+          call.arguments[0],
+          helper.name === "useMutation" || helper.name === "mutationOptions",
+        );
     } else if (
       usesTanstack &&
       ts.isPropertyAccessExpression(call.expression) &&

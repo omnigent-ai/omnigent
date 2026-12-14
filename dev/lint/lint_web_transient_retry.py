@@ -53,7 +53,6 @@ _ROOT = "web/src/"
 # A file without any of these can't hold a finding; skip parsing it.
 _MARKERS = (
     "authenticatedFetch",
-    "managerSetupFetch",
     "@tanstack/react-query",
     "WebSocket",
     "EventSource",
@@ -79,8 +78,15 @@ def is_scannable_path(name: str) -> bool:
     )
 
 
+class ScanError(Exception):
+    """The TypeScript analysis couldn't run, so there are no findings to compare."""
+
+
 def find(names: list[str]) -> dict[str, list[tuple[int, str]]]:
-    """Run the TypeScript analysis; map each file to its ``(line, message)`` findings."""
+    """Run the TypeScript analysis; map each file to its ``(line, message)`` findings.
+
+    Raises ``ScanError`` when Node, the web dependencies or the analysis fail.
+    """
     candidates = []
     for name in names:
         try:
@@ -97,22 +103,17 @@ def find(names: list[str]) -> dict[str, list[tuple[int, str]]]:
             ["node", str(_SCRIPT), *candidates], capture_output=True, text=True, check=False
         )
     except OSError as exc:
-        return {_SCRIPT.name: [(1, f"cannot run {RULE_NAME}: {exc}; install Node")]}
+        raise ScanError(f"cannot run {RULE_NAME}: {exc}; install Node") from exc
     if result.returncode:
-        return {
-            _SCRIPT.name: [
-                (
-                    1,
-                    f"{RULE_NAME} failed: {result.stderr.strip()}; "
-                    "run pnpm install --frozen-lockfile --filter web",
-                )
-            ]
-        }
+        raise ScanError(
+            f"{RULE_NAME} failed: {result.stderr.strip()}; "
+            "run pnpm install --frozen-lockfile --filter web"
+        )
     try:
         for hit in json.loads(result.stdout):
             found.setdefault(hit["path"], []).append((int(hit["line"]), hit["message"]))
     except (ValueError, KeyError, TypeError) as exc:
-        return {_SCRIPT.name: [(1, f"invalid {RULE_NAME} output: {exc}")]}
+        raise ScanError(f"invalid {RULE_NAME} output: {exc}") from exc
     return found
 
 
@@ -142,8 +143,16 @@ def counts(found: dict[str, list[tuple[int, str]]]) -> dict[str, int]:
 
 
 def _check_typescript(names: list[str]) -> list[str]:
-    """Run the TypeScript analysis on ``names`` and compare it with the baseline."""
-    return compare_with_baseline(find(names), json.loads(BASELINE.read_text()))
+    """Run the TypeScript analysis on ``names`` and compare it with the baseline.
+
+    A failed analysis is reported alone: compared with the baseline, it would read as
+    every grandfathered case fixed.
+    """
+    try:
+        found = find(names)
+    except ScanError as exc:
+        return [f"{_SCRIPT.name}:1: {exc}"]
+    return compare_with_baseline(found, json.loads(BASELINE.read_text()))
 
 
 def check() -> list[str]:
