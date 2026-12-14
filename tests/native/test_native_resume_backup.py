@@ -110,7 +110,9 @@ class TestClaudeResumeBackup:
         return data
 
     @pytest.mark.asyncio
-    async def resume(self, items: list[dict[str, Any]]) -> Path | None:
+    async def resume(
+        self, items: list[dict[str, Any]], *, resume_copy: bool = False
+    ) -> Path | None:
         async with _server(items) as client:
             return await claude_main._ensure_local_claude_resume_transcript(
                 client,
@@ -118,6 +120,7 @@ class TestClaudeResumeBackup:
                 external_session_id=_CLAUDE_ID,
                 workspace=self.workspace,
                 bridge_dir=self.root / "bridge",
+                resume_copy=resume_copy,
             )
 
     @pytest.mark.asyncio
@@ -141,6 +144,14 @@ class TestClaudeResumeBackup:
         await self.resume(_items("second resume", "reply"))
         assert self.backup.read_bytes() == original
         assert _texts(self.target) == ["second resume", "reply"]
+
+    @pytest.mark.asyncio
+    async def test_a_resume_copy_keeps_no_backup(self) -> None:
+        # A resume copy is Omnigent's own file, not the user's transcript.
+        self.write_original()
+        await self.resume(_items("copy"), resume_copy=True)
+        assert _texts(self.target) == ["copy"]
+        assert not self.backup.exists()
 
     @pytest.mark.asyncio
     async def test_no_existing_transcript_no_backup(self) -> None:
