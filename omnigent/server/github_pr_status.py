@@ -14,6 +14,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from cachetools import LRUCache
@@ -50,6 +51,9 @@ _PAUSE_MAX_S = 3600.0
 
 _cache: WorkspaceScopedCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+)
+_status_locks: WorkspaceScopedCache[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Lock] = (
+    WorkspaceScopedCache(WeakValueDictionary)
 )
 #: How long an account's merge-check reads stop after GitHub refuses its token.
 ACCOUNT_PAUSE_S = 900.0
@@ -326,20 +330,25 @@ async def _status(
     cached = _cache.get((scope, url))
     if cached is not None and cached[0] > now():
         return cached[1]
-    # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
-    async with slots:
-        status = await _read_status(url, fetch)
-    current = now()
-    # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
-    for key, (expires, _) in _cache.items():
-        if expires <= current:
-            _cache.pop(key, None)
-    if status is not None and (
-        status.get("availability") != "unavailable" or status.get("reason") == "inaccessible"
-    ):
-        ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
-        _cache[(scope, url)] = (current + ttl, status)
-    return status
+    lock_key = (asyncio.get_running_loop(), scope, url)
+    async with _status_locks.setdefault(lock_key, asyncio.Lock()):
+        cached = _cache.get((scope, url))
+        if cached is not None and cached[0] > now():
+            return cached[1]
+        # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
+        async with slots:
+            status = await _read_status(url, fetch)
+        current = now()
+        # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
+        for key, (expires, _) in _cache.items():
+            if expires <= current:
+                _cache.pop(key, None)
+        if status is not None and (
+            status.get("availability") != "unavailable" or status.get("reason") == "inaccessible"
+        ):
+            ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
+            _cache[(scope, url)] = (current + ttl, status)
+        return status
 
 
 async def pull_request_statuses(
@@ -362,8 +371,9 @@ async def pull_request_statuses(
 
     Successful and inaccessible statuses are cached under *scope*:
     :data:`CACHE_TTL_S` for an account's reads, :data:`PUBLIC_CACHE_TTL_S` for reads
-    without credentials. Transient failures remain uncached. Reads still going at
-    *deadline_s* stop uncached and report that they timed out.
+    without credentials. Concurrent misses share a cache fill; transient failures
+    remain uncached. Reads still going at *deadline_s* stop uncached and report that
+    they timed out.
 
     :param urls: Canonical ``https://github.com/<owner>/<repo>/pull/<n>`` URLs; others
         have no status.
@@ -427,6 +437,7 @@ def clear_cache() -> None:
     """Forget cached statuses and any rate-limit pause (tests)."""
     global _public_paused_until
     _cache.clear()
+    _status_locks.clear()
     _account_paused_until.clear()
     _settled.clear()
     _public_paused_until = 0.0
