@@ -15,15 +15,14 @@ def test_the_routing_key_is_32_lowercase_hex_and_hashes_workspace_and_space() ->
 
     assert _KEY.fullmatch(key)
     assert key == hashlib.sha256(f"7:{'a' * 32}".encode()).hexdigest()[:32]
+    # One space in two workspaces, and two spaces in one workspace, each get their own key.
+    for workspace, space in ((1, "a" * 32), (2, "a" * 32), (1, "b" * 32)):
+        expected = hashlib.sha256(f"{workspace}:{space}".encode()).hexdigest()[:32]
+        assert routing_key(workspace, space) == expected
 
 
 def test_the_default_workspace_and_no_workspace_route_alike() -> None:
     assert routing_key(0, "a" * 32) == routing_key(None, "a" * 32) == routing_key("", "a" * 32)
-
-
-def test_the_same_space_in_two_workspaces_routes_apart() -> None:
-    assert routing_key(1, "a" * 32) != routing_key(2, "a" * 32)
-    assert routing_key(1, "a" * 32) != routing_key(1, "b" * 32)
 
 
 def test_listeners_hear_only_their_own_change_and_a_failing_one_does_not_stop_the_rest() -> None:

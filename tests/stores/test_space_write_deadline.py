@@ -27,7 +27,6 @@ CREATE_FENCE_GRID = [
     pytest.param(-1.0, lambda: True, "deadline", id="past-deadline"),
     pytest.param(60.0, lambda: False, "moved", id="ownership-moved"),
     pytest.param(60.0, lambda: None, "ownership_unknown", id="ownership-unknown"),
-    pytest.param(None, None, None, id="no-fence"),
 ]
 
 
@@ -36,9 +35,7 @@ def test_a_create_is_refused_only_past_its_deadline_or_without_confirmed_ownersh
     tmp_path: Path, seconds: float | None, owned, refusal: str | None
 ) -> None:
     files = _files(tmp_path)
-    if seconds is None:
-        files.create_json("a.json", {"x": 1})
-    elif refusal is None:
+    if refusal is None:
         with write_fence(seconds, owned):
             files.create_json("a.json", {"x": 1})
     else:

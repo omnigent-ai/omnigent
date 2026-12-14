@@ -15,13 +15,13 @@ Errors use the space error shape the web app and the sandboxed frame read:
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import itertools
 import json
 import logging
 import os
 import random
-import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -36,7 +36,6 @@ from starlette.responses import JSONResponse, Response
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.space_data_stream import (
     CLOSE_MOVED,
@@ -276,7 +275,7 @@ class _OwnerDecision:
     # The feature was just turned on here: served uncached now, without waiting for the warm-up.
     flag_warming: bool = False
     # The grace period is over: the space's cache is reset and caught up before this request.
-    catch_up: Callable[[str], bool] | None = None
+    catch_up: Callable[[str], Awaitable[bool]] | None = None
     # With catch_up: the tracker a request uses if the catch-up finds ownership has moved.
     fallback_track: Callable[[str], Callable[[], Awaitable[None]]] | None = None
     # With catch_up: the acquisition generation now held for the space, or None once it is lost.
@@ -374,9 +373,9 @@ def _coalesce(
         highest[scope] = max(highest.get(scope, 0), event["seq"])
     frames: list[dict[str, Any]] = []
     overflowed: set[str] = set()
-    for scope, collections in by_scope.items():
+    for scope, scope_collections in by_scope.items():
         changed = {}
-        for name, records in collections.items():
+        for name, records in scope_collections.items():
             if len(records) > SPACE_UPDATES_MAX_IDS_PER_COLLECTION:
                 overflowed.add(name)
             else:
@@ -533,8 +532,8 @@ class _SpaceRoute(APIRoute):
                         raise _ownership_unknown()
                 cache_for_request = decision.cache
                 if decision.catch_up is not None and space_id is not None:
-                    # Joined: the job clears the catch-up reservation, even if cancelled.
-                    if not await to_thread_joined(decision.catch_up, space_id):
+                    # The loop retires the reservation when the worker reports, even if cancelled.
+                    if not await decision.catch_up(space_id):
                         # Ownership changed during the catch-up. This request reads the store, and
                         # its writes are tracked and watched as an uncached request's are.
                         cache_for_request = None
@@ -841,24 +840,18 @@ def create_spaces_router(
     drain_completing: list[bool] = [False]
     # The last attestation seen from the provider (see ``SpaceOwnership.writers_fenced``).
     attested_seen: list[bool] = [False]
-    # One generation per acquisition: a catch-up clears only the one it started for.
+    # Acquisition state is owned by the event loop: no lock is shared with a worker thread. Other
+    # threads only queue a change in ``pending_changes`` and wake the loop (see ``_post``).
+    # One generation per acquisition: a catch-up retires only the one it started for.
     acquired_at: dict[str, tuple[int, float]] = {}
     # The generation of each acquisition still held. Catch-up does not clear it, so a write is
     # refused only once the acquisition it was admitted under is lost.
     held_generation: dict[str, int] = {}
-    generations = itertools.count(1)
-    # Ownership notifications and catch-ups run on different threads; they change these together.
-    acquisition_lock = threading.Lock()
-    clock = time.monotonic
     catching_up: dict[str, int] = {}
-
-    def _forget_acquisition(space_id: str) -> None:
-        with acquisition_lock:
-            acquired_at.pop(space_id, None)
-            held_generation.pop(space_id, None)
-
-    ownership.on_lost(_forget_acquisition)
-    ownership.on_lost(owner_cache.drop_space)
+    generations = itertools.count(1)
+    pending_changes: collections.deque[tuple[Any, ...]] = collections.deque()
+    loop_box: list[asyncio.AbstractEventLoop | None] = [None]
+    clock = time.monotonic
     # Spaces with an uncached request in flight. Only the event loop reads or changes this count.
     uncached_requests: dict[str, int] = {}
 
@@ -1004,25 +997,27 @@ def create_spaces_router(
             # admitted before the feature turned on carries no publisher: admit nothing, and
             # a stream waits for it rather than snapshot what it may still replace.
             return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
-        # Read and reserve under the lock the catch-up uses to retire the acquisition, so a second
-        # catch-up cannot be reserved for a generation that is already being retired.
-        with acquisition_lock:
-            acquired = acquired_at.get(space_id)
-            if acquired is None:
-                return _OwnerDecision(cache=owner_cache)
-            generation, since = acquired
-            if clock() - since < owner_grace_seconds or space_id in catching_up:
-                return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
-            catching_up[space_id] = generation
+        # Loop-owned state: read and reserve in one step, so a second catch-up cannot be reserved
+        # for a generation that is already being retired.
+        acquired = acquired_at.get(space_id)
+        if acquired is None:
+            return _OwnerDecision(cache=owner_cache)
+        generation, since = acquired
+        if clock() - since < owner_grace_seconds or space_id in catching_up:
+            return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
+        catching_up[space_id] = generation
         # The catch-up runs before the handler, which then reads through the loaded cache.
         return _OwnerDecision(
             cache=owner_cache,
-            catch_up=lambda sid, gen=generation: _catch_up(sid, gen),
+            catch_up=lambda sid, gen=generation: _start_catch_up(sid, gen),
             fallback_track=_track_uncached,
             fallback_generation=lambda sid: held_generation.get(sid),
         )
 
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
+        if loop_box[0] is None:
+            loop_box[0] = asyncio.get_running_loop()
+        _apply_pending()  # the changes queued before this request are visible to it
         enabled = space_owner_cache_enabled(request.app.state)
         decision = _decide(enabled, space_id)
         # Decided once here: a later flag change must not unfence an admitted write.
@@ -1037,39 +1032,79 @@ def create_spaces_router(
             return replace(decision, track=_track_uncached)
         return decision
 
-    def _catch_up(space_id: str, generation: int) -> bool:
-        """Reset a newly owned space's cache, so its first read after the grace reads the store.
+    def _post(change: tuple[Any, ...]) -> None:
+        """Queue an acquisition change for the event loop. Safe from any thread; a deque append is
+        atomic, and the wake-up is skipped while no loop is known (the next request applies it)."""
+        pending_changes.append(change)
+        loop = loop_box[0]
+        if loop is not None:
+            with contextlib.suppress(RuntimeError):  # the loop is closed: nothing reads the state
+                loop.call_soon_threadsafe(_apply_pending)
 
-        :returns: Whether this acquisition is still the current one. Only then is the cache used.
-        """
-        try:
-            owner_cache.drop_space(space_id)
-        except BaseException:
-            with acquisition_lock:
-                if catching_up.get(space_id) == generation:
-                    del catching_up[space_id]
-            raise
-        # One locked step retires the reservation and the acquisition marker together.
-        with acquisition_lock:
+    def _apply_pending() -> None:
+        """Apply the queued changes, in order. Runs on the event loop only."""
+        while pending_changes:
+            _apply(pending_changes.popleft())
+
+    def _apply(change: tuple[Any, ...]) -> None:
+        kind = change[0]
+        if kind == "acquired":
+            # The grace period starts when the acquisition was notified, not when it is applied.
+            generation = next(generations)
+            acquired_at[change[1]] = (generation, change[2])
+            held_generation[change[1]] = generation
+            # Sockets opened while ownership was unknown or before the grace sit on cursors
+            # that can miss a former owner's late commit; each re-subscribes and waits out
+            # the grace.
+            hub.reconnect_space(change[1])
+        elif kind == "lost":
+            acquired_at.pop(change[1], None)
+            held_generation.pop(change[1], None)
+        else:  # "caught_up": the reservation and the acquisition marker retire in one step
+            _, space_id, generation, done, error = change
             if catching_up.get(space_id) == generation:
                 del catching_up[space_id]
             current = acquired_at.get(space_id)
-            if current is None or current[0] != generation:
-                return False
-            del acquired_at[space_id]
-            return True
+            retired = current is not None and current[0] == generation
+            if retired:
+                del acquired_at[space_id]
+            if not done.done():
+                if error is not None:
+                    done.set_exception(error)
+                else:
+                    done.set_result(retired)
+
+    def _start_catch_up(space_id: str, generation: int) -> Awaitable[bool]:
+        """Reset a newly owned space's cache, so its first read after the grace reads the store.
+
+        The reset runs on a worker, which reports back to the loop whether this acquisition is
+        still the current one; the report is applied even if the awaiting request is cancelled.
+        """
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future[bool] = loop.create_future()
+
+        def reset() -> None:
+            try:
+                owner_cache.drop_space(space_id)
+            except Exception as error:  # noqa: BLE001 - reported to the request that awaits it
+                _post(("caught_up", space_id, generation, done, error))
+            else:
+                _post(("caught_up", space_id, generation, done, None))
+
+        loop.run_in_executor(None, reset)
+        return done
 
     def _on_acquired(space_id: str) -> None:
-        with acquisition_lock:
-            generation = next(generations)
-            acquired_at[space_id] = (generation, clock())
-            held_generation[space_id] = generation
+        # On the notifying thread: the cache forgets what it held before the change is applied.
         owner_cache.drop_space(space_id)
-        # Sockets opened while ownership was unknown or before the grace sit on cursors that
-        # can miss a former owner's late commit; each re-subscribes and waits out the grace.
-        hub.reconnect_space(space_id)
+        _post(("acquired", space_id, clock()))
+
+    def _on_lost(space_id: str) -> None:
+        _post(("lost", space_id))
 
     ownership.on_acquired(_on_acquired)
+    ownership.on_lost(_on_lost)
+    ownership.on_lost(owner_cache.drop_space)
 
     def _routing_key(space_id: str) -> str:
         return ownership.routing_key(current_workspace_id(), space_id)
@@ -1814,7 +1849,7 @@ def create_spaces_router(
             return
         # Off the loop: a grant-backed identity reads its revocation list from the database.
         user_id = (
-            await to_thread_joined(auth_provider.get_user_id, websocket)
+            await asyncio.to_thread(auth_provider.get_user_id, websocket)
             if auth_provider is not None
             else None
         )
@@ -1892,15 +1927,14 @@ def create_spaces_router(
             if decision.drop is not None:
                 # Run the epoch transition here too, or a fresh process never leaves warm-up.
                 # Once per decision: the decision is taken again, and waited on below if needed.
-                # Joined: a cancelled wait still runs the transition to its end.
-                await to_thread_joined(decision.drop, app_id)
+                await asyncio.to_thread(decision.drop, app_id)
                 decision = _decide(True, app_id)
                 if decision.routing_key is not None:
                     raise _Close(CLOSE_MOVED)
             if decision.catch_up is not None:
-                # Joined, as the HTTP catch-up is: cancelling the queued job before it starts
-                # must still run it, or the space's readiness reservation is stranded.
-                if await to_thread_joined(decision.catch_up, app_id):
+                # Awaited as the HTTP catch-up is: the worker reports to the loop even if
+                # this socket is cancelled first, so the reservation is never stranded.
+                if await decision.catch_up(app_id):
                     return decision.cache
                 await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
                 continue
