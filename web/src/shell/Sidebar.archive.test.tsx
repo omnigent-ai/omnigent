@@ -316,6 +316,30 @@ describe("archive running-session prompt", () => {
     }
   });
 
+  it("restores the row instead of the panel when Cancel leaves the pointer over it", async () => {
+    setSidebarWidth(320);
+    mockConversations([RUNNING_CONV]);
+    renderSidebar();
+    vi.useFakeTimers();
+    try {
+      const link = screen.getByRole("link", { name: "My Session" });
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      const panel = screen.getByTestId("session-actions-panel");
+      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+      fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+      const archive = within(panel).getByTestId("quick-archive-conversation");
+      act(() => archive.focus());
+      fireEvent.click(archive);
+      expect(screen.getByTestId("archive-running-dialog")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("archive-running-cancel"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(link).toHaveFocus();
+      expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("archives a running session from the row menu once confirmed", async () => {
     mockConversations([RUNNING_CONV]);
     renderSidebar();

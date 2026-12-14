@@ -8373,6 +8373,7 @@ function ConversationRowImpl({
           narrowActions &&
           pointerFlyout &&
           !pointerDown.current &&
+          !restoringMenuFocus.current &&
           event.currentTarget.contains(event.target as Node)
         ) {
           cancelHoverOpen();
@@ -8460,7 +8461,11 @@ function ConversationRowImpl({
               if (watchedDialog.current === dialog) watchedDialog.current = null;
               if (
                 document.activeElement === document.body &&
-                (!restoreTarget?.isConnected || restoreTarget === document.body)
+                (!restoreTarget?.isConnected ||
+                  restoreTarget === document.body ||
+                  !!restoreTarget.closest(
+                    '[data-testid="session-actions-panel"], [data-slot="dropdown-menu-content"]',
+                  ))
               ) {
                 unmountEvent.preventDefault();
                 restoringMenuFocus.current = true;
