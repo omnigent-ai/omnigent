@@ -42,6 +42,7 @@ from omnigent.factory.project_settings import (
     factory_settings,
     factory_turned_on,
 )
+from omnigent.factory.sign_off_config import SIGN_OFFS_SETTING, sign_off_list
 from omnigent.factory.stages import default_stages, project_stages
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.stores.project_store.access import (
@@ -793,6 +794,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
     assert NON_OWNER_SETTINGS == {
         "stages": LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
+        SIGN_OFFS_SETTING: LEVEL_MANAGE,
         "router_identity": LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
@@ -807,6 +809,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
     )
     for change in (
         {"mandate": "Ship it."},
+        {SIGN_OFFS_SETTING: [entry.model_dump(mode="json") for entry in sign_off_list()]},
         {"router_identity": LEAD_IDENTITY_UUID},
         {REVIEWER_SETTING: LEAD_IDENTITY_UUID},
         {

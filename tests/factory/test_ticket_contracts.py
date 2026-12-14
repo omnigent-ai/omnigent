@@ -1618,6 +1618,9 @@ def test_card_wait_interpretation(reason, waiting, kind, until):
             "until": until,
         }
     )
+    if reason == "new-reason":
+        assert result is not None
+        assert _wait(row, ask, sign_offs=(reason,)) == {**result, "kind": "sign_off"}
 
 
 @pytest.mark.parametrize(

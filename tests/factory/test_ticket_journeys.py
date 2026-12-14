@@ -1412,6 +1412,7 @@ async def test_list_card_status_preserves_session_privacy(
         (None, None, None),
         ("question", "2030-01-01T10:00Z Later", "person"),
         ("product-ok", None, "sign_off"),
+        ("privacy-ok", None, "sign_off"),
         (None, "2030-01-01T10:00Z Later", "until"),
     ],
 )
@@ -1419,6 +1420,19 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
     """Guards persisted ask routing and precedence across the public list/detail boundary."""
     from omnigent.factory.ticket_store import EventActor
 
+    if reason == "privacy-ok":
+        from omnigent.factory.sign_off_config import sign_off_list
+
+        board.factory.settings.update(
+            board.project,
+            actor_user_id=ALICE,
+            changes={
+                "sign_offs": [
+                    *(entry.model_dump(mode="json") for entry in sign_off_list()),
+                    {"id": reason, "name": "Privacy", "givers": {"managers": False}},
+                ]
+            },
+        )
     labels = [{"key": "needs-human"}] if reason else []
     if waiting is not None:
         labels.append({"key": "waiting", "value": waiting})
