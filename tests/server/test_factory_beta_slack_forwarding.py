@@ -703,10 +703,22 @@ async def test_manual_run_requires_an_active_current_binding(manager: Any) -> No
         env.app.state.scheduled_task_scheduler = previous_scheduler
 
 
-def _fake_runner(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str, Any]]) -> httpx.AsyncClient:
-    """Answer as a runner at its HTTP boundary, recording each event body in *sent*."""
+def _fake_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    sent: list[dict[str, Any]],
+    faults: dict[str, httpx.Response | None] | None = None,
+) -> httpx.AsyncClient:
+    """Answer as a runner at its HTTP boundary, recording each event body in *sent*. A path
+    ending in a key of *faults* gets that answer instead, or never an answer for ``None``."""
 
-    def runner_api(request: httpx.Request) -> httpx.Response:
+    async def runner_api(request: httpx.Request) -> httpx.Response:
+        if request.method != "GET":
+            sent.append(json.loads(request.content or b"{}"))
+        for ending, answer in (faults or {}).items():
+            if request.url.path.endswith(ending):
+                if answer is None:
+                    await asyncio.Event().wait()
+                return answer
         if request.method == "GET" and request.url.path.endswith("/stream"):
             # The runner's event stream opens with the heartbeat the server waits for.
             return httpx.Response(
@@ -714,7 +726,6 @@ def _fake_runner(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str, Any]]) ->
                 headers={"content-type": "text/event-stream"},
                 content=b'data: {"type": "session.heartbeat"}\n\n',
             )
-        sent.append(json.loads(request.content or b"{}"))
         return httpx.Response(202, json={"queued": True})
 
     runner = httpx.AsyncClient(transport=httpx.MockTransport(runner_api), base_url="http://runner")
@@ -1090,5 +1101,121 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
             f"/v1/projects/{env.project}/identities", headers=headers, json={"name": "Writer"}
         )
         assert refused.status_code == 403, refused.text
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "idle",
+        "starting",
+        "relay-fails",
+        "agent-removed",
+        "older-runtime",
+        "terminal-not-ready",
+        "setup-stalls",
+        "policy-off",
+        "archived",
+        "runner-not-connected",
+    ],
+)
+async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, lead: str
+) -> None:
+    """An idle terminal Lead this server hasn't set up since restarting is set up for a forward.
+    A Lead that can't take it now refuses it, audited and unsaved, so the watcher retries, and a
+    runner that isn't connected is left alone, not relaunched."""
+    from omnigent.factory.beta.store import day_of
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.stores.conversation_store import STARTUP_LABEL
+
+    env, sent, launched = manager, [], []
+    stream = httpx.Response(200, headers={"content-type": "text/event-stream"})
+    # A current runner confirms the Lead's terminal is up once it's set up.
+    ready = {
+        "/v1/sessions": httpx.Response(
+            201, json={"session_init_protocol_version": 2, "terminal_ready": True}
+        )
+    }
+    policy_off = {"policy_hook_disabled_reason": "The policy hook isn't available."}
+    faults = {
+        # Set up without confirming its terminal, which then fails to start.
+        "terminal-not-ready": {"/resources/terminals": httpx.Response(500, json={})},
+        "setup-stalls": {"/v1/sessions": None},  # The runner never answers its setup.
+        # Set up without confirming its terminal, which starts with policy enforcement off.
+        "policy-off": {"/resources/terminals": httpx.Response(200, json=policy_off)},
+        "relay-fails": {**ready, "/stream": stream},  # The stream closes before its heartbeat.
+        "agent-removed": {
+            "/v1/sessions": httpx.Response(410, json={"error": "session_agent_missing"})
+        },
+    }.get(lead, ready)
+    runner = _fake_runner(monkeypatch, sent, faults)
+    env.conversations.update_conversation(env.router, harness_override="claude-native")
+    env.conversations.set_runner_id(env.router, "lead-runner")
+    monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(routes_events, "_RUNNER_SESSION_INIT_TIMEOUT_S", 0.2)
+    if lead == "starting":
+        env.conversations.set_labels(env.router, {STARTUP_LABEL: "pending"})
+    elif lead == "older-runtime":
+        from omnigent.entities import MessageData, NewConversationItem
+        from tests.server.helpers import register_test_runner
+
+        # The Lead kept an archive its connected runner is too old to restore.
+        archive = env.factory.file_store.create("data.zip", 4, session_id=env.router)
+        content = [{"type": "input_file", "file_id": archive.id}]
+        item = NewConversationItem(
+            type="message", response_id="resp-1", data=MessageData(role="user", content=content)
+        )
+        env.conversations.append(env.router, [item])
+        env.conversations.set_host_id(env.router, None)
+        register_test_runner(env.app, "lead-runner", capabilities=[])
+    elif lead == "archived":
+        env.conversations.update_conversation(env.router, archived=True)
+    elif lead == "runner-not-connected":
+
+        async def no_runner(*_: Any, **__: Any) -> None:
+            return None
+
+        async def launch(*_: Any, **__: Any) -> None:
+            launched.append("launch")
+
+        # Its host may report the runner alive; a forward neither waits nor replaces it.
+        monkeypatch.setattr(sessions, "_get_runner_client", no_runner)
+        monkeypatch.setattr(sessions, "_launch_runner_on_host", launch)
+    event = {"type": "session_message", "data": {"message": "Please investigate."}}
+    try:
+        async with asyncio.timeout(10):
+            response = await env.client.post(
+                "/v1/sessions/lead/events", headers=env.headers, json=event
+            )
+        if lead in ("idle", "policy-off"):
+            assert response.is_success and "rejected" not in response.json(), response.text
+            assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
+            assert "session_init" in json.dumps(sent[0]), "set up before it's sent"
+            transcript = env.conversations.list_items(env.router, type="error").data
+            notices = [item.data.message for item in transcript]
+            assert (policy_off["policy_hook_disabled_reason"] in json.dumps(notices)) == (
+                lead == "policy-off"
+            ), "the one-time policy warning is kept"
+            return
+        if lead == "terminal-not-ready":
+            # The next poll, in the same runner generation, is refused the same way.
+            response = await env.client.post(
+                "/v1/sessions/lead/events", headers=env.headers, json=event
+            )
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+        today = day_of(time.time())
+        audit = env.beta.read_events(
+            env.project, slack_link.AUDIT_STREAM, first_day=today, last_day=today
+        ).items
+        assert audit[-1].payload["action"] == "forwarding_refused"
+        transcript = [item.model_dump() for item in env.conversations.list_items(env.router).data]
+        assert not env.conversations.list_pending_inputs(env.router) and not launched
+        assert "Please investigate." not in json.dumps([transcript, sent], default=str)
     finally:
         await runner.aclose()

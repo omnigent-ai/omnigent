@@ -534,11 +534,65 @@ event arrives, so the cost grows with the workspace's tasks of every kind.
 Each matching event records one `scheduled` run keyed
 `event:<provider>:<occurrence>` in `trigger_key`. The run stores nothing else
 about the event: the key names it, and runs are unique per key, so a repeated
-event records nothing. The host owner claims the run on a later poll like a Run
-now request (within `poll_seconds`, 15 s by default). When it fires,
-`render_event_prompt` rebuilds the event from the key, a retry's from the key it
-retries, and appends it to the task's prompt as a JSON line, with details the
-owner can read then. A run whose task was paused, or lost its trigger, before
+event records nothing. A replica records the events it matched in batches: from
+the first one it holds them for `BATCH_SECONDS` (3 s), then writes each task's
+events in one transaction (`record_event_runs`): the task lock and its checks
+once, the per-minute cap across the batch, and one multi-row insert that skips a
+key already recorded (`ON CONFLICT DO NOTHING`; a no-op `ON DUPLICATE KEY UPDATE`
+on MySQL), in chunks under the bind-parameter limit. Batch runs get time-ordered
+ids, so events matched within the same second keep their order. A write that
+records a run also prunes the task's history, through the
+`(workspace, task, scheduled_at, id)` index: one read finds the run 500 places from
+the newest (`EVENT_RUN_HISTORY_KEEP`), then one page of at most 100 older runs is
+read, from where the store's previous page for the task ended, and its finished
+event runs are deleted by id. Other runs, such as Run now requests, stay and count
+toward the newest 500. So does every run of an occurrence whose retry is still to
+start or finish, since that retry reads the first run's due time and its earlier
+tries: one read of at most 200 of the task's unfinished retries names them, and with
+more the page deletes nothing. A deleted run frees its key, so an event replayed
+after that many newer ones could be recorded again.
+
+The host owner claims the runs on a later poll like a Run now request (within
+`poll_seconds`, 15 s by default). A batch that recorded runs wakes this replica's
+scheduler to claim pending runs at once (`PersistentTaskScheduler.wake`): a wake runs
+one pass of the pending-run claim, one page as a poll reads, and nothing else. Due
+tasks, recovery and initialization stay on the periodic poll, whose time a wake
+doesn't move. While
+`session_triggers` is on, and the fire callback delivers groups (the built-in
+executor, or a custom `on_fire` whose `ScheduledTaskDispatchHooks` sets
+`delivers_event_groups`), claiming one of a task's event runs takes the task's
+other pending first tries of events for the same host with it, up to
+`EVENT_GROUP_LIMIT` (50) oldest first, under one lease
+(`claim_pending_event_runs`). It reads the task's 50 oldest pending first tries
+through the `(workspace, task, status, trigger_kind, scheduled_at, id)` index and
+keeps those for that host. A task whose events each get a fresh sandbox has no
+shared host, so its runs are claimed alone, without that read. Those runs are
+`starting` with the claimed run's `lease_expires_at`; the lease passes their ids as
+`followers` to every renewal and transition, which gives them the same lease and
+dispatch state, and leaving some out happens under the lease lock. They get the
+session only with the outcome, in the same write that records it. A prompt
+that starts a session keeps only the claimed run `running`, since a session has
+at most one, and finishes the others `succeeded`. After a retryable failure the
+claimed run gets its retry as usual, and if one now waits the others are pending
+again; a first try waits while a retry of another of the task's events waits for
+the same host (one read of the task's 21 oldest waiting retries; with none of the
+first 20 for that host and more after them, it waits too, since one of those may
+be), and that retry
+takes it along. With no retry left, they fail with it. If a lease expires,
+recovery checks each run on its own, by the same rules on every release: a run
+without a session is undelivered, `unsent` (a retry of its own) while its dispatch
+never began and `failed` after. So after a crash before the prompt went out, each
+event gets its own retry; after it went out, the claimed run is decided from its
+session as usual and the others are recorded `failed`, though their events were
+delivered, as a single run that crashed before recording its session is. None of
+them can be found `running` beside it, on an older release either. While `session_triggers` is off, or the fire callback sends
+one run's event, an event run is claimed alone, as before; while off, its fire
+skips it.
+
+When the runs fire, `render_events_prompt` rebuilds each event from its key, a
+retry's from the key it retries, and appends them to the task's prompt in one
+`<omnigent-trigger-events>` block, one JSON line each, oldest first, with details
+the owner can read then. A run whose task was paused, or lost its trigger, before
 the claim is recorded as `skipped` (`trigger_inactive`); one claimed while the
 `session_triggers` feature is off is skipped as `session_triggers_off`.
 
@@ -581,7 +635,9 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   checked again against where the event's session or ticket is now. A session
   moved out, or a task rebound to another project's session, since the event was
   recorded ends the run `skipped` (`event_out_of_scope`) before any detail is read.
-- At fire time `render_event_prompt` adds what the owner can read then: a
+  Among runs claimed together, such an event is left out of the prompt and its run
+  skipped; the rest go out.
+- At fire time `render_events_prompt` adds what the owner can read then: a
   session's title, live status, agent, project, parent, and the last error or
   the pending question; a ticket's title, stage, assignee, `needs-human` label,
   and who wrote the event and what it changed or asked. A session or project the
@@ -592,8 +648,10 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   (only resolving a native session's harness is read there). Turning the
   feature off stops the worker before its next page of tasks and before each
   task's write. A run
-  survives a replica restart once it is recorded; an event still queued when
-  the replica stops is lost. A turn the runner drives ends at its
+  survives a replica restart once it is recorded. A normal shutdown records the
+  events the worker holds or has queued, waiting at most
+  `SHUTDOWN_FLUSH_SECONDS` (5 s); an event still queued after that, or when the
+  replica dies, is lost. A turn the runner drives ends at its
   `response.completed`. A native turn ends when its forwarder reports it
   (Claude's `Stop` hook, Codex's turn end), by the rule a sub-agent's return
   uses, including a confirmed completion after a previous turn's late failure.
@@ -611,15 +669,48 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   session any event automation created or continues are ignored too, so two
   orchestrators cannot keep waking each other; `input.requested`, `turn.failed`
   and `ticket.ask` from such a session still fire.
-- A task records a run only while it has fewer than 10 event runs from the last
-  minute. The check reads at most the task's 20 newest runs of that minute through
-  the scheduled-at index, and 20 runs of any kind in a minute count as over the cap.
-  An event past the cap is dropped, and one `skipped` run (`rate_limited`) per
-  minute records the drop.
-- A task that continues one session sends each event's run into that session
-  as it is claimed, also while the session is busy: a native CLI holds the
-  message until its turn ends, and other harnesses take it into the running
-  turn. Nothing batches events on the server.
+- A task records a run only while it has fewer event runs from the last minute
+  than its cap, a guard against a runaway loop. A task whose events go out
+  together gets 60 (`MAX_EVENT_RUNS_PER_MINUTE`). One whose events each start a
+  run of their own gets 10 (`MAX_UNGROUPED_EVENT_RUNS_PER_MINUTE`), as before
+  batching: a task that gets a fresh sandbox per event, and every task on a server
+  whose executor doesn't deliver groups (`install_scheduler_wake(...,
+  groups_events=...)` passes that to the worker). The check reads at most twice
+  the cap of the task's newest runs of that minute through the scheduled-at
+  index, and that many runs of any kind in a minute count as over the cap. A batch
+  records events up to the cap; the rest are dropped, and one `skipped` run
+  (`rate_limited`) per minute records the drop.
+- A task that continues one session holds its event runs while that session is
+  busy (a turn running, or an approval or a question waiting, as
+  `build_session_busy` reads it), at most `EVENT_HOLD_MAX_SECONDS` (5 minutes)
+  from when each was recorded. Typed into a busy native CLI, the prompt would
+  queue ahead of what the user types next. The scheduler reads the session once
+  per task per poll. A task starts one group at a time: while one of its groups
+  prepares, from its claim until its prompt is reported delivered or its startup
+  ends, its other events wait whatever their age. A startup is bounded by its lease,
+  so that wait is short. The 5-minute limit lets events past a busy session and the
+  handoff, not past the task's own startup. A group on its way into the session
+  counts as busy too: from its claim until the session shows the turn, or for at most
+  `EVENT_HANDOFF_SECONDS` (30 s) after the prompt reached it, the task's other
+  events wait, under the same 5-minute limit. The 30 s run from when the executor
+  reports the prompt delivered (`StartupLease.finish`, before the outcome is
+  written), so a slow or failed write doesn't stretch them, and once the prompt is
+  in, a session seen busy ends the handoff at once. A startup whose dispatch began
+  without that report (the send timed out, the lease was lost first) may have
+  delivered anyway, so its 30 s start when it ends; only one that failed before its
+  dispatch began ends the wait at once. The hold and this reservation apply to
+  grouped claims only: an executor that sends one event per run gets each event run
+  claimed alone, as before. The scheduler keeps this in memory
+  (`_delivering`), one reservation per task owned by the run its group was claimed
+  through, so a group's startup only changes or ends its own: the replica that owns the session's host (`owned_hosts`) makes
+  every claim of the task's events, so no other replica can start a second group,
+  and stopping forgets it. When a session goes idle or fails, a replica whose cached
+  task list has a task continuing it wakes its scheduler
+  (`notify_session_idle`). That reads one set of continued sessions, built from
+  the first 256 tasks of the cached list and dropped when it is invalidated: no
+  database, no lock, and no walk over the tasks. A session continued by a task past
+  those waits for the next poll. After the hold, the prompt
+  goes in even while the session is busy, as before.
 
 ## Run states and interruptions
 
@@ -1017,7 +1108,6 @@ scheduled_task_scheduler:
   recovery_seconds: 30   # Time limit for inspecting and recovering one run
   batch_size: 100        # Most rows read in one database page
   max_startups: 100      # Startups in progress per server (not running agent turns)
-  automation_idle_archive_seconds: 0  # Idle age at which automation sessions are archived
 ```
 
 - Leave out the section, or any setting, to use the default.
@@ -1031,82 +1121,7 @@ scheduled_task_scheduler:
   and capacities must be whole numbers, and `renewal_seconds` must be less than
   `lease_seconds`.
 - With the flag on, an invalid setting stops the server from starting. With the
-  flag off, only `startup_retry_seconds`, `host_reconnect_grace_seconds` and
-  `automation_idle_archive_seconds` are read and checked.
-
-### Archiving idle automation sessions
-
-`automation_idle_archive_seconds` is unset or `0` by default, which keeps every
-session. The sweep also needs the `automation_idle_archive` feature flag
-(default off, set in `OMNIGENT_FEATURES`). Retention runs on the database
-scheduler (the `automations_v2` default); the timer scheduler has no poll loop
-to drive it, so it reads the setting only in database-scheduler mode. The
-archiver keeps no timer of its own: each scheduler poll checks the flag and,
-when a sweep is due — every half the idle window, never faster than a poll or
-slower than thirty minutes, jittered so replicas do not sweep together — starts
-one, so the flag turning on starts retention at the next poll and turning off
-stops a running sweep at its next page. A closed flag reads nothing.
-
-Roll out the setting with the binary: upgrade every replica before adding
-`automation_idle_archive_seconds` to the server configuration — an older
-server rejects the whole section as unknown — and remove the setting before
-rolling back to one.
-
-A sweep archives a session when it, or a session its `created_by` provenance
-chain roots in, was created by an automation, and every unarchived member of
-that chain has been idle for the whole window. The sessions an automation
-started through the session-create tool are those chain members; they carry only
-their creator's id. Archiving is the ordinary reversible archive write — no
-teardown, no deletion, and unarchiving restores the session — and a pin is
-never removed: pinned sessions are skipped instead. A session is kept when it
-is busy (mid-turn, waiting on input, or holding background work), when it or
-an unarchived member of its chain had activity inside the window, when any user
-pinned it or one of its session families, when any automation has ever
-continued it, or when an unarchived member of its chain is kept for any of
-those reasons. The archive write re-checks busy state, activity, pins and the
-continued marker under the session's row locks, so a resume, pin or
-continuation that lands after the sweep's snapshot keeps the session.
-
-Each sweep walks the sessions in fixed-size primary-key batches — every query
-examines only the rows it returns — and reads only the three provenance label
-keys per session. Pins are checked inside the conditional archive write: one
-bounded read of the session's label rows, compared in application code (a key
-range in SQL follows the database's collation and can miss keys), keeping any
-session whose labels exceed the read cap. Pin writes serialize with that write
-through the conversation row lock — per-user pins in `set_labels` and
-`delete_label`, family pins in `set_family_pin`, which locks every member row
-— and a pin that commits inside it anyway, from a writer that does not lock
-like an older server in a mixed fleet, is caught by a locked second read that
-rolls the archive back. Those pin locks exist only while retention runs:
-ordinary label mutations, and every pin operation on a deployment with
-retention disabled, keep their previous statements. The sweep checks the
-flag before each of its pages, so a closed flag stops it within one bounded
-batch. Deployments should choose a window of at least
-hours: the sweep walks every conversation row each pass, so a very short
-window repeats that walk frequently on every replica.
-
-A session that any automation has ever continued is never archived: the
-task-save path and every continue-mode firing stamp a server-owned
-continued-by-automation marker on the target under its conversation lock, the
-conditional archive re-reads that marker under the same lock, and the sweep
-keeps a marked session and its creator descendants. A fork drops the marker,
-so a person's fork of a continued session is their own. The other order is
-refused instead: a task cannot be saved onto a session the archive already
-archived; unarchive it first.
-
-Targets saved before retention ran are covered twice: a backfill pages the
-whole task table in bounded batches before this process's first sweep,
-marking every continue target it finds, and a continue task's first firing
-marks the session it adopts. Residuals, accepted: a continue save is not marked when the replica
-handling it does not run retention (an older version, or a zero
-`automation_idle_archive_seconds`) after another replica's backfill, or when
-the flag was briefly off and returned on before that replica's next poll
-re-ran the backfill. If such a target goes idle and is archived before the
-task fires, the firing reports the session as archived and the task keeps
-failing until someone unarchives the session. Enable the flag only after every
-replica is upgraded with the same positive window, and leave it on; to
-re-enable it after turning it off, restart the replicas or leave it off for
-at least one poll interval so the backfill re-runs.
+  flag off, only `startup_retry_seconds` is read and checked.
 
 ## Turning automations off for some callers
 

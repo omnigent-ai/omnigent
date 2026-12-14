@@ -891,4 +891,132 @@ describe("sessionUpdatesSocket after many opens that never connect", () => {
     vi.advanceTimersByTime(RECONNECT_MAX_MS);
     expect(FakeWebSocket.instances.length).toBe(dials + 2);
   });
+
+  it.each([
+    // The socket closes while the window is open, so its own wait is the window's length.
+    ["closes while the window is open", true, 1_000],
+    // Its short wait is already running when the window opens, and defers into it.
+    ["was already waiting when the window opened", false, 1_000],
+    // Its short wait is still running when the read gets through, and would then defer.
+    ["is still on its short wait when the read gets through", false, 100],
+  ])(
+    "doesn't wait out a page window that let a request through, when the socket %s",
+    async (_case, windowFirst, readAfterMs) => {
+      const answer = (status: number, retryAfter?: string) =>
+        observeServerResponse(() =>
+          Promise.resolve(
+            new Response("{}", {
+              status,
+              headers: {
+                "content-type": "application/json",
+                ...(retryAfter === undefined ? {} : { "Retry-After": retryAfter }),
+              },
+            }),
+          ),
+        );
+      sessionUpdatesSocket.start();
+      if (windowFirst) await answer(429, "30");
+      latestWs().close();
+      if (!windowFirst) await answer(429, "30");
+      const dials = FakeWebSocket.instances.length;
+
+      // The limit lifts: a read gets through, and the socket dials within its usual cap.
+      vi.advanceTimersByTime(readAfterMs);
+      await answer(200);
+      vi.advanceTimersByTime(RECONNECT_MAX_MS);
+      expect(FakeWebSocket.instances.length).toBe(dials + 1);
+    },
+  );
+
+  it("redials as soon as a request gets through while it waits out the page's rate-limit window", async () => {
+    const answer = (status: number, retryAfter?: string) =>
+      observeServerResponse(() =>
+        Promise.resolve(
+          new Response("{}", {
+            status,
+            headers: {
+              "content-type": "application/json",
+              ...(retryAfter === undefined ? {} : { "Retry-After": retryAfter }),
+            },
+          }),
+        ),
+      );
+    sessionUpdatesSocket.start();
+    latestWs().close();
+    const dials = FakeWebSocket.instances.length;
+    // A read is refused with Retry-After: 30 while the socket's first retry waits, so the
+    // retry waits out the page's window rather than dialing.
+    await answer(429, "30");
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+
+    // The limit lifts: the next read gets through, and the socket dials at once.
+    await answer(200);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+    vi.advanceTimersByTime(60_000);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("keeps an ordinary reconnect's backoff through repeated refusal-then-success pairs", async () => {
+    const answer = (status: number, retryAfter?: string) =>
+      observeServerResponse(() =>
+        Promise.resolve(
+          new Response("{}", {
+            status,
+            headers: {
+              "content-type": "application/json",
+              ...(retryAfter === undefined ? {} : { "Retry-After": retryAfter }),
+            },
+          }),
+        ),
+      );
+    sessionUpdatesSocket.start();
+    latestWs().close();
+    const dials = FakeWebSocket.instances.length;
+    // Two refusal/success pairs while the socket's ordinary first retry is still pending.
+    await answer(429, "1");
+    await answer(200);
+    await answer(429, "1");
+    await answer(200);
+
+    // Neither dials at once; the retry still goes by the usual cap.
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("still waits out a rate-limit window that opens after a request got through", async () => {
+    const answer = (status: number, retryAfter?: string) =>
+      observeServerResponse(() =>
+        Promise.resolve(
+          new Response("{}", {
+            status,
+            headers: {
+              "content-type": "application/json",
+              ...(retryAfter === undefined ? {} : { "Retry-After": retryAfter }),
+            },
+          }),
+        ),
+      );
+    sessionUpdatesSocket.start();
+    // Enough refused upgrades that the next retry waits the usual cap.
+    for (let failure = 1; failure <= 5; failure += 1) {
+      latestWs().close();
+      vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    }
+    latestWs().close();
+    const dials = FakeWebSocket.instances.length;
+    // While it waits, a read is refused and the next gets through.
+    await answer(429, "1");
+    await answer(200);
+    // That window passes, and another read is refused, opening a new 30 s window.
+    vi.advanceTimersByTime(2_000);
+    await answer(429, "30");
+
+    // The retry waits out the new window instead of dialing into it, then dials.
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(40_000);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
 });

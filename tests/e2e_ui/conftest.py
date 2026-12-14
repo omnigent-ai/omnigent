@@ -205,7 +205,7 @@ def stub_session_pull_requests(
 def switch_markdown_view_mode(page: Page, file_viewer: Locator, mode: str) -> None:
     """Switch a markdown FileViewer to Preview / Edit / Source via the toolbar.
 
-    Markdown files default to the rendered Preview pane; the three modes live
+    Markdown files open in the rich editor; the three modes live
     behind a single "View mode" dropdown in the toolbar. Open that dropdown and
     pick the option. The menu renders in a portal (outside ``file_viewer``), so
     the menuitem is queried off ``page``, not the viewer locator.
@@ -217,31 +217,6 @@ def switch_markdown_view_mode(page: Page, file_viewer: Locator, mode: str) -> No
     """
     file_viewer.get_by_role("button", name=re.compile(r"^View mode")).first.click()
     page.get_by_role("menuitem", name=mode, exact=True).click()
-
-
-def open_previewable_files_in_preview(page: Page) -> None:
-    """Make Markdown, HTML, and notebook files open on the rendered Preview.
-
-    Seeds the stored FileViewer preferences before the app loads (Markdown
-    otherwise opens in the rich-text editor), so call it before ``page.goto``.
-
-    :param page: Playwright page that has not yet loaded the app.
-    :returns: None.
-    """
-    page.add_init_script(
-        """
-        window.localStorage.setItem(
-          "omnigent:file-view-preferences",
-          JSON.stringify({
-            diffActive: false,
-            diffLayout: "unified",
-            previewableViewMode: "preview",
-            hideWhitespace: false,
-            wrapLines: false,
-          }),
-        );
-        """
-    )
 
 
 # Populated by live_server for fixtures that need the server PID or runner ID.

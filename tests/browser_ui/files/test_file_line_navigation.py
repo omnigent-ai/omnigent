@@ -202,6 +202,11 @@ def _open_viewer(
     return page.locator('[data-testid="file-viewer"]:visible')
 
 
+def _choose_markdown_source(page: Page, viewer: Locator) -> None:
+    viewer.get_by_role("button", name=re.compile(r"^View mode")).first.click()
+    page.get_by_role("menuitem", name="Source", exact=True).click()
+
+
 def _open_monaco(page: Page, session: BrowserSession, layout: str | None = None) -> Locator:
     viewer = _open_viewer(
         page,
@@ -795,8 +800,10 @@ def test_plain_markdown_open_restores_scroll_after_citing_another_file(
         page,
         seeded_session,
         path,
-        {"diffActive": False, "previewableViewMode": "source"},
+        {"diffActive": False},
     )
+    # Markdown opens in the rich editor on every visit, so Source is chosen per visit.
+    _choose_markdown_source(page, viewer)
     target = viewer.locator('[data-line="200"]')
     expect(target).to_be_attached(timeout=30_000)
     # A real reader gesture stops the initial saved-scroll restoration.
@@ -809,6 +816,7 @@ def test_plain_markdown_open_restores_scroll_after_citing_another_file(
         _CENTERED_LINE, arg={"text": _AFTER_LINES[99], "diff": False}, timeout=30_000
     )
     page.get_by_role("button", name="Open Markdown", exact=True).click()
+    _choose_markdown_source(page, viewer)
     expect(target).to_be_in_viewport(timeout=30_000)
     page.wait_for_function(
         """top => Math.abs(

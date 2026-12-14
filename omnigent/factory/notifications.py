@@ -1131,7 +1131,8 @@ class FactoryNotifications:
         ):
             return True, first_comment
         roles = await asyncio.to_thread(self._roles, project)
-        router_id = effective_router(factory_settings(project.config), list(roles))
+        settings = await asyncio.to_thread(factory_settings, project.config)
+        router_id = effective_router(settings, list(roles))
         mentioned = mentioned_roles(
             str(comment_event.payload.get("text") or ""),
             {role.id: role.name for role in roles.values()},

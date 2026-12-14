@@ -642,13 +642,41 @@ def reminder_rrule(when: datetime) -> str:
     )
 
 
-def reminder_prompt(message: str, when: datetime) -> str:
-    """The text the reminder sends into the session when it fires."""
-    return f"[Reminder set for {when.astimezone(UTC):%Y-%m-%d %H:%M} UTC]\n{message}"
+def reminder_title(raw: object) -> str | None:
+    """The cleaned ``title`` argument, or ``None`` when it is absent or empty.
+
+    The title lands in one header line the web parses, so it must stay single
+    line and cannot carry a ``]``: whitespace collapses to single spaces and
+    ``]`` is dropped. Anything left after the length cap is the title.
+
+    :param raw: The ``title`` argument as the tool received it.
+    :returns: The title, e.g. ``"Check CI on PR #12"``, or ``None``.
+    """
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.replace("]", "").split())
+    if not cleaned:
+        return None
+    if len(cleaned) > REMINDER_NAME_CHARS:
+        cleaned = cleaned[: REMINDER_NAME_CHARS - 3] + "..."
+    return cleaned
 
 
-def reminder_name(message: str) -> str:
+def reminder_prompt(message: str, when: datetime, title: str | None = None) -> str:
+    """The text the reminder sends into the session when it fires.
+
+    With a *title*, the header carries it so the web can label the turn;
+    the header must stay one line, which :func:`reminder_title` guarantees.
+    """
+    stamp = f"{when.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+    header = f"[Reminder: {title} — set for {stamp}]" if title else f"[Reminder set for {stamp}]"
+    return f"{header}\n{message}"
+
+
+def reminder_name(message: str, title: str | None = None) -> str:
     """The automation name a reminder is listed under."""
+    if title is not None:
+        return f"Reminder: {title}"
     first_line = " ".join(message.split())
     if len(first_line) > REMINDER_NAME_CHARS:
         first_line = first_line[: REMINDER_NAME_CHARS - 3] + "..."
@@ -678,7 +706,10 @@ class SysReminderSetTool(Tool):
             "is rounded up to the next minute, which can add less than a minute; the "
             f"result must be at least {MIN_REMINDER_DELAY.seconds // 60} minutes away. "
             "Write the message for your future self: "
-            "say what to check or do. The Automations page doesn't list "
+            "say what to check or do. Give a short human-readable 'title' too "
+            "(a few words, e.g. 'Check CI on PR #123'); the user sees it on the "
+            "reminder's transcript entry and automation name, where it is easier "
+            "to scan than the message. The Automations page doesn't list "
             "reminders; sys_scheduled_task_list does. Cancel one with "
             "sys_scheduled_task_delete and the returned "
             "scheduled_task_id. Works in top-level sessions you own, on a connected "
@@ -702,6 +733,15 @@ class SysReminderSetTool(Tool):
                             "description": (
                                 "What the reminder says when it fires, e.g. "
                                 "'Check whether CI on PR #123 passed and report back.'"
+                            ),
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": (
+                                "Optional short human-readable label for the reminder, "
+                                "e.g. 'Check CI on PR #123'. Shown on the reminder's "
+                                "transcript entry and automation name. A few words; "
+                                "longer text is truncated and line breaks are removed."
                             ),
                         },
                         "at": {

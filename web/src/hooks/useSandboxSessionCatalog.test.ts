@@ -79,7 +79,7 @@ describe("launchSelectionNotice", () => {
 });
 
 describe("sandbox session catalog hooks", () => {
-  const setModel = vi.fn(async () => {});
+  const setModel = vi.fn(async () => true);
   const setEffort = vi.fn(async () => {});
   const original = useChatStore.getState();
   // Launch checks are kept per session id, so each test uses its own session.
@@ -194,8 +194,8 @@ describe("sandbox session catalog hooks", () => {
     let finishModelReset = () => {};
     setModel.mockImplementationOnce(
       () =>
-        new Promise<void>((resolve) => {
-          finishModelReset = resolve;
+        new Promise<boolean>((resolve) => {
+          finishModelReset = () => resolve(true);
         }),
     );
     const { rerender } = renderCheck("claude-native");

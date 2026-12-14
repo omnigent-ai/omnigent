@@ -1,6 +1,6 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
-import { authenticatedFetch } from "./identity";
+import { type AuthenticatedRequestInit, authenticatedFetch } from "./identity";
 import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
@@ -661,6 +661,7 @@ export const factoryKeys = {
       viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
   ticketOwnerReload: (projectId: string, ticketId: string) =>
@@ -684,20 +685,30 @@ export const factoryKeys = {
     ["factory", projectId, "ticket", ticketId, "attachments"] as const,
 };
 
-/** One owner-managed Slack channel link for a Factory project. */
+/** What a sandbox Slack manager's last Repair couldn't carry to its replacement. */
+export interface SlackManagerRecovery {
+  complete: boolean;
+  since: string | null;
+  older: boolean;
+  unknown: string[];
+  failed: string[];
+}
+
+/** One Slack channel link; private watcher fields are present only for the project owner. */
 export interface SlackLink {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
   desired_state?: "active" | "paused";
   manager_operation_pending?: boolean;
-  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_state?: "active" | "paused" | "starting" | "needs_repair" | "lead_not_started";
   manager_reason?: string;
+  manager_recovery?: SlackManagerRecovery;
   id: string;
   channel_id: string;
   team_id: string | null;
   channel_name: string | null;
-  linked_by: string | null;
+  linked_by?: string | null;
   linked_at: number;
 }
 
@@ -705,6 +716,20 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+export interface ProjectConnections {
+  object: "project.connections";
+  configured_count: number;
+  configured_count_more: boolean;
+  source_scan_complete: boolean;
+  sources: {
+    provider: "jira" | "linear" | "github" | "pagerduty";
+    automation_count: number;
+    states: string[];
+  }[];
+  slack_count: number;
+  slack_count_more: boolean;
 }
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
@@ -754,7 +779,7 @@ export { request as factoryRequest };
 
 async function request<T>(
   path: string,
-  init?: RequestInit,
+  init?: AuthenticatedRequestInit,
   managerSetup = false,
   observer?: ReturnType<typeof observeFactoryRoleResource>,
 ): Promise<T> {
@@ -773,13 +798,20 @@ async function request<T>(
   }
 }
 
-function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
+function send<T>(
+  path: string,
+  method: string,
+  body: unknown,
+  managerSetup = false,
+  retry: Pick<AuthenticatedRequestInit, "retryRateLimited" | "replaces"> = {},
+): Promise<T> {
   return request<T>(
     path,
     {
       method,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      ...retry,
     },
     managerSetup,
   );
@@ -852,8 +884,14 @@ export function listFactoryMergedPrs(
   );
 }
 
-export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
+export function rebuildFactoryMergedPrs(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<FactoryPrBuild> {
+  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), {
+    method: "POST",
+    signal,
+  });
 }
 
 export function listFactoryLineStats(
@@ -916,7 +954,17 @@ export async function getFactoryOptInSettings(projectId: string): Promise<Factor
   }
 }
 
-/** One page of Slack channels linked to a Factory project (owner only). */
+/** Sanitized provider and Slack counts for any project reader. */
+export async function getProjectConnections(projectId: string): Promise<ProjectConnections | null> {
+  try {
+    return await request(projectPath(projectId, "/factory/connections"));
+  } catch (error) {
+    if (factoryFilesUnsupported(error)) return null;
+    throw error;
+  }
+}
+
+/** One page of Slack channels; watcher internals are returned only to the project owner. */
 export function listSlackLinks(
   projectId: string,
   after: string | null = null,
@@ -1250,7 +1298,10 @@ export function createTicket(
   projectId: string,
   ticket: { title: string; description: string },
 ): Promise<Ticket> {
-  return send(projectPath(projectId, "/tickets"), "POST", ticket);
+  // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
+  return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {
+    retryRateLimited: true,
+  });
 }
 
 /** Edit or move a ticket (Editor). */
@@ -1259,7 +1310,17 @@ export function updateTicket(
   ticketId: string,
   edit: TicketEdit,
 ): Promise<Ticket> {
-  return send(ticketPath(projectId, ticketId), "PATCH", edit);
+  // A stage move waits out a rate limit and is sent again. A newer move of the ticket,
+  // from the board or the ticket panel, supersedes one still waiting, whose late retry
+  // would move it back. Other edits are sent once.
+  const stageMove = edit.stage_id !== undefined && Object.keys(edit).length === 1;
+  return send(
+    ticketPath(projectId, ticketId),
+    "PATCH",
+    edit,
+    false,
+    stageMove ? { retryRateLimited: true, replaces: `factory-ticket:${ticketId}:stage` } : {},
+  );
 }
 
 export function commentOnTicket(
@@ -1267,7 +1328,10 @@ export function commentOnTicket(
   ticketId: string,
   text: string,
 ): Promise<{ ticket: Ticket; comment: TicketEvent }> {
-  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text });
+  // A comment only adds, so one the rate limiter refused waits out the limit and is sent again.
+  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text }, false, {
+    retryRateLimited: true,
+  });
 }
 
 /** Record that the caller has read *ticketId* up to *position*. */
@@ -1367,6 +1431,8 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /** The role's own saved permission mode; null when it inherits one. */
+  saved_permission_mode?: string | null;
   retired: { retired_at: number; reason: string } | null;
 }
 
