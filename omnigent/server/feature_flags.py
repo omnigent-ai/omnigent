@@ -807,6 +807,7 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.33.0",
+        follows=Feature.SERVING_CAPACITY,
     ),
 )
 
