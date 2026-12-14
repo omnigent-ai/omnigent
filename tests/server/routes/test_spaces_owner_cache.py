@@ -726,10 +726,10 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
 async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    # The owner's agent reads her space through her private session until the owner has it
-    # cached. Then her grant on the session is revoked in the real session permission store: the
-    # next read must be refused just as an owner without the cache refuses it. The cache keeps
-    # space data, never an authorization decision.
+    # The owner's agent reads her space through her private session, and a viewer through his
+    # grant on the space, until the owner has it cached. Then her grant on the session and his
+    # grant on the space are revoked: the next reads must be refused just as an owner without the
+    # cache refuses them. The cache keeps space data, never an authorization decision.
     owner = _Ownership(True)
     owned_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
@@ -762,13 +762,34 @@ async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
             )
         assert warm.status_code == 200, warm.text
         assert warm.json()["result"]["value"] == {"title": "v1"}
+        shared = await owned.put(
+            f"/v1/spaces/{space['id']}/permissions",
+            json={"user_id": BOB, "level": 1},
+            headers=_as(ALICE),
+        )
+        assert shared.status_code == 200, shared.text
+        for _ in range(2):  # metadata and data, the second time from the owner's cache
+            viewer_metadata = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
+            viewer_read = await owned.post(
+                rpc, json=_rpc(space, "get", id=record_id), headers=_as(BOB)
+            )
+        assert viewer_metadata.status_code == 200, viewer_metadata.text
+        assert viewer_read.json()["result"]["value"] == {"title": "v1"}
 
         assert stores.permissions.revoke(ALICE, session.id) is True
+        revoked = await owned.delete(
+            f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+        )
+        assert revoked.status_code == 204, revoked.text
         owned_after = await owned.post(
             rpc, json=_rpc(space, "get", id=record_id), headers=agent_headers
         )
         plain_after = await plain.post(
             rpc, json=_rpc(space, "get", id=record_id), headers=agent_headers
+        )
+        viewer_metadata_after = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
+        viewer_read_after = await owned.post(
+            rpc, json=_rpc(space, "get", id=record_id), headers=_as(BOB)
         )
         # The owner herself, outside any session, still reads her space.
         direct = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
@@ -777,6 +798,9 @@ async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
     assert owned_after.status_code in {403, 404}, owned_after.text
     assert owned_after.json()["error"]["code"] == plain_after.json()["error"]["code"]
     assert "result" not in owned_after.json()
+    for refused in (viewer_metadata_after, viewer_read_after):
+        assert refused.status_code in {403, 404}, refused.text
+        assert "result" not in refused.json() and "v1" not in refused.text
     assert direct.json()["result"]["value"] == {"title": "v1"}
 
 

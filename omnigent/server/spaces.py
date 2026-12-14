@@ -850,11 +850,8 @@ SPACE_OWNER_FLAG_WARMUP_SECONDS = 300.0
 # How long turning the cache off drains before any process stops serving it: at least the time a
 # flag change takes to reach every process, so no process still serves while another writes.
 SPACE_OWNER_DRAIN_SECONDS = 300.0
-# The longest a Space write may run after it is accepted. The owner's grace period must exceed
-# this by the margin, so a former owner's writes have stopped before a new owner trusts its cache.
-# Copies and template uses are bound too, as their writes are as late as any other: one that
-# cannot finish in time is rolled back. Storage too slow for the largest copy (MAX_COPIED_RECORDS
-# creates) needs a longer deadline, and the grace with it.
+# Longest a Space write, including copies and template uses, may run after admission; ownership
+# grace must exceed this deadline by the safety margin.
 SPACE_WRITE_DEADLINE_SECONDS = 20.0
 # The longest the owner serves a cached entry after filling it. A write this process missed (one
 # from another process, or a former owner's write that paused past the grace) is seen within it.
