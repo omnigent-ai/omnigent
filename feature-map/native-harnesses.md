@@ -138,15 +138,21 @@ implements them separately, so a fix for one harness does not reach the others.
   approval waits from the five-minute execution budget. A pending approval
   stays pending past five minutes; rejection or expiry does not run the tool.
   Cancellation or a disconnected caller releases that call's pending approval.
-  Claude runs Omnigent's journal, timer and reminder tools, and scheduled-task
-  create and update, without its own prompt or auto-mode check; Omnigent's policies
-  still apply to them, and so do explicit ask and deny rules and hooks. Plan mode
-  still asks for the journal, timer and reminder tools on purpose: its prompt
-  reaches hooks exactly like one an explicit ask raised, so answering it could
-  override that ask. Codex pre-approves the same tools in every mode unless its
-  launch arguments, the user's Codex config or managed config set their
-  `approval_mode` to `prompt`. In a session a person started in auto or in a mode that skips
-  approval, the scheduled-task review allows some changes without asking (see
+  Claude runs the Omnigent tools in `omnigent/native/unprompted_tools.py`, and
+  scheduled-task create and update, without its own prompt or auto-mode check:
+  the journal, timer, reminder and workflow tools, reads, and changes to the
+  session's own work and the user's own listings and Inbox. Its memory hook does
+  the same for the session's own `memory_get`, `memory_list` and `memory_write`.
+  Omnigent's policies still apply to them, and so do explicit ask and deny rules
+  and hooks. Plan mode still asks for them on purpose: its prompt reaches hooks
+  exactly like one an explicit ask raised, so answering it could override that
+  ask. Codex pre-approves the same tools in every mode unless its launch
+  arguments, the user's Codex config or managed config set their `approval_mode`
+  to `prompt`; it reads memory without a card but asks before `memory_write`.
+  `sys_scheduled_task_delete` and `sys_session_update` keep the harness's prompt,
+  since they can delete another automation or archive another session. In a
+  session a person started in auto or in a mode that skips approval, the
+  scheduled-task review allows some changes without asking (see
   `docs/AUTOMATIONS.md`).
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
@@ -1707,12 +1713,14 @@ against the real app, including retries and independent calls that share a call 
   `long-term-memory` look like it works when it doesn't, so recall from a
   different harness for a cross-harness check. The built-in `memory_get`,
   `memory_list`, and `memory_search` MCP tools are marked read-only;
-  `memory_write` and `memory_delete` are not. In Claude's `dontAsk` mode, the
-  managed Omnigent relay allows enabled built-in reads and writes automatically;
-  it does not automatically allow deletes or change other modes. This applies
-  to the dynamic relay and to the enterprise relay when configured, not to
-  colliding proxy tools. Codex may ask for approval according to its permission
-  settings.
+  `memory_write` and `memory_delete` are not. In every Claude mode but plan, the
+  managed Omnigent relay allows enabled built-in `memory_get`, `memory_list` and
+  `memory_write` automatically, and `memory_search` too in `dontAsk`; it never
+  automatically allows deletes, and plan mode keeps its prompt. This applies to
+  the dynamic relay and to the enterprise relay when configured, not to colliding
+  proxy tools, and needs a Claude Code whose hook input names the MCP server
+  (not 2.1.161). Codex runs the read-only tools without a card and asks before
+  `memory_write`, unless its permission settings say otherwise.
 
 - For user/project defaults and startup-argument precedence, use
   [Preferences and config defaults](./preferences.md). The read-only Startup

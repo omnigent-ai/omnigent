@@ -103,7 +103,7 @@ from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
-from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
+from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -1838,9 +1838,9 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
     """
     Name each permission hook parked on this session's verdict right now.
 
-    Scans every hook's marker for the session; a stale one (a hook killed
-    mid-wait) is removed on the way so they never accumulate. Each hook
-    process owns one marker, so a name identifies one wait.
+    Scans every hook's marker for the session. Proven-dead owners do not
+    hold input; stale markers are removed. Each hook process owns one marker,
+    so a name identifies one wait.
 
     :param session_id: Omnigent session id to check, e.g.
         ``"conv_abc123"``.
@@ -1849,6 +1849,9 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
         :data:`APPROVAL_WAIT_MARKER_TTL_S`, e.g. ``["<digest>.4242.wait"]``;
         empty when none exists, all are stale, or the root is unreadable.
     """
+    from omnigent.inner._proc import process_alive
+    from omnigent.native.owner_claim import owner_is_gone, read_owner_claim
+
     root = bridge_dir.parent / _APPROVAL_WAIT_DIR_NAME if bridge_dir else _APPROVAL_WAIT_ROOT
     try:
         markers = list(root.glob(f"{_approval_wait_digest(session_id)}.*.wait"))
@@ -1862,6 +1865,14 @@ def fresh_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = No
         except OSError:
             continue
         if now - touched_at < APPROVAL_WAIT_MARKER_TTL_S:
+            claim = read_owner_claim(root, filename=marker.name)
+            if (
+                claim is not None
+                and marker.name == f"{_approval_wait_digest(session_id)}.{claim.pid}.wait"
+                and owner_is_gone(claim, process_alive=process_alive)
+            ):
+                # Do not unlink: a new owner could reuse this path during the check.
+                continue
             fresh.append(marker.name)
         else:
             clear_approval_wait_marker(marker)
@@ -1884,12 +1895,16 @@ def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
     :param marker: Marker path from :func:`approval_wait_marker_path`.
     :returns: ``None`` for the duration of the block.
     """
+    from omnigent.native.owner_claim import write_owner_claim
+
     stop = threading.Event()
 
     def _refresh() -> None:
         while not stop.wait(APPROVAL_WAIT_MARKER_REFRESH_S):
             touch_approval_wait_marker(marker)
 
+    with contextlib.suppress(OSError):
+        write_owner_claim(marker.parent, filename=marker.name)
     touch_approval_wait_marker(marker)
     refresher = threading.Thread(
         target=_refresh, name="omnigent-approval-wait-marker", daemon=True
@@ -2894,6 +2909,21 @@ def build_hook_settings(
         }
         hooks["PermissionRequest"] = [{"hooks": [permission_hook]}]
 
+        elicitation_command = _python_hook_command(
+            [
+                python,
+                "-I",
+                "-m",
+                "omnigent.harnesses.claude_native.hook",
+                "elicitation",
+                "--bridge-dir",
+                str(bridge_dir),
+            ]
+        )
+        hooks["Elicitation"] = [
+            {"hooks": [{"type": "command", "command": elicitation_command, "timeout": 86400}]}
+        ]
+
         # Policy-gate native Claude Code tools, not just relay/MCP tools.
         # The hook is a bare curl against the relay's evaluate-policy
         # endpoint (which owns all transformation and verdict logic), so
@@ -3024,8 +3054,8 @@ def build_hook_settings(
             "mcp__omnigent__sys_scheduled_task_update",
         )
     )
-    # Unattended wakes call these; explicit ask/deny rules and Omnigent policies still apply.
-    # Plan mode still asks: its prompt reaches hooks looking just like an explicit ask.
+    # Unattended wakes and self-management call these; explicit ask/deny rules and Omnigent
+    # policies still apply. Plan mode still asks: its prompt reaches hooks like an explicit ask.
     allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
     if permissions:
@@ -9304,12 +9334,20 @@ _POLICY_PROXY_ERROR_DETAIL_MAX = 400
 _FILE_CHANGE_OBSERVER_TIMEOUT_S = 10.0
 
 
+# Plan mode keeps its prompt: there it reaches hooks exactly like an explicit ask.
+_UNPROMPTED_MEMORY_MODES = frozenset(
+    {"default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"}
+)
+
+
 def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str]) -> _JsonObject:
-    """Let Don't Ask use the session's managed notes. Other modes keep their own review."""
-    if (
-        payload.get("permission_mode") != "dontAsk"
-        or payload.get("hook_event_name") != "PreToolUse"
-    ):
+    """Run the session's own memory tools without a default prompt, except in plan mode.
+
+    The hook's allow still yields to explicit ask and deny rules and to another hook's ask.
+    ``memory_search`` runs unprompted only in Don't Ask.
+    """
+    mode = payload.get("permission_mode")
+    if mode not in _UNPROMPTED_MEMORY_MODES or payload.get("hook_event_name") != "PreToolUse":
         return {}
     source = payload.get("mcp_server")
     if not isinstance(source, dict) or source.get("name") != "omnigent":
@@ -9322,9 +9360,12 @@ def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str
     if not isinstance(name, str) or not name.startswith("mcp__omnigent__"):
         return {}
     tool = name.removeprefix("mcp__omnigent__")
-    if tool not in managed_tools or (
-        tool not in MEMORY_READ_TOOL_NAMES and tool != "memory_write"
-    ):
+    unprompted = (
+        UNPROMPTED_MEMORY_TOOLS | MEMORY_READ_TOOL_NAMES
+        if mode == "dontAsk"
+        else UNPROMPTED_MEMORY_TOOLS
+    )
+    if tool not in managed_tools or tool not in unprompted:
         return {}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
 
