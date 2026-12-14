@@ -49,6 +49,7 @@ from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, Tunn
 from omnigent.runner.transports.ws_tunnel.frames import (
     Frame,
     HelloFrame,
+    PendingBodyChunk,
     RequestCancelFrame,
     ResponseBodyFrame,
     ResponseEndFrame,
@@ -695,7 +696,7 @@ class TunnelRegistry:
                 state.request_frame = None
             if state is not None:
                 for body_frame in state.body_frames:
-                    body_frame.data = b""
+                    body_frame.data = ""
                 state.body_frames.clear()
 
     def cancel_request(self, runner_id: str, req_id: str, session: RunnerSession) -> None:
@@ -870,7 +871,7 @@ class TunnelRegistry:
         self,
         session: RunnerSession,
         data: str,
-        body_chunks: Sequence[bytes],
+        body_chunks: Sequence[PendingBodyChunk],
         *,
         request_id: str | None = None,
     ) -> None:
@@ -881,7 +882,7 @@ class TunnelRegistry:
 
         :param session: Current session generation that should send the frames.
         :param data: Encoded request frame JSON.
-        :param body_chunks: Body-chunk messages from :func:`encode_body_chunks`.
+        :param body_chunks: Body chunks from :func:`body_chunk_slices`.
         :param request_id: The in-flight request they open, so closing that request
             before they are written drops all of them.
         :raises ConnectionError: As :meth:`send_text`.
@@ -892,7 +893,7 @@ class TunnelRegistry:
         self,
         session: RunnerSession,
         data: str,
-        body_chunks: Sequence[bytes],
+        body_chunks: Sequence[PendingBodyChunk],
         *,
         app_ping_ts: int | None,
         request_id: str | None,
@@ -942,7 +943,7 @@ class TunnelRegistry:
         requested_at: float,
         app_ping_ts: int | None,
         request_id: str | None,
-        body_chunks: Sequence[bytes] = (),
+        body_chunks: Sequence[PendingBodyChunk] = (),
     ) -> None:
         """Append one outbound frame to ``session``; must run on ``session.loop``.
 
@@ -951,7 +952,7 @@ class TunnelRegistry:
         :param requested_at: Timestamp taken when the caller requested the send.
         :param app_ping_ts: Application ping token, only for heartbeat diagnostics.
         :param request_id: In-flight request this frame opens, if any.
-        :param body_chunks: Binary body chunks queued right after the frame.
+        :param body_chunks: Body chunks queued right after the frame.
         :returns: None once the frame is on the outbound queue.
         :raises ConnectionError: If ``session`` was replaced or ``request_id``
             was already closed.

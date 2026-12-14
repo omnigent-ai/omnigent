@@ -41,6 +41,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     EventBatchFrame,
     EventReadyFrame,
     HelloFrame,
+    PendingBodyChunk,
     PingFrame,
     PongFrame,
     WSCloseFrame,
@@ -863,8 +864,8 @@ async def _sender_loop(ws: WebSocket, session: RunnerSession) -> None:
             # Its request closed before it was written, as an abandoned upload's does.
             continue
         try:
-            if isinstance(data, bytes):
-                await session.diagnostics.send(ws.send_bytes, data)
+            if isinstance(data, PendingBodyChunk):
+                await session.diagnostics.send(ws.send_bytes, data.encode())
                 # A body chunk: compressing it takes the loop briefly, so let other
                 # work run before the next one rather than send a large body at once.
                 await asyncio.sleep(0)

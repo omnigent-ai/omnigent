@@ -32,12 +32,13 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     BODY_CHUNK_MAX_BYTES,
     CAP_REQUEST_BODY_CHUNKS,
     CHUNKED_BODY_ENCODING,
+    PendingBodyChunk,
     RequestCancelFrame,
     RequestFrame,
     ResponseBodyFrame,
+    body_chunk_slices,
     decode_body,
     encode_body,
-    encode_body_chunks,
     encode_frame,
 )
 from omnigent.runner.transports.ws_tunnel.registry import RequestState, TunnelRegistry
@@ -182,7 +183,7 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                 # not load-bearing on the runner side.
                 stream=True,
             )
-            body_chunks: list[bytes] = []
+            body_chunks: list[PendingBodyChunk] = []
             if (
                 len(body) > BODY_CHUNK_MAX_BYTES
                 and CAP_REQUEST_BODY_CHUNKS in state.session.hello.capabilities
@@ -191,7 +192,7 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                 # compressing each message holds the loop only briefly.
                 frame.encoding = CHUNKED_BODY_ENCODING
                 frame.body_length = len(body)
-                body_chunks = encode_body_chunks(req_id, body)
+                body_chunks = body_chunk_slices(req_id, body)
             elif body:
                 content_type = request.headers.get("content-type", "application/json")
                 frame.body, frame.encoding = encode_body(body, content_type)

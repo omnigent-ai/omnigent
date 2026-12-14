@@ -857,30 +857,59 @@ class BodyChunk:
     data: memoryview
 
 
-def encode_body_chunks(request_id: str, body: bytes) -> list[bytes]:
-    """Split *body* into binary chunk messages for request *request_id*.
+@dataclass(frozen=True, slots=True)
+class PendingBodyChunk:
+    """A body-chunk message not yet built: its header and a view of the body.
+
+    Splitting a body this way copies none of it, so queueing a large upload costs
+    the same whatever its size; the sender builds each bounded message just
+    before writing it.
+
+    :param header: The chunk header (magic, request id, last-chunk flag).
+    :param data: A view of this chunk's slice of the request body.
+    """
+
+    header: bytes
+    data: memoryview
+
+    def encode(self) -> bytes:
+        """Build the binary message: the header followed by this chunk's bytes."""
+        return self.header + self.data
+
+
+def body_chunk_slices(request_id: str, body: bytes) -> list[PendingBodyChunk]:
+    """Split *body* into chunk messages for request *request_id*, without copying it.
 
     :param request_id: Tunnel request id, a 32-character hex string.
     :param body: The request body; must not be empty.
-    :returns: One message per :data:`BODY_CHUNK_MAX_BYTES` slice, the last one flagged.
+    :returns: One chunk per :data:`BODY_CHUNK_MAX_BYTES` slice, the last one flagged.
     :raises ValueError: If the id isn't 32 ASCII characters or the body is empty.
     """
     request_id_bytes = request_id.encode("ascii")
     if len(request_id_bytes) != _REQUEST_ID_BYTES or not body:
         raise ValueError("chunked bodies need a 32-character request id and a non-empty body")
     view = memoryview(body)
-    starts = range(0, len(view), BODY_CHUNK_MAX_BYTES)
+    header = BODY_CHUNK_MAGIC + request_id_bytes
+    last_header = header + bytes((_LAST_CHUNK,))
+    header += b"\x00"
     return [
-        b"".join(
-            (
-                BODY_CHUNK_MAGIC,
-                request_id_bytes,
-                bytes((_LAST_CHUNK if start + BODY_CHUNK_MAX_BYTES >= len(view) else 0,)),
-                view[start : start + BODY_CHUNK_MAX_BYTES],
-            )
+        PendingBodyChunk(
+            last_header if start + BODY_CHUNK_MAX_BYTES >= len(view) else header,
+            view[start : start + BODY_CHUNK_MAX_BYTES],
         )
-        for start in starts
+        for start in range(0, len(view), BODY_CHUNK_MAX_BYTES)
     ]
+
+
+def encode_body_chunks(request_id: str, body: bytes) -> list[bytes]:
+    """Split *body* into built binary chunk messages for request *request_id*.
+
+    :param request_id: Tunnel request id, a 32-character hex string.
+    :param body: The request body; must not be empty.
+    :returns: One message per :data:`BODY_CHUNK_MAX_BYTES` slice, the last one flagged.
+    :raises ValueError: If the id isn't 32 ASCII characters or the body is empty.
+    """
+    return [chunk.encode() for chunk in body_chunk_slices(request_id, body)]
 
 
 def decode_body_chunk(message: bytes) -> BodyChunk | None:

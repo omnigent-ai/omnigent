@@ -25,6 +25,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
+    body_chunk_slices,
     decode_body,
     decode_body_chunk,
     decode_frame,
@@ -220,6 +221,8 @@ def test_body_chunks_split_a_body_and_join_back_exactly() -> None:
     assert [chunk.last for chunk in chunks if chunk] == [False, False, True]
     assert all(chunk and chunk.request_id == request_id for chunk in chunks)
     assert b"".join(bytes(chunk.data) for chunk in chunks if chunk) == body
+    # Queueing a body copies none of it: each pending chunk is a view of the body.
+    assert all(pending.data.obj is body for pending in body_chunk_slices(request_id, body))
 
 
 @pytest.mark.parametrize("message", [b"", b"OGRB", b'{"kind": "ping"}', b"XXXX" + b"a" * 40])

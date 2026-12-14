@@ -13,7 +13,10 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, TypedDict, TypeVar, cast
+
+if TYPE_CHECKING:
+    from omnigent.runner.transports.ws_tunnel.frames import PendingBodyChunk
 
 _logger = logging.getLogger(__name__)
 
@@ -91,8 +94,8 @@ class OutboundFrame:
     abandoned upload's bytes leave memory at once and the sender skips the frame.
     """
 
-    # JSON text frame, or a binary request-body chunk.
-    data: str | bytes
+    # JSON text frame, or a request-body chunk the sender builds just before writing it.
+    data: str | PendingBodyChunk
     queued_at: float
     app_ping_ts: int | None = None
 
