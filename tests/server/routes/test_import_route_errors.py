@@ -431,7 +431,7 @@ async def _stream(pair: TunnelPair, store: ImportTestStore) -> list[dict[str, An
 class UnknownHostImportTest(ImportPatchTestCase):
     def test_cli_import_with_an_unregistered_host_rejects_with_connect_message(self) -> None:
         store = self.new_store()
-        app = imports_app(store, host_registry=None, host=None, user_id="u@x.com")
+        app = imports_app(store, host_registry=None, host=None, user_id="u@example.com")
         body = {
             "source": "codex",
             "external_session_id": "0199a5c0-1234-7abc-8def-0123456789ab",
@@ -465,8 +465,10 @@ class UnknownHostImportTest(ImportPatchTestCase):
         assert not store.conversations  # Nothing persisted
 
     def test_another_users_host_is_still_refused(self) -> None:
-        other = types.SimpleNamespace(**{**host_record().__dict__, "user_id": "someone@else.com"})
-        app = imports_app(self.new_store(), host=other, user_id="u@x.com")  # type: ignore[arg-type]
+        other = types.SimpleNamespace(
+            **{**host_record().__dict__, "user_id": "someone-else@example.com"}
+        )
+        app = imports_app(self.new_store(), host=other, user_id="u@example.com")  # type: ignore[arg-type]
         body = {
             "source": "codex",
             "external_session_id": "0199a5c0-1234-7abc-8def-0123456789ab",
@@ -525,7 +527,9 @@ class AuditRowTest(ImportPatchTestCase):
             self.audit.append((operation, phase, attributes))
 
         self.setattr(app_module, "_emit_audit_event", record)
-        self.client = self.enterContext(TestClient(app, headers={"X-Forwarded-Email": "u@x.com"}))
+        self.client = self.enterContext(
+            TestClient(app, headers={"X-Forwarded-Email": "u@example.com"})
+        )
 
     def _final(self, operation: str) -> dict[str, str]:
         return next(
@@ -535,7 +539,7 @@ class AuditRowTest(ImportPatchTestCase):
         )
 
     def test_offline_host_409_names_the_import_code_and_host(self) -> None:
-        self.hosts.upsert_on_connect(HOST_ID, "studio-mac", "u@x.com")
+        self.hosts.upsert_on_connect(HOST_ID, "studio-mac", "u@example.com")
         self.hosts.set_offline(HOST_ID)
         response = self.client.post("/v1/imports/local/stream", json=_stream_body())
         assert response.status_code == 409, response.text
@@ -548,7 +552,7 @@ class AuditRowTest(ImportPatchTestCase):
         # A live host on another replica: the body must still name the slice key
         # a keyless request re-addresses with, as every wrong_replica refusal does.
         self.setattr(_host_launch, "_deployment_is_sharded", lambda: True)
-        self.hosts.upsert_on_connect(HOST_ID, "studio-mac", "u@x.com")
+        self.hosts.upsert_on_connect(HOST_ID, "studio-mac", "u@example.com")
         response = self.client.post("/v1/imports/local/stream", json=_stream_body())
         assert response.status_code == 400, response.text
         error = response.json()["error"]
