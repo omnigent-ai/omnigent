@@ -13,6 +13,8 @@ injected by :mod:`omnigent.inner.antigravity_acp.harness`.
   with whole-file writes.
 - agy ends a failed turn normally and writes the error as message text; that text
   becomes a turn error.
+- A fresh agy session gets the earlier turns, tool calls included, as one budgeted
+  Markdown handoff (see :mod:`omnigent.inner.acp_handoff`).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from collections.abc import Mapping
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.acp_executor import AcpAgentConfig
 from omnigent.inner.acp_extension import AcpExtension, AcpPermissionStance
+from omnigent.inner.acp_handoff import render_handoff
 
 GOOGLE_SIGN_IN_METHOD = "oauth-personal"
 API_KEY_METHOD = "gemini-api-key"
@@ -136,6 +139,7 @@ ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
     strict_model_selection=True,
     steers_with_prompt=antigravity_steers_with_prompt,
     permission_stance=ANTIGRAVITY_PERMISSION_STANCE,
+    history_handoff=render_handoff,
 )
 
 __all__ = ["ANTIGRAVITY_ACP_EXTENSION"]
