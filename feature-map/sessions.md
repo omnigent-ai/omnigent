@@ -799,6 +799,20 @@ the header menu), and each place is a separate entry point.
 
 ## How to get to it (user POV)
 
+  With the server's `space_owner_cache` feature on as well, a published space's
+  live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
+  subscribes with its revision and the collections it shows, gets a snapshot of
+  each collection's first records, and then receives a coalesced `changed` frame
+  for each burst of writes, scoped shared or viewer, with a snapshot frame again
+  for a collection with too many changes for one frame. Writes the panel sends
+  itself push back without a re-read. Sockets reconnect (4409, with the space's
+  routing key) when the serving process changes or at a lifetime bound, close
+  with 4404 while the feature is off or the space is gone, and close with
+  `revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
+  the viewer's or the space's cap, where the panel falls back to re-reading on
+  its own. With the feature off, sockets are refused at connect and the panel
+  polls its collections as before.
+
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Shared sidebar links include

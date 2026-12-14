@@ -131,13 +131,13 @@ def register_space_permissions_routes(
     space_access: SpaceAccess,
     auth_provider: AuthProvider | None,
     permission_store: PermissionStore | None,
-    on_access_revoked: Callable[[str], None] | None = None,
+    on_access_revoked: Callable[[Request, str], None] | None = None,
 ) -> None:
     """Register the space share routes on the spaces *router*.
 
-    :param on_access_revoked: Called with the space ID after a revoke is committed, so the
-        sockets of the viewers who lost read access are closed at once. A grant never
-        removes read access, so grants call nothing.
+    :param on_access_revoked: Called with the request and the space ID after a revoke is
+        committed, so the sockets of the viewers who lost read access are closed at once.
+        A grant never removes read access, so grants call nothing.
     """
 
     def require_sharing(request: Request) -> PermissionStore:
@@ -315,5 +315,5 @@ def register_space_permissions_routes(
         add_audit_attrs(target_user_id=grantee)
         await asyncio.to_thread(store.revoke_for_space, grantee, space.id)
         if on_access_revoked is not None:
-            on_access_revoked(space.id)
+            on_access_revoked(request, space.id)
         return Response(status_code=204)

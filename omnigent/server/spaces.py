@@ -981,8 +981,10 @@ def create_spaces_router(
                 drop=dropping, watched=owner_cache, warming=True, flag_warming=True
             )
         if uncached_requests.get(space_id):
-            # An uncached request may have a commit this cache has not yet dropped: admit nothing.
-            return _OwnerDecision(drop=dropping, watched=owner_cache)
+            # An uncached write may have a commit this cache has not yet dropped, and one
+            # admitted before the feature turned on carries no publisher: admit nothing, and
+            # a stream waits for it rather than snapshot what it may still replace.
+            return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
         acquired = acquired_at.get(space_id)
         if acquired is None:
             return _OwnerDecision(cache=owner_cache)
@@ -1076,14 +1078,11 @@ def create_spaces_router(
         registration = workspace_registration(raw)
         return SpaceViewer(user_id, registration)
 
-    def _still_reads(space_id: str, user_id: str) -> bool:
-        """Whether *user_id* may still read *space_id*. Any failure to establish it — a broken
+    def _still_reads(space: Any, user_id: str) -> bool:
+        """Whether *user_id* may still read *space*. Any failure to establish it — a broken
         account lookup, a storage error — reads as lost access, so the socket is closed."""
         try:
             viewer = _viewer(user_id)
-            space = space_store.get(space_id)
-            if space is None:
-                return False
             permissions = space_access.permissions(viewer.user_id, space)
         except Exception:  # noqa: BLE001 - unreadable means unverifiable: fail closed
             return False
@@ -1092,12 +1091,19 @@ def create_spaces_router(
     def _revoke_lost_access(space_id: str) -> None:
         """Re-check the space's watching viewers, and revoke those who can no longer read it.
 
-        Only that space's own live subscribers are checked, bounded by its socket cap, so no
-        other space is touched and an unwatched one costs nothing. Each viewer's access is a
-        store read, so this runs off the event loop.
+        Only that space's own live subscribers are checked, at most its socket cap of distinct
+        viewers, so no other space is touched and an unwatched one costs nothing. The pass
+        loads the space once and checks each viewer once: one account lookup and one
+        permission check per viewer. It reads stores, so it runs off the event loop.
         """
+        space = space_store.get(space_id)
+        if space is None:
+            # The space is gone: every watcher lost access, and none can resubscribe to it.
+            for user_id in hub.watching_users(space_id):
+                hub.revoke_user(space_id, user_id)
+            return
         for user_id in hub.watching_users(space_id):
-            if not _still_reads(space_id, user_id):
+            if not _still_reads(space, user_id):
                 hub.revoke_user(space_id, user_id)
 
     access_checks: set[asyncio.Task[None]] = set()
@@ -1108,8 +1114,14 @@ def create_spaces_router(
             # A revoke's re-check failed: a watcher may still hold access it lost.
             _log.warning("a space access re-check failed", exc_info=check.exception())
 
-    def _access_revoked(space_id: str) -> None:
-        # A revoke or a share-mode change: the affected viewers are found off the loop.
+    def _access_revoked(request: Request, space_id: str) -> None:
+        # Only the feature's own sockets can hold access it ended: with it off nothing is
+        # scheduled, and a space with no watcher is a dictionary read away from done.
+        if not space_owner_cache_enabled(request.app.state):
+            return
+        if not hub.watching_users(space_id):
+            return
+        # A revoke: the affected viewers are found off the loop.
         check = asyncio.ensure_future(asyncio.to_thread(_revoke_lost_access, space_id))
         access_checks.add(check)
         check.add_done_callback(_access_check_done)
@@ -1452,8 +1464,8 @@ def create_spaces_router(
         another mode is refused (409 ``mode_fixed``). Needs manage. Answers the space."""
         body = await _body(request)
         answer = await run(request, lambda service: service.set_share_mode(app_id, body))
-        # A share-mode change can remove a grant's reach: the space's watchers are re-checked.
-        _access_revoked(app_id)
+        # The mode is fixed at creation, so a successful request names the same mode and
+        # removes no access: there is nothing to re-check.
         return _json(answer)
 
     @router.get("/spaces/{app_id}/session/status")
@@ -1765,7 +1777,12 @@ def create_spaces_router(
         if not (spaces_enabled(state) and space_owner_cache_enabled(state)):
             await websocket.close(code=4404)
             return
-        user_id = auth_provider.get_user_id(websocket) if auth_provider is not None else None
+        # Off the loop: a grant-backed identity reads its revocation list from the database.
+        user_id = (
+            await to_thread_joined(auth_provider.get_user_id, websocket)
+            if auth_provider is not None
+            else None
+        )
         if auth_provider is not None and user_id is None:
             await websocket.close(code=1008)
             return
@@ -1821,12 +1838,15 @@ def create_spaces_router(
             if decision.drop is not None:
                 # Run the epoch transition here too, or a fresh process never leaves warm-up.
                 # Once per decision: the decision is taken again, and waited on below if needed.
-                await asyncio.to_thread(decision.drop, app_id)
+                # Joined: a cancelled wait still runs the transition to its end.
+                await to_thread_joined(decision.drop, app_id)
                 decision = _decide(True, app_id)
                 if decision.routing_key is not None:
                     raise _Close(CLOSE_MOVED)
             if decision.catch_up is not None:
-                if await asyncio.to_thread(decision.catch_up, app_id):
+                # Joined, as the HTTP catch-up is: cancelling the queued job before it starts
+                # must still run it, or the space's readiness reservation is stranded.
+                if await to_thread_joined(decision.catch_up, app_id):
                     return decision.cache
                 await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
                 continue

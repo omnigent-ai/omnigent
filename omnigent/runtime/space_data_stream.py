@@ -59,7 +59,9 @@ RING_SIZE: Final = 1024
 # Spaces (and viewer logs) that keep a log at once. Only watched spaces may hold one.
 # A space's log and each distinct viewer's log each take one slot, so the 257th distinct
 # watched (space, viewer) pair is refused (4429) even below the per-space socket cap: it is
-# the process-wide capacity a popular deployment reaches first.
+# the process-wide capacity a popular deployment reaches first. The per-user socket cap
+# bounds any one user to a quarter of the slots at most; a refused socket falls back to the
+# client re-reading its collections itself.
 MAX_LOGGED_SPACES: Final = 256
 # Waiters woken, and sockets closed, per loop turn.
 WAKE_CHUNK: Final = 64

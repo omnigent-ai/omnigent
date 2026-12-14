@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import jwt
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -28,6 +29,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -129,6 +131,7 @@ def _app(
     features: str,
     ownership: SpaceOwnership | None = None,
     single_process: bool = True,
+    auth: UnifiedAuthProvider | None = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -138,7 +141,9 @@ def _app(
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         permission_store=stores.permissions,
-        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        auth_provider=auth
+        if auth is not None
+        else UnifiedAuthProvider(source="header", local_single_user=False),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         space_store=stores.spaces,
         space_ownership=ownership,
@@ -2012,7 +2017,9 @@ def _one_loop_client(
         yield client
 
 
-def _published_sync(client: TestClient, schema: dict | None = None) -> dict:
+def _published_sync(
+    client: TestClient, schema: dict | None = None, scopes: dict | None = None
+) -> dict:
     created = client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
     assert created.status_code == 201, created.text
     space = created.json()
@@ -2023,6 +2030,7 @@ def _published_sync(client: TestClient, schema: dict | None = None) -> dict:
             "sdk_version": 1,
             "capabilities": ["data.read", "data.write"],
             "collections": schema or _CARDS_SCHEMA,
+            "collection_scopes": scopes or {},
             "actions": [],
         },
         headers=_as(ALICE),
@@ -2074,9 +2082,7 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
 def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    with _client_for(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
+    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         first = _create(client, space, "Ship", "c1")
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
@@ -2419,6 +2425,114 @@ def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
             ]
 
 
+def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The write is admitted while the feature is off, so it carries no publisher: its change
+    # can never be pushed. The socket's snapshot must therefore wait for it to finish.
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
+    real_link = os.link
+    armed = {"on": False}
+    entered = threading.Event()
+    resume_commit = threading.Event()
+    committed = threading.Event()
+    resume_after = threading.Event()
+    written: dict[str, Any] = {}
+
+    def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if (
+            armed["on"]
+            and "/data/cards/" in os.fspath(target)
+            and "/.creates/" not in os.fspath(target)
+        ):
+            armed["on"] = False
+            entered.set()
+            resume_commit.wait(30)
+            result = real_link(source, target, *args, **kwargs)
+            committed.set()
+            resume_after.wait(30)
+            return result
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", held_link)
+    with _one_loop_client(stores, tmp_path, features="spaces") as client:
+        space = _published_sync(client)
+        record = _create(client, space, "Ship", "c1")
+
+        def write() -> None:
+            written["response"] = client.post(
+                f"/v1/spaces/{space['id']}/rpc",
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version=record["version"],
+                    value={"title": "v2"},
+                    operation_id="r2",
+                ),
+                headers=_as(ALICE),
+            )
+
+        armed["on"] = True
+        threading.Thread(target=write).start()
+        # Admitted with the feature off and held right before its record commit.
+        assert entered.wait(10)
+        client.app.state.feature_flags = on
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(space))
+            resume_commit.set()
+            assert committed.wait(10)
+            resume_after.set()
+            snapshot = socket.receive_json()
+        written["response"].raise_for_status()
+
+    # The snapshot waited: it lists the version the write committed, not the one it replaced.
+    replaced = written["response"].json()["result"]
+    assert replaced["version"] != record["version"]
+    assert snapshot["collections"]["cards"] == [
+        {"id": record["id"], "version": replaced["version"]}
+    ]
+
+
+def test_a_socket_disconnect_while_its_catch_up_is_queued_releases_the_reservation(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.server import spaces as spaces_routes
+
+    _short_grace(monkeypatch)
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.2)
+    owner = _Ownership(True)
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        _create(client, space, "Ship", "c1")
+        owner.notify_acquired(space["id"])
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(space))
+            # One executor thread: the catch-up the grace ends with can only queue behind it.
+            pool = ThreadPoolExecutor(max_workers=1)
+            blocker = threading.Event()
+            client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(pool))
+            blocker_job = pool.submit(blocker.wait, 30)
+            # Let the grace end: the queued catch-up is the socket's pending reservation.
+            time.sleep(3.0)
+        # The disconnect cancels the queued job before it starts; freeing the executor runs
+        # it to its end, as a joined catch-up must.
+        fresh = ThreadPoolExecutor()
+        client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(fresh))
+        blocker.set()
+        blocker_job.result(10)
+        pool.shutdown(wait=True)
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
+            again.send_json(_subscribe(space))
+            answer = again.receive_json()
+
+    assert answer["type"] == "snapshot"
+
+
 def test_a_stream_snapshot_waits_out_the_grace_without_an_epoch(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2466,6 +2580,122 @@ def test_a_socket_from_unknown_ownership_is_rechecked_when_the_space_is_acquired
 
     assert snapshot["type"] == "snapshot"
     assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
+
+
+def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An OIDC token carrying a grant_id reads its revocation list from the database on
+    # every check; the socket handshake must not run that read on the event loop.
+    import secrets as secrets_module
+
+    import sqlalchemy
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.runtime import init as init_runtime
+    from omnigent.runtime import telemetry
+    from omnigent.runtime.caps import RuntimeCaps
+
+    telemetry.init()
+    init_runtime(
+        caps=RuntimeCaps(),
+        agent_store=SqlAlchemyAgentStore(stores.db_uri),
+        conversation_store=stores.conversations,
+        agent_cache=AgentCache(
+            artifact_store=LocalArtifactStore(str(tmp_path / "oidc-artifacts")),
+            cache_dir=tmp_path / "oidc-cache",
+        ),
+    )
+    from omnigent.server.device_grant_store import DeviceGrantStore
+    from omnigent.server.oidc import OIDCConfig
+    from omnigent.server.routes.device_auth import issue_login_grant
+
+    secret = secrets_module.token_bytes(32)
+    issuer = "https://issuer.example"
+    config = OIDCConfig(
+        issuer=issuer,
+        client_id="client",
+        client_secret="secret",
+        redirect_uri="http://localhost:8000/auth/callback",
+        cookie_secret=secret,
+        scopes="openid email profile",
+        session_ttl_hours=8,
+        logout_redirect_uri=None,
+        allowed_domains=None,
+        provider_type="oidc",
+        authorization_endpoint=f"{issuer}/auth",
+        token_endpoint=f"{issuer}/token",
+        jwks_uri=f"{issuer}/jwks",
+        userinfo_endpoint=None,
+        allow_invites=False,
+    )
+    grants = DeviceGrantStore(stores.db_uri)
+    app = _app(
+        stores,
+        tmp_path,
+        features="spaces,space_owner_cache",
+        auth=UnifiedAuthProvider(source="oidc", oidc_config=config),
+    )
+    refresh = issue_login_grant(grants, user_id=ALICE, cookie_secret=secret)
+
+    sql_threads: list[int] = []
+    engine = get_or_create_engine(stores.db_uri)
+    sqlalchemy.event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda conn, cursor, statement, parameters, context, executemany: sql_threads.append(
+            threading.get_ident()
+        ),
+    )
+    loop_threads: list[int] = []
+    original_subscribe = SpaceUpdateHub.subscribe
+
+    def loop_subscribe(self: SpaceUpdateHub, space_id: str, user_id: str) -> Any:
+        loop_threads.append(threading.get_ident())
+        return original_subscribe(self, space_id, user_id)
+
+    monkeypatch.setattr(SpaceUpdateHub, "subscribe", loop_subscribe)
+    with TestClient(app) as client:
+        exchanged = client.post(
+            "/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh}
+        )
+        assert exchanged.status_code == 200, exchanged.text
+        access = exchanged.json()["access_token"]
+        assert jwt.decode(access, options={"verify_signature": False})["grant_id"]
+
+        created = client.post(
+            "/v1/spaces", json={"name": "Board"}, headers={"Authorization": f"Bearer {access}"}
+        )
+        assert created.status_code == 201, created.text
+        revision = client.post(
+            f"/v1/spaces/{created.json()['id']}/revisions",
+            json={
+                "html": "<main>Board</main>",
+                "sdk_version": 1,
+                "capabilities": ["data.read", "data.write"],
+                "collections": _CARDS_SCHEMA,
+                "actions": [],
+            },
+            headers={"Authorization": f"Bearer {access}"},
+        )
+        assert revision.status_code == 201, revision.text
+        published = client.post(
+            f"/v1/spaces/{created.json()['id']}/publish",
+            json={"revision_id": revision.json()["id"], "if_version": None},
+            headers={"Authorization": f"Bearer {access}"},
+        )
+        assert published.status_code == 200, published.text
+        space = published.json()
+
+        sql_threads.clear()
+        bearer = {"Authorization": f"Bearer {access}"}
+        with client.websocket_connect(_socket_path(space), headers=bearer) as socket:
+            socket.send_json(_subscribe(space))
+            assert socket.receive_json()["type"] == "snapshot"
+
+    assert loop_threads and sql_threads
+    # The grant's revocation read ran, and not on the loop the socket is served from.
+    assert all(thread != loop_threads[0] for thread in sql_threads)
 
 
 def test_a_new_subscriber_who_cannot_read_is_answered_like_a_missing_space(
@@ -2671,15 +2901,20 @@ def test_a_snapshot_waits_out_the_flag_warm_up(
 ) -> None:
     from omnigent.server import spaces as spaces_routes
 
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 1.0)
-    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _client_for(stores, tmp_path, features="spaces") as client:
+        # Setup runs with the feature off, so the warm-up starts only at the flip below.
         space = _published_sync(client)
+        client.app.state.feature_flags = on
         started = time.monotonic()
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
             assert socket.receive_json()["type"] == "snapshot"
-        # The warm-up began with the flag's first request, just before this socket opened.
-        assert time.monotonic() - started >= 0.5
+
+    # The subscribe was the first decision after the flip: the snapshot is at least the
+    # whole warm-up later.
+    assert time.monotonic() - started >= 0.9
 
 
 def test_losing_ownership_mid_stream_closes_with_the_routing_key(
@@ -2879,30 +3114,68 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
             assert bob.receive_json()["type"] == "snapshot"
 
 
-def test_a_deleted_account_s_sockets_close_with_revoked_and_4403(
+def test_a_revoke_with_the_feature_off_schedules_no_recheck(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With the feature off no socket is accepted, so no revocation can reach one: a real
+    # revoke and a same-mode share request must schedule nothing and look up nothing.
+    original_watchers = SpaceUpdateHub.watching_users
+    checks: list[str] = []
+
+    def counting_watchers(self: SpaceUpdateHub, space_id: str) -> list[str]:
+        checks.append(space_id)
+        return original_watchers(self, space_id)
+
+    monkeypatch.setattr(SpaceUpdateHub, "watching_users", counting_watchers)
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    with _client_for(grouped, tmp_path, features="spaces") as client:
+        space = _published_sync(client)
+        _grant_read(client, space, BOB)
+
+        revoked = client.delete(f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE))
+        assert revoked.status_code == 204, revoked.text
+        shared = client.put(
+            f"/v1/spaces/{space['id']}/share-mode",
+            json={"mode": "space"},
+            headers=_as(ALICE),
+        )
+        assert shared.status_code == 200, shared.text
+
+    assert checks == []
+
+
+def test_a_viewer_scoped_write_reaches_only_its_own_socket(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
-        space = _published_sync(client)
+        space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA, scopes={"notes": "viewer"})
         _grant_read(client, space, BOB)
-        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
-            member.send_json(_subscribe(space))
-            assert member.receive_json()["type"] == "snapshot"
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as other:
+            other.send_json(_subscribe(space, collections=["cards", "notes"]))
+            assert other.receive_json()["type"] == "snapshot"
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
-                owner.send_json(_subscribe(space))
+                owner.send_json(_subscribe(space, collections=["cards", "notes"]))
                 assert owner.receive_json()["type"] == "snapshot"
 
-                # What the account routes run on this process when the account is deleted.
-                for invalidate in client.app.state.space_socket_invalidations:
-                    invalidate(BOB)
-                assert member.receive_json()["type"] == "revoked"
-                with pytest.raises(WebSocketDisconnect) as closed:
-                    member.receive_json()
-                assert closed.value.code == 4403
-                _create(client, space, "Owner still connected", "c9")
-                assert owner.receive_json()["type"] == "changed"
+                note = _create(client, space, "Mine alone", "n1", collection="notes")
+                _create(client, space, "Everyone", "c9", collection="cards")
+
+                own = owner.receive_json()
+                everyone_bob = other.receive_json()
+                everyone_owner = owner.receive_json()
+
+    # The service's commit hook routed the viewer-scoped write to its own viewer log:
+    # only its author's socket sees it; the shared write reaches both sockets.
+    assert own["type"] == "changed" and own["scope"] == "viewer"
+    assert own["changed"]["notes"] == [
+        {"id": note["id"], "version": note["version"], "deleted": False}
+    ]
+    assert everyone_bob["type"] == "changed" and everyone_bob["scope"] == "shared"
+    assert everyone_owner["type"] == "changed" and everyone_owner["scope"] == "shared"
+    assert list(everyone_bob["changed"]) == ["cards"]
 
 
 def test_a_socket_closes_with_4409_at_its_lifetime_bound(

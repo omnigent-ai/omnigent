@@ -1183,23 +1183,23 @@ def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
         alice = _login(TestClient(client.app), "alice", "alice-pw-1234")
         bob = _login(TestClient(client.app), "bob", "bob-pw-1234")
 
-        space = _published_space(alice)
-        granted = alice.put(
-            f"/v1/spaces/{space['id']}/permissions",
-            json={"user_id": "bob", "level": 1},
-        )
-        assert granted.status_code == 200, granted.text
+        # Each viewer watches a space they own themselves, so the ending is about their
+        # account and not about a grant on someone else's space.
+        alice_space = _published_space(alice)
+        bob_space = _published_space(bob)
 
-        subscribe = {
-            "type": "subscribe",
-            "revision_id": space["published_revision"],
-            "collections": [{"name": "cards", "limit": 10}],
-        }
-        with bob.websocket_connect(f"/v1/spaces/{space['id']}/updates") as member:
-            member.send_json(subscribe)
+        def subscribe(space: dict) -> dict:
+            return {
+                "type": "subscribe",
+                "revision_id": space["published_revision"],
+                "collections": [{"name": "cards", "limit": 10}],
+            }
+
+        with bob.websocket_connect(f"/v1/spaces/{bob_space['id']}/updates") as member:
+            member.send_json(subscribe(bob_space))
             assert member.receive_json()["type"] == "snapshot"
-            with alice.websocket_connect(f"/v1/spaces/{space['id']}/updates") as owner:
-                owner.send_json(subscribe)
+            with alice.websocket_connect(f"/v1/spaces/{alice_space['id']}/updates") as owner:
+                owner.send_json(subscribe(alice_space))
                 assert owner.receive_json()["type"] == "snapshot"
 
                 if ending == "delete":
@@ -1219,11 +1219,11 @@ def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
                 assert closed.value.code == 4403
                 # The other viewer's socket is untouched and still pushes.
                 created = alice.post(
-                    f"/v1/spaces/{space['id']}/rpc",
+                    f"/v1/spaces/{alice_space['id']}/rpc",
                     json={
                         "protocol": 1,
                         "request_id": "req-1",
-                        "revision_id": space["published_revision"],
+                        "revision_id": alice_space["published_revision"],
                         "method": "data.v1.create",
                         "params": {
                             "collection": "cards",

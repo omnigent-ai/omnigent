@@ -27,23 +27,29 @@ async def _settle() -> None:
         await asyncio.sleep(0)
 
 
-async def test_a_shared_change_from_another_thread_reaches_the_space_log_in_order() -> None:
+@pytest.mark.parametrize("scope", ["shared", "viewer"])
+async def test_a_change_from_another_thread_reaches_the_space_log_in_order(scope: str) -> None:
     hub = SpaceUpdateHub()
     hub.subscribe(SPACE, "alice")
     hub.subscribe(SPACE, "bob")
     cursor = hub.cursor(SPACE, "alice")
     bob = hub.cursor(SPACE, "bob")
 
-    _from_thread(hub.publish, SPACE, "shared", CHANGE, "alice")
+    _from_thread(hub.publish, SPACE, scope, CHANGE, "alice")
     await _settle()
 
     assert cursor.space.head == 1
-    [event] = cursor.space.entries
-    assert event["seq"] == 1 and event["scope"] == "shared"
+    log = cursor.space if scope == "shared" else cursor.viewer
+    [event] = log.entries
+    assert event["seq"] == 1 and event["scope"] == scope
     assert event["incarnation"] == cursor.space.incarnation
-    # Every cursor of the scope sees it: another viewer's cursor reads the same log.
-    assert bob.space.entries == cursor.space.entries
-    assert not bob.viewer.entries
+    if scope == "shared":
+        # Every cursor of the scope sees it: another viewer's cursor reads the same log.
+        assert bob.space.entries == cursor.space.entries
+        assert not bob.viewer.entries
+    else:
+        # A viewer change reaches its own log only; the other viewer's stays empty.
+        assert not bob.viewer.entries and not bob.space.entries
 
 
 async def test_a_viewer_change_stays_in_its_viewers_log_and_out_of_the_shared_log() -> None:
@@ -289,19 +295,6 @@ def test_publishing_after_the_loop_closed_is_ignored() -> None:
     asyncio.run(subscribe())
     # The loop is gone and its sockets with it; the commit must still succeed.
     hub.publish(SPACE, "shared", CHANGE, "alice")
-
-
-async def test_a_viewer_change_from_a_thread_is_visible_through_every_cursor_of_its_scope() -> (
-    None
-):
-    hub = SpaceUpdateHub()
-    hub.subscribe(SPACE, "alice")
-    cursor = hub.cursor(SPACE, "alice")
-
-    _from_thread(hub.publish, SPACE, "viewer", CHANGE, "alice")
-    await _settle()
-
-    assert [event["seq"] for event in cursor.viewer.entries] == [1]
 
 
 async def test_a_departed_viewers_log_does_not_hold_capacity_for_the_space() -> None:
