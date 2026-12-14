@@ -31,7 +31,6 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
-    union_all,
     update,
 )
 from sqlalchemy.engine import CursorResult
@@ -144,7 +143,6 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
-    SPAWN_TREE_READ_CAP,
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
@@ -206,13 +204,6 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
-# Ids per IN list when the usage report reads many spawn trees at once.
-_TREE_USAGE_BATCH_IDS = 1000
-# Roots per member-discovery read: one UNION ALL branch each, under SQLite's
-# compound-select limit (500).
-_TREE_USAGE_BATCH_ROOTS = 200
-# Rows per member read in that batch; a tree this large is left to its own tree listing.
-_TREE_USAGE_BATCH_ROWS = SPAWN_TREE_READ_CAP
 # Runners show agents only the first 200 characters of an error body; this fits.
 FAMILY_FULL_MESSAGE = (
     f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
@@ -1343,18 +1334,6 @@ def _latest_message_items_query(
         )
         .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
     )
-
-
-def _pack_trees(trees: list[list[str]], limit: int) -> Iterator[list[str]]:
-    """Group whole trees' ids into lists of at most ``limit`` ids (a tree is at most ``limit``)."""
-    batch: list[str] = []
-    for ids in trees:
-        if batch and len(batch) + len(ids) > limit:
-            yield batch
-            batch = []
-        batch.extend(ids)
-    if batch:
-        yield batch
 
 
 class SqlAlchemyConversationStore(ConversationStore):
@@ -5715,136 +5694,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             last_id=rows[-1].id if rows else None,
             has_more=has_more,
         )
-
-    def list_spawn_tree_usage_for_roots(
-        self, root_conversation_ids: Sequence[str]
-    ) -> dict[str, list[SpawnTreeUsage]] | None:
-        """Read the trees' members by the root index, then their usage by those ids.
-
-        Each read is bounded: member ids come from reads of at most
-        ``_TREE_USAGE_BATCH_ROWS`` rows (see :meth:`_spawn_tree_member_ids`), and a
-        tree that large is left out, so the caller reads it with its own tree listing.
-
-        Members come in :meth:`list_conversations`' tree order (newest first, ties
-        by this store's tiebreaker). A store whose listing isn't this one (a
-        subclass that translates ids or gates rows, say) gets ``None`` unless it
-        overrides this method too.
-        """
-        if (
-            getattr(self.list_conversations, "__func__", None)
-            is not SqlAlchemyConversationStore.list_conversations
-            and getattr(self.list_spawn_tree_usage_for_roots, "__func__", None)
-            is SqlAlchemyConversationStore.list_spawn_tree_usage_for_roots
-        ):
-            return None
-        stored_roots = list(
-            dict.fromkeys(self._conversation_storage_id(root) for root in root_conversation_ids)
-        )
-        member_ids_by_root = self._spawn_tree_member_ids(stored_roots)
-        members: list[Any] = []
-        with self._conv_session("list_spawn_tree_usage_for_roots") as session:
-            # Whole trees per read, so each keeps the tree listing's order.
-            for batch in _pack_trees(list(member_ids_by_root.values()), _TREE_USAGE_BATCH_ROWS):
-                members.extend(
-                    session.execute(
-                        select(
-                            SqlConversation.root_conversation_id,
-                            SqlConversation.id,
-                            SqlConversation.parent_conversation_id,
-                        )
-                        .where(
-                            SqlConversation.workspace_id == current_workspace_id(),
-                            SqlConversation.id.in_(batch),
-                        )
-                        .order_by(desc(SqlConversation.created_at), desc(self._tiebreaker_col))
-                    ).all()
-                )
-        usage_by_id: dict[str, str | None] = {}
-        member_ids = [row.id for row in members]
-        if member_ids:
-            with self._session("list_spawn_tree_usage_for_roots") as session:
-                for start in range(0, len(member_ids), _TREE_USAGE_BATCH_IDS):
-                    usage_by_id.update(
-                        (str(row.id), row.session_usage)
-                        for row in session.execute(
-                            select(
-                                SqlConversationMetadata.id, SqlConversationMetadata.session_usage
-                            ).where(
-                                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                                SqlConversationMetadata.id.in_(
-                                    member_ids[start : start + _TREE_USAGE_BATCH_IDS]
-                                ),
-                            )
-                        ).all()
-                    )
-        # Discovery and this read are separate scopes: a tree whose members moved or
-        # vanished in between is left out, so its caller reads it whole.
-        discovered_root = {
-            member_id: root for root, ids in member_ids_by_root.items() for member_id in ids
-        }
-        found: dict[str, int] = dict.fromkeys(member_ids_by_root, 0)
-        changed: set[str] = set()
-        for row in members:
-            root = discovered_root[str(row.id)]
-            if str(row.root_conversation_id) == root:
-                found[root] += 1
-            else:
-                changed.add(root)
-        changed.update(root for root, ids in member_ids_by_root.items() if found[root] != len(ids))
-        trees: dict[str, list[SpawnTreeUsage]] = {
-            self._public_conversation_id(root): []
-            for root in member_ids_by_root
-            if root not in changed
-        }
-        for row in members:
-            root = discovered_root[str(row.id)]
-            if root in changed:
-                continue
-            trees[self._public_conversation_id(root)].append(
-                SpawnTreeUsage(
-                    id=self._public_conversation_id(str(row.id)),
-                    parent_conversation_id=(
-                        self._public_conversation_id(str(row.parent_conversation_id))
-                        if row.parent_conversation_id is not None
-                        else None
-                    ),
-                    session_usage=(
-                        json.loads(usage) if (usage := usage_by_id.get(str(row.id))) else {}
-                    ),
-                )
-            )
-        return trees
-
-    def _spawn_tree_member_ids(self, stored_roots: list[str]) -> dict[str, list[str]]:
-        """Each root's member ids, read by an exact index range per root.
-
-        Each root gets its own ``UNION ALL`` branch, limited to
-        ``_TREE_USAGE_BATCH_ROWS + 1`` rows of the root index, so a read examines only
-        the rows it returns. A tree of ``_TREE_USAGE_BATCH_ROWS`` members or more is
-        left out (its caller reads it on its own). A root with no members in this
-        workspace maps to no ids.
-        """
-        ids_by_root: dict[str, list[str]] = {root: [] for root in stored_roots}
-        with self._conv_session("list_spawn_tree_usage_for_roots") as session:
-            for start in range(0, len(stored_roots), _TREE_USAGE_BATCH_ROOTS):
-                branches = []
-                for root in stored_roots[start : start + _TREE_USAGE_BATCH_ROOTS]:
-                    branch = (
-                        select(SqlConversation.root_conversation_id, SqlConversation.id)
-                        .where(
-                            SqlConversation.workspace_id == current_workspace_id(),
-                            SqlConversation.root_conversation_id == root,
-                        )
-                        .order_by(SqlConversation.id)
-                        .limit(_TREE_USAGE_BATCH_ROWS + 1)
-                        .subquery()
-                    )
-                    branches.append(select(branch.c.root_conversation_id, branch.c.id))
-                for row in session.execute(union_all(*branches)).all():
-                    ids_by_root[str(row.root_conversation_id)].append(str(row.id))
-        return {
-            root: ids for root, ids in ids_by_root.items() if len(ids) < _TREE_USAGE_BATCH_ROWS
-        }
 
     @staticmethod
     def _resolve_sort_column(sort_by: str) -> QueryableAttribute[Any]:
