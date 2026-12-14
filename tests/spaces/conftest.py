@@ -387,9 +387,11 @@ class Fixture:
         )
 
 
-@pytest.fixture(params=["local", "volume"])
+@pytest.fixture
 def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
-    if request.param == "local":
+    """The service over the local store, or the backend a case selects with
+    :data:`ON_EACH_STORE`."""
+    if getattr(request, "param", "local") == "local":
         store: SpaceStore = HookedStore(str(tmp_path / "spaces"))
         layout = StoreLayout(root=tmp_path / "spaces")
     else:
@@ -421,63 +423,8 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
         layout.engine.dispose()
 
 
-# The volume store runs where a scenario exercises store behavior: the write,
-# crash and replica races of the changes suite, and the user-scope lifecycle.
-# The rest of the service suites stay on the local store, keeping the input
-# matrix at the layer each scenario actually tests.
-_VOLUME_STORE_TEST_FILES = frozenset({"test_space_changes.py", "test_space_user_folders.py"})
-
-# Inside those files, cases whose logic the backend cannot change — cursor
-# arithmetic, sequence rules, the shared change decoder and the service's own
-# commit-then-note order — stay on the local store alone.
-_LOCAL_ONLY_CASES = frozenset(
-    {
-        "test_a_damaged_change_entry_does_not_fail_a_committed_write",
-        "test_a_change_is_noted_only_after_its_revision_commits",
-        "test_a_guarded_write_moves_the_collection_it_writes",
-        "test_an_index_retirement_deletes_a_fixed_window_by_number",
-        "test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it",
-        "test_without_a_cursor_the_answer_is_a_resync_with_a_cursor",
-        "test_reads_leave_nothing_to_read",
-        "test_a_refused_write_is_not_a_change_but_the_sequence_still_answers",
-        "test_a_reader_far_behind_is_told_to_resync",
-        "test_a_cursor_from_another_space_is_answered_with_resync",
-        "test_malformed_numeric_cursor_parts_are_answered_with_resync",
-        "test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync",
-        "test_a_backlog_larger_than_one_read_is_answered_with_resync",
-        # Higher-layer decisions the volume backend repeats unchanged.
-        "test_a_replace_moves_its_collection",
-        "test_a_delete_moves_its_collection",
-        "test_scopes_do_not_leak_between_shared_and_viewer_collections",
-        "test_each_editor_sees_and_builds_on_only_their_own_drafts",
-        "test_an_editor_publishes_their_own_draft_and_no_one_elses",
-        "test_a_viewer_reaches_no_ones_drafts_or_space_session",
-        "test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping",
-    }
-)
-
-
-def _selected_volume_store(item: pytest.Item) -> bool:
-    """Whether the case's own parameters selected the volume store.
-
-    Fixture parameters land in the callspec, including parametrized
-    fixtures, so this reads the selected backend instead of matching the
-    rendered node id (whose compound parameter IDs hide the marker).
-    """
-    callspec = getattr(item, "callspec", None)
-    return callspec is not None and callspec.params.get("spaces") == "volume"
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Keep the volume store's parametrization to the files that exercise it."""
-    kept: list[pytest.Item] = []
-    deselected: list[pytest.Item] = []
-    for item in items:
-        keep = not _selected_volume_store(item) or (
-            Path(item.fspath).name in _VOLUME_STORE_TEST_FILES
-            and getattr(item, "originalname", item.name) not in _LOCAL_ONLY_CASES
-        )
-        (kept if keep else deselected).append(item)
-    if deselected:
-        config.hook.pytest_deselected(items=deselected)
-    items[:] = kept
+# Runs a case on both stores. Only scenarios whose outcome depends on the
+# store's own layout use it: the write, crash and replica races of the changes
+# suite, and the user-scope lifecycle. Everything else stays on the local
+# store, keeping the input matrix at the layer each scenario tests.
+ON_EACH_STORE = pytest.mark.parametrize("spaces", ["local", "volume"], indirect=True)

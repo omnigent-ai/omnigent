@@ -81,6 +81,12 @@ def store(case: SpaceStoreCase) -> SpaceStore:
     return case.store
 
 
+# Shared validators, decoders and wrappers run once, on the local store; the
+# volume store repeats them unchanged, so its matrix keeps the cases whose
+# outcome depends on the backend's own layout.
+LOCAL_ONLY = pytest.mark.parametrize("case", ["local"], indirect=True)
+
+
 def test_spaces_are_created_listed_renamed_and_deleted_per_owner(
     store: SpaceStore,
 ) -> None:
@@ -110,6 +116,7 @@ def test_spaces_are_created_listed_renamed_and_deleted_per_owner(
         store.space_files(first.id).read_json("data/cards/one.json")
 
 
+@LOCAL_ONLY
 @pytest.mark.parametrize("space_id", ["", "../x", "A" * 32, "-a", "a" * 65, 7])
 def test_malformed_ids_name_no_space(store: SpaceStore, space_id: object) -> None:
     assert store.get(space_id) is None  # type: ignore[arg-type]
@@ -195,6 +202,7 @@ def test_concurrent_creates_of_one_file_have_exactly_one_winner(store: SpaceStor
     assert files.list_paths("slots") == ["00000001.json"]
 
 
+@LOCAL_ONLY
 @pytest.mark.parametrize(
     "path", ["/etc/passwd", "../escape.json", "data/../x.json", "data//x.json", "a\\b", "./x", ""]
 )
@@ -219,6 +227,7 @@ def test_a_symlink_cannot_lead_a_scope_outside_itself(
         local_store.space_files(space.id).read_json("link/secret.json")
 
 
+@LOCAL_ONLY
 def test_corrupt_and_oversized_files_fail_closed(case: SpaceStoreCase, store: SpaceStore) -> None:
     space = store.create(ALICE, "Board")
     files = store.space_files(space.id)
@@ -243,6 +252,7 @@ def test_each_user_has_their_own_files(store: SpaceStore) -> None:
     assert store.user_files("../odd/user").read_json("shelf/pins.json") == {"owner": "../odd/user"}
 
 
+@LOCAL_ONLY
 def test_a_user_id_holding_a_separator_never_names_another_registrations_files(
     store: SpaceStore,
 ) -> None:
@@ -253,6 +263,7 @@ def test_a_user_id_holding_a_separator_never_names_another_registrations_files(
         store.user_files("a\nb").read_json("shelf/pins.json")
 
 
+@LOCAL_ONLY
 def test_metadata_with_the_wrong_shape_is_corrupt(case: SpaceStoreCase, store: SpaceStore) -> None:
     space = store.create(ALICE, "Board")
     case.write_raw(
@@ -344,7 +355,6 @@ def test_reopening_removes_what_an_interrupted_deletion_left(
     local_store: LocalSpaceStore, tmp_path: Path
 ) -> None:
     location = tmp_path / "spaces"
-    LocalSpaceStore(str(location))
     kept = local_store.create(ALICE, "Board")
     (location / ".trash" / "leftover" / "files").mkdir(parents=True)
     # Creates that stopped before their metadata: each left its note.
@@ -372,7 +382,6 @@ def test_reopening_removes_a_create_that_stopped_before_its_owner_marker(
     local_store: LocalSpaceStore, tmp_path: Path
 ) -> None:
     location = tmp_path / "spaces"
-    LocalSpaceStore(str(location))
     stopped = local_store.create(ALICE, "Half made")
     finished = local_store.create(ALICE, "Board")
     # One create stopped after its metadata but before its owner marker; the other
@@ -411,7 +420,6 @@ def test_a_create_succeeds_when_its_cleanup_of_an_old_note_finds_a_busy_index(
     from omnigent.stores.space_store import local
 
     location = tmp_path / "spaces"
-    LocalSpaceStore(str(location))
     stopped = local_store.create(BOB, "Half made")
     [marker] = (location / "owners").rglob(stopped.id)
     marker.unlink()
@@ -1052,6 +1060,7 @@ class _Noting(SpaceFiles):
         self.inner.delete_tree(path)
 
 
+@LOCAL_ONLY
 def test_batch_reads_forward_through_a_prefix(store: SpaceStore) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     files.mkdirs("code/data/cards")

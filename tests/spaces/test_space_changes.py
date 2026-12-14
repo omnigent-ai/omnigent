@@ -10,7 +10,7 @@ from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 from omnigent.spaces.service import SpaceService, SpaceViewer
 from omnigent.stores.space_store import Conflict, NotFound, SpaceFiles
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.spaces.conftest import READ, Fixture, person
+from tests.spaces.conftest import ON_EACH_STORE, READ, Fixture, person
 from tests.spaces.test_space_viewer_scope import call, publish
 
 CATALOG_PROGRESS = {
@@ -299,6 +299,7 @@ def test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync(
     assert advance(owner, app, answer["cursor"])["changed"] == ["catalog"]
 
 
+@ON_EACH_STORE
 def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) -> None:
     writer = spaces.service(1)
     app = publish(writer, scopes={}, collections=CATALOG_PROGRESS)
@@ -313,6 +314,7 @@ def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) ->
     assert advance(second, app, start)["changed"] == ["catalog"]
 
 
+@ON_EACH_STORE
 def test_a_write_that_fails_before_its_revision_commits_leaves_no_change(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -324,6 +326,7 @@ def test_a_write_that_fails_before_its_revision_commits_leaves_no_change(
         # The fault lands at the SDK: the record's own upload fails, so the
         # write stops where the commit would have happened.
         _fail_uploads(
+            monkeypatch,
             spaces,
             RuntimeError("simulated crash before the record commits"),
             "data/catalog/c1/00000001.json",
@@ -470,7 +473,9 @@ def _fail_local_links(monkeypatch: pytest.MonkeyPatch, failure: Exception, marke
     monkeypatch.setattr(local_module.os, "link", link)
 
 
-def _fail_uploads(spaces: Fixture, failure: Exception, marker: str) -> None:
+def _fail_uploads(
+    monkeypatch: pytest.MonkeyPatch, spaces: Fixture, failure: Exception, marker: str
+) -> None:
     """Fail the volume SDK's uploads whose path contains *marker*, so the
     fault lands inside the store's own write rather than above it."""
     assert spaces.layout.fake is not None
@@ -481,9 +486,10 @@ def _fail_uploads(spaces: Fixture, failure: Exception, marker: str) -> None:
             raise failure
         real_upload(file_path, contents, overwrite=overwrite)
 
-    spaces.layout.fake.upload = failing_upload
+    monkeypatch.setattr(spaces.layout.fake, "upload", failing_upload)
 
 
+@ON_EACH_STORE
 @pytest.mark.parametrize(
     "failure",
     [Conflict("slot taken by another writer", reason="concurrent_write"), OSError("disk full")],
@@ -507,8 +513,7 @@ def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
             sdk_failure: Exception = AlreadyExists("slot taken by another writer")
         else:
             sdk_failure = InternalError("the files service failed")
-        _fail_uploads(spaces, sdk_failure, "/.changes/")
-        call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+        _fail_uploads(monkeypatch, spaces, sdk_failure, "/.changes/")
     else:
         # The fault lands at the filesystem: every change-note link fails, a
         # slot collision as the link's own FileExistsError.
@@ -518,10 +523,8 @@ def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
             else failure
         )
         _fail_local_links(monkeypatch, local_failure, "/.changes/")
-        try:
-            call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-        finally:
-            monkeypatch.undo()
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    monkeypatch.undo()
 
     # The write committed; its change is not noted, so the periodic re-read is what delivers it.
     assert call(owner, app, "get", "catalog", id="c1") is not None

@@ -2444,6 +2444,102 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
         assert store.get(landed.id) is not None
         assert name in [space.name for space in store.list_owned_page(ALICE, limit=10)[0]]
 
+    # The metadata landed but neither its response nor the read-back that
+    # would settle it came through: the rollback removes the marker only
+    # once the metadata is confirmed gone, so whatever is left, a space's
+    # own reads and its owner's pages agree — never a live, unlisted space.
+    def metadata_paths() -> set[str]:
+        return {
+            path for path in files.tree() if path.endswith("/space.json") and "/spaces/" in path
+        }
+
+    def unanswered_create(metadata_delete_fails: bool) -> None:
+        before = metadata_paths()
+        real_upload, real_download, real_delete = files.upload, files.download, files.delete
+        state = {"uploaded": False}
+
+        def persisted_unanswered(path, contents, *, overwrite=False):  # type: ignore[no-untyped-def]
+            real_upload(path, contents, overwrite=overwrite)
+            if path.endswith("/space.json") and not state["uploaded"]:
+                state["uploaded"] = True
+                raise TimeoutError("the upload's response was lost")
+
+        def settlement_lost(path):  # type: ignore[no-untyped-def]
+            if path.endswith("/space.json") and state["uploaded"]:
+                raise TimeoutError("the read-back was lost too")
+            return real_download(path)
+
+        def refusing_delete(path):  # type: ignore[no-untyped-def]
+            if metadata_delete_fails and path.endswith("/space.json"):
+                raise TimeoutError("the volume refused the rollback")
+            return real_delete(path)
+
+        files.upload, files.download, files.delete = (
+            persisted_unanswered,
+            settlement_lost,
+            refusing_delete,
+        )
+        with pytest.raises(TimeoutError):
+            store.create(ALICE, "Unanswered")
+        files.upload, files.download, files.delete = real_upload, real_download, real_delete
+        left = metadata_paths() - before
+        listed = {space.id for space in store.list_owned_page(ALICE, limit=100)[0]}
+        if metadata_delete_fails:
+            (path,) = left
+            space_id = path.rsplit("/", 2)[-2]
+            assert store.get(space_id) is not None and space_id in listed, "kept and listed"
+        else:
+            assert not left, "the rollback removed the metadata, then the marker"
+            assert "Unanswered" not in [s.name for s in store.list_owned_page(ALICE, limit=100)[0]]
+
+    unanswered_create(metadata_delete_fails=False)
+    unanswered_create(metadata_delete_fails=True)
+
+
+@pytest.mark.parametrize("experimental", [True, False])
+def test_a_kept_oversized_note_copies_through_either_sdk_upload_path(
+    monkeypatch: pytest.MonkeyPatch, experimental: bool
+) -> None:
+    # The quarantine copy of a note past the size limit reaches the transport
+    # whole on both of the SDK's upload paths — the plain one, with the
+    # experimental Files client disabled, asks the body for its position.
+    import requests as requests_module
+    from databricks.sdk import WorkspaceClient
+
+    from omnigent.stores.space_store import MAX_FILE_BYTES
+
+    if not experimental:
+        monkeypatch.setenv("DATABRICKS_DISABLE_EXPERIMENTAL_FILES_API_CLIENT", "true")
+    body = b"{" + b"x" * (MAX_FILE_BYTES + 4096)
+    uploaded: list[bytes] = []
+
+    def send(adapter, request, **kwargs):  # type: ignore[no-untyped-def]
+        response = requests_module.Response()
+        response.request, response.url = request, request.url
+        response.status_code = 404
+        response.headers["Content-Type"] = "application/json"
+        response._content = b'{"error_code": "NOT_FOUND", "message": "nothing here"}'
+        if "/api/2.0/fs/files" in request.url and request.method == "GET":
+            response.status_code = 200
+            response.headers["Content-Type"] = "application/octet-stream"
+            response.headers["Content-Length"] = str(len(body))
+            response._content = body
+        elif "/api/2.0/fs/files" in request.url and request.method == "PUT":
+            data = request.body
+            uploaded.append(data.read() if hasattr(data, "read") else bytes(data or b""))
+            response.status_code = 204
+            response._content = b""
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(requests_module.adapters.HTTPAdapter, "send", send)
+    client = WorkspaceClient(host="http://127.0.0.1:1", token="fake")
+    store = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI, lock_coordinator=InProcessLocks(), workspace_client=client
+    )
+    store._stream_copy(store._join(".trash", "big"), store._join(".trash-kept", "big"))
+    assert b"".join(uploaded) == body, "every byte reached the upload"
+
 
 def test_a_listing_charges_every_page_the_transport_makes(
     monkeypatch: pytest.MonkeyPatch,
@@ -2745,9 +2841,7 @@ def test_a_backlog_of_notes_never_stalls_the_piggyback() -> None:
 
     writes = 0
     while True:
-        store.create(ALICE, "Scratch")
-        space_id = [space.id for space in store.list_owned_page(ALICE, limit=100)[0]][-1]
-        store.delete(space_id)
+        store.delete(store.create(ALICE, "Scratch").id)
         writes += 1
         content = [
             path

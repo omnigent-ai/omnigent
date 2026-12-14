@@ -54,7 +54,9 @@ import io
 import json
 import logging
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -1078,19 +1080,22 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         # stopped create leaves a marker the next owner page repairs.
         with self._owner_index(owner_dir, query_name="create_space"):
             segment = self._segment_with_room(owner_dir)
-            if not self._upload_create_only(self._join(owner_dir, segment, space.id), b""):
+            marker = self._join(owner_dir, segment, space.id)
+            if not self._upload_create_only(marker, b""):
                 raise Conflict("A space with this ID already exists", reason="already_exists")
+            metadata = self._join(_SPACES_DIR, space.id, _METADATA_FILE)
             try:
                 self._client.files.create_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
-                self._upload(
-                    self._join(_SPACES_DIR, space.id, _METADATA_FILE),
-                    _encode(_space_metadata(space, segment)),
-                )
+                self._upload(metadata, _encode(_space_metadata(space, segment)))
             except BaseException:
-                # The half-made space was never handed to anyone; leave no
-                # trace the volume can hold, though a crash may leave empty dirs.
+                # The half-made space was never handed to anyone. An upload that
+                # failed may still have stored the metadata, so the marker goes
+                # only once the metadata is confirmed gone: a live space always
+                # keeps the marker its owner's pages list it by.
                 with contextlib.suppress(Exception):
-                    self._delete_file(self._join(owner_dir, segment, space.id))
+                    self._delete_file(metadata)
+                    if not self._file_exists(metadata):
+                        self._delete_file(marker)
                 with contextlib.suppress(Exception):
                     self._delete_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
                     self._delete_directory(self._join(_SPACES_DIR, space.id))
@@ -1637,17 +1642,20 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             self._delete_file(source)
 
     def _stream_copy(self, source: str, target: str) -> None:
-        """Copy *source* to *target* by streaming its download into the upload."""
+        """Copy *source* to *target* through a spooled file: memory up to the
+        size limit, disk past it, and seekable, so every SDK upload path —
+        the plain one asks the body for its position — can send it."""
         self._spend_calls(2)
         contents = self._client.files.download(source).contents
-        if contents is None:
-            self._client.files.upload(target, io.BytesIO(b""), overwrite=True)
-            return
-        try:
-            self._client.files.upload(target, contents, overwrite=True)
-        finally:
-            with contextlib.suppress(Exception):
-                contents.close()
+        with tempfile.SpooledTemporaryFile(max_size=MAX_FILE_BYTES) as spool:
+            if contents is not None:
+                try:
+                    shutil.copyfileobj(contents, spool, 1024 * 1024)
+                finally:
+                    with contextlib.suppress(Exception):
+                        contents.close()
+            spool.seek(0)
+            self._client.files.upload(target, spool, overwrite=True)  # type: ignore[arg-type]
 
     def _note_scope_root(self, plan: dict) -> tuple[str | None, list[str] | None]:
         """The plan's own validated scope root and its logical parts.
@@ -2211,8 +2219,12 @@ class _VolumeSpaceFiles(SpaceFiles):
         return self._listed(_validate_segments(path))
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
-        # The provider is unsorted, so every page reads the whole physical
-        # directory once; the cost is bounded by its size, not the page's.
+        # The provider is unsorted, so a page costs a whole listing whatever
+        # its limit: ceil(n / 1,000) listing calls for n entries (at most
+        # 50,000) plus a four-call probe and re-check. Once a directory in the
+        # scope was deleted, add one pointer read per child directory and two
+        # per path segment, and a read that sees a pointer move repeats once.
+        # Calls run eight at a time.
         names = self._listed(_validate_segments(path))
         start = 0 if after is None else bisect.bisect_right(names, after)
         page = names[start : start + limit]

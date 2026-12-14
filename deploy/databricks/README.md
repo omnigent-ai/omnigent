@@ -271,8 +271,12 @@ cleaned on rebuild — lookups never read them, and the space's deletion
 removes the whole index.
 
 Measured on a deployed App, an uncached deep read pays one probe wave (about
-95 ms) before its call, a listing one more concurrent probe of its children's
-pointers, and a cold owner's `data.v1.list` about one call per entry. The
+95 ms) before its call, and a cold owner's `data.v1.list` about one call per
+entry. A directory listing costs the same whatever page it asks for: the
+store reads the whole directory, 1,000 entries per call and at most 50,000,
+and once a directory in that space or user folder has been deleted, it
+also reads one pointer per child directory, eight calls at a time. A collection
+of 1,000 records then takes about 125 rounds of calls per listing. The
 document layer's capacity probes (64 create-only slot reads per record) make a
 write request take 15–40 s end to end; that cost sits above this store.
 

@@ -1245,9 +1245,14 @@ class ConstraintGuard:
                 self._retire_index_generations(generation)
 
     def _retire_index_generations(self, current: int) -> None:
-        """Delete at most four prior index generations by number; older
-        leftovers remain unread until space deletion."""
+        """Delete at most four prior index generations by number, on every store.
 
+        The local store keeps the same retention on purpose: a listing of the
+        index root would cost the volume store a whole-directory read, and a
+        fixed window keeps every rebuild's cleanup the same size. Generations
+        below the window and pre-generation folders stay, unread by lookups,
+        until the space is deleted.
+        """
         if not self.files.supports_delete:
             return
         root = self._index_root()

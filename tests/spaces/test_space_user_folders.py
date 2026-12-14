@@ -13,7 +13,7 @@ from omnigent.spaces.access import PermissionStoreSpaceAccess
 from omnigent.spaces.service import SpaceService
 from omnigent.stores.space_store import Conflict, NotFound
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.spaces.conftest import EDIT, READ, Fixture, person
+from tests.spaces.conftest import EDIT, ON_EACH_STORE, READ, Fixture, person
 from tests.spaces.grant_store import SpaceGrantStore
 
 CARDS = {"cards": {"type": "object"}, "progress": {"type": "object"}}
@@ -127,6 +127,7 @@ def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixtur
     assert [name for name in revisions if name.endswith(".json")], revisions
 
 
+@ON_EACH_STORE
 def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
     spaces: Fixture,
 ) -> None:

@@ -8,8 +8,9 @@ without a workspace:
   (``overwrite=False``) is atomic: exactly one of several concurrent writers
   wins; the losers raise ``AlreadyExists``, or ``TypeError`` when the fake is
   asked to model the SDK versions whose request logger fails instead.
-- ``list_directory_contents`` returns files before directories, each group in
-  insertion order — not name order.
+- a directory listing (``list_page``, served through :class:`FakeApiClient`)
+  returns files before directories, each group in insertion order — not name
+  order.
 - ``delete_directory`` on a non-empty directory raises ``BadRequest``, and
   on a file raises ``NotFound``; ``create_directory`` on a file raises
   ``ResourceConflict``;
@@ -29,7 +30,7 @@ import posixpath
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -93,19 +94,6 @@ class _ArrivalEvent(threading.Event):
         self._arrivals -= 1
         if self._arrivals <= 0:
             super().set()
-
-
-class _DirectoryEntry:
-    """The shape of a listed entry the store reads."""
-
-    def __init__(
-        self, name: str, path: str, is_directory: bool, size: int, last_modified: int
-    ) -> None:
-        self.name = name
-        self.path = path
-        self.is_directory = is_directory
-        self.file_size = size
-        self.last_modified = last_modified
 
 
 class FakeDatabricksFiles:
@@ -344,41 +332,6 @@ class FakeDatabricksFiles:
             next_token,
         )
 
-    def list_directory_contents(
-        self, directory_path: str, *, page_size: int | None = None, page_token: str | None = None
-    ) -> Iterator[_DirectoryEntry]:
-        directory_path = _normalized(directory_path)
-        self._gated(directory_path)
-        self._calls.append(f"list:{directory_path}")
-        with self._lock:
-            found = self._get(directory_path)
-            if found is None or not found.is_directory:
-                raise _sdk_errors().NotFound(f"no directory at {directory_path}")
-            prefix = f"{directory_path}/"
-            # Direct children only: nothing of the path reaches past the prefix.
-            children = [
-                (path, entry)
-                for path, entry in self._entries.items()
-                if path.startswith(prefix) and "/" not in path[len(prefix) :]
-            ]
-            # Files before directories, each in insertion order: never name order.
-            files = [(path, entry) for path, entry in children if not entry.is_directory]
-            directories = [(path, entry) for path, entry in children if entry.is_directory]
-            listed = files + directories
-
-        def iterate() -> Iterator[_DirectoryEntry]:
-            for path, entry in listed:
-                self._listed_entries += 1
-                yield _DirectoryEntry(
-                    name=path.rsplit("/", 1)[-1],
-                    path=path,
-                    is_directory=entry.is_directory,
-                    size=len(entry.content),
-                    last_modified=entry.last_modified_ms,
-                )
-
-        return iterate()
-
 
 class FakeApiClient:
     """The request seam the store's own listing pagination uses: the
@@ -470,9 +423,6 @@ class _InProcessLease:
             gained.append((key, exclusive))
         self._taken.extend(gained)
         return True
-
-    def keepalive(self) -> None:
-        pass  # No session to keep alive in-process.
 
     def close(self) -> None:
         self._locks._release(self._taken)
