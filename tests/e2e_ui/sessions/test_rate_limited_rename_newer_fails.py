@@ -74,7 +74,7 @@ def _row_text(page: Page, session_id: str) -> str:
 
 def _rename_from_header(page: Page, title: str) -> None:
     """Rename the open session from the header's actions menu."""
-    page.get_by_role("button", name="Conversation actions").last.click()
+    page.get_by_test_id("header-conversation-actions").click()
     page.get_by_role("menuitem", name="Rename").first.click()
     title_box = page.locator("input:focus, textarea:focus").first
     title_box.fill(title)

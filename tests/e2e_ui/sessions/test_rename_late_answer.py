@@ -46,7 +46,7 @@ def _rename_from_sidebar(page: Page, session_id: str, title: str) -> None:
 
 
 def _rename_from_header(page: Page, title: str) -> None:
-    page.get_by_role("button", name="Conversation actions").last.click()
+    page.get_by_test_id("header-conversation-actions").click()
     page.get_by_role("menuitem", name="Rename").first.click()
     title_box = page.locator("input:focus, textarea:focus").first
     title_box.fill(title)
@@ -61,9 +61,7 @@ def test_late_answer_to_an_older_rename_keeps_the_newer_name(
     tag = uuid4().hex[:6]
     first, second = f"first-name-{tag}", f"second-name-{tag}"
     page.goto(f"{base_url}/c/{session_id}")
-    expect(page.get_by_role("button", name="Conversation actions").last).to_be_visible(
-        timeout=_TIMEOUT_MS
-    )
+    expect(page.get_by_test_id("header-conversation-actions")).to_be_visible(timeout=_TIMEOUT_MS)
     held: list[tuple[Route, APIResponse]] = []
     passed: list[str] = []
 

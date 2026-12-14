@@ -1,3 +1,4 @@
+import { setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -8,7 +9,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // Settings unarchive: SettingsPage.test.tsx; cache overlays: useConversations.test.ts.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -87,6 +88,7 @@ function clickArchive() {
 }
 
 beforeEach(() => {
+  setSidebarWidth(400);
   mocks.archive.mutate.mockReset();
   mocks.bulkArchive.mutate.mockReset();
   mocks.stop.mutate.mockReset();
@@ -286,6 +288,32 @@ describe("archive running-session prompt", () => {
     expect(screen.queryByTestId("archive-running-dialog")).not.toBeInTheDocument();
     expect(mocks.archive.mutate).not.toHaveBeenCalled();
     expect(screen.getByRole("link", { name: /My Session/ })).toBeInTheDocument();
+  });
+
+  it("keeps a running-session prompt after the narrow panel closes", async () => {
+    setSidebarWidth(320);
+    mockConversations([RUNNING_CONV]);
+    renderSidebar();
+    vi.useFakeTimers();
+    try {
+      const link = screen.getByRole("link", { name: "My Session" });
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      const panel = screen.getByTestId("session-actions-panel");
+      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+      fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+      fireEvent.click(within(panel).getByTestId("quick-archive-conversation"));
+      const dialog = screen.getByTestId("archive-running-dialog");
+      fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: dialog });
+      await act(() => vi.advanceTimersByTimeAsync(150));
+      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+      expect(dialog).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("archive-running-cancel"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(mocks.archive.mutate).not.toHaveBeenCalled();
+      expect(link).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("archives a running session from the row menu once confirmed", async () => {

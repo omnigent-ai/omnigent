@@ -1,3 +1,4 @@
+import { setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -62,7 +63,7 @@ const mocks = vi.hoisted(() => {
     // `isSuccess`/`isError` drive the row's hold-the-committed-name logic:
     // it keeps showing the new title until the PATCH settles.
     rename: { mutate: vi.fn(), isSuccess: false, isError: false },
-    isMobile: false,
+    isMobile: false as boolean | undefined,
     // Projects surfaced by the picker + the move-to-project mutation, so the
     // mobile in-place project view test can assert both the list and the pick.
     projects: [] as string[],
@@ -85,13 +86,17 @@ vi.mock("@/lib/clipboard", async (importOriginal) => ({
   copyText: mocks.copyText,
 }));
 
-// Mock the mobile-viewport hook — jsdom doesn't evaluate media queries, so
-// drive it explicitly. Defaults to desktop (false); the mobile flyout test
-// flips `mocks.isMobile` for the duration of that case.
-vi.mock(import("@/hooks/useIsMobileViewport"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useIsMobileViewport: () => mocks.isMobile,
-}));
+// Existing scenarios pin the viewport; undefined exercises the real media query.
+vi.mock(import("@/hooks/useIsMobileViewport"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    useIsMobileViewport: () => {
+      const mobile = actual.useIsMobileViewport();
+      return mocks.isMobile ?? mobile;
+    },
+  };
+});
 
 vi.mock("@/hooks/useConversations", async () => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
@@ -352,6 +357,7 @@ beforeEach(() => {
   mocks.isMobile = false;
   useConvMock.mockReset();
   localStorage.clear();
+  setSidebarWidth(400);
   // Reset the server pinned set between tests.
   mocks.pinnedStore.set([]);
   // The read-state mirror is module-level (in-memory), so reset it between
@@ -1426,6 +1432,331 @@ describe("session row hover flyout", () => {
       await act(() => vi.advanceTimersByTimeAsync(50));
       vi.useRealTimers();
     }
+  });
+});
+
+describe("narrow session action panel", () => {
+  beforeEach(() => setSidebarWidth(320));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["detailed", false, true, 1000, "session-tooltip-content"],
+    ["legacy", false, false, 1000, "session-tooltip-content"],
+    ["pinned project", true, true, 150, "pinned-project-flyout"],
+  ] as const)(
+    "opens immediately and expands the same %s panel after its delay",
+    (_name, pinned, grouping, delay, detailsId) => {
+      if (pinned) {
+        mocks.pinnedStore.set([CONV.id]);
+        mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+      }
+      renderSidebar(undefined, serverInfo({ features: { sidebar_grouping_ui: grouping } }));
+      const link = screen.getByRole("link", { name: "My Session" });
+      const row = within(link.closest("li")!);
+      vi.useFakeTimers();
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      const panel = screen.getByTestId("session-actions-panel");
+      for (const id of [
+        "quick-pin-conversation",
+        "quick-archive-conversation",
+        "conversation-actions",
+      ]) {
+        expect(within(panel).getByTestId(id)).toBeInTheDocument();
+        expect(row.getByTestId(id)).toHaveClass("md:opacity-0", "md:pointer-events-none");
+      }
+      expect(link).not.toHaveClass("md:group-hover:pr-20");
+      expect(link).toHaveClass("md:group-has-[:focus-visible]:pr-20");
+      expect(screen.queryByTestId(detailsId)).toBeNull();
+      act(() => vi.advanceTimersByTime(delay - 1));
+      expect(screen.queryByTestId(detailsId)).toBeNull();
+      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+      fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+      expect(within(panel).getByTestId(detailsId)).toHaveTextContent("My Session");
+      fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: document.body });
+      act(() => vi.advanceTimersByTime(150));
+      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    },
+  );
+
+  it("switches mounted rows between narrow and wide behavior at 400px", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    const actions = within(link.closest("li")!).getByTestId("conversation-actions");
+    vi.useFakeTimers();
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    const panel = screen.getByTestId("session-actions-panel");
+    setSidebarWidth(350);
+    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+    setSidebarWidth(400);
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    expect(actions).toHaveClass("md:group-hover:opacity-100");
+    fireEvent.pointerLeave(link, { pointerType: "mouse" });
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    act(() => vi.advanceTimersByTime(999));
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+    setSidebarWidth(320);
+    fireEvent.pointerLeave(link, { pointerType: "mouse" });
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+  });
+
+  it.each([false, true])("swaps directly from a panel (expanded=%s)", (expanded) => {
+    mockConversations([CONV, { ...CONV, id: "conv_2", title: "Other Session" }]);
+    renderSidebar();
+    const first = screen.getByRole("link", { name: "My Session" });
+    const second = screen.getByRole("link", { name: "Other Session" });
+    const secondRow = second.closest("li")!;
+    vi.useFakeTimers();
+    fireEvent.pointerEnter(first, { pointerType: "mouse" });
+    if (expanded) act(() => vi.advanceTimersByTime(1000));
+    fireEvent.pointerLeave(first, { pointerType: "mouse", relatedTarget: second });
+    fireEvent.pointerEnter(second, { pointerType: "mouse", relatedTarget: first });
+    const panel = screen.getByTestId("session-actions-panel");
+    expect(within(panel).queryByTestId("session-tooltip-content") !== null).toBe(expanded);
+    if (expanded) expect(panel).toHaveTextContent("Other Session");
+    fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.click(screen.getByTestId("rename-conversation"));
+    expect(within(secondRow).getByTestId("rename-conversation-input")).toBeInTheDocument();
+  });
+
+  it("holds More open until dismissed away from the row, then restores the link", async () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    const panel = screen.getByTestId("session-actions-panel");
+    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+    fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+    fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    const menu = screen.getByRole("menu");
+    fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: menu });
+    act(() => vi.advanceTimersByTime(1100));
+    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+    expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(link).toHaveFocus();
+  });
+
+  it("keeps the panel when More closes over the row", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    const panel = screen.getByTestId("session-actions-panel");
+    vi.spyOn(link.closest("li")!, "getBoundingClientRect").mockReturnValue(
+      DOMRect.fromRect({ x: 0, y: 0, width: 200, height: 30 }),
+    );
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(
+      DOMRect.fromRect({ x: 200, y: 0, width: 80, height: 30 }),
+    );
+    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+    fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+    fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    const menu = screen.getByRole("menu");
+    fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: menu });
+    fireEvent.pointerMove(document, { pointerType: "mouse", clientX: 100, clientY: 15 });
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: document.body });
+    act(() => vi.advanceTimersByTime(150));
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("keeps a Delete dialog after the panel closes and restores the link on Cancel", async () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    const panel = screen.getByTestId("session-actions-panel");
+    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+    fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+    fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.pointerLeave(panel, {
+      pointerType: "mouse",
+      relatedTarget: screen.getByRole("menu"),
+    });
+    fireEvent.click(screen.getByTestId("delete-conversation"));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(link).toHaveFocus();
+  });
+
+  it("keeps the panel over the pointer when the row loses focus", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    fireEvent.pointerDown(link, { button: 0, pointerType: "mouse" });
+    act(() => link.focus());
+    fireEvent.pointerUp(link, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    const panel = screen.getByTestId("session-actions-panel");
+    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+    fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+    act(() => screen.getByTestId("sidebar-brand").focus());
+    act(() => vi.advanceTimersByTime(200));
+    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+  });
+
+  it("retains the default Escape dismissal of the pointer panel", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("does not hold a panel open with mouse focus", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    fireEvent.pointerDown(link, { button: 0, pointerType: "mouse" });
+    act(() => link.focus());
+    fireEvent.pointerUp(link, { button: 0, pointerType: "mouse" });
+    fireEvent.click(link);
+    expect(link).toHaveFocus();
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: document.body });
+    act(() => vi.advanceTimersByTime(150));
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("tabs through inline actions without opening a panel and opens details after the delay", async () => {
+    mockConversations([
+      { ...CONV, updated_at: CONV.updated_at + 10 },
+      { ...CONV, id: "conv_2", title: "Other Session" },
+    ]);
+    renderSidebar();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const link = screen.getByRole("link", { name: "My Session" });
+    const row = within(link.closest("li")!);
+    act(() => screen.getByRole("button", { name: "Filter sessions" }).focus());
+    await user.tab();
+    expect(link).toHaveFocus();
+    expect(row.getByTestId("quick-pin-conversation")).toHaveClass(
+      "md:group-has-[:focus-visible]:opacity-100",
+      "md:group-has-[:focus-visible]:pointer-events-auto",
+    );
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    act(() => vi.advanceTimersByTime(800));
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    act(() => vi.advanceTimersByTime(200));
+    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+    await user.tab();
+    expect(row.getByTestId("quick-pin-conversation")).toHaveFocus();
+    await user.tab();
+    expect(row.getByTestId("quick-archive-conversation")).toHaveFocus();
+    await user.tab();
+    expect(row.getByTestId("conversation-actions")).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("link", { name: "Other Session" })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(row.getByTestId("conversation-actions")).toHaveFocus();
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("returns to inline actions when Shift+Tab reaches a hovered row", async () => {
+    mockConversations([
+      { ...CONV, updated_at: CONV.updated_at + 10 },
+      { ...CONV, id: "conv_2", title: "Other Session" },
+    ]);
+    renderSidebar();
+    const user = userEvent.setup();
+    const first = screen.getByRole("link", { name: "My Session" });
+    const second = screen.getByRole("link", { name: "Other Session" });
+    act(() => second.focus());
+    fireEvent.pointerEnter(first, { pointerType: "mouse" });
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+    await user.tab({ shift: true });
+    expect(within(first.closest("li")!).getByTestId("conversation-actions")).toHaveFocus();
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("ignores touch pointer entry on a non-touch desktop", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    fireEvent.pointerEnter(link, { pointerType: "touch" });
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    fireEvent.pointerLeave(link, { pointerType: "touch" });
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+  });
+
+  it.each(["touch", "mobile"] as const)("keeps inline actions without a panel on %s", (client) => {
+    const original = window.matchMedia;
+    mocks.isMobile = undefined;
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      ...original(query),
+      matches:
+        client === "touch" ? query === "(pointer: coarse)" : query === "(max-width: 1180.98px)",
+    }));
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    const actions = within(link.closest("li")!).getByTestId("conversation-actions");
+    expect(actions).toHaveClass("md:group-hover:opacity-100");
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("keeps the status slot on hover while preserving focus and shortcut hiding", () => {
+    mockConversations([{ ...CONV, shared_with_others: true }]);
+    renderSidebar();
+    const badge = screen.getByRole("img", { name: "Shared with others" });
+    expect(badge).toHaveClass(
+      "md:group-has-[:focus-visible]:opacity-0",
+      "group-has-[[data-session-shortcut-hint]]:opacity-0",
+    );
+    expect(badge).not.toHaveClass("md:group-hover:opacity-0");
+    expect(badge).not.toHaveClass("md:opacity-100");
+    setSidebarWidth(400);
+    expect(badge).toHaveClass("md:group-hover:opacity-0");
+  });
+
+  it("does not open the panel in selection mode", () => {
+    renderSidebar();
+    fireEvent.click(screen.getByRole("button", { name: "Select sessions" }));
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "My Session" }), {
+      pointerType: "mouse",
+    });
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("closes the panel while editing", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+    fireEvent.dblClick(link);
+    expect(screen.getByTestId("rename-conversation-input")).toHaveFocus();
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
   });
 });
 

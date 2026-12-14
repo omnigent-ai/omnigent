@@ -1,6 +1,6 @@
 """Browser e2e coverage for compact sidebar session-row layout.
 
-The sidebar keeps row actions absolutely positioned so hidden controls do not
+A wide sidebar keeps row actions absolutely positioned so hidden controls do not
 consume title width. A desktop hover reveals those controls and reserves space
 for them, while the session list scrolls behind a thin, always-reserved
 scrollbar gutter. This test checks the real browser geometry that jsdom cannot
@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 from playwright.sync_api import Browser, Locator, Page, expect
 
 from tests._helpers.session import post_session_bundle
+from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.conftest import _build_hello_world_bundle
 
 
@@ -75,15 +78,23 @@ def _padding(locator: Locator) -> dict[str, float]:
     )
 
 
+@pytest.mark.parametrize("sidebar_width", [320, 400])
 def test_session_row_uses_full_title_width_until_actions_are_revealed(
     page: Page,
     seeded_session: tuple[str, str],
+    sidebar_width: int,
 ) -> None:
-    """The compact row expands its title by default and reserves hover actions."""
+    """Wide actions reserve title space; narrow actions stay in a connected panel."""
     base_url, session_id = seeded_session
     title = f"e2e-sidebar-row-layout-{uuid.uuid4().hex[:12]}-with-a-long-session-title"
     _set_title(base_url, session_id, title)
 
+    page.add_init_script(
+        'localStorage.setItem("omnigent:panel-size-preferences",'
+        f" JSON.stringify({{sidebarWidthPx: {sidebar_width}}}));"
+    )
+    if sidebar_width == 320:
+        page.clock.install()
     page.goto(f"{base_url}/c/{session_id}")
 
     row = _row(page, session_id)
@@ -113,13 +124,49 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     )
     assert scrollbar_width == "thin"
 
-    # Hovering reveals both actions and shortens only the right side of the
-    # title surface. The tooltip carries metadata without adding a second row.
-    row.hover()
-    expect(row.get_by_test_id("quick-pin-conversation")).to_be_visible()
-    expect(row.get_by_test_id("conversation-actions")).to_be_visible()
-    expect(page.get_by_test_id("session-tooltip-content")).to_be_visible()
-    assert _padding(link) == {"left": 32, "right": 80}
+    if sidebar_width == 320:
+        row_box = row.bounding_box()
+        assert row_box is not None
+        page.clock.pause_at(datetime.now(UTC) + timedelta(seconds=1))
+        page.mouse.move(row_box["x"] + row_box["width"] / 2, row_box["y"] + row_box["height"] / 2)
+    else:
+        row.hover()
+    if sidebar_width == 400:
+        expect(row.get_by_test_id("quick-pin-conversation")).to_be_visible()
+        expect(row.get_by_test_id("conversation-actions")).to_be_visible()
+        expect(page.get_by_test_id("session-tooltip-content")).to_be_visible()
+        assert _padding(link) == {"left": 32, "right": 80}
+        return
+
+    page.clock.run_for(32)
+    panel = session_actions_panel(page)
+    expect(panel).to_be_visible()
+    expect(panel.get_by_test_id("session-tooltip-content")).to_have_count(0)
+    expect(panel).to_have_css("transform", "none")
+    panel_element = panel.element_handle()
+    assert panel_element is not None
+    # The outer row-contents div anchors the HoverCard, not the inner link wrapper.
+    trigger = link.locator('xpath=ancestor::div[@data-slot="hover-card-trigger"][1]')
+    trigger_box = trigger.bounding_box()
+    panel_box = panel.bounding_box()
+    action_box = panel.get_by_role("button").first.bounding_box()
+    assert trigger_box is not None and panel_box is not None and action_box is not None
+    edge = trigger_box["x"] + trigger_box["width"]
+    assert abs(panel_box["x"] - edge) <= 1
+    assert _padding(link) == {"left": 32, "right": 8}
+
+    action_x = action_box["x"] + action_box["width"] / 2
+    action_y = action_box["y"] + action_box["height"] / 2
+    page.mouse.move(edge - 4, action_y, steps=4)
+    for x in (edge - 1, edge + 1, action_x):
+        page.mouse.move(x, action_y, steps=4)
+        expect(panel).to_be_visible()
+        assert panel.evaluate("(element, original) => element === original", panel_element)
+    expect(panel.get_by_test_id("session-tooltip-content")).to_have_count(0)
+    page.clock.run_for(968)
+    expect(panel.get_by_test_id("session-tooltip-content")).to_be_visible()
+    assert panel.evaluate("(element, original) => element === original", panel_element)
+    page.clock.resume()
 
 
 def test_collapsing_sessions_keeps_the_sidebar_row_width(
