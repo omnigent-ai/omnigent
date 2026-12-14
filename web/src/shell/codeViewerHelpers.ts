@@ -53,26 +53,13 @@ export const MONACO_SPLIT_BREAKPOINT = 900;
  */
 export const SPLIT_DIFF_MIN_WIDTH = 920;
 
-/**
- * Largest Markdown the rich editor opens. Measured in a browser with the content-visibility
- * speed-up: at 1 MB the editor opens in about 3.9 s including app boot (about 1.5 s for a
- * 35-byte file), typing costs about 35 ms per keystroke, and one window resize freezes it for
- * about 0.8 s. At 2 MB typing reaches about 70 ms per keystroke and open about 6.4 s, so
- * larger files open in Source.
- */
+/** Maximum UTF-8 byte size for opening Markdown in the rich editor. */
 export const MAX_RICH_MARKDOWN_BYTES = 1024 * 1024;
 
-/**
- * Largest Markdown the rendered preview opens. Above this size Preview has no advantage over
- * Source: opening and resizing are about the same at 3 MB and 5 MB, and Source is faster on
- * an unloaded machine.
- */
+/** Maximum UTF-8 byte size for opening Markdown in the rendered preview. */
 export const MAX_PREVIEW_MARKDOWN_BYTES = 1024 * 1024;
 
-/**
- * Markdown above this size previews chunked and without comment anchors, and keeps the
- * switch-to-edit hint: the commentable offset pass is not worth running on a large tree.
- */
+/** Above this UTF-8 byte size, Preview uses chunks without comment anchors and shows the edit hint. */
 export const MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES = 256 * 1024;
 
 export function isMarkdownTooLargeForCommentablePreview(lang: string, content: string): boolean {
@@ -82,7 +69,7 @@ export function isMarkdownTooLargeForCommentablePreview(lang: string, content: s
   );
 }
 
-/** Markdown above the rich-editor ceiling is large: it opens in Preview, or in Source above the preview ceiling. */
+/** Above the rich-editor ceiling, Markdown opens in Preview when available, otherwise in Source. */
 export function isMarkdownTooLargeForRichView(lang: string, content: string): boolean {
   return (
     lang === "markdown" && new TextEncoder().encode(content).byteLength > MAX_RICH_MARKDOWN_BYTES

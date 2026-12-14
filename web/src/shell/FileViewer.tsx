@@ -155,6 +155,7 @@ import {
   isBinaryPath,
   isImageFile,
   isMarkdownTooLargeForPreview,
+  isMarkdownTooLargeForCommentablePreview,
   isMarkdownTooLargeForRichView,
   type PreviewableViewMode,
   resolveFileViewMode,
@@ -1485,11 +1486,12 @@ function FileViewerBody({
     }
   }
 
-  // Switch large markdown to Source for the preview's "switch to edit mode" hint.
+  // The preview's "switch to edit mode" hint opens the editor the file would open in:
+  // Source above the rich-editor limit, the rich editor otherwise.
   const handleRequestEditMode = useCallback(() => {
     setDeepLinkBiasPath(null);
-    setMarkdownMode({ conversationId, path, mode: "source" });
-  }, [conversationId, path]);
+    setMarkdownMode({ conversationId, path, mode: markdownSourceFallback ? "source" : "editor" });
+  }, [conversationId, path, markdownSourceFallback]);
 
   // Persist this viewer's own preferences so they survive a refresh. commentsOpen
   // is intentionally excluded — it's contextual (per-open), not a sticky
@@ -2698,7 +2700,9 @@ function FileViewerBody({
                     tocOpen={tocOpen}
                     onTocToggle={() => setTocOpen((prev) => !prev)}
                     onRequestEditMode={
-                      lang === "markdown" && markdownSourceFallback
+                      lang === "markdown" &&
+                      (markdownSourceFallback ||
+                        isMarkdownTooLargeForCommentablePreview(lang, fileContent))
                         ? handleRequestEditMode
                         : undefined
                     }
