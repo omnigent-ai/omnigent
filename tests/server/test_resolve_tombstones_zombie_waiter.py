@@ -283,3 +283,40 @@ async def test_resolve_with_invalid_payload_tombstones_nothing():
         S._harness_elicitation_registry.pop(eid, None)
         S._harness_elicitation_owners.pop(eid, None)
         S._harness_pre_resolved_elicitations.pop(eid, None)
+
+
+@pytest.mark.asyncio
+async def test_expired_claude_tombstone_does_not_block_a_later_resolution():
+    eid = "elicit_claude_" + "e" * 32
+    sid = "conv_expired_claude"
+    S._harness_pre_resolved_elicitations[eid] = S._PreResolvedHarnessElicitation(
+        session_id=sid,
+        created_at=0,
+        result=ElicitationResult(action="decline"),
+        request_fingerprint=None,
+    )
+    try:
+        await S._resolve_elicitation(sid, {"elicitation_id": eid, "action": "accept"}, None)
+        assert S._harness_pre_resolved_elicitations[eid].result.action == "accept"
+    finally:
+        S._harness_pre_resolved_elicitations.pop(eid, None)
+
+
+@pytest.mark.asyncio
+async def test_other_session_cannot_replace_claude_tombstone():
+    eid = "elicit_claude_" + "f" * 32
+    sid = "conv_first_claude"
+    S._harness_pre_resolved_elicitations[eid] = S._PreResolvedHarnessElicitation(
+        session_id=sid,
+        created_at=time.time(),
+        result=ElicitationResult(action="decline"),
+        request_fingerprint=None,
+    )
+    try:
+        await S._resolve_elicitation(
+            "conv_other_claude", {"elicitation_id": eid, "action": "accept"}, None
+        )
+        assert S._harness_pre_resolved_elicitations[eid].session_id == sid
+        assert S._harness_pre_resolved_elicitations[eid].result.action == "decline"
+    finally:
+        S._harness_pre_resolved_elicitations.pop(eid, None)
