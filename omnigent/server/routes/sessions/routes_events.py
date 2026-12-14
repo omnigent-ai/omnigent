@@ -2277,7 +2277,8 @@ def register_events_routes(
             except WrongReplicaError:
                 raise  # The sender re-addresses the replica that holds the host.
             except OmnigentError as error:
-                if error.http_status >= 500:
+                # A removed agent is refused too, audited, though a retry finds it removed.
+                if error.http_status >= 500 or error.code == ErrorCode.SESSION_AGENT_MISSING:
                     await refuse_forwarding_unavailable()
                 raise
             except Exception:
@@ -4652,12 +4653,14 @@ def register_events_routes(
                     trigger="web_message",
                 )
             )
-        await _ensure_runner_relay_ready(
-            session_id,
-            conv.runner_id,
-            runner_client,
-            conversation_store,
-            conversation=conv,
+        await unless_forward_unavailable(
+            _ensure_runner_relay_ready(
+                session_id,
+                conv.runner_id,
+                runner_client,
+                conversation_store,
+                conversation=conv,
+            )
         )
         if message_agent is not None and message_agent.id == conv.agent_id:
             _agent = message_agent

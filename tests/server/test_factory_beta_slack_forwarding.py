@@ -703,10 +703,18 @@ async def test_manual_run_requires_an_active_current_binding(manager: Any) -> No
         env.app.state.scheduled_task_scheduler = previous_scheduler
 
 
-def _fake_runner(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str, Any]]) -> httpx.AsyncClient:
-    """Answer as a runner at its HTTP boundary, recording each event body in *sent*."""
+def _fake_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    sent: list[dict[str, Any]],
+    faults: dict[str, httpx.Response] | None = None,
+) -> httpx.AsyncClient:
+    """Answer as a runner at its HTTP boundary, recording each event body in *sent*. A path
+    ending in a key of *faults* gets that answer instead, while the key stays."""
 
     def runner_api(request: httpx.Request) -> httpx.Response:
+        for ending, answer in (faults or {}).items():
+            if request.url.path.endswith(ending):
+                return answer
         if request.method == "GET" and request.url.path.endswith("/stream"):
             # The runner's event stream opens with the heartbeat the server waits for.
             return httpx.Response(
@@ -1099,6 +1107,8 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
     "lead",
     [
         "idle-terminal",
+        "relay-fails",
+        "agent-removed",
         "starting",
         "managed-starting",
         "waking",
@@ -1118,10 +1128,20 @@ async def test_a_forward_reaches_the_lead_as_a_persons_message_would(
     from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.conversation_store import STARTUP_LABEL
 
-    env, sent = manager, []
-    runner = _fake_runner(monkeypatch, sent)
-    if lead in ("idle-terminal", "unstartable"):
+    env, sent, faults = manager, [], {}
+    runner = _fake_runner(monkeypatch, sent, faults)
+    cold = ("idle-terminal", "relay-fails", "agent-removed")
+    if lead in (*cold, "unstartable"):
         env.conversations.update_conversation(env.router, harness_override="claude-native")
+    if lead == "relay-fails":
+        # The runner's stream closes before its ready heartbeat.
+        faults["/stream"] = httpx.Response(200, headers={"content-type": "text/event-stream"})
+        monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 0.2)
+    elif lead == "agent-removed":
+        faults["/v1/sessions"] = httpx.Response(410, json={"error": "session_agent_missing"})
+    if lead in cold:
+        # Its runner is connected, but this server hasn't set the session up since restarting.
+        env.conversations.set_runner_id(env.router, "lead-runner")
     if lead in ("unstartable", "managed-starting"):
 
         async def no_runner(*_: Any, **__: Any) -> None:
@@ -1169,21 +1189,31 @@ async def test_a_forward_reaches_the_lead_as_a_persons_message_would(
                 "/v1/sessions/lead/events", headers=env.headers, json=event
             )
         if lead != "idle-terminal":
+            assert response.status_code == 409, response.text
             assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
             today = day_of(time.time())
             audit = env.beta.read_events(
                 env.project, slack_link.AUDIT_STREAM, first_day=today, last_day=today
             ).items
             assert audit[-1].payload["action"] == "forwarding_refused"
-            assert not env.conversations.list_pending_inputs(env.router) and not sent
-            if lead != "starting":
+            transcript = env.conversations.list_items(env.router).data
+            assert not env.conversations.list_pending_inputs(env.router)
+            assert "Please investigate." not in json.dumps(
+                [item.model_dump() for item in transcript]
+            )
+            assert "Please investigate." not in json.dumps(sent)
+            if lead not in ("starting", "relay-fails", "agent-removed"):
                 return
-            # The start finishes, and the watcher's next poll is delivered.
+            # The Lead recovers, and the watcher's next poll is delivered.
             env.conversations.set_labels(env.router, {STARTUP_LABEL: "ready"})
+            faults.clear()
+            monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 5.0)
             response = await env.client.post(
                 "/v1/sessions/lead/events", headers=env.headers, json=event
             )
         assert response.is_success and "rejected" not in response.json(), response.text
         assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
+        # The forward set the session up before it was sent.
+        assert lead not in cold or "session_init" in json.dumps(sent[:-1])
     finally:
         await runner.aclose()
