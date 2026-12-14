@@ -31,6 +31,8 @@ class ManagedMemoryAPI:
         self.permission = "WRITE"
         self.missing_store = False
         self.failure: tuple[int, str] | None = None
+        # Limits `failure` to one HTTP method so a write's preliminary GET can still succeed.
+        self.fail_method: str | None = None
         self.response_override: dict[str, object] | None = None
         self.list_page_cap = 100
         self.race_create: str | None = None
@@ -77,7 +79,7 @@ class ManagedMemoryAPI:
                 "authorization": request.headers.get("Authorization"),
             }
         )
-        if self.failure:
+        if self.failure and self.fail_method in (None, request.method):
             return self._error(*self.failure)
         if request.headers.get("Authorization") != f"Bearer {SERVICE_TOKEN}":
             return self._error(401, "UNAUTHENTICATED")
