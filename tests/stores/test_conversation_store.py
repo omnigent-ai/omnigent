@@ -11269,10 +11269,17 @@ def test_spawn_tree_usage_for_roots_leaves_out_trees_that_change_after_discovery
     trees = conversation_store.list_spawn_tree_usage_for_roots([moved_from.id, untouched.id])
 
     assert trees is not None and set(trees) == {untouched.id}
+    # Same-second creates make the listing's tiebreaker decide the order.
+    listed = conversation_store.list_conversations(
+        limit=100, kind=None, root_conversation_id=untouched.id, include_archived=True
+    ).data
     assert [(m.id, m.parent_conversation_id, m.session_usage) for m in trees[untouched.id]] == [
-        (kept.id, untouched.id, {"total_cost_usd": 0.5}),
-        (untouched.id, None, {}),
+        (c.id, c.parent_conversation_id, c.session_usage) for c in listed
     ]
+    assert {m.id: (m.parent_conversation_id, m.session_usage) for m in trees[untouched.id]} == {
+        kept.id: (untouched.id, {"total_cost_usd": 0.5}),
+        untouched.id: (None, {}),
+    }
 
 
 def test_spawn_tree_usage_for_roots_follows_subclass_listing(
