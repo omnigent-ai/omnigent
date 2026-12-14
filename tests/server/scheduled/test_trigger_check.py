@@ -189,16 +189,15 @@ def _occurrence_runs(store, task_id: str, *, limit: int = 10):
     return [run for run in runs if run.id not in _SEEDED_POLL_RUN_IDS]
 
 
-async def _fire_delivered(monkeypatch, deps, store, task_id: str, *, enabled: bool = True):
-    """Claim the task's next occurrence and fire it through the real prompt path.
+def _delivering_executor(monkeypatch, deps, *, enabled: bool = True):
+    """A claimed-run executor whose prompts reach a runner transport that accepts them.
 
-    The prompt reaches a runner transport that accepts it, so the real dispatch
-    decides acceptance; only the agent revision lookup (the fake agent store
-    has no bundle) is stubbed. Returns the claimed run and the runner's requests.
+    The real dispatch decides acceptance; only the agent revision lookup (the
+    fake agent store has no bundle) is stubbed. Returns the executor and the
+    runner's requests.
     """
     from omnigent.server.routes import sessions as route_sessions
     from omnigent.server.routes._sessions import orchestration
-    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 
     monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
     # The real dispatch decides acceptance, even after a scenario stubbed it.
@@ -219,6 +218,18 @@ async def _fire_delivered(monkeypatch, deps, store, task_id: str, *, enabled: bo
         ) as runner:
             await fire_mod._send_prompt(deps, conv, runner, task)
 
+    deps.trigger_poll_resolver = _resolver(enabled=enabled)
+    return fire_mod.ClaimedRunExecutor(deps, launch_dispatch=dispatch), requests
+
+
+async def _fire_delivered(monkeypatch, deps, store, task_id: str, *, enabled: bool = True):
+    """Claim the task's next occurrence and fire it through the real prompt path.
+
+    Returns the claimed run and the runner's requests.
+    """
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    executor, requests = _delivering_executor(monkeypatch, deps, enabled=enabled)
     task = store.get(task_id)
     run = store.claim_scheduled_run(
         task,
@@ -229,8 +240,7 @@ async def _fire_delivered(monkeypatch, deps, store, task_id: str, *, enabled: bo
     )
     assert run is not None
     lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
-    deps.trigger_poll_resolver = _resolver(enabled=enabled)
-    await fire_mod.ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(task, lease)
+    await executor.fire(task, lease)
     return run, requests
 
 
@@ -2110,11 +2120,9 @@ class _Permissions:
         self,
         *,
         owner_exists: bool = True,
-        may_own_session: bool = True,
         grants: list[SimpleNamespace] | None = None,
     ) -> None:
         self.owner = SimpleNamespace(account_generation=None) if owner_exists else None
-        self.may_own_session = may_own_session
         self._grants = grants if grants is not None else []
         self.grant_lookups: list[str] = []
         self.user_lookups: list[str] = []
@@ -2126,7 +2134,7 @@ class _Permissions:
 
     def check_access(self, user_id, conversation_id, level):
         self.access_checks.append((user_id, conversation_id, level))
-        return self.may_own_session
+        return True
 
     def list_for_session(self, conversation_id, *, limit=100, after_user_id=None):
         """The grants the labels-trust gate reads: an owner-only session by default."""
@@ -2193,16 +2201,35 @@ async def test_a_revoked_owner_registration_is_refused_before_any_runner_call(
 
 
 async def test_a_lost_manager_session_ownership_is_refused_before_any_runner_call(
-    store, monkeypatch, github_builtin
+    store, monkeypatch, github_builtin, db_uri: str, caplog
 ) -> None:
-    result, runner, lookup, conversations = await _check_as_owner(
-        store, monkeypatch, _Permissions(may_own_session=False)
+    # Real permission state: while the owner holds the manager session the
+    # check reaches the runner; once that grant is revoked, the same check is
+    # refused before any runner call.
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.fire")
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("owner-1")
+    permissions.grant("owner-1", conversation_id, LEVEL_OWNER)
+    runner = _github_runner('{"total_count": 0, "items": []}', conversation_id)
+    lookup = _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, user_id="owner-1", session_id=conversation_id).id
+    check = anchored_trigger_check(
+        _deps(conversation_store, permission_store=permissions, task_store=store)
     )
 
-    assert result is None
+    assert await check(store.get(task_id), NOW) is True, "the owner's check runs"
+    lookup.assert_awaited()
+    calls = len(runner.calls)
+    lookup.reset_mock()
+
+    permissions.revoke("owner-1", conversation_id)
+    assert await check(store.get(task_id), NOW + 60) is None
     lookup.assert_not_awaited()
-    assert runner.calls == []
-    assert conversations.writes == []
+    assert len(runner.calls) == calls, "no runner call once ownership is gone"
+    assert "not_authorized" in _inconclusive_reasons(caplog)
 
 
 async def test_a_revoked_fire_identity_is_refused_before_any_runner_call(
@@ -2946,21 +2973,23 @@ async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
         busy_until=AsyncMock(side_effect=lambda _task, _now: busy["until"]),
     )
 
-    async def deliver(delivered_task, lease):
-        # The external delivery is the only fake: the runner's acceptance (named
-        # in the accepted label), the run and the stamp are recorded for real.
-        conversation_store.set_labels(
-            conversation_id,
-            {ACCEPTED_LABEL: format_accepted(GITHUB_FP, lease.run.id, lease.run.fired_at, 1)},
-        )
-        await lease.finish("succeeded", conversation_id=conversation_id)
-        store.update(delivered_task.id, last_run_at=clock["now"])
+    # Delivery runs the real executor and dispatch against a runner transport that
+    # accepts the prompt; the executor's wall clock follows the scheduler's.
+    import time as wall_time
 
+    monkeypatch.setattr(
+        fire_mod,
+        "time",
+        SimpleNamespace(time=lambda: float(clock["now"]), monotonic=wall_time.monotonic),
+    )
+    executor, _requests = _delivering_executor(
+        monkeypatch, _deps(conversation_store, task_store=store)
+    )
     fire_calls = []
 
     async def counting_deliver(delivered_task, lease):
         fire_calls.append(delivered_task.id)
-        await deliver(delivered_task, lease)
+        await executor.fire(delivered_task, lease)
 
     scheduler._on_fire = counting_deliver
     clock["now"] = task.next_run_at
