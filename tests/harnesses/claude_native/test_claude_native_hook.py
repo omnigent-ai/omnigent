@@ -4277,15 +4277,18 @@ def test_route_turn_follows_a_clear_rotation_onto_the_new_session(
     assert turn_routing_marker_session(bridge_dir) == "conv_replacement"
 
 
+@pytest.mark.parametrize("mode", ["form", "url"])
 def test_mcp_elicitation_hook_forwards_form_and_returns_verdict(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
 ) -> None:
     bridge = prepare_bridge_dir("conv_mcp", workspace=tmp_path)
     write_active_session_id(bridge, "conv_mcp")
     settings = build_hook_settings(bridge, ap_server_url="http://127.0.0.1:8787")
     command = settings["hooks"]["Elicitation"][0]["hooks"][0]["command"]
     assert "elicitation" in shlex.split(command)
-    payload = {"mode": "form", "message": "Choose", "requested_schema": {"type": "object"}}
+    payload = {"mode": mode, "message": "Choose", "requested_schema": {"type": "object"}}
+    if mode == "url":
+        payload["url"] = "https://example.com/authorize"
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     seen: list[tuple[str, dict[str, object]]] = []
     expected = {

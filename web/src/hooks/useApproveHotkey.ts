@@ -100,7 +100,9 @@ export function approveHotkeyTarget(blocks: readonly AnyBlock[]): string | null 
     if (!isPendingElicitation(block)) continue;
     if (block.nativeDelivery && block.nativeDelivery.state !== "ready") return null;
     const takesAPlainVerdict =
-      !block.askUserQuestion && schemaFields(block.requestedSchema).length === 0;
+      !block.askUserQuestion &&
+      !(block.policyName === "claude_native_mcp_elicitation" && block.url) &&
+      schemaFields(block.requestedSchema).length === 0;
     return takesAPlainVerdict ? block.elicitationId : null;
   }
   return null;

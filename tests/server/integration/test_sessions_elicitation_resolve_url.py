@@ -1507,8 +1507,9 @@ def test_mrtr_response_no_session_id_stays_form(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+@pytest.mark.parametrize("mode", ["form", "url"])
 async def test_claude_mcp_form_returns_the_users_verdict(
-    client: httpx.AsyncClient, action: str
+    client: httpx.AsyncClient, action: str, mode: str
 ) -> None:
     agent = await create_test_agent(client, "claude-mcp-form")
     session_id = await _create_session(client, agent["id"])
@@ -1521,18 +1522,29 @@ async def test_claude_mcp_form_returns_the_users_verdict(
         "type": "object",
         "properties": {"answer": {"type": "string", "enum": ["dev", "prod"]}},
     }
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "message": "Choose environment",
+        "mcp_server_name": "fixture",
+    }
+    if mode == "form":
+        payload["requested_schema"] = schema
+    else:
+        payload["url"] = "https://example.com/authorize"
     hook_task = asyncio.create_task(
         client.post(
             f"/v1/sessions/{session_id}/hooks/claude-elicitation",
-            json={"mode": "form", "message": "Choose environment", "requested_schema": schema},
+            json=payload,
             timeout=10,
         )
     )
     try:
         event = await event_task
-        assert event["params"]["requestedSchema"] == schema
+        assert event["params"]["mode"] == mode
+        assert event["params"]["requestedSchema"] == (schema if mode == "form" else None)
+        assert event["params"]["url"] == (None if mode == "form" else payload["url"])
         verdict: dict[str, Any] = {"action": action}
-        if action == "accept":
+        if action == "accept" and mode == "form":
             verdict["content"] = {"answer": "prod"}
         response = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",

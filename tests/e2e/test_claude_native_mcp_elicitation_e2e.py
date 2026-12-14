@@ -39,8 +39,9 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("verdict", ["accept", "decline", "cancel"])
+@pytest.mark.parametrize("mode", ["form", "url"])
 def test_native_mcp_form_round_trip(
-    tmp_path: Path, request: pytest.FixtureRequest, verdict: str
+    tmp_path: Path, request: pytest.FixtureRequest, verdict: str, mode: str
 ) -> None:
     for binary in ("claude", "tmux"):
         assert shutil.which(binary), f"requires {binary}"
@@ -56,16 +57,28 @@ def test_native_mcp_form_round_trip(
         "fixture": {
             "type": "stdio",
             "command": sys.executable,
-            "args": [str(_ROOT / "tests/tools/fixtures/elicitation_enum_mcp_server.py")],
+            "args": [
+                str(
+                    _ROOT
+                    / (
+                        "tests/tools/fixtures/elicitation_enum_mcp_server.py"
+                        if mode == "form"
+                        else "tests/tools/fixtures/elicitation_url_mcp_server.py"
+                    )
+                )
+            ],
         }
     }
     config.write_text(json.dumps(settings))
     port = find_free_port()
     server_url = f"http://127.0.0.1:{port}"
-    prompt = (
-        "Call the fixture MCP deploy tool now. Wait for the user's answer "
-        "and then report the tool result."
+    tool = "deploy" if mode == "form" else "authorize"
+    question = (
+        "Which environment would you like to deploy to?"
+        if mode == "form"
+        else "Please authorize this fixture."
     )
+    prompt = f"Call the fixture MCP {tool} tool now. Wait for the user and report the tool result."
     processes: list[subprocess.Popen[bytes]] = []
     repl: pexpect.spawn | None = None
     session_id: str | None = None
@@ -143,10 +156,10 @@ def test_native_mcp_form_round_trip(
                 response.raise_for_status()
                 for event in response.json().get("pending_elicitations", []):
                     params = event.get("params", {})
-                    if params.get("message") == "Which environment would you like to deploy to?":
+                    if params.get("message") == question:
                         return event
                     if (
-                        "mcp__fixture__deploy" in json.dumps(params)
+                        f"mcp__fixture__{tool}" in json.dumps(params)
                         and event["elicitation_id"] not in approved
                     ):
                         result = client.post(
@@ -158,20 +171,28 @@ def test_native_mcp_form_round_trip(
                 return None
 
             pending = _wait_for(pending_form, description="native MCP form", timeout=90)
-            assert pending["params"]["requestedSchema"]["properties"]["answer"]["enum"] == [
-                "dev",
-                "staging",
-                "prod",
-            ]
+            assert pending["params"]["mode"] == mode
+            if mode == "form":
+                assert pending["params"]["requestedSchema"]["properties"]["answer"]["enum"] == [
+                    "dev",
+                    "staging",
+                    "prod",
+                ]
+            else:
+                assert pending["params"]["url"] == "https://example.com/authorize"
             result = {"action": verdict}
-            if verdict == "accept":
+            if verdict == "accept" and mode == "form":
                 result["content"] = {"answer": "prod"}
             response = client.post(
                 f"/v1/sessions/{session_id}/elicitations/{pending['elicitation_id']}/resolve",
                 json=result,
             )
             response.raise_for_status()
-            expected = "elicit_answer:prod" if verdict == "accept" else "elicit_answer:declined"
+            expected = (
+                ("elicit_answer:prod" if verdict == "accept" else "elicit_answer:declined")
+                if mode == "form"
+                else f"url_answer:{verdict}"
+            )
             _wait_for(
                 lambda: expected in _capture_pane(client, session_id),
                 description=f"MCP result {expected}",

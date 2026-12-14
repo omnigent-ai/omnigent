@@ -9,6 +9,7 @@ import math
 import weakref
 from collections.abc import Callable
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 from fastapi import (
     APIRouter,
@@ -744,7 +745,7 @@ def register_hooks_routes(
         dependencies=[Depends(require_json_content_type)],
     )
     async def claude_mcp_elicitation_hook(request: Request, session_id: str) -> Response:
-        """Surface a Claude-owned MCP form and return its answer to the hook."""
+        """Surface a Claude-owned MCP elicitation and return its verdict to the hook."""
         from omnigent.server.routes import sessions as _sf
 
         user_id = _get_user_id(request, auth_provider)
@@ -762,15 +763,31 @@ def register_hooks_routes(
                 "Claude elicitation hook body must be an object", code=ErrorCode.INVALID_INPUT
             )
         schema = payload.get("requested_schema")
-        if payload.get("mode") == "url" or not isinstance(schema, dict):
+        mode = payload.get("mode", "form")
+        url = payload.get("url")
+        if mode == "url":
+            try:
+                parsed_url = urlsplit(url) if isinstance(url, str) else None
+                valid_url = bool(
+                    parsed_url and parsed_url.scheme in {"http", "https"} and parsed_url.hostname
+                )
+            except ValueError:
+                valid_url = False
+            if not valid_url:
+                return Response(status_code=status.HTTP_200_OK)
+            schema = None
+        elif mode != "form" or not isinstance(schema, dict):
             return Response(status_code=status.HTTP_200_OK)
+        else:
+            url = None
         message = payload.get("message")
         if not isinstance(message, str):
             message = "An MCP server needs input"
         params = ElicitationRequestParams(
-            mode="form",
+            mode=mode,
             message=message,
             requestedSchema=schema,
+            url=url,
             phase="mcp_elicitation",
             policy_name="claude_native_mcp_elicitation",
         )

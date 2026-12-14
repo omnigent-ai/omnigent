@@ -76,6 +76,20 @@ describe("useApproveHotkey", () => {
     expect(submitApproval).not.toHaveBeenCalled();
   });
 
+  it("does not accept a Claude MCP URL request with the approval chord", () => {
+    blocks = [
+      {
+        ...pending,
+        requestedSchema: {},
+        policyName: "claude_native_mcp_elicitation",
+        url: "https://example.com/authorize",
+      },
+    ];
+    renderHook(() => useApproveHotkey(true));
+    press();
+    expect(submitApproval).not.toHaveBeenCalled();
+  });
+
   it("does not reach past a form to accept an older binary prompt", () => {
     // The newest prompt is the one on screen. Accepting an older one while
     // someone fills in a form approves something they cannot see.

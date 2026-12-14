@@ -1035,13 +1035,13 @@ def _permission_hook_reauth(
 
 
 def _main_mcp_elicitation(argv: list[str]) -> int:
-    """Forward an MCP form to the session and return its verdict to Claude."""
+    """Forward an MCP elicitation to the session and return its verdict to Claude."""
     args = _parse_permission_args(argv)
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except json.JSONDecodeError:
         return 0
-    if not isinstance(payload, dict) or payload.get("mode") == "url":
+    if not isinstance(payload, dict):
         return 0
     bridge_dir = Path(args.bridge_dir)
     session_id = read_active_session_id(bridge_dir)
