@@ -10320,6 +10320,22 @@ function isSavedSend(p: PendingUserMessage): boolean {
   return p.pendingId !== undefined || p.replayed === true;
 }
 
+/**
+ * Drops the saved copy of an origin-bearing message whose consumed event names no entry.
+ * Matches the oldest saved entry with the same origin and content; human input is never touched.
+ */
+function withoutSavedEcho(
+  pending: PendingUserMessage[],
+  origin: string,
+  content: MessageContentBlock[],
+): PendingUserMessage[] {
+  const key = contentKeyOf(content);
+  const index = pending.findIndex(
+    (p) => isSavedSend(p) && p.origin === origin && contentKeyOf(p.content) === key,
+  );
+  return index === -1 ? pending : pending.filter((_, i) => i !== index);
+}
+
 export function handleSessionEvent(event: StreamEvent, streamConversationId?: string): void {
   // Routing is by DELIVERING STREAM, not by event payload: several events
   // (`session.input.consumed`, `session.interrupted`, `session.resource.created`)
@@ -11134,6 +11150,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             };
           }
           if (settledShell) return {};
+          if (origin !== undefined && eventContent !== null) {
+            const pending = withoutSavedEcho(s.pendingUserMessages, origin, eventContent);
+            return pending === s.pendingUserMessages ? {} : { pendingUserMessages: pending };
+          }
           // FIFO-head fallback — same marker guard as the promote path below. A
           // mirrored system marker (the vendor CLI's own `[Request interrupted
           // by user]` record) is synthesized by the CLI, owns no pending entry,
@@ -11223,6 +11243,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    event payload fresh.
         if (eventContent === null) return {};
         return {
+          pendingUserMessages:
+            origin !== undefined
+              ? withoutSavedEcho(s.pendingUserMessages, origin, eventContent)
+              : s.pendingUserMessages,
           blocks: [
             ...s.blocks,
             committedUserBlock(

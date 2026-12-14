@@ -769,6 +769,28 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toHaveLength(
         1,
       );
+      // A /loop run's replayed copy: its consumed event names no entry, so it settles by origin and content.
+      useChatStore.setState({
+        pendingUserMessages: [
+          {
+            tempId: "pending_loop",
+            content: [{ type: "input_text" as const, text: "tick" }],
+            replayed: true,
+            origin: "loop",
+          },
+        ],
+      });
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "item_loop",
+        itemType: "message",
+        data: { role: "user", content: [{ type: "input_text", text: "tick" }], origin: "loop" },
+      });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toHaveLength(
+        2,
+      );
     });
 
     it("drops a replayed send that Stop cancelled, when idle follows the interrupt", () => {
