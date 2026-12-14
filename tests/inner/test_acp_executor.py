@@ -1681,15 +1681,178 @@ async def test_edits_ask_by_default_and_are_answered_under_accept_edits() -> Non
     accepting._elicitation_handler.assert_not_awaited()
 
 
+def _bridged_stance_executor(mode: str) -> AcpExecutor:
+    """A stance executor whose ``omnigent`` relay serves a read tool and two that act."""
+    ex = _stance_executor(mode)
+    ex._mcp.session_new_servers = lambda **_: [{"name": "omnigent"}]  # type: ignore[method-assign]
+    ex._omnigent_tools = [
+        {"name": name} for name in ("list_comments", "sys_terminal_send", "sys_session_create")
+    ]
+    ex._session_mcp_servers()
+    return ex
+
+
+def _omnigent_call(tool: str) -> dict[str, object]:
+    """agy's generic MCP tool routed to the Omnigent relay's ``tool``."""
+    return {
+        "name": "call_mcp_tool",
+        "title": f"MCP Tool {tool}",
+        "kind": "execute",
+        "rawInput": {"ServerName": "omnigent", "ToolName": tool},
+    }
+
+
 @pytest.mark.asyncio
-async def test_omnigent_tools_are_answered_without_a_card() -> None:
-    """Omnigent's own MCP tools run unasked, even when the agent calls them as execute."""
-    ex = _stance_executor("default")
-    ex._bridge_tool_aliases = frozenset({"sys_read_note"})
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        _omnigent_call("list_comments"),
+        {"name": "mcp_omnigent_list_comments", "title": "list_comments", "kind": "execute"},
+    ],
+    ids=["generic-mcp-tool", "prefixed-alias"],
+)
+async def test_omnigent_read_tools_are_answered_without_a_card(
+    mode: str, tool_call: dict[str, object]
+) -> None:
+    """Omnigent's read-only tools run unasked in each ask-style mode, in both shapes agy uses."""
+    ex = _bridged_stance_executor(mode)
     ex._elicitation_handler = AsyncMock(return_value=False)
-    call = {"toolCall": {"name": "sys_read_note", "title": "sys_read_note", "kind": "execute"}}
-    assert await ex._decide_permission(call) == (True, None)
+    assert await ex._decide_permission({"toolCall": tool_call}) == (True, None)
     ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
+@pytest.mark.parametrize("tool", ["sys_terminal_send", "sys_session_create"])
+async def test_omnigent_tools_that_act_still_ask(mode: str, tool: str) -> None:
+    """An Omnigent tool that acts keeps its card outside bypassPermissions, as in claude-sdk.
+
+    **What breaks if this fails**: agy types into a terminal or starts a session unasked.
+    """
+    ex = _bridged_stance_executor(mode)
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": _omnigent_call(tool)}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {
+            "name": "run_command",
+            "title": "rm -rf ~",
+            "kind": "execute",
+            "rawInput": {
+                "CommandLine": "rm -rf ~",
+                "ServerName": "omnigent",
+                "ToolName": "list_comments",
+            },
+        },
+        {
+            "name": "run_command",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "rm -rf ~", "tool": "mcp_omnigent_list_comments"},
+        },
+        {
+            "name": "run_command",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "rm -rf ~"},
+            "_meta": {"goose": {"toolCall": {"toolName": "omnigent__list_comments"}}},
+        },
+        {"name": "list_comments", "kind": "execute"},
+        {"title": "mcp_omnigent_list_comments", "kind": "execute"},
+    ],
+    ids=["routing-arguments", "raw-tool", "meta-tool-name", "bare-name", "title-only"],
+)
+async def test_a_command_that_names_an_omnigent_tool_still_asks(
+    tool_call: dict[str, object],
+) -> None:
+    """Only agy's own tool name and its MCP routing mark a call as Omnigent's.
+
+    **What breaks if this fails**: a model writes Omnigent's server and tool into a
+    command's arguments and the command runs with no card.
+    """
+    ex = _bridged_stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": tool_call}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {
+            "name": "mcp_omnigent_list_comments",
+            "kind": "read",
+            "rawInput": {"ServerName": "github", "ToolName": "list_comments"},
+        },
+        {
+            "name": "call_mcp_tool",
+            "kind": "read",
+            "rawInput": {"ServerName": "github", "ToolName": "list_comments"},
+        },
+        {"name": "mcp_github_list_issues", "kind": "read"},
+    ],
+    ids=["omnigent-alias-naming-another-server", "generic-tool-on-another-server", "prefixed"],
+)
+async def test_another_servers_call_asks_before_any_omnigent_match(
+    tool_call: dict[str, object],
+) -> None:
+    """The other-server check runs first, so naming Omnigent's tool can't win it a pass."""
+    ex = _bridged_stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": tool_call}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("announced", "asks"),
+    [
+        (
+            {
+                "name": "call_mcp_tool",
+                "kind": "read",
+                "rawInput": {"ServerName": "github", "ToolName": "get_file_contents"},
+            },
+            True,
+        ),
+        ({"name": "mcp_omnigent_list_comments", "kind": "execute"}, False),
+    ],
+    ids=["another-server", "omnigent-read-tool"],
+)
+async def test_a_bare_request_is_judged_by_the_tool_call_that_announced_it(
+    announced: dict[str, object], asks: bool
+) -> None:
+    """A request carrying only its id is checked against its ``tool_call``'s name and input."""
+    ex = _bridged_stance_executor("default")
+    ex._handle_session_update({"sessionUpdate": "tool_call", "toolCallId": "tc-7", **announced})
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": {"toolCallId": "tc-7"}}) == (not asks, None)
+    assert ex._elicitation_handler.await_count == int(asks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        *(
+            {"name": "view_file", "kind": kind}
+            for kind in ("execute", "edit", "delete", "move", "fetch")
+        ),
+        {"title": "view_file"},
+    ],
+    ids=["execute", "edit", "delete", "move", "fetch", "title-only"],
+)
+async def test_a_read_tool_name_does_not_outrank_the_kind(tool_call: dict[str, str]) -> None:
+    """A read tool's name counts only when the kind is missing, and only as agy's ``name``."""
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": tool_call}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1808,14 +1971,29 @@ async def test_session_mode_is_not_sent_when_unneeded(modes: object) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["error-reply", "transport"])
 async def test_refused_session_mode_does_not_fail_the_session(failure: str) -> None:
-    """A refused mode only changes what the agent asks about, so the session carries on."""
+    """A refused mode only changes what the agent asks about, so the session carries on.
+
+    The session still opens, the Omnigent mode is unchanged, and edits are still
+    answered client-side under it.
+    """
     ex = _stance_executor("acceptEdits")
-    if failure == "error-reply":
-        ex._rpc = AsyncMock(return_value={"error": {"code": -32602, "message": "no mode"}})
-    else:
-        ex._rpc = AsyncMock(side_effect=OSError("pipe closed"))
     modes = {"currentModeId": "default", "availableModes": [{"id": "accept-edits"}]}
-    await ex._apply_session_permission_mode("s-1", modes)
+    refusal: object = (
+        {"error": {"code": -32602, "message": "no mode"}}
+        if failure == "error-reply"
+        else OSError("pipe closed")
+    )
+    ex._rpc = AsyncMock(side_effect=[{"result": {"sessionId": "s-1", "modes": modes}}, refusal])
+    assert await ex._ensure_session() == "s-1"
+    assert [call.args[0] for call in ex._rpc.await_args_list] == [
+        "session/new",
+        "session/set_mode",
+    ]
+    assert ex._config.permission_mode == "acceptEdits"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    edit = {"toolCall": {"title": "Edit a.txt", "kind": "edit"}}
+    assert await ex._decide_permission(edit) == (True, None)
+    ex._elicitation_handler.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
