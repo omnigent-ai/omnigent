@@ -444,7 +444,10 @@ async def test_runner_approval_content_and_decline_interrupt_ownership(
         pending_approvals.cleanup(elicitation_id)
 
 
-async def test_reconnecting_session_stream_replays_only_unanswered_forms() -> None:
+@pytest.mark.parametrize("sdk_permission", [False, True])
+async def test_reconnecting_session_stream_replays_only_unanswered_forms(
+    sdk_permission: bool,
+) -> None:
     from omnigent.runner import create_runner_app
     from omnigent.runtime import pending_elicitations
     from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
@@ -456,6 +459,9 @@ async def test_reconnecting_session_stream_replays_only_unanswered_forms() -> No
         "elicitation_id": "elicit_claude_mcp_reconnect",
         "params": {"mode": "form", "message": "Choose", "requestedSchema": ENV_SCHEMA},
     }
+    if sdk_permission:
+        prompt["elicitation_id"] = "elicit_permission_reconnect"
+        prompt["params"]["policy_name"] = "claude_sdk_permission"
 
     # Hold the harness boundary while the real runner's server subscriber changes.
     class HeldHarness(_ScriptedHarnessClient):
@@ -532,7 +538,10 @@ async def test_reconnecting_session_stream_replays_only_unanswered_forms() -> No
 
 
 @pytest.mark.parametrize("successor", [False, True])
-async def test_dead_sdk_harness_drops_only_its_own_pending_forms(successor: bool) -> None:
+@pytest.mark.parametrize("prompt_kind", ["mcp", "permission", "question"])
+async def test_dead_sdk_harness_drops_only_its_own_pending_forms(
+    successor: bool, prompt_kind: str
+) -> None:
     from omnigent.runner import create_runner_app
     from omnigent.runtime import pending_elicitations
     from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
@@ -545,8 +554,15 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(successor: bool
             "params": {"mode": "form", "message": "Choose", "requestedSchema": ENV_SCHEMA},
         }
 
-    dead = prompt("elicit_claude_mcp_dead")
+    dead = prompt("elicit_claude_mcp_dead" if prompt_kind == "mcp" else "elicit_dead")
+    if prompt_kind != "mcp":
+        dead["params"]["policy_name"] = "claude_sdk_permission"
+    if prompt_kind == "question":
+        dead["params"]["phase"] = "pre_tool_use"
+        dead["params"]["ask_user_question"] = {"questions": [{"question": "Choose"}]}
     runner_owned = prompt("elicit_runner_approval")
+    independent = prompt("elicit_native_background")
+    independent["params"]["native_delivery"] = True
     next_turn = prompt("elicit_claude_mcp_successor")
 
     class DeadHarness(_ScriptedHarnessClient):
@@ -555,6 +571,7 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(successor: bool
             async def frames() -> Any:
                 yield _sse({"type": "response.created", "response": {"id": "resp_dead"}})
                 yield _sse(dead)
+                yield _sse(independent)
                 pending_elicitations.record_publish(SESSION, runner_owned)
                 if successor:
                     app.state.begin_turn_slot(SESSION)
@@ -581,7 +598,9 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(successor: bool
         assert ("response.failed" in response.text) is not successor
         if successor:
             assert app.state.live_response_id[SESSION] == "resp_successor"
-        expected = [runner_owned, next_turn] if successor else [runner_owned]
+        expected = (
+            [independent, runner_owned, next_turn] if successor else [independent, runner_owned]
+        )
         assert pending_elicitations.snapshot_for(SESSION) == expected
         queue = app.state.session_event_queues[SESSION]
         events = []
