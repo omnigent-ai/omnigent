@@ -13,8 +13,9 @@ export const QUERY_RETRY_AFTER_MAX_MS = 60_000;
 /** Extra wait added on top of a Retry-After, as a fraction of it. */
 export const RETRY_AFTER_JITTER = 0.25;
 
-// Client errors that a retry can fix: request timeout, too early, throttled.
-const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429]);
+// Client errors that a retry can fix: request timeout, too early, throttled,
+// and the server's `upstream_cancelled` (a backing call its peer cancelled).
+const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429, 499]);
 
 /**
  * Whether repeating a failed request can succeed.
@@ -22,7 +23,8 @@ const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429]);
  * @param error - The query's error.
  * @returns `false` for a client error the same request will hit again (bad
  *   input, missing session, no access); `true` for 5xx, throttling,
- *   `wrong_replica`, network failures, and errors without a status.
+ *   `wrong_replica`, `upstream_cancelled`, network failures, and errors
+ *   without a status.
  */
 export function isRetryableRequestError(error: unknown): boolean {
   if (error instanceof ApiError) {
