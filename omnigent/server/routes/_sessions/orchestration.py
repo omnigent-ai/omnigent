@@ -515,6 +515,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    RunnerLivenessReadsFailed,
     SessionActivity,
     SpawnTreeUsage,
     muted_label_key,
@@ -11054,6 +11055,35 @@ class _LivenessReads:
 # its first request's context, so only reads of one workspace share it. An entry
 # lives while its drain runs.
 _liveness_reads: dict[tuple[int, int], _LivenessReads] = {}
+# Waiting sessions a drain answers per loop pass before yielding to other tasks.
+_LIVENESS_ANSWERS_PER_PASS = 100
+
+
+def _read_liveness_batch(store: ConversationStore, batch: Mapping[str, object]) -> dict[str, Any]:
+    """
+    Read a batch's liveness in one store call, run on an executor thread.
+
+    :param store: Store to read from.
+    :param batch: Waiting reads keyed by session id; only the keys are used.
+    :returns: Each id's :meth:`ConversationStore.get_runner_liveness` result, or a
+        :class:`_LivenessReadFailed` with the error its own read would have raised.
+    """
+    ids = list(batch)
+    try:
+        if len(ids) == 1:
+            # A lone read keeps the store's single-row lookup.
+            return {ids[0]: store.get_runner_liveness(ids[0])}
+        found = store.get_runner_liveness_many(ids)
+    except RunnerLivenessReadsFailed as exc:
+        # Per-id reads: a session whose own read failed does not fail the others.
+        return {
+            sid: _LivenessReadFailed(exc.errors[sid]) if sid in exc.errors else exc.found.get(sid)
+            for sid in ids
+        }
+    except Exception as exc:  # noqa: BLE001 — each waiter reports it as its own read
+        failed = _LivenessReadFailed(exc)
+        return dict.fromkeys(ids, failed)
+    return {sid: found.get(sid) for sid in ids}
 
 
 async def _drain_liveness_reads(reads: _LivenessReads) -> None:
@@ -11064,30 +11094,14 @@ async def _drain_liveness_reads(reads: _LivenessReads) -> None:
         await asyncio.sleep(0)
         while reads.waiting:
             batch, reads.waiting = reads.waiting, {}
-            session_ids = list(batch)
-            outcome: Mapping[str, Any] | _LivenessReadFailed
-            try:
-                if len(session_ids) == 1:
-                    # A lone read keeps the store's single-row lookup.
-                    single = await asyncio.to_thread(
-                        reads.store.get_runner_liveness, session_ids[0]
-                    )
-                    outcome = {session_ids[0]: single}
-                else:
-                    outcome = await asyncio.to_thread(
-                        reads.store.get_runner_liveness_many, session_ids
-                    )
-            except Exception as exc:  # noqa: BLE001 — each waiter reports it as its own read
-                outcome = _LivenessReadFailed(exc)
-            for session_id, futures in batch.items():
-                result = (
-                    outcome
-                    if isinstance(outcome, _LivenessReadFailed)
-                    else outcome.get(session_id)
-                )
+            # The thread builds the id list and the answers; the loop only hands them out.
+            outcomes = await asyncio.to_thread(_read_liveness_batch, reads.store, batch)
+            for index, (session_id, futures) in enumerate(batch.items()):
+                if index and index % _LIVENESS_ANSWERS_PER_PASS == 0:
+                    await asyncio.sleep(0)
                 for future in futures:
                     if not future.done():
-                        future.set_result(result)
+                        future.set_result(outcomes[session_id])
             batch = {}
     finally:
         if _liveness_reads.get(reads.key) is reads:

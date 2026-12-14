@@ -565,7 +565,7 @@ def test_get_runner_liveness_reads_only_metadata(
 def test_get_runner_liveness_many_matches_single_reads_in_few_queries(
     store: SqlAlchemyConversationStore,
 ) -> None:
-    """The batch read returns each session's single read, 100 ids per metadata query."""
+    """The batch read returns each session's single read, 100 ids per metadata transaction."""
     from sqlalchemy import event
 
     from omnigent.db.db_models import workspace_scope
@@ -577,19 +577,32 @@ def test_get_runner_liveness_many_matches_single_reads_in_few_queries(
     ids = [c.id for c in (*bound, other, unbound)]
     missing = "0" * 32
     selects: list[str] = []
+    # Connection checkouts and checkins around each statement: one per transaction.
+    pool_events: list[str] = []
 
     def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
         if statement.lstrip().upper().startswith("SELECT"):
             selects.append(statement)
+            pool_events.append("select")
+
+    def checkout(*_args: Any) -> None:
+        pool_events.append("checkout")
+
+    def checkin(*_args: Any) -> None:
+        pool_events.append("checkin")
 
     def unavailable(*_args: Any) -> None:
         raise ConnectionError("conversation database unavailable")
 
     event.listen(store._engine, "before_cursor_execute", record)
+    event.listen(store._engine.pool, "checkout", checkout)
+    event.listen(store._engine.pool, "checkin", checkin)
     event.listen(store._conv_engine, "before_cursor_execute", unavailable)
     try:
         found = store.get_runner_liveness_many([*ids, missing, ids[0]])
         batch_selects = len(selects)
+        # Each chunk's query runs and finishes in its own transaction.
+        assert pool_events == ["checkout", "select", "checkin"] * 3
         assert found == {
             conversation_id: store.get_runner_liveness(conversation_id) for conversation_id in ids
         }
@@ -603,6 +616,8 @@ def test_get_runner_liveness_many_matches_single_reads_in_few_queries(
             assert store.get_runner_liveness_many(ids) == {}
     finally:
         event.remove(store._engine, "before_cursor_execute", record)
+        event.remove(store._engine.pool, "checkout", checkout)
+        event.remove(store._engine.pool, "checkin", checkin)
         event.remove(store._conv_engine, "before_cursor_execute", unavailable)
 
 
@@ -636,6 +651,30 @@ def test_get_runner_liveness_many_keeps_a_subclass_single_read(
         f"ext-{conversation.id}": ("runner_a", None)
     }
     assert reads == []
+
+
+def test_get_runner_liveness_many_reports_each_subclass_read_failure_on_its_own(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One id's failed single read keeps the other ids' answers and its own error."""
+    from omnigent.stores.conversation_store import RunnerLivenessReadsFailed
+
+    healthy = store.create_conversation(runner_id="runner_b").id
+    broken = store.create_conversation(runner_id="runner_a").id
+    error = LookupError("mapping unavailable for this session")
+
+    class _MappedIds(SqlAlchemyConversationStore):
+        def get_runner_liveness(self, conversation_id: str) -> Any:
+            if conversation_id == broken:
+                raise error
+            return super().get_runner_liveness(conversation_id)
+
+    monkeypatch.setattr(store, "__class__", _MappedIds)
+    with pytest.raises(RunnerLivenessReadsFailed) as failed:
+        store.get_runner_liveness_many([broken, healthy, "0" * 32])
+    assert failed.value.found == {healthy: ("runner_b", None)}
+    assert failed.value.errors == {broken: error}
+    assert failed.value.__cause__ is error
 
 
 def test_list_conversations_by_runner_id(store: SqlAlchemyConversationStore) -> None:

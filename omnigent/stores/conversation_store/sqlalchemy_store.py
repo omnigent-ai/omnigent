@@ -2054,7 +2054,7 @@ class SqlAlchemyConversationStore(ConversationStore):
     def get_runner_liveness_many(
         self, conversation_ids: Sequence[str]
     ) -> dict[str, tuple[str | None, int | None]]:
-        """Read a batch of sessions' bound runners and heartbeats, 100 ids per query.
+        """Read a batch of sessions' bound runners and heartbeats, 100 ids per transaction.
 
         A subclass that overrides :meth:`get_runner_liveness` alone (to map
         ids, say) keeps the per-id default, so the batch never skips its
@@ -2067,12 +2067,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             is SqlAlchemyConversationStore.get_runner_liveness_many
         ):
             return super().get_runner_liveness_many(conversation_ids)
-        unique_ids = list(dict.fromkeys(conversation_ids))
         found: dict[str, tuple[str | None, int | None]] = {}
-        if not unique_ids:
-            return found
-        with self._session("get_runner_liveness_many") as session:
-            for start in range(0, len(unique_ids), _RUNNER_LIVENESS_BATCH_SIZE):
+        # One short transaction per chunk, so a large batch never holds a connection.
+        for chunk in batched(dict.fromkeys(conversation_ids), _RUNNER_LIVENESS_BATCH_SIZE):
+            with self._session("get_runner_liveness_many") as session:
                 rows = session.execute(
                     select(
                         SqlConversationMetadata.id,
@@ -2080,12 +2078,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationMetadata.runner_last_seen,
                     ).where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id.in_(
-                            unique_ids[start : start + _RUNNER_LIVENESS_BATCH_SIZE]
-                        ),
+                        SqlConversationMetadata.id.in_(chunk),
                     )
                 ).all()
-                found.update({row.id: (row.runner_id, row.runner_last_seen) for row in rows})
+            found.update({row.id: (row.runner_id, row.runner_last_seen) for row in rows})
         return found
 
     def get_session_connectivity(

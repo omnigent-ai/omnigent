@@ -577,6 +577,26 @@ class ConversationNotFoundError(Exception):
     """
 
 
+class RunnerLivenessReadsFailed(Exception):
+    """
+    Raised by the per-id :meth:`ConversationStore.get_runner_liveness_many`
+    when some sessions' reads failed, with every session's own outcome.
+
+    :ivar found: Liveness of the sessions read successfully, as
+        :meth:`ConversationStore.get_runner_liveness_many` returns it.
+    :ivar errors: Each failed session's own exception, by session id.
+    """
+
+    def __init__(
+        self,
+        found: dict[str, tuple[str | None, int | None]],
+        errors: dict[str, Exception],
+    ) -> None:
+        super().__init__(f"runner liveness read failed for {len(errors)} session(s)")
+        self.found = found
+        self.errors = errors
+
+
 class ConversationAlreadyExistsError(Exception):
     """Raised when a caller-supplied conversation id is already in use."""
 
@@ -1052,12 +1072,22 @@ class ConversationStore(ABC):
             read once.
         :returns: Mapping ``conversation_id -> (runner_id,
             runner_last_seen)``; ids without a metadata row are omitted.
+        :raises RunnerLivenessReadsFailed: When any id's read raised. This
+            default reads every id regardless, and the error carries both
+            the successes and each failed id's own exception.
         """
         found: dict[str, tuple[str | None, int | None]] = {}
+        errors: dict[str, Exception] = {}
         for conversation_id in dict.fromkeys(conversation_ids):
-            liveness = self.get_runner_liveness(conversation_id)
+            try:
+                liveness = self.get_runner_liveness(conversation_id)
+            except Exception as exc:  # noqa: BLE001 — reported per id below
+                errors[conversation_id] = exc
+                continue
             if liveness is not None:
                 found[conversation_id] = liveness
+        if errors:
+            raise RunnerLivenessReadsFailed(found, errors) from next(iter(errors.values()))
         return found
 
     @abstractmethod

@@ -217,3 +217,72 @@ async def test_a_cancelled_check_leaves_the_shared_read_to_the_others(
     with pytest.raises(asyncio.CancelledError):
         await checks[0]
     assert len(batch.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_sessions_failed_read_leaves_the_others_their_answers(
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A store reading each id on its own fails only the session whose read failed."""
+    broken = store.create_conversation(runner_id="runner_a").id
+    moved = store.create_conversation(runner_id="runner_b").id
+
+    class _MappedIds(SqlAlchemyConversationStore):
+        def get_runner_liveness(self, conversation_id: str) -> Any:
+            if conversation_id == broken:
+                raise LookupError("mapping unavailable for this session")
+            return super().get_runner_liveness(conversation_id)
+
+    monkeypatch.setattr(store, "__class__", _MappedIds)
+    independent = [
+        await orchestration._relay_session_rebound(sid, store, "runner_a")
+        for sid in (broken, moved)
+    ]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        concurrent = await asyncio.gather(
+            *(
+                orchestration._relay_session_rebound(sid, store, "runner_a")
+                for sid in (broken, moved)
+            )
+        )
+
+    assert independent == [False, True]
+    assert list(concurrent) == independent
+    failures = [r for r in caplog.records if "runner binding lookup failed" in r.getMessage()]
+    assert [r.session_id for r in failures] == [broken]
+    assert failures[0].exc_info is not None
+    assert isinstance(failures[0].exc_info[1], LookupError)
+
+
+@pytest.mark.asyncio
+async def test_a_large_shared_read_answers_its_sessions_across_loop_passes(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """Handing out one read's answers yields to other tasks between bounded portions."""
+    session_ids = [store.create_conversation(runner_id="runner_a").id for _ in range(250)]
+    passes = 0
+    stop = False
+
+    async def count_passes() -> None:
+        nonlocal passes
+        while not stop:
+            passes += 1
+            await asyncio.sleep(0)
+
+    async def check(session_id: str) -> tuple[Any, int]:
+        liveness = await orchestration._read_runner_liveness(store, session_id)
+        return liveness, passes
+
+    counter = asyncio.ensure_future(count_passes())
+    try:
+        results = await asyncio.gather(*(check(sid) for sid in session_ids))
+    finally:
+        stop = True
+        await counter
+
+    assert [liveness for liveness, _ in results] == [("runner_a", None)] * 250
+    # 250 answers, 100 per pass: other tasks run at least twice while they go out.
+    assert len({seen for _, seen in results}) >= 3
