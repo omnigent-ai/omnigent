@@ -13057,79 +13057,74 @@ _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
 
 
 @pytest.mark.parametrize(
-    ("enabled", "config", "extra", "expected"),
+    ("config", "extra", "expected"),
     [
-        pytest.param(False, {"harness": "claude-native"}, {}, None, id="setting-off"),
-        pytest.param(True, {"harness": "claude-native"}, {}, _CLAUDE_AUTO, id="claude"),
-        pytest.param(True, {"harness": "codex-native"}, {}, _APPROVE_FOR_ME, id="codex"),
+        # A create that names its harness starts as before unless it asks.
+        pytest.param({"harness": "claude-native"}, {}, None, id="claude-unchanged"),
+        pytest.param({"harness": "codex-native"}, {}, None, id="codex-unchanged"),
         pytest.param(
-            True,
-            {"harness": "claude-native"},
-            {"automatic_approval": False},
-            None,
-            id="opt-out",
+            {"harness": "claude-native"}, {"automatic_approval": True}, _CLAUDE_AUTO, id="claude"
         ),
         pytest.param(
-            False,
-            {"harness": "claude-native"},
-            {"automatic_approval": True},
-            _CLAUDE_AUTO,
-            id="opt-in",
+            {"harness": "codex-native"}, {"automatic_approval": True}, _APPROVE_FOR_ME, id="codex"
         ),
         pytest.param(
-            True,
+            {"harness": "claude-native"}, {"automatic_approval": False}, None, id="opt-out"
+        ),
+        pytest.param(
             {"harness": "claude-native"},
-            {"terminal_launch_args": ["--model", "opus"]},
+            {"automatic_approval": True, "terminal_launch_args": ["--model", "opus"]},
             ["--model", "opus"],
             id="explicit-args",
         ),
         pytest.param(
-            True,
             {"harness": "claude-native"},
-            {"permission_mode": "default"},
+            {"automatic_approval": True, "permission_mode": "default"},
             ["--permission-mode", "default"],
             id="explicit-mode",
         ),
         pytest.param(
-            True,
             {"harness": "codex-native", "permission_mode": "default"},
-            {},
+            {"automatic_approval": True},
             None,
             id="spec-mode",
         ),
         pytest.param(
-            True,
             {"harness": "codex-native"},
-            {"labels": {"omnigent.codex_native.bypass_sandbox": "1"}},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.codex_native.bypass_sandbox": "1"},
+            },
             None,
             id="codex-bypass",
         ),
         pytest.param(
-            True,
             {"harness": "codex-native"},
-            {"labels": {"omnigent.codex_native.bridge_id": "conv_cleared"}},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.codex_native.bridge_id": "conv_cleared"},
+            },
             None,
             id="codex-clear-replacement",
         ),
         pytest.param(
-            True,
             {"harness": "claude-native"},
-            {"labels": {"omnigent.claude_native.bridge_id": "conv_cleared"}},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.claude_native.bridge_id": "conv_cleared"},
+            },
             None,
             id="claude-clear-replacement",
         ),
     ],
 )
-async def test_create_applies_automatic_approval_default(
+async def test_create_applies_automatic_approval_on_request(
     client: httpx.AsyncClient,
-    enabled: bool,
     config: dict[str, str],
     extra: dict[str, Any],
     expected: list[str] | None,
 ) -> None:
-    """A top-level create with no chosen mode starts in the account's automatic mode."""
-    saved = await client.put("/v1/settings/automatic-approval", json={"enabled": enabled})
-    assert saved.status_code == 200, saved.text
+    """A create that picks its own harness starts in automatic review only if it asks."""
     agent = await create_test_agent(client, executor={"type": "omnigent", "config": config})
 
     created = await client.post("/v1/sessions", json={"agent_id": agent["id"], **extra})
@@ -13138,12 +13133,10 @@ async def test_create_applies_automatic_approval_default(
     assert created.json()["terminal_launch_args"] == expected
 
 
-async def test_automatic_approval_default_skips_child_sessions(
+async def test_automatic_approval_skips_child_sessions(
     client: httpx.AsyncClient,
 ) -> None:
-    """A nested session keeps inheriting its parent rather than the account default."""
-    saved = await client.put("/v1/settings/automatic-approval", json={"enabled": True})
-    assert saved.status_code == 200, saved.text
+    """A nested session keeps inheriting its parent, even when it asks for automatic review."""
     parent_agent = await create_test_agent(client)
     child_agent = await create_test_agent(
         client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
@@ -13151,7 +13144,11 @@ async def test_automatic_approval_default_skips_child_sessions(
 
     created = await client.post(
         "/v1/sessions",
-        json={"agent_id": child_agent["id"], "parent_session_id": parent_agent["_session_id"]},
+        json={
+            "agent_id": child_agent["id"],
+            "parent_session_id": parent_agent["_session_id"],
+            "automatic_approval": True,
+        },
     )
 
     assert created.status_code == 201, created.text

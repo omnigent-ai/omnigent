@@ -1,4 +1,4 @@
-"""The account automatic approval default does no blocking work on the server loop."""
+"""Choosing a create's automatic-review mode does no blocking work on the server loop."""
 
 from __future__ import annotations
 
@@ -39,31 +39,27 @@ _COLD_PROCESS_CHECK = textwrap.dedent(
     sys.addaudithook(record)
 
     async def main():
-        # Start the default executor, which the saved-setting read runs on.
-        await asyncio.to_thread(lambda: None)
-        # Without settings storage the saved setting reads as off.
-        conversation_store = SimpleNamespace(storage_location=None)
         cases = [
-            ({}, False),
-            ({}, True),
-            ({}, None),
-            ({"omnigent.claude_native.bridge_id": "bridge_a"}, None),
-            ({"omnigent.codex_native.bridge_id": "bridge_b"}, None),
+            ({}, False, True),
+            ({}, None, True),
+            ({}, None, False),
+            ({}, True, False),
+            ({"omnigent.claude_native.bridge_id": "bridge_a"}, None, True),
+            ({"omnigent.codex_native.bridge_id": "bridge_b"}, None, True),
         ]
-        for labels, automatic_approval in cases:
+        for labels, automatic_approval, smart_routing in cases:
             body = SessionCreateRequest(
                 agent_id="agent_a", labels=labels, automatic_approval=automatic_approval
             )
             for harness in ("claude-native", "codex-native"):
                 watching.set()
                 try:
-                    await _automatic_approval_launch_args(
+                    _automatic_approval_launch_args(
                         body,
+                        smart_routing=smart_routing,
                         agent=SimpleNamespace(name="agent_a"),
                         selected_harness=harness,
                         spec=None,
-                        conversation_store=conversation_store,
-                        user_id=None,
                     )
                 finally:
                     watching.clear()
@@ -75,8 +71,8 @@ _COLD_PROCESS_CHECK = textwrap.dedent(
 )
 
 
-def test_automatic_approval_default_does_no_filesystem_work_on_the_loop() -> None:
-    """Resolving the default imports nothing and touches no files on the loop's thread."""
+def test_automatic_approval_does_no_filesystem_work_on_the_loop() -> None:
+    """Choosing the mode imports nothing and touches no files on the loop's thread."""
     result = subprocess.run(
         [sys.executable, "-c", _COLD_PROCESS_CHECK],
         capture_output=True,

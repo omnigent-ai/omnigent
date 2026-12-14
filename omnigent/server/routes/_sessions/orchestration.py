@@ -513,7 +513,6 @@ from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX, public_profile
-from omnigent.stores.user_settings_store import open_user_settings_store
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon
@@ -13810,30 +13809,32 @@ def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     return not any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS)
 
 
-async def _automatic_approval_launch_args(
+def _automatic_approval_launch_args(
     body: SessionCreateInput,
     *,
+    smart_routing: bool,
     agent: Agent,
     selected_harness: str | None,
     spec: AgentSpec | None,
-    conversation_store: ConversationStore,
-    user_id: str | None,
 ) -> list[str] | None:
     """
     Launch args that start a top-level session in its harness's automatic-review mode.
 
-    Applied once the harness is resolved. A Smart Routing create has rebound *agent*
-    to the routed native wrapper, whose own harness wins over a shared bundle's spec.
+    A Smart Routing create gets them unless it opts out; any other create only when it
+    asks with ``automatic_approval``. Applied once the harness is resolved: a Smart
+    Routing create has rebound *agent* to the routed native wrapper, whose own harness
+    wins over a shared bundle's spec.
 
-    :param body: The create request; ``automatic_approval`` overrides the saved default.
+    :param body: The create request.
+    :param smart_routing: Whether the router picked this session's harness.
     :param agent: The bound agent, after any Smart Routing rebind.
     :param selected_harness: The harness the create resolved from the request and spec.
     :param spec: The agent's own spec, when it loaded.
-    :param conversation_store: Locates the settings beside the session metadata.
-    :param user_id: The caller, or ``None`` in single-user mode.
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
     if body.automatic_approval is False:
+        return None
+    if body.automatic_approval is None and not smart_routing:
         return None
     # Codex's full bypass rides a label rather than launch args.
     if body.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
@@ -13851,25 +13852,10 @@ async def _automatic_approval_launch_args(
         if native_agent is not None
         else canonicalize_harness(selected_harness) or selected_harness
     )
-    launch_args = automatic_review_launch_args(harness)
-    if launch_args is None:
-        return None
     if spec is not None and canonicalize_harness(_spec_harness(spec)) == harness:
         if any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS):
             return None
-    if body.automatic_approval is None and not await asyncio.to_thread(
-        _saved_automatic_approval_default, conversation_store, user_id
-    ):
-        return None
-    return launch_args
-
-
-def _saved_automatic_approval_default(
-    conversation_store: ConversationStore, user_id: str | None
-) -> bool:
-    """Whether *user_id* saved the automatic approval default; off without settings storage."""
-    store = open_user_settings_store(conversation_store)
-    return store is not None and store.get_automatic_approval_default(user_id=user_id)
+    return automatic_review_launch_args(harness)
 
 
 def _factory_project_active(factory: Any, project_id: str | None) -> bool:
@@ -14807,9 +14793,9 @@ async def _create_session_from_existing_agent(
                 _factory_project_active, factory, created_by.project_id
             )
 
-    # A person's own top-level session uses their automatic approval default when
-    # nothing above chose a mode. Nested, worker, automation and role sessions keep
-    # the rules above.
+    # A person's own top-level session that uses Smart Routing, or asks for it, starts
+    # in its harness's automatic-review mode when nothing above chose a mode. Nested,
+    # worker, automation and role sessions keep the rules above.
     if (
         needs_launch_args_from_spec
         and validated_launch_args is None
@@ -14820,13 +14806,12 @@ async def _create_session_from_existing_agent(
         and role_session is None
         and not approval_required
     ):
-        validated_launch_args = await _automatic_approval_launch_args(
+        validated_launch_args = _automatic_approval_launch_args(
             body,
+            smart_routing=_native_smart_routing,
             agent=agent,
             selected_harness=selected_harness,
             spec=own_spec,
-            conversation_store=conversation_store,
-            user_id=user_id,
         )
 
     # No Factory role's session, the Lead's included, and no Factory child that inherits

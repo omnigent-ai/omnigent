@@ -161,7 +161,6 @@ import {
   GITHUB_CONNECTION_ENTRY,
 } from "@/pages/settings/search/catalog/integrations";
 import { SessionTitleInstructionsControl } from "@/components/SessionTitleInstructionsControl";
-import { AutomaticApprovalDefaultControl } from "@/components/AutomaticApprovalDefaultControl";
 import { McpRegistryConnections } from "@/components/McpRegistry";
 import { ThemeColorPicker } from "@/components/theme/ThemeColorPicker";
 import { CardRadioGroup } from "@/components/theme/CardRadioGroup";
@@ -2461,7 +2460,6 @@ function ProactiveAgentGroup() {
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
-  const automaticApprovalDefault = info !== "loading" && info.automatic_approval_default === true;
   const chromeBrowserOffered = isFeatureEnabled(info, "chrome_browser");
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
@@ -2485,11 +2483,6 @@ function GeneralSection() {
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
               <SessionTitleInstructionsControl />
-            </div>
-          )}
-          {automaticApprovalDefault && (
-            <div className="mt-4 border-t border-border pt-4">
-              <AutomaticApprovalDefaultControl />
             </div>
           )}
           <div className="mt-4 border-t border-border pt-4">

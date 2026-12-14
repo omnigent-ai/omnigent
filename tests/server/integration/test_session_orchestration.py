@@ -1788,6 +1788,48 @@ async def test_scheduled_origin_workers_use_the_automation_permission_mode(
     )
 
 
+@pytest.mark.parametrize("scheduled_origin", [False, True], ids=["agent-made", "automation"])
+async def test_a_worker_ignores_a_request_for_automatic_review(
+    auth_client, auth_app, peers, db_uri, monkeypatch, scheduled_origin
+):
+    """A session an agent or its automation starts keeps its own permission rules."""
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    source, _target, _captured = peers
+    worker_agent_id = await _upload_native_worker(auth_client)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if scheduled_origin:
+        schedules = SqlAlchemyScheduledTaskStore(db_uri)
+        task = schedules.create(
+            scheduled_task_id=uuid4().hex,
+            name="Trigger watcher",
+            prompt="Start a worker for each new item",
+            rrule="FREQ=HOURLY",
+            user_id="alice",
+            agent_id=worker_agent_id,
+            timezone="UTC",
+            execution_target="managed_sandbox",
+        )
+        monkeypatch.setattr(auth_app.state, "scheduled_task_store", schedules)
+        conversations.set_labels(source["id"], {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id})
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    created = await auth_client.post(
+        "/v1/sessions/orchestrated",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"agent_id": worker_agent_id, "host_type": "managed", "automatic_approval": True},
+    )
+
+    assert created.status_code == 201, created.text
+    worker = conversations.get_conversation(created.json()["id"])
+    assert worker is not None
+    assert worker.terminal_launch_args is None
+
+
 @pytest.mark.parametrize(
     ("automation_mode", "requested_mode", "launch_args"),
     [

@@ -160,6 +160,7 @@ async def _create_smart_routing_session(
     routing_client: FakeRoutingClient | None,
     *,
     oss: bool = False,
+    **extra: Any,  # type: ignore[explicit-any]
 ) -> httpx.Response:
     """POST the landing screen's Smart Routing create payload.
 
@@ -167,6 +168,7 @@ async def _create_smart_routing_session(
     :param wrappers: Registered wrapper ids from :func:`_native_wrappers`.
     :param routing_client: Stub router, or ``None`` to leave routing unconfigured.
     :param oss: Whether the server also has the built-in judge configured.
+    :param extra: Extra create-body fields, merged last.
     :returns: The raw create response.
     """
     body = {
@@ -175,6 +177,7 @@ async def _create_smart_routing_session(
         "harness_override": "auto",
         "cost_control_mode_override": "on",
         "smart_routing_message": ROUTING_MESSAGE,
+        **extra,
     }
     with patch("omnigent.runtime._globals._caps", new=_caps_with(routing_client, oss=oss)):
         return await client.post("/v1/sessions", json=body)
@@ -257,6 +260,8 @@ async def test_fixed_native_harness_create_routes_the_model(
     assert decision_id is not None
     # A fixed harness is not auto: subagents stay in this session's family.
     assert AUTO_HARNESS_LABEL_KEY not in conv.labels
+    # The caller chose the harness, so it keeps its own default mode.
+    assert conv.terminal_launch_args is None
 
     decisions = _routing_decision_items(db_uri, session_id)
     assert len(decisions) == 1
@@ -429,21 +434,21 @@ async def test_create_binds_the_wrapper_the_router_picked(
     assert "harness_override" not in created.json()
 
 
+_CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+_CODEX_APPROVE_FOR_ME = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+
+
 @pytest.mark.parametrize(
     ("picked_model", "expected_args"),
-    [
-        (CLAUDE_MODEL, PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]),
-        (GPT_MODEL, PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]),
-    ],
+    [(CLAUDE_MODEL, _CLAUDE_AUTO), (GPT_MODEL, _CODEX_APPROVE_FOR_ME)],
 )
-async def test_automatic_approval_default_follows_the_routed_wrapper(
+async def test_smart_routing_starts_in_the_routed_harness_automatic_review(
     client: httpx.AsyncClient,
     db_uri: str,
     picked_model: str,
     expected_args: list[str],
 ) -> None:
     """The routed wrapper's harness picks the mode, not the shared bundle's spec."""
-    await client.put("/v1/settings/automatic-approval", json={"enabled": True})
     wrappers = await _native_wrappers(
         client, db_uri, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
     )
@@ -453,6 +458,59 @@ async def test_automatic_approval_default_follows_the_routed_wrapper(
 
     assert created.status_code == 201, created.text
     assert created.json()["terminal_launch_args"] == expected_args
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_args"),
+    [
+        pytest.param({"automatic_approval": False}, None, id="opt-out"),
+        pytest.param(
+            {"permission_mode": "plan"},
+            PERMISSION_LAUNCH_ARGS["claude-native"]["plan"],
+            id="explicit-mode",
+        ),
+        pytest.param(
+            {"terminal_launch_args": ["--model", "opus"]}, ["--model", "opus"], id="explicit-args"
+        ),
+    ],
+)
+async def test_smart_routing_automatic_review_yields_to_the_request(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    extra: dict[str, Any],  # type: ignore[explicit-any]
+    expected_args: list[str] | None,
+) -> None:
+    """An opt-out or a mode the request names replaces the routed automatic review."""
+    wrappers = await _native_wrappers(
+        client, db_uri, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    routing_client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="sized task"))
+
+    created = await _create_smart_routing_session(client, wrappers, routing_client, **extra)
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] == expected_args
+
+
+async def test_smart_routing_automatic_review_yields_to_the_agent_spec_mode(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A routed harness whose spec names its own mode, even its default, keeps that mode."""
+    wrappers = await _native_wrappers(
+        client,
+        db_uri,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "codex-native", "permission_mode": "default"},
+        },
+    )
+    routing_client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="sized task"))
+
+    created = await _create_smart_routing_session(client, wrappers, routing_client)
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] is None
 
 
 async def test_router_is_offered_both_native_families(

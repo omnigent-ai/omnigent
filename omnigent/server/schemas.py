@@ -1790,13 +1790,14 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     :param automatic_approval: Whether a top-level session starts in its
         harness's automatic-review mode (Claude Code ``auto``, Codex
         ``approve-for-me``, Cursor ``auto-review``, Devin ``smart``), applied
-        after the harness is resolved, Smart Routing included. ``None`` (the
-        default) uses the caller's saved default from
-        ``/v1/settings/automatic-approval``; ``false`` opts this session out.
+        after the harness is resolved. ``None`` (the default) turns it on only
+        for a Smart Routing create, in the routed harness's mode; ``false`` opts
+        that session out, and ``true`` asks for it on any other create.
         ``terminal_launch_args``, ``permission_mode`` and an agent spec's own
         mode win. Ignored for child, worker, automation and Factory role
         sessions, which keep their own permission rules, and for harnesses
-        without such a mode.
+        without such a mode. A CLI that refuses the mode at launch, as Claude
+        Code does when its settings turn auto mode off, starts in its default.
     :param smart_routing_message: The user's first-message text, used to
         route the harness at create time. Only read on the top-level
         Smart Routing path (``harness_override: "auto"`` on a native
@@ -6590,19 +6591,6 @@ class SessionTitleInstructionsResponse(BaseModel):
 
     instructions: str | None
     max_chars: int
-
-
-class AutomaticApprovalDefault(BaseModel):
-    """Whether the caller's new sessions start in their harness's automatic-review mode.
-
-    Applies to top-level sessions on Claude Code (Auto), Codex (Approve for me),
-    Cursor (Auto-review) and Devin (Smart). Other harnesses keep their own default,
-    and no session gets a mode that skips approval.
-    """
-
-    enabled: Annotated[bool, Strict()]
-
-    model_config = ConfigDict(extra="forbid")
 
 
 # ── Projects ──────────────────────────────────────────────────────

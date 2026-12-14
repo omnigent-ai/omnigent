@@ -116,6 +116,20 @@ export const AUTO_PERMISSION_MODE = {
 } as const;
 export const AUTO_PERMISSION_MODE_OPTIONS = [AUTO_PERMISSION_MODE] as const;
 
+// Smart Routing's approval choice on servers that start it in the routed
+// harness's automatic-review mode. Manual opts the create out, so the routed CLI
+// keeps its own default.
+export const SMART_ROUTING_AUTO_REVIEW = "auto-review";
+export const SMART_ROUTING_MANUAL = "manual";
+export type SmartRoutingApproval = typeof SMART_ROUTING_AUTO_REVIEW | typeof SMART_ROUTING_MANUAL;
+export const SMART_ROUTING_APPROVAL_OPTIONS: readonly {
+  value: SmartRoutingApproval;
+  label: string;
+}[] = [
+  { value: SMART_ROUTING_AUTO_REVIEW, label: "Auto review" },
+  { value: SMART_ROUTING_MANUAL, label: "Manual" },
+];
+
 // Cursor execution modes. "default" sends no flags; other values map to CLI
 // args passed via terminal_launch_args. Keep in sync with `cursor-agent --help`.
 export const CURSOR_NATIVE_DEFAULT_EXEC_MODE = "default";
@@ -282,35 +296,6 @@ export const NEW_AUTOMATION_PERMISSION_MODES: Readonly<Record<string, string>> =
   "claude-native": "auto",
   "codex-native": "approve-for-me",
 };
-
-/**
- * The automatic-review mode each harness starts in when the account's automatic
- * approval default is on. Mirrors omnigent/native/permission_modes.py.
- */
-export const AUTOMATIC_REVIEW_MODE_BY_HARNESS: Readonly<Record<string, string>> = {
-  "claude-native": "auto",
-  "codex-native": "approve-for-me",
-  "cursor-native": "auto-review",
-  "devin-native": "smart",
-};
-
-/**
- * The mode the account's automatic approval default seeds for *harness*, or null.
- * A remembered mode the harness offers, other than its default, wins: the user chose it.
- */
-export function automaticApprovalSeedMode(
-  harness: string | null | undefined,
-  rememberedMode: string | null | undefined,
-): string | null {
-  if (typeof harness !== "string" || !Object.hasOwn(AUTOMATIC_REVIEW_MODE_BY_HARNESS, harness))
-    return null;
-  const offered = nativePermissionOptions(harness).some(
-    (option) => option.value === rememberedMode,
-  );
-  return offered && rememberedMode !== nativeDefaultPermissionMode(harness)
-    ? null
-    : AUTOMATIC_REVIEW_MODE_BY_HARNESS[harness];
-}
 
 /** Create-time permission choices shared by New Chat and automations. */
 export function nativePermissionOptions(harness: string | null | undefined) {

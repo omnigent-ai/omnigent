@@ -1907,7 +1907,7 @@ async function submitAndReadBody(
   fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
     target: { value: prompt },
   });
-  await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+  expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
   fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
   return readCreateBody();
 }
@@ -12647,6 +12647,122 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
     );
   });
 
+  describe("approval choice", () => {
+    const APPROVAL_INFO: Partial<ServerInfo> = {
+      smart_routing_enabled: true,
+      smart_routing_automatic_approval: true,
+    };
+    const permissionChip = () => screen.getByTestId("new-chat-landing-permission-chip");
+
+    async function renderReady(info: Partial<ServerInfo> = APPROVAL_INFO): Promise<void> {
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_smart" }),
+      } as unknown as Response);
+      renderLanding(info);
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+      );
+    }
+
+    it("offers Auto review and Manual only under Smart Routing, Auto review first", async () => {
+      await renderReady();
+      openPermissions();
+      expect(screen.queryByTestId("new-chat-landing-permission-option-auto-review")).toBeNull();
+      closeMenu();
+
+      selectSmartRoutingHarness();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Auto review");
+      openPermissions();
+      const menu = screen.getByTestId("new-chat-landing-permission-menu");
+      expect(
+        within(menu)
+          .getAllByRole("menuitemradio")
+          .map((option) => option.textContent),
+      ).toEqual(["Auto review", "Manual"]);
+      expect(screen.getByTestId("new-chat-landing-permission-option-auto-review")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+    });
+
+    it("sends no opt-out for Auto review", async () => {
+      await renderReady();
+      selectSmartRoutingHarness();
+      const { raw, body } = await submitAndReadBody();
+      expect(body.harness_override).toBe("auto");
+      expect(raw).not.toContain("automatic_approval");
+      expect(body.terminal_launch_args).toBeUndefined();
+    });
+
+    it("sends automatic_approval false for Manual and remembers it", async () => {
+      await renderReady();
+      selectSmartRoutingHarness();
+      pickPermissionOption("manual");
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Manual");
+      expect(
+        JSON.parse(localStorage.getItem(HARNESS_OPTIONS_KEY) ?? "{}")["smart-routing"],
+      ).toEqual({ approval: "manual" });
+
+      const { body } = await submitAndReadBody();
+      expect(body.harness_override).toBe("auto");
+      expect(body.automatic_approval).toBe(false);
+      expect(body.terminal_launch_args).toBeUndefined();
+    });
+
+    it("starts a later session on the remembered Manual", async () => {
+      localStorage.setItem(
+        HARNESS_OPTIONS_KEY,
+        JSON.stringify({ "smart-routing": { approval: "manual" } }),
+      );
+      await renderReady();
+      selectSmartRoutingHarness();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Manual");
+      const { body } = await submitAndReadBody();
+      expect(body.automatic_approval).toBe(false);
+    });
+
+    it.each([
+      ["an unknown value", { "smart-routing": { approval: "always" } }],
+      ["a non-object entry", { "smart-routing": 7 }],
+    ])("falls back to Auto review for %s", async (_case, stored) => {
+      localStorage.setItem(HARNESS_OPTIONS_KEY, JSON.stringify(stored));
+      await renderReady();
+      selectSmartRoutingHarness();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Auto review");
+      const { raw } = await submitAndReadBody();
+      expect(raw).not.toContain("automatic_approval");
+    });
+
+    it("leaves the harness's own picker and payload alone", async () => {
+      localStorage.setItem(
+        HARNESS_OPTIONS_KEY,
+        JSON.stringify({ "smart-routing": { approval: "manual" } }),
+      );
+      await renderReady();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Manual");
+      openPermissions();
+      expect(screen.queryByTestId("new-chat-landing-permission-option-manual")).toBeNull();
+      closeMenu();
+      const { body, raw } = await submitAndReadBody();
+      expect(body.agent_id).toBe("a1");
+      expect(raw).not.toContain("automatic_approval");
+    });
+
+    it("shows the locked default and sends nothing to a server without the choice", async () => {
+      localStorage.setItem(
+        HARNESS_OPTIONS_KEY,
+        JSON.stringify({ "smart-routing": { approval: "manual" } }),
+      );
+      await renderReady({ smart_routing_enabled: true });
+      selectSmartRoutingHarness();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Default");
+      const { body, raw } = await submitAndReadBody();
+      expect(body.harness_override).toBe("auto");
+      expect(raw).not.toContain("automatic_approval");
+    });
+  });
+
   it("leaves a bundle agent's remembered brain harness alone", () => {
     // The sentinel shares the store with per-agent brain-harness picks, so
     // writing/degrading it must not disturb another agent's entry.
@@ -12701,223 +12817,6 @@ describe("claude-code default permission mode (payload anchor for Auto)", () => 
     expect(JSON.parse(raw).agent_id).toBe("a1");
     expect(JSON.parse(raw).terminal_launch_args).toBeUndefined();
     expect(raw).not.toContain("permission");
-  });
-});
-describe("account automatic approval default", () => {
-  beforeEach(() => {
-    setupLandingMocks();
-    getCurrentUserIdMock.mockReturnValue("viewer@example.com");
-  });
-  afterEach(() => {
-    cleanup();
-    localStorage.clear();
-  });
-
-  const CAPABLE = { automatic_approval_default: true };
-
-  function mockAutomaticApprovalDefault(enabled: boolean): void {
-    authenticatedFetchMock.mockImplementation(async (url) =>
-      url === "/v1/settings/automatic-approval"
-        ? new Response(JSON.stringify({ enabled }), { status: 200 })
-        : ({ ok: true, json: async () => ({ id: "conv_new" }) } as unknown as Response),
-    );
-  }
-
-  async function expectMode(label: string): Promise<void> {
-    await waitFor(() =>
-      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
-        `Permission mode: ${label}`,
-      ),
-    );
-  }
-
-  // The server applies the seeded mode, so an agent's own configured mode still wins.
-  it.each([
-    ["a1", "Auto"],
-    ["a2", "Approve for me"],
-  ])("shows %s starting in %s and leaves it to the server", async (agentId, label) => {
-    mockAutomaticApprovalDefault(true);
-    renderLanding(CAPABLE);
-    selectAgent(agentId);
-    await expectMode(label);
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.terminal_launch_args).toBeUndefined();
-    expect(body).not.toHaveProperty("automatic_approval");
-  });
-
-  it("sends an automatic mode picked by hand", async () => {
-    mockAutomaticApprovalDefault(true);
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    await expectMode("Auto");
-    pickPermissionOption("auto");
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.terminal_launch_args).toEqual(["--permission-mode", "auto"]);
-  });
-
-  it("keeps a picked Manual across a harness switch", async () => {
-    mockAutomaticApprovalDefault(true);
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    await expectMode("Auto");
-    pickPermissionOption("default");
-    selectAgent("a2");
-    await expectMode("Approve for me");
-    selectAgent("a1");
-    await expectMode("Manual");
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.terminal_launch_args).toBeUndefined();
-    expect(body.automatic_approval).toBe(false);
-    expect(JSON.parse(localStorage.getItem(HARNESS_OPTIONS_KEY)!)["claude-native"].mode).toBe(
-      "default",
-    );
-  });
-
-  it("keeps a remembered non-default mode", async () => {
-    localStorage.setItem(
-      HARNESS_OPTIONS_KEY,
-      JSON.stringify({ "claude-native": { mode: "plan" } }),
-    );
-    mockAutomaticApprovalDefault(true);
-    renderLanding(CAPABLE);
-    // Codex has no remembered mode, so its seed shows the setting has loaded.
-    selectAgent("a2");
-    await expectMode("Approve for me");
-    selectAgent("a1");
-    await expectMode("Plan");
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.terminal_launch_args).toEqual(["--permission-mode", "plan"]);
-  });
-
-  it("doesn't remember a mode the account default seeded", async () => {
-    mockAutomaticApprovalDefault(true);
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    await expectMode("Auto");
-    await submitAndReadBody();
-    cleanup();
-
-    mockAutomaticApprovalDefault(false);
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-
-    await expectMode("Manual");
-  });
-
-  it("waits for the setting before starting", async () => {
-    let answerRead: (response: Response) => void = () => {};
-    authenticatedFetchMock.mockImplementation((url) =>
-      url === "/v1/settings/automatic-approval"
-        ? new Promise<Response>((resolve) => {
-            answerRead = resolve;
-          })
-        : Promise.resolve({ ok: true, json: async () => ({ id: "conv_new" }) } as Response),
-    );
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
-      target: { value: "ship it" },
-    });
-    await waitFor(() =>
-      expect(authenticatedFetchMock).toHaveBeenCalledWith("/v1/settings/automatic-approval"),
-    );
-    expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
-
-    answerRead(new Response(JSON.stringify({ enabled: true }), { status: 200 }));
-    await expectMode("Auto");
-    const { body } = await submitAndReadBody();
-
-    expect(body).not.toHaveProperty("automatic_approval");
-  });
-
-  it("starts the Manual it shows without a viewer to read the setting for", async () => {
-    getCurrentUserIdMock.mockReturnValue(null);
-    mockAutomaticApprovalDefault(true);
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    await expectMode("Manual");
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.automatic_approval).toBe(false);
-    expect(authenticatedFetchMock).not.toHaveBeenCalledWith("/v1/settings/automatic-approval");
-  });
-
-  it("reads the setting once the viewer resolves", async () => {
-    getCurrentUserIdMock.mockReturnValue(null);
-    resolveIdentityMock.mockResolvedValue("viewer@example.com");
-    mockAutomaticApprovalDefault(true);
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    await expectMode("Auto");
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.terminal_launch_args).toBeUndefined();
-    expect(body).not.toHaveProperty("automatic_approval");
-  });
-
-  it("starts the Manual it shows when the setting can't load", async () => {
-    authenticatedFetchMock.mockImplementation(async (url) =>
-      url === "/v1/settings/automatic-approval"
-        ? new Response("{}", { status: 500 })
-        : ({ ok: true, json: async () => ({ id: "conv_new" }) } as unknown as Response),
-    );
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    await expectMode("Manual");
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.terminal_launch_args).toBeUndefined();
-    expect(body.automatic_approval).toBe(false);
-  });
-
-  it("sends Manual as an opt-out while the default is off", async () => {
-    mockAutomaticApprovalDefault(false);
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    await expectMode("Manual");
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.terminal_launch_args).toBeUndefined();
-    expect(body.automatic_approval).toBe(false);
-  });
-
-  it("sends nothing new to a server without the setting", async () => {
-    mockAutomaticApprovalDefault(true);
-    renderLanding();
-    selectAgent("a1");
-
-    const { raw } = await submitAndReadBody();
-
-    expect(raw).not.toContain("automatic_approval");
-    expect(JSON.parse(raw).terminal_launch_args).toBeUndefined();
-    expect(authenticatedFetchMock.mock.calls.map(([url]) => url)).not.toContain(
-      "/v1/settings/automatic-approval",
-    );
-  });
-
-  it("leaves Smart Routing to the server", async () => {
-    mockAutomaticApprovalDefault(true);
-    renderLanding({ ...CAPABLE, smart_routing_enabled: true });
-    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    fireEvent.click(screen.getByTestId("new-chat-landing-harness-smart-routing"));
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.harness_override).toBe("auto");
-    expect(body.terminal_launch_args).toBeUndefined();
-    expect(body).not.toHaveProperty("automatic_approval");
   });
 });
 // ---------------------------------------------------------------------------

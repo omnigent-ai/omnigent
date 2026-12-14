@@ -2740,11 +2740,6 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     SqlAlchemyProjectStore(db_uri).update(
         project_id, user_id=ALICE, config={"agent_id": NATIVE_AGENT_ID}
     )
-    # The owner's automatic approval default is for their own sessions, not a role's.
-    automatic = await client.put(
-        "/v1/settings/automatic-approval", json={"enabled": True}, headers=HEADERS
-    )
-    assert automatic.status_code == 200, automatic.text
     started = await _start(client, project_id, str(uuid.UUID(LEAD_IDENTITY_UUID)))
     assert started.status_code == 200, started.text
     assert started.json()["identity_id"] == "orchestrator"
@@ -3788,6 +3783,31 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
         session_overrides={**placement, "permission_mode": "acceptEdits"},
     )
     assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
+
+
+async def test_an_identity_session_keeps_its_role_mode_when_asked_for_automatic_review(
+    client_for: Any, db_uri: str
+) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "project_id": project_id,
+            "project_identity_id": identity_id,
+            "agent_id": NATIVE_AGENT_ID,
+            "automatic_approval": True,
+        },
+        headers=HEADERS,
+    )
+
+    assert created.status_code == 201, created.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
+    assert session is not None
+    assert session.terminal_launch_args == role_permission_args("claude-native", None)
 
 
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(
