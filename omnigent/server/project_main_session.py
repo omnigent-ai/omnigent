@@ -299,6 +299,10 @@ async def create_initial_main_session(
             "expected_main_session_id": None,
         },
     )
+    if payload.get("git") is not None and not payload.get("host_id"):
+        # A worktree needs a host; an explicit null keeps the project's git default
+        # from failing the project's creation when none is online.
+        payload["git"] = None
     await create_session(request, project.user_id, payload, None)
     updated = await asyncio.to_thread(projects.get, project.id, user_id=project.user_id)
     if updated is None:

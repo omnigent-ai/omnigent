@@ -238,6 +238,20 @@ async def test_create_and_get_roundtrips_config(project_client: httpx.AsyncClien
     assert fetched["config"] == cfg
 
 
+async def test_create_with_a_git_default_and_no_host_online_starts_the_lead_without_a_worktree(
+    project_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """With no host to make its worktree on, the Lead starts in the plain workspace."""
+    cfg = {"workspace": "/work/repo", "git": {"branch_name": "feature/project"}}
+    created = await project_client.post("/v1/projects", json={"name": "Git", "config": cfg})
+    assert created.status_code == 200, created.text
+    # The default is still saved for the sessions started later on a host.
+    assert created.json()["config"] == cfg
+    lead = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["main_session_id"])
+    assert lead is not None and lead.project_id == created.json()["id"]
+    assert lead.git_branch is None
+
+
 @pytest.mark.parametrize(
     "repository",
     [
