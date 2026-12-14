@@ -169,6 +169,17 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     page.clock.run_for(968)
     expect(panel.get_by_test_id("session-tooltip-content")).to_be_visible()
     assert panel.evaluate("(element, original) => element === original", panel_element)
+
+    page.mouse.move(0, 0)
+    page.clock.run_for(200)
+    expect(panel).to_have_count(0)
+    link.focus()
+    page.keyboard.press("Tab")
+    page.clock.run_for(250)
+    expect(inline_pin).to_be_focused()
+    expect(inline_pin).to_have_css("opacity", "1")
+    expect(inline_pin).to_have_css("pointer-events", "auto")
+    expect(panel).to_have_count(0)
     page.clock.resume()
 
 

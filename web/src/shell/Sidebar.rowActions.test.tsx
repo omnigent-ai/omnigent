@@ -1465,7 +1465,12 @@ describe("narrow session action panel", () => {
         "conversation-actions",
       ]) {
         expect(within(panel).getByTestId(id)).toBeInTheDocument();
-        expect(row.getByTestId(id)).toHaveClass("md:opacity-0", "md:pointer-events-none");
+        expect(row.getByTestId(id)).toHaveClass(
+          "md:opacity-0",
+          "md:pointer-events-none",
+          "md:group-has-[:focus-visible]:opacity-0",
+          "md:group-has-[:focus-visible]:pointer-events-none",
+        );
       }
       expect(link).not.toHaveClass("md:group-hover:pr-20");
       expect(link).toHaveClass("md:group-has-[:focus-visible]:pr-20");
@@ -1680,6 +1685,12 @@ describe("narrow session action panel", () => {
     expect(screen.getByRole("link", { name: "Other Session" })).toHaveFocus();
     await user.tab({ shift: true });
     expect(row.getByTestId("conversation-actions")).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(row.getByTestId("quick-archive-conversation")).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(row.getByTestId("quick-pin-conversation")).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(link).toHaveFocus();
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
   });
 
