@@ -111,13 +111,16 @@ def session_instructions_update(session_id: str) -> str | None:
 
 
 def remember_pending_instructions(session_id: str, text: str | None) -> None:
-    """Record the text written to a launched session's hidden context files."""
-    if session_id in _given:
+    """Record the text a completed write put in a session's hidden context files.
+
+    Does nothing once a relaunch or another attempt has replaced the unresolved mark.
+    """
+    if _pending.get(session_id) is _UNRESOLVED:
         _pending[session_id] = text
 
 
 def mark_delivery_unresolved(session_id: str) -> None:
-    """Record that writing a session's update failed, so the next turn retries it."""
+    """Mark a session's hidden-context write unresolved until it returns, so a retry runs."""
     if session_id in _given:
         _pending[session_id] = _UNRESOLVED
 
@@ -142,3 +145,12 @@ def deliver_in_claim_order(bridge_dir: Path, text: str | None, *, publication: i
             return
         deliver_claude_instructions_update(bridge_dir, text)
         _written[bridge_dir] = publication
+
+
+def advance_publication_barrier(bridge_dir: Path, *, publication: int) -> None:
+    """Make every publication claimed before *publication* skip writing *bridge_dir*.
+
+    Called before a relaunch clears the bridge's files and when it records the launch.
+    """
+    with _write_lock:
+        _written[bridge_dir] = max(_written.get(bridge_dir, 0), publication)

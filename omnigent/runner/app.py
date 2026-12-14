@@ -7726,7 +7726,8 @@ def create_runner_app(
                         (spawn_env or {}).get(BRIDGE_DIR_ENV_VAR)
                         or bridge_dir_for_bridge_id(conv_id)
                     )
-                    remember_pending_instructions(conv_id, given_instructions)
+                    # Unresolved until the write returns, so a cancelled or failed write retries.
+                    mark_delivery_unresolved(conv_id)
                     publication = claim_instructions_publication()
                     try:
                         # Joined, so a cancelled turn keeps its slot until the write lands.
@@ -7744,7 +7745,8 @@ def create_runner_app(
                             extra={"session_id": conv_id},
                         )
                         instructions_update = None
-                        mark_delivery_unresolved(conv_id)
+                    else:
+                        remember_pending_instructions(conv_id, given_instructions)
             if not _owns_live_turn():
                 return
             _inject_mcp_schemas(event_body, _mcp_schemas)

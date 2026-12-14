@@ -84,6 +84,7 @@ from omnigent.host.harness_startup import (
     env_wrapper_environment,
 )
 from omnigent.inference_config import ModelNotAllowedError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
 from omnigent.models.model_override import validate_model_override
 from omnigent.native.failure_telemetry import (
@@ -127,6 +128,8 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
 from omnigent.runner.session_instructions import (
+    advance_publication_barrier,
+    claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
     remember_given_instructions,
@@ -10069,6 +10072,12 @@ async def _auto_create_claude_terminal(
     # enforce_sandbox/force_sandbox policy verdict upstream; the terminal
     # process runs under it (env_spec below).
     agent_os_env = _agent_os_env_from_spec(agent_spec)
+    # Publications claimed before this reset must not land after it clears the update files.
+    await to_thread_joined(
+        advance_publication_barrier,
+        _bridge_dir_for_bridge_id(bridge_id),
+        publication=claim_instructions_publication(),
+    )
     bridge_dir = prepare_bridge_dir(
         session_id,
         bridge_id=bridge_id,
@@ -10983,6 +10992,12 @@ async def _auto_create_claude_terminal(
         with contextlib.suppress(Exception):
             await asyncio.to_thread(ClaudeDebugLogFollower(bridge_dir).close, session_id)
         raise
+    # Older in-flight publications to this bridge are skipped, so none can land after the launch.
+    await to_thread_joined(
+        advance_publication_barrier,
+        bridge_dir,
+        publication=claim_instructions_publication(),
+    )
     remember_given_instructions(session_id, given_project_instructions)
     timings.mark("tmux_launch")
     if reset_pick_after_launch:

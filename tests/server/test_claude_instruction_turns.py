@@ -40,6 +40,7 @@ from tests.runner.helpers import make_test_terminal_instance
         "revert",
         "revert-after-consumed",
         "revert-failed-repair",
+        "cancel-failed-repair",
         "replace",
         "cancel-delivery",
         "write-failure",
@@ -190,9 +191,14 @@ async def test_hidden_update_lifecycle(
                 "revert",
                 "revert-after-consumed",
                 "revert-failed-repair",
+                "cancel-failed-repair",
                 "cancel-delivery",
             }:
-                if mode in {"revert-after-consumed", "revert-failed-repair"}:
+                if mode in {
+                    "revert-after-consumed",
+                    "revert-failed-repair",
+                    "cancel-failed-repair",
+                }:
                     stream = terminal.stream
                     current_update = compose_project_instructions_update(new_text)
 
@@ -207,18 +213,27 @@ async def test_hidden_update_lifecycle(
                     await turn(failed=True)
                 assert instructions._given[session_id] == old_text
                 await refresh(old_text)
-                if mode == "revert-failed-repair":
+                if mode in {"revert-failed-repair", "cancel-failed-repair"}:
                     # The repair's write fails once; the next turn must still restore the text.
                     replace = os.replace
+                    loop = asyncio.get_running_loop()
 
                     def fail_repair(source: Any, target: Any) -> None:
                         if Path(target).name == bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE:
+                            if mode == "cancel-failed-repair":
+                                loop.call_soon_threadsafe(task.cancel)
                             raise OSError("Repair write failed.")
                         replace(source, target)
 
                     with monkeypatch.context() as failing:
                         failing.setattr(os, "replace", fail_repair)
-                        await turn()
+                        if mode == "cancel-failed-repair":
+                            task = asyncio.create_task(turn())
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await task
+                            runner.state.on_proxy_stream_end(session_id, cancelled=True)
+                        else:
+                            await turn()
                 await turn()
                 notice = context("instructions-update")
                 assert notice == compose_project_instructions_update(old_text)
@@ -280,3 +295,20 @@ def test_a_stale_write_to_a_shared_bridge_never_lands_last(
         bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
     ):
         assert (shared / name).read_text().endswith("C")
+
+
+def test_a_relaunch_barrier_skips_an_older_write_but_not_a_newer_one(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # A stalled write claimed before a relaunch must not land after the relaunch's reset.
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    shared = bridge.bridge_dir_for_bridge_id("conv_relaunch")
+    shared.mkdir(parents=True)
+    older = instructions.claim_instructions_publication()
+    relaunch = instructions.claim_instructions_publication()
+    instructions.advance_publication_barrier(shared, publication=relaunch)
+    instructions.deliver_in_claim_order(shared, "B", publication=older)
+    assert not (shared / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE).exists()
+    newest = instructions.claim_instructions_publication()
+    instructions.deliver_in_claim_order(shared, "D", publication=newest)
+    assert (shared / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE).read_text().endswith("D")
