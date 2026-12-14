@@ -16,14 +16,15 @@ from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_EVENT
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.sign_off_config import default_sign_offs, sign_off_list
 from omnigent.factory.signoffs import (
     APPROVED_LABEL,
-    OWNER_OK_LABEL,
     PRODUCT_OK_LABEL,
     RISK_OK_LABEL,
     given_sign_offs,
-    label_values,
     pending_sign_offs,
+    sign_off_policy,
+    sign_off_values,
 )
 from omnigent.factory.ticket_store import Ticket, TicketChange, TicketEvent
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
@@ -53,36 +54,63 @@ def _view(caller: FactoryCaller, ticket: Ticket) -> dict[str, Any]:
         owner=caller.project.user_id,
         settings=factory_settings(caller.project.config),
     )
+    entries = {
+        entry.id: entry
+        for entry in sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
+    }
+    ticket_actions = {
+        key
+        for key, entry in entries.items()
+        if not entry.commit_bound
+        and (
+            not default_sign_offs(sign_off_policy(factory_settings(caller.project.config)))
+            or key in TICKET_ACTIONS
+        )
+    }
     requirements = []
     for key in pending:
         reason = None
         try:
-            tickets.require_level(caller, LEVEL_EDIT)
+            tickets.require_level(
+                caller,
+                LEVEL_READ
+                if not default_sign_offs(sign_off_policy(factory_settings(caller.project.config)))
+                else LEVEL_EDIT,
+            )
             # Validate authority without writing; commit actions remain unavailable.
-            value = "0" * 40 if key == OWNER_OK_LABEL else ""
-            given_sign_offs(caller, (), [{"key": key, "value": value}])
+            value = "0" * 40 if entries[key].commit_bound else ""
+            given_sign_offs(
+                caller,
+                (),
+                [{"key": key, "value": value}],
+                settings=factory_settings(caller.project.config),
+            )
         except OmnigentError as exc:
             reason = exc.message
         eligible = reason is None
-        if key not in TICKET_ACTIONS:
+        if key not in ticket_actions:
             reason = reason or "Commit actions need a verified reviewed head for each pull request"
         requirements.append(
             {
                 "key": key,
-                "scope": "ticket" if key in TICKET_ACTIONS else "commit",
+                "name": entries[key].name,
+                "scope": "ticket" if key in ticket_actions else "commit",
                 "eligible": eligible,
-                "action": "approve" if eligible and key in TICKET_ACTIONS else None,
+                "action": "approve" if eligible and key in ticket_actions else None,
                 "unavailable_reason": reason,
             }
         )
-    values = label_values(ticket.labels)
+    values = sign_off_values(ticket.labels, factory_settings(caller.project.config))
     return {
         "snapshot": _snapshot(caller, ticket),
         "last_position": ticket.next_event_position - 1,
         "pending": requirements,
         "stored_commits": [
             {"key": key, "sha": values[key], "freshness": "unverified"}
-            for key in (APPROVED_LABEL, OWNER_OK_LABEL)
+            for key in (
+                APPROVED_LABEL,
+                *(entry.id for entry in entries.values() if entry.commit_bound),
+            )
             if key in values
         ],
     }
@@ -105,11 +133,14 @@ def approve_sign_off(
     snapshot: str,
 ) -> dict[str, Any]:
     """Give one still-pending ticket-wide sign-off, or refuse a changed view atomically."""
-    tickets.require_level(caller, LEVEL_EDIT)
+    tickets.require_level(
+        caller,
+        LEVEL_READ
+        if not default_sign_offs(sign_off_policy(factory_settings(caller.project.config)))
+        else LEVEL_EDIT,
+    )
     if caller.source_session_id is not None:
         raise OmnigentError("Only a person can give this sign-off", code=ErrorCode.FORBIDDEN)
-    if key not in TICKET_ACTIONS:
-        raise OmnigentError("This sign-off action is unavailable", code=ErrorCode.INVALID_INPUT)
     current = caller
 
     def check_project(session: Session, project: Project) -> None:
@@ -118,9 +149,17 @@ def approve_sign_off(
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         level = factory.project_level(project, caller.user_id, session=session)
         current = replace(caller, project=project, level=level or 0)
-        tickets.require_level(current, LEVEL_EDIT)
+        tickets.require_level(current, LEVEL_READ)
 
     def edit(_project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
+        entries = {
+            entry.id: entry
+            for entry in sign_off_list(sign_off_policy(factory_settings(current.project.config)))
+        }
+        if key not in entries or entries[key].commit_bound:
+            raise OmnigentError(
+                "This sign-off action is unavailable", code=ErrorCode.INVALID_INPUT
+            )
         view = _view(current, ticket)
         if snapshot != view["snapshot"] or key not in {item["key"] for item in view["pending"]}:
             raise OmnigentError(
@@ -136,6 +175,8 @@ def approve_sign_off(
             latest_ask=latest,
             comment=None,
             explicit=False,
+            submitted={key},
+            locked=True,
         )
         payload: dict[str, Any] = {
             "changes": {"labels": settled.labels},

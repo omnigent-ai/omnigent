@@ -376,3 +376,22 @@ def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
     text = for_session(router, router_id="router-id", spaces_on=True, project_shared=False)
     assert HOME_SPACE_HEADING not in text
+
+
+def test_configured_sign_off_guidance_replaces_fixed_authority() -> None:
+    from omnigent.factory.sign_off_config import sign_off_list
+
+    entries = [entry.model_dump(mode="json") for entry in sign_off_list()]
+    entries.append(
+        {
+            "id": "privacy-ok",
+            "name": "Privacy",
+            "givers": {"managers": False, "people": ["member@example.com"]},
+            "required_when_label": "privacy",
+        }
+    )
+    guidance = for_session(None, router_id="", settings={"sign_offs": entries})
+    assert "`privacy-ok` (Privacy): owner, and named current project members" in guidance
+    assert "while `privacy` is present" in guidance
+    assert "Agents never give human sign-offs" in guidance
+    assert "A person with Manager\naccess gives the first three" not in guidance

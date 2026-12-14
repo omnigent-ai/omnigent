@@ -79,14 +79,15 @@ from omnigent.factory.mentions import (
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.sign_off_config import default_sign_offs, needs_provenance, sign_off_list
 from omnigent.factory.signoffs import (
     APPROVED_LABEL,
     GATE_LABELS,
     KIND_LABEL,
     NEEDS_HUMAN_LABEL,
-    RISK_LABEL,
     given_sign_offs,
     pending_sign_offs,
+    sign_off_policy,
 )
 from omnigent.factory.stages import (
     CANCELLED,
@@ -278,6 +279,14 @@ def labels_after(
     """The labels left after adding *add* (replacing same-key labels in place) and
     removing the keys *remove* from *current*."""
     added = {label["key"]: dict(label) for label in add}
+    for label in current:
+        replacement = added.get(label["key"])
+        if (
+            replacement is not None
+            and replacement.get("value", "") == label.get("value", "")
+            and label.get("signed_by")
+        ):
+            replacement["signed_by"] = label["signed_by"]
     result = [
         added.pop(label["key"], dict(label)) for label in current if label["key"] not in remove
     ]
@@ -701,9 +710,22 @@ def _reads(
     role_names: tuple[str, ...] = ()
     if NEEDS_HUMAN_LABEL in keys:
         members = factory.project_members(caller.project, limit=ASK_MEMBERS_MAX)
+        for person in {
+            person
+            for entry in sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
+            for person in entry.givers.people
+        } - members.keys():
+            if (
+                level := factory.project_level(caller.project, person, session=session)
+            ) is not None:
+                members[person] = level
         role_names = tuple(project_roles(factory.identities, caller.project).names.values())
     acting_as = None
-    if keys & {APPROVED_LABEL, RISK_LABEL, KIND_LABEL} and caller.source_session_id is not None:
+    triggers = {
+        entry.required_when_label
+        for entry in sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
+    }
+    if keys & {APPROVED_LABEL, KIND_LABEL, *triggers} and caller.source_session_id is not None:
         acting_as = factory.session_identity(
             caller.source_session_id,
             caller.project.id,
@@ -785,6 +807,8 @@ def _settle(
     explicit: bool,
     original_comment: str | None = None,
     original_labels: Sequence[Mapping[str, Any]] | None = None,
+    submitted: Collection[str] = (),
+    locked: bool = False,
 ) -> _Settled:
     """Check the sign-offs a write gives, and raise or answer an ask, from locked labels.
 
@@ -792,18 +816,42 @@ def _settle(
         answers an ask on its own.
     """
     owner = caller.project.user_id
+    entries = sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
+    custom = {entry.id for entry in entries if needs_provenance(entry)}
+    regrant = {
+        label["key"]
+        for label in after
+        if label["key"] in custom and label["key"] in submitted and not label.get("signed_by")
+    }
     given = given_sign_offs(
         caller,
-        before,
+        [label for label in before if label["key"] not in regrant],
         after,
         from_reviewer=reads.from_reviewer,
         from_router=reads.from_router,
+        settings=factory_settings(caller.project.config),
     )
+    for label in after:
+        if (
+            locked
+            and not default_sign_offs(sign_off_policy(factory_settings(caller.project.config)))
+            and label["key"] in given
+            and label["key"] in {entry.id for entry in entries}
+        ):
+            label["signed_by"] = caller.principal_id or "local"
     settings = factory_settings(caller.project.config)
     current = open_ask(
         before, latest_ask, requested_by=requested_by, owner=owner, settings=settings
     )
-    routing_labels = original_labels if original_labels is not None else after
+    stamps = {label["key"]: label["signed_by"] for label in after if label.get("signed_by")}
+    routing_labels = (
+        [
+            {**label, **({"signed_by": stamps[label["key"]]} if label["key"] in stamps else {})}
+            for label in original_labels
+        ]
+        if original_labels is not None
+        else after
+    )
     # Raw secret equality is not stored, so resubmitting a redacted question refreshes routing.
     if raises_ask(before, routing_labels):
         routing_question = original_comment if original_comment is not None else comment
@@ -822,10 +870,10 @@ def _settle(
         stored_question = comment if comment is not None else needs_human(after)
         ask = replace(ask, question=normalize_question(stored_question))
         return _Settled(after, raised=ask, previous=current)
-    acted = current is not None and answers(caller, current)
+    acted = current is not None and answers(caller, current, settings=settings)
     if explicit or not acted:
         return _Settled(after, previous=current, acted=acted)
-    signed = [key for key in given if key in GATE_LABELS]
+    signed = [key for key in given if key != APPROVED_LABEL]
     if comment is not None:
         cleared_by = "comment"
     elif signed and not pending_sign_offs(
@@ -916,29 +964,33 @@ def create_ticket(
     if found:
         created["redacted"] = found
     related = _related(None, related_ids)
-    settled = _settle(
-        caller,
-        _reads(factory, caller, stored),
-        before=[],
-        after=stored,
-        requested_by=caller.user_id,
-        latest_ask=None,
-        comment=None,
-        explicit=True,
-        original_labels=validated_labels,
-    )
     current = caller
+
+    def settle_creation(reads: _Reads, *, locked: bool) -> list[tuple[str, dict[str, Any]]]:
+        if locked:
+            for label in stored:
+                label.pop("signed_by", None)
+        settled = _settle(
+            current,
+            reads,
+            before=[],
+            after=stored,
+            requested_by=caller.user_id,
+            latest_ask=None,
+            comment=None,
+            explicit=True,
+            original_labels=validated_labels,
+            submitted={label["key"] for label in stored},
+            locked=locked,
+        )
+        return [*_ask_events(settled), *linked]
+
+    events = settle_creation(_reads(factory, caller, stored), locked=False)
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current
         current, reads = _approval_context(factory, caller, project, session, stored)
-        given_sign_offs(
-            current,
-            (),
-            stored,
-            from_reviewer=reads.from_reviewer,
-            from_router=reads.from_router,
-        )
+        events[:] = settle_creation(reads, locked=True)
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
@@ -947,6 +999,15 @@ def create_ticket(
             require_level(caller, LEVEL_EDIT)
         return stage.id, {"stage": stage.snapshot()}
 
+    guarded = {
+        APPROVED_LABEL,
+        KIND_LABEL,
+        *GATE_LABELS,
+        *(
+            entry.id
+            for entry in sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
+        ),
+    }
     with _store_errors():
         ticket, recorded = factory.tickets.create_ticket_recording(
             caller.project.id,
@@ -954,14 +1015,14 @@ def create_ticket(
             description=description,
             choose_stage=choose,
             check_project=check_project
-            if APPROVED_LABEL in {label["key"] for label in stored}
+            if guarded & {label["key"] for label in stored}
             else None,
             actor=caller.actor,
             labels=stored,
             related_ids=related,
             requested_by=caller.user_id,
             payload=created,
-            events=[*_ask_events(settled), *linked],
+            events=events,
         )
     # Published as soon as the commit returns, before any read that could still fail.
     factory.ticket_events_written(ticket, recorded)
@@ -1039,7 +1100,15 @@ def update_ticket(
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     current, current_reads = caller, reads
-    approving = APPROVED_LABEL in {label["key"] for label in added}
+    entries = sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
+    guarded = {
+        APPROVED_LABEL,
+        KIND_LABEL,
+        *GATE_LABELS,
+        *(entry.id for entry in entries),
+        *(entry.required_when_label for entry in entries),
+    }
+    approving = bool(guarded & ({label["key"] for label in added} | removed))
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current, current_reads
@@ -1075,6 +1144,8 @@ def update_ticket(
             explicit=explicit,
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
+            submitted={label["key"] for label in added},
+            locked=approving,
         )
         comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None

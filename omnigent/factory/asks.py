@@ -24,13 +24,18 @@ from typing import Any
 
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.mentions import mentioned_people
+from omnigent.factory.sign_off_config import (
+    default_sign_offs,
+    may_give,
+    sign_off_list,
+)
 from omnigent.factory.signoffs import (
     NEEDS_HUMAN_LABEL,
-    OWNER_OK_LABEL,
     PRODUCT_OK_LABEL,
     RISK_OK_LABEL,
     label_values,
     pending_sign_offs,
+    sign_off_policy,
 )
 from omnigent.factory.ticket_store import TicketEvent
 from omnigent.server.auth import LEVEL_MANAGE
@@ -131,22 +136,59 @@ def route_ask(
     :param question: What it asks: the comment that raises it, else the label's value.
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
-    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
+    settings = sign_off_policy(settings)
+    pending = pending_sign_offs(
+        labels, requested_by=requested_by, owner=owner, settings=settings
+    )
     text = normalize_question(question)
     # The owner is a member at MANAGE, so leads this list too.
-    managers = [user for user, level in members.items() if level >= LEVEL_MANAGE]
-    # When only product approval is owed, an unrelated agent question stays a question.
-    product_question = (
-        pending == [PRODUCT_OK_LABEL]
+    entries = {entry.id: entry for entry in sign_off_list(settings)}
+    text_for_match = f"{text or ''} {needs_human(labels) or ''}".casefold()
+    unrelated = (
+        bool(pending)
         and asker is None
         and text is not None
-        and not _ASKS_FOR_PRODUCT_OK.search(f"{text} {needs_human(labels) or ''}")
+        and not any(
+            re.search(r"(?<!\w)" + re.escape(key.casefold()) + r"(?!\w)", text_for_match)
+            or re.search(
+                r"(?<!\w)" + re.escape(entries[key].name.casefold()) + r"(?!\w)", text_for_match
+            )
+            or (key == PRODUCT_OK_LABEL and _ASKS_FOR_PRODUCT_OK.search(text_for_match))
+            for key in pending
+        )
     )
-    if OWNER_OK_LABEL in pending:
-        reason, routed = OWNER_OK_LABEL, [owner]
-    elif pending and not product_question:
-        reason = PRODUCT_OK_LABEL if PRODUCT_OK_LABEL in pending else RISK_OK_LABEL
-        routed = [owner, *sorted(managers)]
+    obligated = any(
+        entries[key].required_when_label is not None
+        or entries[key].required_for_outside_requesters
+        for key in pending
+    )
+    unrelated = unrelated and not obligated
+    custom = not default_sign_offs(settings)
+    if not custom:
+        unrelated = (
+            pending == [PRODUCT_OK_LABEL]
+            and asker is None
+            and text is not None
+            and not _ASKS_FOR_PRODUCT_OK.search(f"{text} {needs_human(labels) or ''}")
+        )
+    ordered = sorted(
+        pending,
+        key=lambda key: (
+            not entries[key].required_for_outside_requesters,
+            key != PRODUCT_OK_LABEL if not custom else False,
+        ),
+    )
+    if ordered and not unrelated:
+        reason = ordered[0]
+        entry = entries[reason]
+        routed = [
+            owner,
+            *sorted(
+                user
+                for user, level in members.items()
+                if may_give(entry, owner=user == owner, user_id=user, level=level)
+            ),
+        ]
     else:
         reason = QUESTION
         others = [user for user in members if user != asker]
@@ -161,16 +203,27 @@ def route_ask(
     return Ask(reason, tuple(responders[:ASK_RESPONDERS_MAX]), text, asker=asker)
 
 
-def answers(caller: FactoryCaller, ask: Ask) -> bool:
+def answers(caller: FactoryCaller, ask: Ask, *, settings: Mapping[str, Any] | None = None) -> bool:
     """Whether *caller*'s comment or sign-off answers *ask*."""
     if caller.source_session_id is not None:
         return False
     if ask.asker is not None and caller.user_id == ask.asker:
         return False
-    if caller.is_owner or caller.user_id in ask.responders:
-        return True
-    sign_off = ask.reason in (RISK_OK_LABEL, PRODUCT_OK_LABEL)
-    return sign_off and caller.level >= LEVEL_MANAGE
+    if default_sign_offs(sign_off_policy(settings)):
+        return (
+            caller.is_owner
+            or caller.user_id in ask.responders
+            or (ask.reason in (RISK_OK_LABEL, PRODUCT_OK_LABEL) and caller.level >= LEVEL_MANAGE)
+        )
+    entry = next(
+        (entry for entry in sign_off_list(sign_off_policy(settings)) if entry.id == ask.reason),
+        None,
+    )
+    if entry is not None:
+        return may_give(
+            entry, owner=caller.is_owner, user_id=caller.principal_id, level=caller.level
+        )
+    return caller.is_owner or caller.user_id in ask.responders
 
 
 def open_ask(
@@ -192,7 +245,12 @@ def open_ask(
         return Ask.from_event(latest)
     pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
     reason = next(
-        (key for key in pending if key in (PRODUCT_OK_LABEL, RISK_OK_LABEL)),
+        (
+            key
+            for key in pending
+            if not default_sign_offs(sign_off_policy(settings))
+            or key in (PRODUCT_OK_LABEL, RISK_OK_LABEL)
+        ),
         QUESTION,
     )
     return Ask(reason, (owner,) if owner else (), needs_human(labels) or None)

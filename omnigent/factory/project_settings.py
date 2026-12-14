@@ -36,6 +36,7 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
+    SqlProjectShare,
     SqlProjectTicket,
     SqlProjectTicketEvent,
     current_workspace_id,
@@ -76,6 +77,12 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
+from omnigent.factory.sign_off_config import (
+    SIGN_OFFS_SETTING,
+    sign_off_fingerprint,
+    sign_off_list,
+    validate_sign_offs,
+)
 from omnigent.factory.stages import (
     REVIEW_STAGE_SETTING,
     STAGE_EDIT_TICKET_MAX,
@@ -127,6 +134,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
     {
         STAGES_SETTING: LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
+        SIGN_OFFS_SETTING: LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
@@ -148,6 +156,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "landing",
         HOME_SPACE_SETTING,
         WORK_RULES_SETTING,
+        SIGN_OFFS_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
         EXTRA_REVIEWERS_SETTING,
@@ -330,8 +339,10 @@ def _checked(key: str, value: object, project_id: str) -> object:
         raise _invalid("enabled must be true or false")
     if key == "mandate":
         return validate_mandate(value)
+    if key == SIGN_OFFS_SETTING:
+        return [entry.model_dump(mode="json") for entry in validate_sign_offs(value)]
     if key == WORK_RULES_SETTING:
-        return validate_work_rules(value).document()
+        return validate_work_rules(value, configurable=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
         # Only turning Factory on opens it; a change can only remove it.
         raise _invalid(f"{REVIEWER_CHOICE_OPEN_SETTING} can only be removed")
@@ -456,9 +467,14 @@ class SqlAlchemyFactorySettingsStore:
     """
 
     def __init__(
-        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+        self,
+        storage_location: str,
+        *,
+        session_ids: SessionIdCodec = UUID_SESSION_IDS,
+        member_level: Callable[[Project, str, Session], int | None] | None = None,
     ) -> None:
         self._session_ids = session_ids
+        self._member_level = member_level
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
         )
@@ -561,6 +577,7 @@ class SqlAlchemyFactorySettingsStore:
         changes: Mapping[str, Any],
         actor_level: int | None = None,
         expected_config: Mapping[str, Any] | None = None,
+        expected_sign_offs: str | None = None,
         authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
@@ -612,6 +629,13 @@ class SqlAlchemyFactorySettingsStore:
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
+            if expected_sign_offs is not None and expected_sign_offs != sign_off_fingerprint(
+                settings
+            ):
+                raise OmnigentError(
+                    "Project sign-offs or work rules changed; reload the editor before saving",
+                    code=ErrorCode.CONFLICT,
+                )
             unchanged = dict(settings)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
@@ -634,7 +658,15 @@ class SqlAlchemyFactorySettingsStore:
                 fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
                 settings = fresh
             if WORK_RULES_SETTING in checked:
-                check_work_rules_change(settings, checked[WORK_RULES_SETTING])
+                proposed = dict(settings)
+                if SIGN_OFFS_SETTING in checked:
+                    if checked[SIGN_OFFS_SETTING] is None:
+                        proposed.pop(SIGN_OFFS_SETTING, None)
+                    else:
+                        proposed[SIGN_OFFS_SETTING] = checked[SIGN_OFFS_SETTING]
+                check_work_rules_change(
+                    settings, checked[WORK_RULES_SETTING], sign_off_settings=proposed
+                )
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():
@@ -642,6 +674,30 @@ class SqlAlchemyFactorySettingsStore:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
+            if {SIGN_OFFS_SETTING, WORK_RULES_SETTING} & checked.keys():
+                from omnigent.factory.work_rules import project_work_rules
+
+                entries = sign_off_list(settings)
+                rules = project_work_rules(settings)
+                if rules.error:
+                    raise _invalid(rules.error)
+                if SIGN_OFFS_SETTING in checked:
+                    for person in {person for entry in entries for person in entry.givers.people}:
+                        if self._member_level is not None:
+                            level = self._member_level(project_entity(row), person, session)
+                        else:
+                            grant = session.get(
+                                SqlProjectShare, (current_workspace_id(), project_id, person)
+                            )
+                            level = (
+                                grant.level
+                                if grant is not None and grant.user_id == person
+                                else None
+                            )
+                        if person != row.user_id and level not in GRANTABLE_LEVELS:
+                            raise _invalid(
+                                f"Named approver {person} must be a current project member"
+                            )
             if EXTRA_REVIEWERS_SETTING in checked and checked[EXTRA_REVIEWERS_SETTING] is not None:
                 proposed = checked[EXTRA_REVIEWERS_SETTING]
                 if not isinstance(proposed, dict) or not extra_reviewer_identities(settings):

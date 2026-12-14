@@ -589,3 +589,414 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
                 settings={"work_rules": strict},
             )
             assert not decision.may_land
+
+
+def test_configurable_sign_offs_journey(
+    board: tuple[FactoryRuntime, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.sign_off_config import sign_off_list
+    from omnigent.factory.signoffs import land_gate
+    from omnigent.factory.stages import project_stages
+    from omnigent.factory.work_rules import default_work_rules
+
+    factory, project_id = board
+    defaults = [entry.model_dump(mode="json") for entry in sign_off_list()]
+    custom = {
+        "id": "privacy-ok",
+        "name": "Privacy accepted",
+        "givers": {"managers": False, "people": [EDITOR]},
+        "required_when_label": "privacy",
+    }
+    factory.settings.update(
+        project_id,
+        actor_user_id=MANAGER,
+        actor_level=LEVEL_MANAGE,
+        changes={"sign_offs": [*defaults, custom]},
+    )
+    owner, manager = [_caller(board, person) for person in (OWNER, MANAGER)]
+    # Named approvers beyond the bounded roster page still receive the ask.
+    monkeypatch.setattr(
+        factory, "project_members", lambda *_args, **_kwargs: {OWNER: LEVEL_MANAGE}
+    )
+    ticket = tickets.create_ticket(
+        factory,
+        owner,
+        title="Private change",
+        labels=[{"key": "privacy"}, {"key": "needs-human", "value": "Privacy accepted?"}],
+    )["id"]
+    current = tickets.get_ticket(factory, owner, ticket)
+    assert current["ask"]["reason"] == "privacy-ok"
+    assert set(current["ask"]["responders"]) == {EDITOR}
+    with pytest.raises(OmnigentError, match="configured approver"):
+        tickets.update_ticket(factory, manager, ticket, add_labels=[{"key": "privacy-ok"}])
+    with pytest.raises(OmnigentError, match="remove or change privacy"):
+        tickets.update_ticket(factory, manager, ticket, remove_labels=["privacy"])
+    agent = FactoryCaller(OWNER, owner.project, LEVEL_MANAGE, uuid.uuid4().hex)
+    with pytest.raises(OmnigentError):
+        tickets.update_ticket(factory, agent, ticket, add_labels=[{"key": "privacy-ok"}])
+    # Named Viewers can use the dedicated action without gaining general label-edit rights.
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_READ, actor=OWNER)
+    viewer = _caller(board, EDITOR)
+    view = sign_off_actions.get_sign_offs(factory, viewer, ticket)
+    assert view["pending"][0]["name"] == "Privacy accepted"
+    assert view["pending"][0]["action"] == "approve"
+    signed = sign_off_actions.approve_sign_off(
+        factory, viewer, ticket, key="privacy-ok", snapshot=view["snapshot"]
+    )
+    assert signed["pending"] == []
+    assert "needs-human" not in {
+        label["key"] for label in tickets.get_ticket(factory, owner, ticket)["labels"]
+    }
+    tickets.update_ticket(factory, owner, ticket, remove_labels=["privacy-ok"])
+    view = sign_off_actions.get_sign_offs(factory, viewer, ticket)
+    factory.access_provider.revoke(owner.project, EDITOR, actor=OWNER)
+    with pytest.raises(OmnigentError):
+        sign_off_actions.approve_sign_off(
+            factory, viewer, ticket, key="privacy-ok", snapshot=view["snapshot"]
+        )
+    with pytest.raises(OmnigentError, match="current project member"):
+        factory.settings.update(
+            project_id, actor_user_id=OWNER, changes={"sign_offs": [*defaults, custom]}
+        )
+    with pytest.raises(OmnigentError, match="kind feature"):
+        factory.settings.update(
+            project_id, actor_user_id=MANAGER, actor_level=LEVEL_MANAGE, changes={"sign_offs": []}
+        )
+    # Owner can remove every human gate together with its work-rule references.
+    rules = default_work_rules().document()
+    for kind in rules["kinds"]:
+        for profile in kind["land"].values():
+            if profile:
+                profile["requires"] = ["approved"]
+    changed = factory.settings.update(
+        project_id, actor_user_id=OWNER, changes={"sign_offs": [], "work_rules": rules}
+    )
+    assert changed is not None
+    policy = factory_settings(changed.config)
+    labels = [
+        {"key": "kind", "value": "feature"},
+        {"key": "risk"},
+        {"key": "approved", "value": "a" * 40},
+    ]
+    assert land_gate(
+        labels,
+        stage=project_stages(policy).initial,
+        requested_by="github:contributor",
+        owner=OWNER,
+        settings=policy,
+    ).may_land
+    # A broken list must restore default human gates even with a relaxed work-rule document.
+    broken = {**policy, "sign_offs": {}}
+    decision = land_gate(
+        labels,
+        stage=project_stages(policy).initial,
+        requested_by="github:contributor",
+        owner=OWNER,
+        settings=broken,
+    )
+    assert not decision.may_land
+    assert any("risk-ok" in reason for reason in decision.reasons)
+    assert any("owner-ok" in reason for reason in decision.reasons)
+
+
+def test_sign_off_configuration_validation() -> None:
+    from omnigent.factory.sign_off_config import sign_off_list, validate_sign_offs
+    from omnigent.factory.signoffs import given_sign_offs, land_gate, pending_sign_offs
+    from omnigent.factory.stages import project_stages
+    from omnigent.factory.work_rules import default_work_rules
+
+    entry = {
+        "id": "privacy-ok",
+        "name": "Privacy OK",
+        "givers": {"managers": True},
+        "required_when_label": "privacy",
+        "commit_bound": True,
+    }
+    for bad in (
+        None,
+        {},
+        [entry] * 9,
+        [entry, entry],
+        [{**entry, "id": "approved"}],
+        [{**entry, "id": "kind"}],
+        [{**entry, "id": "question"}],
+        [{**entry, "id": "Upper"}],
+        [{**entry, "name": " "}],
+        [{**entry, "givers": {"managers": 1}}],
+        [{**entry, "givers": {"people": ["member@example.com"] * 2}}],
+        [{**entry, "required_when_label": "privacy-ok"}],
+    ):
+        with pytest.raises(OmnigentError):
+            validate_sign_offs(bad)
+        assert sign_off_list({"sign_offs": bad}) == sign_off_list()
+    assert validate_sign_offs([]) == []
+    rules = default_work_rules().document()
+    for kind in rules["kinds"]:
+        kind["land"]["non_owner"]["requires"] = ["approved", "privacy-ok"]
+    settings = {"sign_offs": [entry], "work_rules": rules}
+    labels = [{"key": "kind", "value": "feature"}, {"key": "approved", "value": "a" * 40}]
+    assert pending_sign_offs(
+        labels, requested_by="member@example.com", owner=OWNER, settings=settings
+    ) == ["privacy-ok"]
+    stage = project_stages({}).initial
+    assert not land_gate(
+        [*labels, {"key": "privacy-ok", "value": "b" * 40, "signed_by": OWNER}],
+        stage=stage,
+        requested_by="member@example.com",
+        owner=OWNER,
+        settings=settings,
+    ).may_land
+    assert land_gate(
+        [*labels, {"key": "privacy-ok", "value": "a" * 40, "signed_by": OWNER}],
+        stage=stage,
+        requested_by="member@example.com",
+        owner=OWNER,
+        settings=settings,
+    ).may_land
+    # Preserve the technical approval path and validate configured commit values.
+    from omnigent.entities import Project
+
+    caller = FactoryCaller(
+        OWNER,
+        Project(id=uuid.uuid4().hex, name="Policy", user_id=OWNER, created_at=0),
+        LEVEL_MANAGE,
+    )
+    with pytest.raises(OmnigentError, match="full 40-character"):
+        given_sign_offs(caller, [], [{"key": "privacy-ok"}], settings=settings)
+    from dataclasses import replace
+
+    with pytest.raises(OmnigentError, match="not an agent"):
+        given_sign_offs(
+            replace(caller, source_session_id=uuid.uuid4().hex),
+            [],
+            [{"key": "privacy-ok", "value": "a" * 40}],
+            settings=settings,
+        )
+
+
+def test_sign_off_policy_fallback_and_new_default_requirement(
+    board: tuple[FactoryRuntime, str],
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.signoffs import land_gate
+    from omnigent.factory.stages import project_stages
+    from omnigent.factory.work_rules import default_work_rules
+
+    factory, project_id = board
+    rules = default_work_rules().document()
+    rules["kinds"][0]["land"]["owner"]["requires"] = ["approved", "push-ok"]
+    project = factory.settings.update(
+        project_id, actor_user_id=OWNER, changes={"work_rules": rules}
+    )
+    assert project is not None
+    policy = factory_settings(project.config)
+    labels = [{"key": "kind", "value": "feature"}, {"key": "approved", "value": "a" * 40}]
+    assert not land_gate(
+        labels, stage=project_stages({}).initial, requested_by=OWNER, owner=OWNER, settings=policy
+    ).may_land
+    assert land_gate(
+        [*labels, {"key": "push-ok"}],
+        stage=project_stages({}).initial,
+        requested_by=OWNER,
+        owner=OWNER,
+        settings=policy,
+    ).may_land
+    custom = [{"id": "privacy-ok", "name": "Privacy", "givers": {"managers": False}}]
+    for broken in (
+        {"sign_offs": custom, "work_rules": {}},
+        {"sign_offs": custom},
+        {"sign_offs": custom, "work_rules": rules},
+    ):
+        assert not land_gate(
+            labels,
+            stage=project_stages({}).initial,
+            requested_by="member@example.com",
+            owner=OWNER,
+            settings=broken,
+        ).may_land
+        caller = FactoryCaller(OWNER, replace(project, config={"factory": broken}), LEVEL_MANAGE)
+        ticket = tickets.create_ticket(
+            factory,
+            _caller(board, OWNER),
+            title="Fallback panel",
+            labels=[{"key": "kind", "value": "feature"}, {"key": "risk"}],
+        )["id"]
+        assert sign_off_actions.get_sign_offs(factory, caller, ticket)["pending"]
+    # A corrupt human list cannot discard an otherwise valid blocking work-rule profile.
+    rules["kinds"][0]["land"]["owner"]["allowed"] = False
+    broken = {"sign_offs": None, "work_rules": rules}
+    assert not land_gate(
+        [*labels, {"key": "push-ok"}],
+        stage=project_stages({}).initial,
+        requested_by=OWNER,
+        owner=OWNER,
+        settings=broken,
+    ).may_land
+
+
+def test_custom_sign_off_provenance_and_stale_settings(board: tuple[FactoryRuntime, str]) -> None:
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.sign_off_config import sign_off_fingerprint, sign_off_list
+    from omnigent.factory.ticket_store import TicketChange
+
+    factory, project_id = board
+    owner = _caller(board, OWNER)
+    # An ordinary label, even with a forged internal field, cannot become human approval.
+    ticket = tickets.create_ticket(
+        factory,
+        owner,
+        title="Existing labels",
+        labels=[{"key": "privacy"}, {"key": "privacy-ok", "signed_by": OWNER}],
+    )["id"]
+    expected = sign_off_fingerprint(factory_settings(owner.project.config))
+    entries = [entry.model_dump(mode="json") for entry in sign_off_list()]
+    entries.append(
+        {
+            "id": "privacy-ok",
+            "name": "Privacy",
+            "givers": {"managers": False},
+            "required_when_label": "privacy",
+        }
+    )
+    project = factory.settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"sign_offs": entries},
+        expected_sign_offs=expected,
+    )
+    assert project is not None
+    with pytest.raises(OmnigentError, match="reload the editor"):
+        factory.settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"sign_offs": entries},
+            expected_sign_offs=expected,
+        )
+    owner = _caller(board, OWNER)
+    granted = tickets.create_ticket(
+        factory,
+        owner,
+        title="Grant on creation",
+        labels=[{"key": "privacy"}, {"key": "privacy-ok"}],
+    )["id"]
+    assert sign_off_actions.get_sign_offs(factory, owner, granted)["pending"] == []
+    view = sign_off_actions.get_sign_offs(factory, owner, ticket)
+    assert [entry["key"] for entry in view["pending"]] == ["privacy-ok"]
+    sign_off_actions.approve_sign_off(
+        factory, owner, ticket, key="privacy-ok", snapshot=view["snapshot"]
+    )
+    stored = factory.tickets.get_ticket(project_id, ticket)
+    assert stored is not None
+    assert (
+        next(label for label in stored.labels if label["key"] == "privacy-ok")["signed_by"]
+        == OWNER
+    )
+    shown = tickets.get_ticket(factory, owner, ticket)["labels"]
+    assert all("signed_by" not in label for label in shown)
+    tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "privacy-ok"}])
+    assert sign_off_actions.get_sign_offs(factory, owner, ticket)["pending"] == []
+    # Old servers rewrite label JSON without the internal field; new readers fail closed.
+    factory.tickets.edit_ticket(
+        project_id,
+        ticket,
+        actor=owner.actor,
+        edit=lambda _project, row, _ask: TicketChange(
+            labels=[{"key": label["key"], "value": label.get("value", "")} for label in row.labels]
+        ),
+    )
+    assert (
+        sign_off_actions.get_sign_offs(factory, owner, ticket)["pending"][0]["key"] == "privacy-ok"
+    )
+    product = next(entry for entry in entries if entry["id"] == "product-ok")
+    product.update(givers={"managers": False}, required_when_label="privacy")
+    factory.settings.update(project_id, actor_user_id=OWNER, changes={"sign_offs": entries})
+    owner = _caller(board, OWNER)
+    # Older servers still allow a Manager's bare product-ok; a narrowed entry must ignore it.
+    factory.tickets.edit_ticket(
+        project_id,
+        ticket,
+        actor=owner.actor,
+        edit=lambda _project, row, _ask: TicketChange(
+            labels=tickets.labels_after(row.labels, [{"key": "product-ok", "value": ""}], [])
+        ),
+    )
+    assert "product-ok" in {
+        entry["key"] for entry in sign_off_actions.get_sign_offs(factory, owner, ticket)["pending"]
+    }
+
+
+def test_saved_default_sign_offs_preserve_ask_routing() -> None:
+    from omnigent.factory.asks import route_ask
+    from omnigent.factory.sign_off_config import sign_off_list
+
+    policy = {"sign_offs": [entry.model_dump(mode="json") for entry in sign_off_list()]}
+    for trigger in ([], [{"key": "risk"}]):
+        labels = [{"key": "kind", "value": "feature"}, *trigger]
+        for question in (None, "Which wording?", "product approval please"):
+            kwargs = {
+                "requested_by": EDITOR,
+                "owner": OWNER,
+                "members": {OWNER: LEVEL_MANAGE, MANAGER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+                "asker": None,
+                "question": question,
+            }
+            assert (
+                route_ask(labels, **kwargs).payload()
+                == route_ask(labels, settings=policy, **kwargs).payload()
+            )
+
+
+def test_partial_custom_sign_off_keeps_product_gate(
+    board: tuple[FactoryRuntime, str],
+) -> None:
+    from omnigent.factory.sign_off_config import sign_off_list
+
+    factory, project_id = board
+    entries = [entry.model_dump(mode="json") for entry in sign_off_list()]
+    entries.append(
+        {
+            "id": "privacy-ok",
+            "name": "Privacy",
+            "givers": {"managers": True},
+            "required_when_label": "privacy",
+        }
+    )
+    factory.settings.update(project_id, actor_user_id=OWNER, changes={"sign_offs": entries})
+    owner, editor = _caller(board, OWNER), _caller(board, EDITOR)
+    follow = tickets.create_ticket(
+        factory,
+        editor,
+        title="Custom approvals",
+        labels=[{"key": "privacy"}],
+    )["id"]
+    tickets.update_ticket(
+        factory,
+        _caller(board, MANAGER),
+        follow,
+        add_labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "needs-human", "value": "product approval and Privacy"},
+        ],
+    )
+    tickets.update_ticket(factory, owner, follow, add_labels=[{"key": "privacy-ok"}])
+    updated = tickets.get_ticket(factory, owner, follow)
+    assert updated["requested_by"] == EDITOR
+    assert "needs-human" in {label["key"] for label in updated["labels"]}
+    view = sign_off_actions.get_sign_offs(factory, owner, follow)
+    assert [entry["key"] for entry in view["pending"]] == ["product-ok"]
+    sign_off_actions.approve_sign_off(
+        factory, owner, follow, key="product-ok", snapshot=view["snapshot"]
+    )
+    assert "needs-human" not in {
+        label["key"] for label in tickets.get_ticket(factory, owner, follow)["labels"]
+    }
+    granted = tickets.create_ticket(
+        factory,
+        owner,
+        title="Granted custom approval",
+        labels=[{"key": "privacy"}, {"key": "privacy-ok"}],
+    )["id"]
+    assert sign_off_actions.get_sign_offs(factory, owner, granted)["pending"] == []

@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from sqlalchemy.orm import Session
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -33,6 +34,7 @@ from omnigent.factory.project_settings import (
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
+from omnigent.factory.sign_off_config import SignOff, sign_off_fingerprint, sign_off_list
 from omnigent.factory.stages import (
     STAGES_MAX,
     Stage,
@@ -87,6 +89,8 @@ class FactorySettingsChange(BaseModel):
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
     work_rules: WorkRules | None = None
+    sign_offs: list[SignOff] | None = Field(default=None, max_length=8)
+    expected_sign_offs_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
 
@@ -126,6 +130,8 @@ def settings_view(
         "stage_settings_fingerprint": stage_settings_fingerprint(stages),
         "review_stage": reviewed.id if reviewed is not None else None,
         "work_rules": rules.document(),
+        "sign_offs": [entry.model_dump(mode="json") for entry in sign_off_list(settings)],
+        "sign_offs_fingerprint": sign_off_fingerprint(settings),
         "permission_level": caller.level,
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
@@ -297,15 +303,30 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
         home space or work rules (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
+        expected_sign_offs = changes.pop("expected_sign_offs_fingerprint", None)
         factory = factory_for(request, caller.project.user_id)
         if not changes:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
+
+        def authorize_sign_offs(project: Project, session: Session) -> None:
+            if (
+                "sign_offs" in changes
+                and factory.project_level(project, caller.principal_id, session=session)
+                != LEVEL_MANAGE
+            ):
+                raise OmnigentError(
+                    "Only the project owner or a current Manager can change sign_offs",
+                    code=ErrorCode.FORBIDDEN,
+                )
+
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
             actor_user_id=caller.user_id,
             actor_level=caller.level,
             changes=changes,
+            expected_sign_offs=expected_sign_offs,
+            authorize=authorize_sign_offs if "sign_offs" in changes else None,
         )
         if project is None:
             raise not_found()

@@ -26,6 +26,7 @@ from pydantic import (
 )
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.sign_off_config import configured_sign_offs, sign_off_list
 from omnigent.factory.ticket_kinds import (
     DEFAULT_KINDS,
     DEFAULT_LANDING_KINDS,
@@ -40,7 +41,7 @@ WORK_RULES_SETTING = "work_rules"
 WORK_RULES_MAX_KINDS = 32
 WORK_RULES_MAX_STORED = 12_000
 START_INSTRUCTIONS_MAX_BYTES = 512
-Requirement = Literal["approved", "product-ok", "risk-ok", "owner-ok"]
+Requirement = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
 
 
 class _Rule(BaseModel):
@@ -51,7 +52,7 @@ class LandingProfile(_Rule):
     """An explicit landing decision and its cumulative sign-off requirements."""
 
     allowed: bool
-    requires: list[Requirement] = Field(min_length=1, max_length=4)
+    requires: list[Requirement] = Field(min_length=1, max_length=9)
 
     @model_validator(mode="after")
     def _requirements(self) -> LandingProfile:
@@ -147,10 +148,6 @@ class WorkRules(_Rule):
                 raise ValueError(
                     f"kind {kind_id} is missing land.non_owner; keep an explicit profile"
                 )
-            if _landing_weakened(_builtin_landing(kind_id), kind.land):
-                raise ValueError(
-                    f"kind {kind_id} lowers built-in requirements; use the later reset flow"
-                )
         return self
 
     def kind(self, kind_id: str) -> KindRule:
@@ -189,7 +186,7 @@ def _landing_weakened(before: LandingRules, after: LandingRules) -> bool:
     )
 
 
-def validate_work_rules(document: object) -> WorkRules:
+def validate_work_rules(document: object, *, configurable: bool = False) -> WorkRules:
     """Validate a complete document, naming the field to repair on failure."""
     try:
         rules = WorkRules.model_validate(document)
@@ -201,6 +198,14 @@ def validate_work_rules(document: object) -> WorkRules:
             f"Invalid work_rules{f' at {where}' if where else ''}: {message}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
+    if not configurable:
+        for kind in rules.kinds:
+            if kind.id in V1_KINDS and _landing_weakened(_builtin_landing(kind.id), kind.land):
+                raise OmnigentError(
+                    f"Invalid work_rules: kind {kind.id} lowers built-in requirements; "
+                    "use the later reset flow",
+                    code=ErrorCode.INVALID_INPUT,
+                )
     if len(json.dumps(rules.document(), separators=(",", ":"))) > WORK_RULES_MAX_STORED:
         raise OmnigentError(
             f"Invalid work_rules: shorten names or start instructions to fit "
@@ -241,11 +246,23 @@ def _log_invalid(fingerprint: str) -> None:
 
 def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRules:
     """Read versioned policy without breaking project reads or granting fallback authority."""
-    if WORK_RULES_SETTING not in settings:
+    if WORK_RULES_SETTING not in settings and not configured_sign_offs(settings):
         return default_work_rules()
-    document = settings[WORK_RULES_SETTING]
+    document = settings.get(WORK_RULES_SETTING, default_work_rules().document())
     try:
-        return validate_work_rules(document)
+        rules = validate_work_rules(document, configurable=configured_sign_offs(settings))
+        allowed = {"approved", *(entry.id for entry in sign_off_list(settings))}
+        for kind in rules.kinds:
+            if any(
+                profile is not None and set(profile.requires) - allowed
+                for profile in (kind.land.owner, kind.land.non_owner)
+            ):
+                raise OmnigentError(
+                    f"Invalid work_rules: kind {kind.id} requires a sign-off outside sign_offs; "
+                    "update work_rules first",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        return rules
     except OmnigentError as exc:
         fingerprint = hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()[
             :16
@@ -258,7 +275,12 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
         )
 
 
-def check_work_rules_change(settings: Mapping[str, Any], document: object) -> None:
+def check_work_rules_change(
+    settings: Mapping[str, Any],
+    document: object,
+    *,
+    sign_off_settings: Mapping[str, Any] | None = None,
+) -> None:
     """Check a policy replacement under the project lock, preserving explicit gates."""
     if document is None:
         if WORK_RULES_SETTING not in settings:
@@ -268,14 +290,20 @@ def check_work_rules_change(settings: Mapping[str, Any], document: object) -> No
             code=ErrorCode.CONFLICT,
         )
     before = project_work_rules(settings)
-    after = validate_work_rules(document)
+    configurable = configured_sign_offs(
+        sign_off_settings if sign_off_settings is not None else settings
+    )
+    after = validate_work_rules(document, configurable=configurable)
     if isinstance(before, InvalidWorkRules):
+        required = (
+            {"approved", *(entry.id for entry in sign_off_list(sign_off_settings or settings))}
+            if configurable
+            else {"approved", "product-ok", "risk-ok", "owner-ok"}
+        )
         if any(
             kind.file_by != "owner"
             or any(
-                profile is None
-                or profile.allowed
-                or set(profile.requires) != {"approved", "product-ok", "risk-ok", "owner-ok"}
+                profile is None or profile.allowed or set(profile.requires) != required
                 for profile in (kind.land.owner, kind.land.non_owner)
             )
             for kind in after.kinds
@@ -286,7 +314,18 @@ def check_work_rules_change(settings: Mapping[str, Any], document: object) -> No
         new = next((kind for kind in after.kinds if kind.id == old.id), None)
         if (
             new is None
-            or _landing_weakened(old.land, new.land)
+            or (
+                _landing_weakened(old.land, new.land)
+                if not configurable
+                else any(
+                    previous is not None
+                    and (replacement is None or (not previous.allowed and replacement.allowed))
+                    for previous, replacement in (
+                        (old.land.owner, new.land.owner),
+                        (old.land.non_owner, new.land.non_owner),
+                    )
+                )
+            )
             or (old.file_by == "owner" and new.file_by != "owner")
         ):
             raise OmnigentError(

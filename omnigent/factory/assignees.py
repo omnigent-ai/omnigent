@@ -133,7 +133,7 @@ def shown_labels(labels: Iterable[Mapping[str, Any]], roles: Roles) -> list[dict
             assigned_identity(label.get("value")) if label.get("key") == ASSIGNEE_LABEL else None
         )
         if identity_id is None:
-            shown.append(dict(label))
+            shown.append({key: value for key, value in label.items() if key != "signed_by"})
         elif identity_id in roles.names:
             role = {"key": ASSIGNEE_LABEL, "value": roles.names[identity_id]}
             shown.append(

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.helper_limit import max_concurrent_helpers
 from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
+from omnigent.factory.sign_off_config import default_sign_offs, sign_off_list
 from omnigent.factory.work_rules import WORK_RULES_SETTING, has_default_landing, project_work_rules
 
 if TYPE_CHECKING:
@@ -485,20 +486,72 @@ def kind_section(settings: Mapping[str, Any]) -> str:
             profiles.append(f"{requester}: {decision}")
         lines.append(f"- `{kind.id}` — {'; '.join(profiles)}.")
     lines.append(
-        "Unknown kinds do not acquire a landing profile. Risk always adds risk-ok; outside "
-        "github: requests always need owner-ok for the exact commit. Review must match the "
-        "commit. A blocked profile stays blocked even with every sign-off. Ask for required "
-        "product-ok with needs-human after review; it still comes from a Manager in person."
+        "Unknown kinds do not acquire a landing profile. Review must match the commit. "
+        "A blocked profile stays blocked even with every sign-off."
     )
+    lines.extend(_configured_sign_off_lines(settings))
     return "\n".join(lines)
+
+
+def _configured_sign_off_lines(settings: Mapping[str, Any]) -> list[str]:
+    from omnigent.factory.signoffs import sign_off_policy
+
+    lines = [
+        "Agents never give human sign-offs. "
+        "The owner may give every configured sign-off in person."
+    ]
+    for entry in sign_off_list(sign_off_policy(settings)):
+        who = "owner, Managers" if entry.givers.managers else "owner"
+        if entry.givers.people:
+            who += ", and named current project members"
+        when = []
+        if entry.required_when_label:
+            when.append(f"while `{entry.required_when_label}` is present")
+        if entry.required_for_outside_requesters:
+            when.append("for outside github: requesters")
+        if entry.commit_bound:
+            when.append("naming the exact commit")
+        lines.append(
+            f"- `{entry.id}` ({entry.name}): {who}; "
+            + (", ".join(when) or "when required by work rules")
+            + "."
+        )
+    if has_default_landing(sign_off_policy(settings)):
+        lines.append(
+            "For follow-ups, product-ok uses the actual filer in the first created event, "
+            "not the inherited requester. Use omnigent_factory__ticket_events to read that "
+            "immutable audit; other configured gates still apply."
+        )
+    lines.append(
+        "Use needs-human to ask for required sign-offs. Only the owner or configured Reviewer "
+        "sets technical approved, naming the exact reviewed commit."
+    )
+    return lines
+
+
+def _sign_off_guidance(text: str, settings: Mapping[str, Any] | None) -> str:
+    from omnigent.factory.signoffs import sign_off_policy
+
+    if settings is None or default_sign_offs(sign_off_policy(settings)):
+        return text
+    start = text.find("### Sign-offs\n")
+    end = text.find("\n### Finishing a ticket", start)
+    if start >= 0 and end >= 0:
+        return (
+            text[:start]
+            + "### Sign-offs\n"
+            + "\n".join(_configured_sign_off_lines(settings))
+            + "\n"
+            + text[end:]
+        )
+    return text
 
 
 def _kind_policy_applied(text: str, settings: Mapping[str, Any] | None) -> str:
     """*text*, with its kind section replaced by the project's configured policy when set."""
-    if (
-        settings is not None
-        and WORK_RULES_SETTING in settings
-        and not has_default_landing(settings)
+    if settings is not None and (
+        (WORK_RULES_SETTING in settings and not has_default_landing(settings))
+        or not default_sign_offs(settings)
     ):
         old_section = ROUTING_SECTION[ROUTING_SECTION.index("### Kind\n") :]
         return text.replace(old_section, kind_section(settings))
@@ -551,7 +604,7 @@ def for_session(
     other editors, since the Space is built only for a project its owner works alone in.
     """
     if identity is None:
-        return TICKET_WORK_INSTRUCTIONS
+        return _sign_off_guidance(TICKET_WORK_INSTRUCTIONS, settings)
     if identity.is_lead:
         text = _kind_policy_applied(LEAD_SKILL, settings)
         if spaces_on and not project_shared:
@@ -561,4 +614,5 @@ def for_session(
         text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
     else:
         text = TICKET_WORK_INSTRUCTIONS
+    text = _sign_off_guidance(text, settings)
     return f"{text}\n\n{helper_limit_section(max_concurrent_helpers(settings or {}))}"

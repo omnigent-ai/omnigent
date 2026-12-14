@@ -1835,7 +1835,11 @@ class FactoryRuntime:
         return self._store(
             "settings",
             lambda: SqlAlchemyFactorySettingsStore(
-                self._storage_location, session_ids=self._session_ids()
+                self._storage_location,
+                session_ids=self._session_ids(),
+                member_level=lambda project, person, session: self.project_level(
+                    project, person, session=session
+                ),
             ),
         )
 

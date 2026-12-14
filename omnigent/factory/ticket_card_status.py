@@ -81,13 +81,7 @@ def _readable(
 def _wait(row: dict[str, Any], ask: dict[str, Any] | None) -> dict[str, Any] | None:
     if ask is not None:
         reason = ask["reason"]
-        kind = (
-            "person"
-            if reason == "question"
-            else "sign_off"
-            if reason in ("owner-ok", "risk-ok", "product-ok")
-            else "unknown"
-        )
+        kind = "person" if reason == "question" else "sign_off"
         return {
             "kind": kind,
             "reason": reason,

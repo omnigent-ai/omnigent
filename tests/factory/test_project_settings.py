@@ -1037,7 +1037,7 @@ def test_work_rules_settings_validation_grid(
         (("kinds", 0, "land", "non_owner"), None),
         (("kinds", 0, "land", "owner", "allowed"), "true"),
         (("kinds", 0, "land", "owner", "requires"), ["product-ok"]),
-        (("kinds", 0, "land", "owner", "requires"), ["approved", "push-ok"]),
+        (("kinds", 0, "land", "owner", "requires"), ["approved", "unknown-ok"]),
         (("kinds", 0, "land", "owner", "requires"), ["approved", "approved"]),
         (("kinds", 0, "land", "non_owner", "requires"), ["approved"]),
     ]

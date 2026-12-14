@@ -576,7 +576,10 @@ def _labels(labels: Iterable[dict[str, str]]) -> list[dict[str, str]]:
         key, value = label.get("key"), label.get("value", "")
         if not isinstance(key, str) or not key or not isinstance(value, str):
             raise TicketStoreError("a label needs a string key and value")
-        checked.append({"key": key, "value": value})
+        stored = {"key": key, "value": value}
+        if isinstance(label.get("signed_by"), str) and 0 < len(label["signed_by"]) <= 128:
+            stored["signed_by"] = label["signed_by"]
+        checked.append(stored)
     return checked
 
 
@@ -893,7 +896,8 @@ class SqlAlchemyProjectTicketStore:
             raise TicketStoreError("give stage_id or choose_stage")
         _check_kinds(kind for kind, _ in events)
         ticket_id = uuid.uuid4().hex
-        checked_labels = _labels(labels)
+        provided_labels = list(labels)
+        checked_labels = _labels(provided_labels)
         packed_related = _pack_related(related_ids)
         _check_actor(actor, self._session_ids)
         numbers_ready = self._ticket_numbers_ready()
@@ -927,7 +931,7 @@ class SqlAlchemyProjectTicketStore:
                 title=title,
                 description=description,
                 stage_id=stage,
-                labels=checked_labels,
+                labels=_labels(provided_labels) if check_project is not None else checked_labels,
                 related_ids=packed_related,
                 latest_update="",
                 requested_by=requested_by,
