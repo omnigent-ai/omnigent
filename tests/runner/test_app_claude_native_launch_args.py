@@ -2341,6 +2341,134 @@ async def test_sandboxed_wrapped_launch_reads_transcripts_from_its_launch_projec
     assert [item.item_type for item in items] == ["message"]
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "env-wrapper"])
+@pytest.mark.parametrize("shape", ["regular", "symlinked-out"])
+async def test_sandboxed_auto_launch_resumes_a_local_transcript_in_its_launch_project(
+    bridge_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapped: bool,
+    shape: str,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from claude_agent_sdk._internal.sessions import _sanitize_path
+
+    from omnigent.harnesses.claude_native import bridge as native_bridge
+    from omnigent.harnesses.claude_native import main as native_main
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.spec.types import AgentSpec
+
+    workspace = tmp_path / "workspace"
+    (workspace / "sub").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    monkeypatch.delenv("CLAUDE_CODE_PROJECT_DIR_NAME", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command",
+        lambda *_a, **_k: "env" if wrapped else "claude",
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, args, cfg=None: (
+            ["-C", "sub", "CLAUDE_CONFIG_DIR=relcfg", "claude", *args] if wrapped else list(args)
+        ),
+    )
+    launch_cwd = workspace / "sub" if wrapped else workspace
+    config = launch_cwd / "relcfg" if wrapped else tmp_path / "config"
+    project = config / "projects" / _sanitize_path(str(launch_cwd.resolve()))
+    project.mkdir(parents=True)
+    native_id = "55555555-5555-5555-5555-555555555555"
+    target = project / f"{native_id}.jsonl"
+    outside = tmp_path / "outside.jsonl"
+    content = json.dumps({"type": "user", "uuid": "u1", "message": {"role": "user"}}) + "\n"
+    outside.write_text(content)
+    if shape == "regular":
+        target.write_text(content)
+    else:
+        target.symlink_to(outside)
+    session_id = "conv_sandboxed_resume"
+    session_bridge = native_bridge.bridge_dir_for_bridge_id(session_id)
+    native_bridge.record_hook_event(
+        session_bridge, {"hook_event_name": "SessionStart", "session_id": native_id}
+    )
+    monkeypatch.setattr(
+        native_main,
+        "_fetch_all_session_items_for_claude_resume",
+        AsyncMock(side_effect=native_main._ResumeHistoryUnavailableError("unavailable")),
+    )
+    fallback = Mock(wraps=native_main._is_resumable_claude_transcript)
+    monkeypatch.setattr(native_main, "_is_resumable_claude_transcript", fallback)
+    resolve_cwd = Mock(wraps=orchestration._claude_terminal_launch_cwd)
+    resolve_env = Mock(wraps=orchestration._resolve_claude_terminal_launch_env)
+    monkeypatch.setattr(orchestration, "_claude_terminal_launch_cwd", resolve_cwd)
+    monkeypatch.setattr(orchestration, "_resolve_claude_terminal_launch_env", resolve_env)
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
+    registry.launch_required_terminal.side_effect = RuntimeError("stop at launch")
+    sandboxed = AgentSpec(
+        spec_version=1,
+        name="sandboxed",
+        os_env=OSEnvSpec(
+            type="caller_process",
+            sandbox=OSEnvSandboxSpec(type="linux_bwrap", env_passthrough=["CLAUDE_CONFIG_DIR"]),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="stop at launch"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id=session_id,
+            workspace=workspace,
+            registry=registry,
+            agent_spec=sandboxed,
+        )
+    root = native_bridge.sandboxed_transcript_root(session_bridge)
+    assert fallback.call_args.args == (target, root)
+    assert root == project
+    args = registry.launch_required_terminal.call_args.kwargs["spec"].args
+    assert ("--resume" in args) is (shape == "regular")
+    if shape == "regular":
+        assert args[args.index("--resume") + 1] == native_id
+    assert resolve_cwd.call_count == resolve_env.call_count == 1
+    with pytest.raises(PermissionError):
+        native_bridge.open_transcript(outside, root)
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "env-wrapper"])
+@pytest.mark.parametrize(
+    "name", ["shared-project_1", "", "../other", "a/b", "a\\b", ".", "..", "a" * 65, "CON", "lpt0"]
+)
+def test_sandboxed_launch_project_folder_override(
+    tmp_path: Path, wrapped: bool, name: str
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.inner.datamodel import TerminalEnvSpec
+    from omnigent.runner.native import orchestration
+
+    assignments = {"CLAUDE_CONFIG_DIR": "config", "CLAUDE_CODE_PROJECT_DIR_NAME": name}
+    spec = TerminalEnvSpec(
+        command="env" if wrapped else "claude",
+        inherit_env=False,
+        args=[*(f"{key}={value}" for key, value in assignments.items()), "claude"]
+        if wrapped
+        else [],
+        env={} if wrapped else assignments,
+    )
+    env, resolved = orchestration._resolve_claude_terminal_launch_env(spec)
+    assert resolved
+    if name == "shared-project_1":
+        assert (
+            orchestration._claude_launch_project_dir(tmp_path, env)
+            == tmp_path / "config/projects" / name
+        )
+    else:
+        with pytest.raises(OmnigentError, match="CLAUDE_CODE_PROJECT_DIR_NAME"):
+            orchestration._claude_launch_project_dir(tmp_path, env)
+
+
 async def test_sandboxed_launch_refuses_a_transcript_folder_reached_through_an_escaping_symlink(
     bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

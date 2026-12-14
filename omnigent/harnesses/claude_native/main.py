@@ -6187,6 +6187,7 @@ async def _ensure_local_claude_resume_transcript(
     resume_copy: bool = False,
     resume_cost_usd: float | None = None,
     reference_boundary: str | None = None,
+    transcript_project_dir: Path | None = None,
 ) -> Path | None:
     """
     Refresh Claude Code's local JSONL transcript for cold resume.
@@ -6222,6 +6223,8 @@ async def _ensure_local_claude_resume_transcript(
     :param reference_boundary: Hidden note placed after the history a side chat
         copied from its parent, e.g. the reference-only instruction. ``None``
         for sessions that inherited nothing.
+    :param transcript_project_dir: The sandboxed launch's pinned project folder;
+        ``None`` retains the existing cwd-based lookup.
     :returns: Path to the local transcript that was written; ``None`` if
         *external_session_id* is not a safe transcript stem, or if the AP
         history yields no resumable records (an empty transcript would make
@@ -6243,7 +6246,11 @@ async def _ensure_local_claude_resume_transcript(
             "Could not clear the previous cold-resume cost for %r", session_id, exc_info=True
         )
     current = workspace
-    target_dir = _claude_project_dir_for_cwd(current)
+    target_dir = (
+        transcript_project_dir
+        if transcript_project_dir is not None
+        else _claude_project_dir_for_cwd(current)
+    )
     target = target_dir / f"{external_session_id}.jsonl"
 
     try:
