@@ -2585,14 +2585,18 @@ def _subagent_allowed_harnesses(
     )
 
 
-def _dispatch_model_mismatch(harness: str, model: str) -> str | None:
-    """Treat configured model IDs as opaque; legacy sessions retain family checks."""
+def _dispatch_model_mismatch(harness: str, model: str, spec: object | None = None) -> str | None:
+    """Treat configured model IDs as opaque; legacy sessions retain family checks.
+
+    A *spec* on Claude Code managed settings also accepts any id its CLI catalog lists.
+    """
     from omnigent.errors import OmnigentError
     from omnigent.inference_config import (
         binding_for_harness,
         load_runtime_inference_config,
         resolve_bound_model,
     )
+    from omnigent.models.model_catalog import claude_code_catalog_lists
 
     config = load_runtime_inference_config()
     if binding_for_harness(config, harness) is not None:
@@ -2601,7 +2605,14 @@ def _dispatch_model_mismatch(harness: str, model: str) -> str | None:
         except OmnigentError as exc:
             return str(exc)
         return None
-    return model_family_mismatch(harness, model)
+    mismatch = model_family_mismatch(harness, model)
+    if (
+        mismatch is not None
+        and spec is not None
+        and claude_code_catalog_lists(spec, harness, model)
+    ):
+        return None
+    return mismatch
 
 
 def _harness_has_inference_binding(harness: str) -> bool:
@@ -3154,7 +3165,13 @@ async def _execute_subagent_tool(
                     f"{child_harness or 'unknown'!r} has no model-override "
                     "plumbing. Omit 'model' to use the harness default."
                 )
-            mismatch = _dispatch_model_mismatch(child_harness, model) if child_harness else None
+            mismatch = (
+                _dispatch_model_mismatch(
+                    child_harness, model, _find_subagent_spec(str(sub_agent_name), agent_spec)
+                )
+                if child_harness
+                else None
+            )
             if mismatch is not None:
                 return (
                     f"Error: sys_session_send 'model' rejected for sub-agent "

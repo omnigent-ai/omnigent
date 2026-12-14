@@ -1106,8 +1106,10 @@ def list_models_for_worker(
     cache) its unfiltered model listing, then applies the harness's
     family rule from :func:`~omnigent.models.model_override.model_family_mismatch`
     — claude harnesses keep Claude ids, codex harnesses keep GPT ids,
-    pi keeps everything. Curated generic ACP workers return their configured
-    shortlist without resolving credentials or querying the gateway.
+    pi keeps everything. A claude-native worker on Claude Code managed
+    settings keeps the CLI's whole picker catalog, as its launch does.
+    Curated generic ACP workers return their configured shortlist without
+    resolving credentials or querying the gateway.
 
     :param spec: The worker's (sub-)agent spec.
     :param harness: The worker's harness id, e.g. ``"codex-native"``.
@@ -1170,10 +1172,30 @@ def list_models_for_worker(
             listing,
             models=tuple(by_id[mid] for mid in binding.model_allowlist if mid in by_id),
         )
+    if provider.kind == CLI_CONFIG_KIND and provider.cli == "claude":
+        # Claude Code's picker vouches for every row, including managed non-Claude models.
+        return listing
     if not listing.models:
         listing = _cli_login_probe_listing(spec, harness, provider) or listing
     filtered = tuple(m for m in listing.models if model_family_mismatch(harness, m.id) is None)
     return replace(listing, models=filtered)
+
+
+def claude_code_catalog_lists(spec: object, harness: str, model: str) -> bool:
+    """Whether a worker on Claude Code managed settings lists *model* in its CLI catalog.
+
+    :func:`list_models_for_worker` offers that catalog without the family rule,
+    so dispatch accepts the same ids.
+
+    :param spec: The worker's (sub-)agent spec.
+    :param harness: The worker's harness id, e.g. ``"claude-native"``.
+    :param model: The requested model id, e.g. ``"system.ai.gemini-4-neon[1m]"``.
+    :returns: ``True`` when the worker's cached Claude Code catalog lists *model*.
+    """
+    provider = resolve_model_provider(spec, harness)
+    if provider.kind != CLI_CONFIG_KIND or provider.cli != "claude":
+        return False
+    return any(entry.id == model for entry in _static_cli_config_listing(provider).models)
 
 
 def catalog_for_spec(

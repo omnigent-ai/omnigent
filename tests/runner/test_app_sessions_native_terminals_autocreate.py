@@ -7953,10 +7953,13 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
     captured: dict[str, Any] = {}
 
     patches: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
 
     def _handle_request(request: httpx.Request) -> httpx.Response:
         if request.method == "PATCH":
             patches.append(json.loads(request.content))
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            events.append(json.loads(request.content))
         return httpx.Response(200, json={"model_override": "gpt-5.4", "labels": {}})
 
     fake_client = httpx.AsyncClient(
@@ -7978,6 +7981,14 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
     assert args[args.index("--model") + 1] == "claude-opus-4-8[1m]"
     assert [body for body in patches if "model_override" in body] == [
         {"model_override": "default"}
+    ]
+    assert [event["data"]["item_data"] for event in events] == [
+        {
+            "source": "execution",
+            "code": "claude_native_model_unavailable",
+            "message": "gpt-5.4 isn't available on this host; using claude-opus-4-8[1m].",
+            "level": "info",
+        }
     ]
 
     await fake_client.aclose()
@@ -8121,10 +8132,13 @@ async def test_auto_create_claude_terminal_refreshes_a_stale_catalog_before_rese
     captured: dict[str, Any] = {}
 
     patches: list[dict[str, Any]] = []
+    notices: list[str] = []
 
     def _handle_request(request: httpx.Request) -> httpx.Response:
         if request.method == "PATCH":
             patches.append(json.loads(request.content))
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            notices.append(json.loads(request.content)["data"]["item_data"]["message"])
         return httpx.Response(200, json={"model_override": "claude-haiku-4-5", "labels": {}})
 
     fake_client = httpx.AsyncClient(
@@ -8149,16 +8163,23 @@ async def test_auto_create_claude_terminal_refreshes_a_stale_catalog_before_rese
         assert model_catalog_store.read_catalog("claude-native", fingerprint) == refreshed_rows
         assert args[args.index("--model") + 1] == "claude-haiku-4-5"
         assert pick_resets == []
+        assert notices == []
     elif refresh == "lacks_pick":
         assert model_catalog_store.read_catalog("claude-native", fingerprint) == refreshed_rows
         assert args[args.index("--model") + 1] == "claude-opus-4-8[1m]"
         assert pick_resets == [{"model_override": "default"}]
+        assert notices == [
+            "claude-haiku-4-5 isn't available on this host; using claude-opus-4-8[1m]."
+        ]
     else:
         # No fresh rows: the stale entry stays, the Default launch of a stale
         # catalog goes bare, and the pick survives for the next relaunch.
         assert model_catalog_store.read_catalog("claude-native", fingerprint) == stale_rows
         assert "--model" not in args
         assert pick_resets == []
+        assert notices == [
+            "claude-haiku-4-5 isn't available on this host; using the default model."
+        ]
 
     await fake_client.aclose()
 

@@ -6036,6 +6036,94 @@ async def test_sys_session_send_model_rejected_for_wrong_family(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("catalog_lists_model", [True, False], ids=["listed", "unlisted"])
+async def test_sys_session_send_accepts_non_claude_model_from_claude_code_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, catalog_lists_model: bool
+) -> None:
+    """A claude-native worker on managed settings accepts what its Claude Code catalog lists.
+
+    ``sys_list_models`` offers that catalog unfiltered, so dispatch must agree;
+    an id the catalog does not list still meets the family rule.
+    """
+    from omnigent.harnesses.claude_native.main import claude_catalog_fingerprint
+    from omnigent.models import model_catalog_store
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text(
+        json.dumps(
+            {
+                "env": {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
+                "apiKeyHelper": "echo test-token",
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed_settings,)
+    )
+    model = "system.ai.gemini-4-neon[1m]"
+    rows: list[dict[str, Any]] = [{"id": "opus", "model": "system.ai.claude-opus-5-5"}]
+    if catalog_lists_model:
+        rows.append({"id": model, "model": model})
+    model_catalog_store.write_catalog("claude-native", claude_catalog_fingerprint(None), rows)
+    parent_spec = SimpleNamespace(
+        sub_agents=[
+            AgentSpec(
+                spec_version=1,
+                name="worker",
+                executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+            )
+        ]
+    )
+    create_bodies: list[dict[str, Any]] = []
+    monkeypatch.setattr(runner_app, "get_session_agent_id", lambda _sid: "ag_parent")
+    monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/child_sessions"):
+            return httpx.Response(200, json={"data": []})
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            create_bodies.append(json.loads(request.content))
+            return httpx.Response(201, json={"id": "conv_child_catalog"})
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        try:
+            output = await execute_tool(
+                tool_name="sys_session_send",
+                arguments=json.dumps(
+                    {
+                        "agent": "worker",
+                        "title": "task",
+                        "args": {"input": "do the task", "model": model},
+                    }
+                ),
+                server_client=server_client,
+                conversation_id="conv_parent_catalog",
+                agent_spec=parent_spec,
+                session_inbox=asyncio.Queue(),
+            )
+        finally:
+            subagent_work.unregister_subagent_work("conv_child_catalog")
+            subagent_work._session_inboxes_ref.pop("conv_parent_catalog", None)
+
+    if catalog_lists_model:
+        assert not output.startswith("Error:"), output
+        assert json.loads(output)["status"] == "launching"
+        assert [body["model_override"] for body in create_bodies] == [model]
+    else:
+        assert output.startswith("Error:"), output
+        assert "only runs Claude models" in output
+        assert create_bodies == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_model",
     [
