@@ -14850,8 +14850,11 @@ def test_unsandboxed_resume_check_decides_line_endings_and_bom_as_before(
 
 
 @pytest.mark.asyncio
+# A signal timeout interrupts a blocking FIFO open, which would otherwise hang the run.
+@pytest.mark.timeout(30, method="signal")
 @pytest.mark.parametrize(
-    "plant", ["legacy-temp-link", "transcript-link", "marker-link", "swapped-folder"]
+    "plant",
+    ["legacy-temp-link", "transcript-link", "marker-link", "marker-fifo", "swapped-folder"],
 )
 async def test_sandboxed_cold_resume_writes_only_inside_its_pinned_folder(
     plant: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -14882,6 +14885,8 @@ async def test_sandboxed_cold_resume_writes_only_inside_its_pinned_folder(
         (target_dir / f"{source_uuid}{claude_native_bridge.RESUME_COPY_MARKER_SUFFIX}").symlink_to(
             sentinel
         )
+    elif plant == "marker-fifo":
+        os.mkfifo(target_dir / f"{source_uuid}{claude_native_bridge.RESUME_COPY_MARKER_SUFFIX}")
     else:
         target_dir.rename(tmp_path / "moved")
         target_dir.symlink_to(outside, target_is_directory=True)
@@ -14911,10 +14916,10 @@ async def test_sandboxed_cold_resume_writes_only_inside_its_pinned_folder(
             external_session_id=source_uuid,
             workspace=workspace,
             bridge_dir=bridge_dir,
-            resume_copy=plant == "marker-link",
+            resume_copy=plant in ("marker-link", "marker-fifo"),
             transcript_project_dir=target_dir,
         )
-        if plant in ("marker-link", "swapped-folder"):
+        if plant in ("marker-link", "marker-fifo", "swapped-folder"):
             with pytest.raises(click.ClickException):
                 await resume
         else:

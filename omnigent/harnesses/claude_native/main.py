@@ -22,6 +22,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -6180,10 +6181,14 @@ def _claude_cost_state_record(external_session_id: str, cost_usd: float) -> _Jso
 
 def _open_marker(directory: int, name: str) -> None:
     """Create the empty marker *name* in an open folder without following a link."""
-    marker = os.open(
-        name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory
-    )
-    os.close(marker)
+    # Non-blocking, so a planted FIFO fails at once instead of stalling the runner.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    marker = os.open(name, flags, 0o600, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(marker).st_mode):
+            raise PermissionError(f"resume marker {name!r} is not a regular file")
+    finally:
+        os.close(marker)
 
 
 def _create_confined_marker(target_dir: Path, root: Path | None, name: str) -> None:
