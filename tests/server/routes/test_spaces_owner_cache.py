@@ -231,6 +231,62 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         assert stored.json()["name"] == "Elsewhere"
 
 
+async def test_losses_applied_before_their_notifier_returns_leave_no_bookkeeping(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each loss is applied by the event loop before the notifying call has returned, and no
+    # request ever comes for the spaces: what the router keeps for them must still end, so many
+    # distinct losses retain no more than as many losses of one space.
+    import tracemalloc
+
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await _published(client)  # the router now knows its event loop
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.current_thread()
+        real_schedule = loop.call_soon_threadsafe
+
+        def drained_before_return(callback: Any, *args: Any, **keywords: Any) -> Any:
+            # A notifier thread's wake-up runs its drain before the notifier carries on.
+            if threading.current_thread() is loop_thread or (
+                getattr(callback, "__name__", "") != "_drain"
+            ):
+                return real_schedule(callback, *args, **keywords)
+            ran = threading.Event()
+
+            def run_then_signal(*inner: Any) -> None:
+                try:
+                    callback(*inner)
+                finally:
+                    ran.set()
+
+            handle = real_schedule(run_then_signal, *args, **keywords)
+            assert ran.wait(10)
+            return handle
+
+        monkeypatch.setattr(loop, "call_soon_threadsafe", drained_before_return)
+
+        async def retained_by(space_ids: list[str]) -> int:
+            gc.collect()
+            tracemalloc.start()
+            try:
+                before = tracemalloc.get_traced_memory()[0]
+                await asyncio.to_thread(lambda: [owner.notify_lost(sid) for sid in space_ids])
+                gc.collect()
+                return tracemalloc.get_traced_memory()[0] - before
+            finally:
+                tracemalloc.stop()
+
+        one_space = await retained_by(["f" * 32] * 2000)
+        distinct = await retained_by([f"{index:032x}" for index in range(2000)])
+
+    # 2,000 distinct spaces: a lasting entry for each would retain a few hundred kilobytes.
+    assert distinct - one_space < 60_000, (distinct, one_space)
+
+
 REFUSAL_GRID = [
     # (ownership answer, request kind, status, error code or detail reason)
     pytest.param(False, "rpc-list", 400, "wrong_replica", id="not-owner-rpc-read"),

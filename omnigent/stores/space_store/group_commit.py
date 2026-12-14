@@ -7,6 +7,12 @@ whose operation failed.
 A write that finds no flush in progress runs at once, so a lone write is not delayed. When a
 flush is in progress, the next write waits up to ``linger_seconds`` and joins the batch the
 next flush takes.
+
+The benefit is for stores whose creates are slow round trips (a remote workspace filesystem,
+about 0.5–3 s each): a burst of writes overlaps them on a bounded pool (``workers``, at most
+``max_batch`` per flush) instead of queueing them one after another, while the concurrency the
+store sees stays bounded. It does not merge writes into one durable commit. On the local store a
+lone write runs at once, and the linger applies only while a flush is already running.
 """
 
 from __future__ import annotations
