@@ -4621,7 +4621,9 @@ def test_generated_claude_subprocesses_pin_runner_tmpdir(
         for hook in entry["hooks"]
         if "/venv/bin/python" in hook["command"]
     ]
-    assert len(python_commands) == 21
+    assert len(python_commands) == 22
+    elicitation_command = settings["hooks"]["Elicitation"][0]["hooks"][0]["command"]
+    assert elicitation_command in python_commands
     expected_tmpdir = f"env TMPDIR={shlex.quote(str(runner_tmpdir))}"
     assert all(expected_tmpdir in command for command in python_commands)
 
