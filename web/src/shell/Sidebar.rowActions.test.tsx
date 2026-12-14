@@ -1767,8 +1767,8 @@ describe("narrow session action panel", () => {
     fireEvent.pointerEnter(link, { pointerType: "mouse" });
     expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
     fireEvent.dblClick(link);
-    expect(screen.getByTestId("rename-conversation-input")).toHaveFocus();
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    expect(screen.getByTestId("rename-conversation-input")).toHaveFocus();
   });
 });
 
