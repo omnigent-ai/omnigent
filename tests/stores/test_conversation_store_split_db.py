@@ -1615,3 +1615,25 @@ def test_a_create_whose_metadata_write_fails_does_not_leave_its_conversation(
             store.create_conversation(title="t", labels={"k": "v"})
         assert _count(conv_db, "conversations") == 0
         assert _count(conv_db, "conversation_labels") == 0
+
+
+def test_a_caller_named_create_whose_metadata_write_fails_keeps_its_conversation(
+    conv_db: Path, store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller-supplied id (an import) may resume after a crash, so the row isn't discarded."""
+    import uuid
+
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    real = sqlalchemy_store.run_write_transaction
+
+    def faulty(session_maker: Any, label: str, work: Any) -> Any:
+        if label == "insert_conversation_metadata":
+            raise ConnectionError(f"backend refused {label}")
+        return real(session_maker, label, work)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", faulty)
+    named = uuid.uuid4().hex
+    with pytest.raises(ConnectionError, match="insert_conversation_metadata"):
+        store.create_conversation(title="imported", conversation_id=named)
+    assert _col(conv_db, "conversations", "id") == [named]
