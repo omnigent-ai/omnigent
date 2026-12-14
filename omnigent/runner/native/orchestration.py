@@ -10992,13 +10992,14 @@ async def _auto_create_claude_terminal(
         with contextlib.suppress(Exception):
             await asyncio.to_thread(ClaudeDebugLogFollower(bridge_dir).close, session_id)
         raise
+    # Recorded before the barrier await, so a cancelled launch keeps its record.
+    remember_given_instructions(session_id, given_project_instructions)
     # Older in-flight publications to this bridge are skipped, so none can land after the launch.
     await to_thread_joined(
         advance_publication_barrier,
         bridge_dir,
         publication=claim_instructions_publication(),
     )
-    remember_given_instructions(session_id, given_project_instructions)
     timings.mark("tmux_launch")
     if reset_pick_after_launch:
         await _clear_session_model_override(session_id, server_client)
