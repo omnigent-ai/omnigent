@@ -1239,23 +1239,31 @@ async def test_a_listing_larger_than_a_check_reads_is_declined(
     ("hosts", "expected"),
     [
         ([], None),
-        (["dbc-1"], "https://dbc-1.cloud.databricks.com"),
-        (["dbc-1", "dbc-1"], "https://dbc-1.cloud.databricks.com"),
-        (["dbc-1", "dbc-2"], "declined"),
+        (["workspace-a"], "https://workspace-a.example.test"),
+        (["workspace-a", "workspace-a"], "https://workspace-a.example.test"),
+        (["workspace-a", "workspace-b"], "declined"),
     ],
     ids=["no-gateway", "one-workspace", "one-workspace-twice", "two-workspaces"],
 )
 def test_the_codex_workspace_host_is_pinned_only_when_the_home_names_one(
-    tmp_path, hosts, expected
+    tmp_path, monkeypatch, hosts, expected
 ) -> None:
     # The launch picks its provider on the command line, which the private home
     # does not record: gateway providers for one workspace pin its host, while
     # providers for two workspaces cannot be told apart and the discovery
     # declines rather than answer for the wrong account.
+    from omnigent import databricks_ai_gateway
+
+    # Synthetic workspaces: the gateway check accepts the example hosts this test names.
+    monkeypatch.setattr(
+        databricks_ai_gateway,
+        "is_databricks_ai_gateway_url",
+        lambda url: url.startswith("https://workspace-") and "/ai-gateway/" in url,
+    )
     codex_home = tmp_path / "codex-home"
     codex_home.mkdir()
     tables = "".join(
-        f'[model_providers.p{index}]\nbase_url = "https://{host}.cloud.databricks.com/ai-gateway/v1"\n'
+        f'[model_providers.p{index}]\nbase_url = "https://{host}.example.test/ai-gateway/v1"\n'
         for index, host in enumerate(hosts)
     )
     (codex_home / "config.toml").write_text(tables)
