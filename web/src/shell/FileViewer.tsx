@@ -3062,10 +3062,6 @@ function FileViewerBody({
                         return true;
                       }),
                   ).then((saved) => {
-                    if (saved)
-                      setActiveSelection((current) =>
-                        current === activeSelection ? null : current,
-                      );
                     return (
                       saved &&
                       acknowledgeProjectFileDraft(

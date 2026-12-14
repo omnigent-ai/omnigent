@@ -1730,12 +1730,17 @@ describe("project comment draft lifetimes", () => {
     async (refusal) => {
       const state = await serve();
       if (refusal === "storage") {
-        const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(JSON.stringify([OWNER, "project", "file"]))}`;
-        saveProjectFileDraft(
-          "project",
-          "file",
-          { body: "Stored text", selection: null, edits: {} },
-          OWNER,
+        const projectId = "cold-project";
+        const draftKey = JSON.stringify([OWNER, projectId, "file"]);
+        const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(draftKey)}`;
+        // Seed storage without warming this window's revision cache.
+        window.sessionStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            v: 1,
+            key: draftKey,
+            value: { body: "Stored text", selection: null, edits: {} },
+          }),
         );
         const nativeRead = Storage.prototype.getItem;
         const refusedRead = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
@@ -1747,7 +1752,7 @@ describe("project comment draft lifetimes", () => {
         });
         const storedWrite = vi.spyOn(Storage.prototype, "setItem");
         const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
-        mount();
+        mount(view(2, "file", projectId));
         await screen.findByLabelText("File comment");
         fill("File comment", "Pasted text");
         expect
@@ -1759,7 +1764,7 @@ describe("project comment draft lifetimes", () => {
           })
           .toEqual({ body: "Pasted text", storageChanges: [] });
         refusedRead.mockRestore();
-        const recovered = readProjectFileDraft("project", "file", OWNER, () => {});
+        const recovered = readProjectFileDraft(projectId, "file", OWNER, () => {});
         fill("File comment", "Pasted text continued");
         expect
           .soft({
@@ -1767,7 +1772,7 @@ describe("project comment draft lifetimes", () => {
             stored: JSON.parse(window.sessionStorage.getItem(storageKey)!).value.body,
           })
           .toEqual({ recovered: "Pasted text", stored: "Pasted text continued" });
-        saveProjectFileDraft("project", "file", null, OWNER);
+        saveProjectFileDraft(projectId, "file", null, OWNER);
         return;
       }
       const commentsRefusal = typeof refusal === "string";
@@ -1849,97 +1854,153 @@ describe("project comment draft lifetimes", () => {
       await waitFor(() => expect(readProjectFileDraft("project", "file", OWNER)).toBeNull());
     },
   );
-  it.each(["panel", "closed", "reopened", "new-body", "new-range", "refused", "unreadable"])(
-    "acknowledges only its submitted POST revision: %s",
-    async (lifetime) => {
-      const draftBody = lifetime === "new-body" ? "Newer" : "First";
-      const state = await serve();
-      if (lifetime === "panel" || lifetime === "unreadable") state.comments = [{ ...comment }];
-      state.writeStatus = lifetime === "refused" ? 403 : 200;
-      const finish = holdRequest(state, "POST", "/comments");
-      const client = mount();
-      if (lifetime === "panel" || lifetime === "unreadable") {
-        fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
-        fill("Edit file comment", "Keep edit after posting");
-      }
-      await select(0, 7);
-      fill("File comment", "First");
-      click("Post comment");
-      if (lifetime.startsWith("new")) {
-        if (lifetime === "new-range") await select(3, 6);
-        else fill("File comment", "Newer");
-      }
-      if (lifetime === "panel") click("Hide comments");
+  it.each([
+    "panel",
+    "closed",
+    "reopened",
+    "new-body",
+    "new-range",
+    "refused",
+    "unreadable",
+    "unwritable",
+  ])("acknowledges only its submitted POST revision: %s", async (lifetime) => {
+    const draftBody = lifetime === "new-body" ? "Newer" : "First";
+    const state = await serve();
+    if (["panel", "unreadable", "unwritable"].includes(lifetime)) state.comments = [{ ...comment }];
+    state.writeStatus = lifetime === "refused" ? 403 : 200;
+    const finish = holdRequest(state, "POST", "/comments");
+    const client = mount();
+    if (lifetime === "panel" || lifetime === "unreadable") {
+      fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+      fill("Edit file comment", "Keep edit after posting");
+    }
+    await select(0, 7);
+    fill("File comment", "First");
+    const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(JSON.stringify([OWNER, "project", "file"]))}`;
+    const nativeWrite = Storage.prototype.setItem;
+    const writeFailure =
+      lifetime === "unwritable"
+        ? vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+            this: Storage,
+            entryKey,
+            value,
+          ) {
+            if (entryKey === storageKey) throw new Error("Storage write refused");
+            nativeWrite.call(this, entryKey, value);
+          })
+        : null;
+    if (lifetime === "unwritable") {
+      click("Edit comment");
+      fill("Edit file comment", "Keep edit after posting");
+    }
+    click("Post comment");
+    if (lifetime.startsWith("new")) {
+      if (lifetime === "new-range") await select(3, 6);
       else {
-        cleanup();
-        if (lifetime !== "closed") {
-          mount(undefined, client);
-          expect(await screen.findByLabelText("File comment")).toHaveValue(draftBody);
-        }
+        state.commentStatus = 403;
+        await client.invalidateQueries({ queryKey: [...key, "comments"], exact: true });
+        await screen.findByRole("alert");
+        state.commentStatus = 200;
+        click("Retry file");
+        await screen.findByLabelText("File comment");
+        fill("File comment", "Newer");
       }
-      const submitted = readProjectFileDraft("project", "file", OWNER);
-      const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(JSON.stringify([OWNER, "project", "file"]))}`;
-      const nativeRead = Storage.prototype.getItem;
-      const readFailure =
-        lifetime === "unreadable"
-          ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
-              this: Storage,
-              entryKey,
-            ) {
-              if (entryKey === storageKey) throw new Error("Storage read refused");
-              return nativeRead.call(this, entryKey);
-            })
-          : null;
-      const storedWrite = vi.spyOn(Storage.prototype, "setItem");
-      const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
-      await act(async () => finish());
-      await waitFor(() => expect(client.isMutating()).toBe(0));
-      if (lifetime === "unreadable") {
-        fill("File comment", "Still typing");
-        fill("File comment", "Still typing more");
-        expect.soft(screen.getByLabelText("File comment")).toHaveValue("Still typing more");
-        fill("Edit file comment", "Keep typing this edit");
-        click(/^Resolved/);
-        click(/^Open\s*\d*$/);
-        expect
-          .soft(screen.getByLabelText("Edit file comment"))
-          .toHaveValue("Keep typing this edit");
-      }
-      readFailure?.mockRestore();
-      if (lifetime === "unreadable") {
-        expect
-          .soft(
-            [...storedWrite.mock.calls, ...storedRemoval.mock.calls].filter(([entryKey]) =>
-              entryKey.includes(":project-file-comments:"),
-            ),
-          )
-          .toEqual([]);
-        expect
-          .soft(JSON.parse(window.sessionStorage.getItem(storageKey)!).value)
-          .toEqual(submitted);
-      }
-      if (lifetime === "closed") mount(undefined, client);
-      if (lifetime === "panel") click("Show comments");
-      expect(await screen.findByLabelText("File comment")).toHaveValue(
-        lifetime === "unreadable"
-          ? "Still typing more"
-          : lifetime.startsWith("new") || lifetime === "refused"
-            ? draftBody
-            : "",
-      );
-      if (lifetime === "unreadable") saveProjectFileDraft("project", "file", null, OWNER);
-      if (lifetime === "panel") {
-        // A retained edit keeps the draft record alive after the new comment is posted.
-        cleanup();
+    }
+    if (lifetime === "panel") click("Hide comments");
+    else if (lifetime !== "new-body") {
+      cleanup();
+      if (lifetime !== "closed") {
         mount(undefined, client);
-        expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
-          "Keep edit after posting",
-        );
-        expect(screen.getByLabelText("File comment")).toHaveValue("");
-        expect(screen.queryByRole("button", { name: "Clear selection" })).toBeNull();
+        expect(await screen.findByLabelText("File comment")).toHaveValue(draftBody);
       }
-    },
-  );
+    }
+    let submitted = readProjectFileDraft("project", "file", OWNER);
+    const nativeRead = Storage.prototype.getItem;
+    const refuseRead = function (this: Storage, entryKey: string) {
+      if (entryKey === storageKey) throw new Error("Storage read refused");
+      return nativeRead.call(this, entryKey);
+    };
+    let readFailure =
+      lifetime === "unreadable"
+        ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(refuseRead)
+        : null;
+    const storedWrite = vi.spyOn(Storage.prototype, "setItem");
+    const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
+    await act(async () => finish());
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    if (lifetime === "unreadable") {
+      expect.soft(screen.getByLabelText("File comment")).toHaveValue("");
+      readFailure?.mockRestore();
+      cleanup();
+      mount(undefined, client);
+      expect.soft(await screen.findByLabelText("File comment")).toHaveValue("");
+      submitted = JSON.parse(window.sessionStorage.getItem(storageKey)!).value;
+      readFailure = vi.spyOn(Storage.prototype, "getItem").mockImplementation(refuseRead);
+      storedWrite.mockClear();
+      storedRemoval.mockClear();
+      fill("File comment", "Still typing");
+      fill("File comment", "Still typing more");
+      expect.soft(screen.getByLabelText("File comment")).toHaveValue("Still typing more");
+      fill("Edit file comment", "Keep typing this edit");
+      click(/^Resolved/);
+      click(/^Open\s*\d*$/);
+      expect.soft(screen.getByLabelText("Edit file comment")).toHaveValue("Keep typing this edit");
+    }
+    readFailure?.mockRestore();
+    if (lifetime === "unreadable") {
+      expect
+        .soft(
+          [...storedWrite.mock.calls, ...storedRemoval.mock.calls].filter(([entryKey]) =>
+            entryKey.includes(":project-file-comments:"),
+          ),
+        )
+        .toEqual([]);
+      expect.soft(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(submitted);
+    }
+    if (lifetime === "unwritable") {
+      // A refresh restores only the persisted entry, without this window's memory copy.
+      const persisted = JSON.parse(window.sessionStorage.getItem(storageKey) ?? "null")?.value;
+      expect
+        .soft({
+          bodyAfterRefresh: persisted?.body ?? "",
+          edit: (screen.getByLabelText("Edit file comment") as HTMLTextAreaElement).value,
+        })
+        .toEqual({ bodyAfterRefresh: "", edit: "Keep edit after posting" });
+      writeFailure?.mockRestore();
+    }
+    if (lifetime === "closed") mount(undefined, client);
+    if (lifetime === "panel") click("Show comments");
+    expect(await screen.findByLabelText("File comment")).toHaveValue(
+      lifetime === "unreadable"
+        ? "Still typing more"
+        : lifetime.startsWith("new") || lifetime === "refused"
+          ? draftBody
+          : "",
+    );
+    if (lifetime === "new-body") {
+      click("Post comment");
+      await waitFor(() =>
+        expect(state.posted[1]).toMatchObject({
+          body: "Newer",
+          start_index: 0,
+          end_index: 7,
+          anchor_content: "Release",
+        }),
+      );
+    }
+    if (lifetime === "unreadable" || lifetime === "unwritable")
+      saveProjectFileDraft("project", "file", null, OWNER);
+    if (lifetime === "panel") {
+      // A retained edit keeps the draft record alive after the new comment is posted.
+      cleanup();
+      mount(undefined, client);
+      expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
+        "Keep edit after posting",
+      );
+      expect(screen.getByLabelText("File comment")).toHaveValue("");
+      expect(screen.queryByRole("button", { name: "Clear selection" })).toBeNull();
+    }
+  });
   it.each(["hidden", "reopened", "newer", "ABA"])(
     "acknowledges a successful edit after its card unmounts: %s",
     async (lifetime) => {

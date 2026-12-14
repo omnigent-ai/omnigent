@@ -21,6 +21,8 @@ export type ProjectFileDraft = z.infer<typeof schema>;
 const drafts = createWindowDrafts({ namespace: "project-file-comments", schema });
 // Keep this window's revisions usable while sessionStorage refuses reads or writes.
 const memoryDrafts = new Map<string, ProjectFileDraft | null>();
+// Only these cached revisions still need to be written after storage recovers.
+const unstoredDrafts = new Set<string>();
 const acknowledgements = new Map<
   string,
   Set<(revision: string | undefined, draft: ProjectFileDraft, commentId?: string) => boolean>
@@ -38,14 +40,24 @@ export function readProjectFileDraft(
 ): ProjectFileDraft | null {
   if (owner === SIGNED_OUT_DRAFT_OWNER) return null;
   const id = key(projectId, fileId, owner);
-  if (memoryDrafts.has(id) && !onReadError) return memoryDrafts.get(id) ?? null;
+  let readFailed = false;
   const stored =
     drafts
       .loadAll((failed) => {
-        if (failed === undefined || failed === id) onReadError?.();
+        if (failed === undefined || failed === id) {
+          readFailed = true;
+          onReadError?.();
+        }
       })
       .find((draft) => draft.key === id)?.value ?? null;
-  return memoryDrafts.has(id) ? (memoryDrafts.get(id) ?? null) : stored;
+  if (readFailed) return memoryDrafts.get(id) ?? null;
+  if (unstoredDrafts.has(id)) {
+    const current = memoryDrafts.get(id) ?? null;
+    saveProjectFileDraft(projectId, fileId, current, owner);
+    return current;
+  }
+  memoryDrafts.set(id, stored);
+  return stored;
 }
 
 export function saveProjectFileDraft(
@@ -57,8 +69,12 @@ export function saveProjectFileDraft(
   if (owner === SIGNED_OUT_DRAFT_OWNER) return;
   const id = key(projectId, fileId, owner);
   const outcome = drafts.save(id, value);
-  if (outcome !== "saved") memoryDrafts.set(id, value);
-  else memoryDrafts.delete(id);
+  memoryDrafts.set(id, value);
+  if (outcome === "saved") unstoredDrafts.delete(id);
+  else {
+    unstoredDrafts.add(id);
+    drafts.save(id, null);
+  }
 }
 
 /** Update one unsent form without erasing another form on the same document. */
@@ -104,8 +120,10 @@ export function updateProjectFileDraft(
     }
   }
   const retained = next.body || Object.keys(next.edits).length ? next : null;
-  if (readFailed) memoryDrafts.set(draftKey, retained);
-  else saveProjectFileDraft(projectId, fileId, retained, owner);
+  if (readFailed) {
+    memoryDrafts.set(draftKey, retained);
+    unstoredDrafts.add(draftKey);
+  } else saveProjectFileDraft(projectId, fileId, retained, owner);
   return next;
 }
 
