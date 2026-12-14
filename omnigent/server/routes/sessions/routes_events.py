@@ -2270,13 +2270,17 @@ def register_events_routes(
                 raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
 
         async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
-            """Set the Lead up for a forward, refusing the forward if that fails."""
+            """Ready the Lead for a forward, refusing the forward if that fails."""
             try:
                 return await attempt
             except WrongReplicaError:
                 raise  # The sender re-addresses the replica that holds the host.
             except OmnigentError as error:
-                if error.http_status >= 500 or error.code == ErrorCode.SESSION_AGENT_MISSING:
+                # A conflict here is a runtime that can't restore the Lead's files.
+                if error.http_status >= 500 or error.code in (
+                    ErrorCode.SESSION_AGENT_MISSING,
+                    ErrorCode.CONFLICT,
+                ):
                     await refuse_forwarding_unavailable()
                 raise
             except Exception:
@@ -4606,20 +4610,22 @@ def register_events_routes(
             if attachment is not None:
                 from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENT_DELIVERY
 
-                await asyncio.to_thread(
-                    require_filesystem_attachment_runtime,
-                    host_id=conv.host_id,
-                    runner_id=conv.runner_id,
-                    host_registry=getattr(request.app.state, "host_registry", None),
-                    tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
-                    runner_router=runner_router,
-                    # Retained files only need restoring; files sent now must
-                    # also reach the harness as files.
-                    capability=(
-                        CAP_FILESYSTEM_ATTACHMENT_DELIVERY
-                        if outgoing_needs_delivery_capability
-                        else None
-                    ),
+                await unless_forward_unavailable(
+                    asyncio.to_thread(
+                        require_filesystem_attachment_runtime,
+                        host_id=conv.host_id,
+                        runner_id=conv.runner_id,
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                        tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
+                        runner_router=runner_router,
+                        # Retained files only need restoring; files sent now must
+                        # also reach the harness as files.
+                        capability=(
+                            CAP_FILESYSTEM_ATTACHMENT_DELIVERY
+                            if outgoing_needs_delivery_capability
+                            else None
+                        ),
+                    )
                 )
         native_terminal_ready = False
         initializer = getattr(request.app.state, "runner_session_initializer", None)

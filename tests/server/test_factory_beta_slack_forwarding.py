@@ -1105,7 +1105,15 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "lead",
-    ["idle", "starting", "relay-fails", "agent-removed", "archived", "runner-not-connected"],
+    [
+        "idle",
+        "starting",
+        "relay-fails",
+        "agent-removed",
+        "older-runtime",
+        "archived",
+        "runner-not-connected",
+    ],
 )
 async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     manager: Any, monkeypatch: pytest.MonkeyPatch, lead: str
@@ -1132,6 +1140,19 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 0.2)
     if lead == "starting":
         env.conversations.set_labels(env.router, {STARTUP_LABEL: "pending"})
+    elif lead == "older-runtime":
+        from omnigent.entities import MessageData, NewConversationItem
+        from tests.server.helpers import register_test_runner
+
+        # The Lead kept an archive its connected runner is too old to restore.
+        archive = env.factory.file_store.create("data.zip", 4, session_id=env.router)
+        content = [{"type": "input_file", "file_id": archive.id}]
+        item = NewConversationItem(
+            type="message", response_id="resp-1", data=MessageData(role="user", content=content)
+        )
+        env.conversations.append(env.router, [item])
+        env.conversations.set_host_id(env.router, None)
+        register_test_runner(env.app, "lead-runner", capabilities=[])
     elif lead == "archived":
         env.conversations.update_conversation(env.router, archived=True)
     elif lead == "runner-not-connected":
@@ -1165,6 +1186,6 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
         assert audit[-1].payload["action"] == "forwarding_refused"
         transcript = [item.model_dump() for item in env.conversations.list_items(env.router).data]
         assert not env.conversations.list_pending_inputs(env.router) and not launched
-        assert "Please investigate." not in json.dumps([transcript, sent])
+        assert "Please investigate." not in json.dumps([transcript, sent], default=str)
     finally:
         await runner.aclose()
