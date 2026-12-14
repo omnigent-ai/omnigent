@@ -1081,6 +1081,7 @@ def create_scheduled_tasks_router(
         permission_mode: str | None,
         execution_target: str = "connected_host",
         project_id: str | None = None,
+        project_assigned: bool = True,
         authorized_projects: set[str],
         continues_session: bool = False,
         joins_session_sandbox: bool = False,
@@ -1136,10 +1137,17 @@ def create_scheduled_tasks_router(
             target = sandbox_config.default
             if sandbox_config.factory_allowed_providers is not None:
                 factory_active = False
+                project = None
                 if project_id is not None:
-                    project = await _owned_project(_project_owner(owner), project_id)
-                    project_id = project.id
-                    authorized_projects.add(project_id)
+                    try:
+                        project = await _owned_project(_project_owner(owner), project_id)
+                    except OmnigentError:
+                        # A stored reference to a since-deleted project leaves the task unfiled.
+                        if project_assigned:
+                            raise
+                    project_id = project.id if project is not None else None
+                if project is not None:
+                    authorized_projects.add(project.id)
                     factory = getattr(request.app.state, "factory", None)
                     factory_active = (
                         factory is not None
@@ -3056,6 +3064,7 @@ def create_scheduled_tasks_router(
                 permission_mode=None,
                 execution_target=target_execution,
                 project_id=fields.get("project_id", existing.project_id),
+                project_assigned="project_id" in fields,
                 authorized_projects=authorized_projects,
                 continues_session=continues_session,
                 joins_session_sandbox=keeps_session_sandbox,
