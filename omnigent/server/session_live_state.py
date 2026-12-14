@@ -45,7 +45,7 @@ import functools
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -63,6 +63,11 @@ if TYPE_CHECKING:
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
+
+# The session's latest turn failure, as the status relay records it (see
+# ``omnigent.server.routes._sessions.common``, too heavy to import here).
+_LAST_TASK_ERROR_CODE_LABEL_KEY = "omnigent.last_task_error_code"
+_LAST_TASK_ERROR_MESSAGE_LABEL_KEY = "omnigent.last_task_error_message"
 
 # Statuses the live-status codec can encode. Derived from the codec's own
 # map so the two never drift. ``SessionStatusEvent.status`` additionally
@@ -398,42 +403,125 @@ def persist_scheduled_run_completion(
         return
 
     def _transition() -> None:
-        run = store.get_running_run_by_conversation(conversation_id)
-        if run is None:
-            # Not a scheduled fire, or its run is already terminal — nothing to
-            # do. This is the common case (interactive sessions).
-            return
-        if (
-            run_status == "succeeded"
-            and not turn_completed
-            and not _agent_worked_on_run(conversation_id, run.id)
-        ):
-            # The agent hasn't started on the run's prompt, so this idle isn't its end.
-            return
-        store.update_run(
-            run.id,
-            status=run_status,
-            finished_at=int(time.time()),
-            error=error,
+        _complete_running_run(
+            store,
+            conversation_id,
+            run_status,
+            turn_completed=turn_completed,
             error_code=error_code,
+            error=error,
         )
 
     submit("scheduled_run_completion", _transition)
 
 
-def _agent_worked_on_run(conversation_id: str, run_id: str) -> bool:
-    """Read durable activity evidence that bookkeeping cannot push out of a page."""
+def settle_scheduled_run_if_turn_ended(conversation_id: str) -> Future[Any] | None:
+    """Apply a completion that arrived before the fire recorded its run as ``running``.
+
+    A fire records its run ``running`` only after the prompt is sent. A turn that
+    ends sooner reaches :func:`persist_scheduled_run_completion` while the run is
+    still ``starting``, where it matches no ``running`` run and is dropped. The fire
+    calls this once its ``running`` write has committed: it reads the session's
+    persisted live status and, if the turn has already ended, settles the run by
+    the same rule the hook applies.
+
+    Either the hook sees the ``running`` run or this sees the terminal status.
+    The hook's lookup runs after its ``live_status`` write (same ordered worker),
+    so a lookup that missed the ``running`` run means that write had committed
+    before the run was recorded, and this read sees it. Both settle through a
+    conditional ``WHERE status = running`` update, so the run changes at most
+    once. One conversation read when the turn is still going, the common case.
+
+    :param conversation_id: The fired session, e.g. ``"conv_abc123"``.
+    :returns: Future of the check on the ordered worker, or ``None`` when the
+        completion hook is not wired.
+    """
+    store = _scheduled_task_store
     conversations = _store
-    if conversations is None:
-        return True
-    conversation = conversations.get_conversation(conversation_id)
+    if store is None or conversations is None:
+        return None
+
+    def _settle() -> None:
+        conversation = conversations.get_conversation(conversation_id)
+        if conversation is None:
+            return
+        if conversation.live_status == "failed":
+            labels = conversation.labels or {}
+            _complete_running_run(
+                store,
+                conversation_id,
+                "failed",
+                error_code=labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY),
+                error=labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY),
+            )
+        elif conversation.live_status == "idle" and _labels_allow_run_activity(
+            conversation.labels or {}
+        ):
+            _complete_running_run(store, conversation_id, "succeeded", conversation=conversation)
+
+    return submit("scheduled_run_settle_after_start", _settle)
+
+
+def _complete_running_run(
+    store: ScheduledTaskStore,
+    conversation_id: str,
+    run_status: str,
+    *,
+    turn_completed: bool = False,
+    error_code: str | None = None,
+    error: str | None = None,
+    conversation: Any = None,
+) -> None:
+    """Settle the session's ``running`` run, if it has one; see the completion hook.
+
+    :param conversation: The session as already read, to skip re-reading it for
+        the activity check; ``None`` reads it.
+    """
+    run = store.get_running_run_by_conversation(conversation_id)
+    if run is None:
+        # Not a scheduled fire, or its run is already terminal — nothing to
+        # do. This is the common case (interactive sessions).
+        return
+    if (
+        run_status == "succeeded"
+        and not turn_completed
+        and not _agent_worked_on_run(conversation_id, run.id, conversation)
+    ):
+        # The agent hasn't started on the run's prompt, so this idle isn't its end.
+        return
+    store.update_run(
+        run.id,
+        status=run_status,
+        finished_at=int(time.time()),
+        error=error,
+        error_code=error_code,
+    )
+
+
+def _agent_worked_on_run(conversation_id: str, run_id: str, conversation: Any = None) -> bool:
+    """Read durable activity evidence that bookkeeping cannot push out of a page."""
     if conversation is None:
-        return False
+        conversations = _store
+        if conversations is None:
+            return True
+        conversation = conversations.get_conversation(conversation_id)
+        if conversation is None:
+            return False
     # Runs launched before run labels existed retain their idle-completion behavior.
     return (
         SCHEDULED_TASK_RUN_LABEL_KEY not in conversation.labels
         or conversation.labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == run_id
     )
+
+
+def _labels_allow_run_activity(labels: Mapping[str, str]) -> bool:
+    """Whether the session's labels could show its current run's agent at work.
+
+    Checked before the run lookup, so an idle session whose agent has not yet
+    written for its run costs no second read.
+    """
+    run_id = labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+    return run_id is None or labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == run_id
 
 
 def persist_pending_count(conversation_id: str, count: int) -> None:

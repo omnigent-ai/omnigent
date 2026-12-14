@@ -1076,3 +1076,110 @@ async def test_liveness_pass_zeroes_pending_count_for_offline_runner() -> None:
         (False, 0, False, None),
         (True, 3, True, "permission prompt"),
     ]
+
+
+class _SessionRowStore(_RecordingStore):
+    """A conversation store whose session rows carry a persisted live status."""
+
+    def __init__(self, live_status: str | None, labels: dict[str, str]) -> None:
+        super().__init__()
+        self.live_status = live_status
+        self.labels["conv_1"] = labels
+        self.reads = 0
+
+    def get_conversation(self, conversation_id: str) -> SimpleNamespace | None:
+        self.reads += 1
+        if conversation_id not in self.labels:
+            return None
+        return SimpleNamespace(live_status=self.live_status, labels=self.labels[conversation_id])
+
+
+_RUN_WORKED = {SCHEDULED_TASK_RUN_LABEL_KEY: "run_1", SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "run_1"}
+
+
+def _settle(conversations: _RecordingStore, sched: _FakeScheduledTaskStore) -> None:
+    session_live_state.configure(conversations, sched)  # type: ignore[arg-type]
+    try:
+        future = session_live_state.settle_scheduled_run_if_turn_ended("conv_1")
+        assert future is not None
+        future.result(timeout=10)
+    finally:
+        session_live_state.configure(None)
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [pytest.param(_RUN_WORKED, id="agent-worked"), pytest.param({}, id="legacy-run")],
+)
+def test_a_turn_that_ended_before_its_run_was_recorded_running_settles_it(
+    labels: dict[str, str],
+) -> None:
+    """The hook found no running run at the turn's end, so the fire's re-check settles it."""
+    sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
+    conversations = _SessionRowStore("idle", labels)
+    _settle(conversations, sched)
+    assert sched.update_calls == [("run_1", "succeeded", None, None)]
+    # The session read for the status also answers the activity check.
+    assert conversations.reads == 1
+
+
+def test_a_turn_that_failed_before_its_run_was_recorded_running_fails_it() -> None:
+    """A failure recorded before the run was ``running`` fails it, with the session's error."""
+    sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
+    conversations = _SessionRowStore(
+        "failed",
+        {
+            **_RUN_WORKED,
+            "omnigent.last_task_error_code": "runner_disconnected",
+            "omnigent.last_task_error_message": "dropped",
+        },
+    )
+    _settle(conversations, sched)
+    assert sched.update_calls == [("run_1", "failed", "dropped", "runner_disconnected")]
+
+
+@pytest.mark.parametrize(
+    ("live_status", "labels"),
+    [
+        # The common case: the turn is still going when the run is recorded.
+        pytest.param("running", _RUN_WORKED, id="turn-running"),
+        pytest.param("waiting", _RUN_WORKED, id="turn-waiting"),
+        pytest.param(None, {}, id="no-status-yet"),
+        # Claude Code reports idle while it starts, before its agent writes anything.
+        pytest.param(
+            "idle", {SCHEDULED_TASK_RUN_LABEL_KEY: "run_1"}, id="idle-before-the-agent-worked"
+        ),
+        pytest.param(
+            "idle",
+            {SCHEDULED_TASK_RUN_LABEL_KEY: "run_1", SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "run_0"},
+            id="idle-with-an-earlier-runs-activity",
+        ),
+    ],
+)
+def test_a_run_whose_turn_has_not_ended_is_left_running_after_one_read(
+    live_status: str | None, labels: dict[str, str]
+) -> None:
+    """Only the session read runs when the turn is still going: no run lookup or write."""
+    sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
+    conversations = _SessionRowStore(live_status, labels)
+    _settle(conversations, sched)
+    assert conversations.reads == 1
+    assert sched.lookup_calls == []
+    assert sched.update_calls == []
+
+
+def test_the_re_check_leaves_a_run_the_hook_already_settled() -> None:
+    """When the hook settled the run first, the re-check finds no running run to change."""
+    sched = _FakeScheduledTaskStore({})
+    _settle(_SessionRowStore("idle", _RUN_WORKED), sched)
+    assert sched.lookup_calls == ["conv_1"]
+    assert sched.update_calls == []
+
+
+def test_the_re_check_is_off_without_the_completion_hook() -> None:
+    """Without a scheduled-task store wired, there is no hook to make up for."""
+    session_live_state.configure(_SessionRowStore("idle", _RUN_WORKED))  # type: ignore[arg-type]
+    try:
+        assert session_live_state.settle_scheduled_run_if_turn_ended("conv_1") is None
+    finally:
+        session_live_state.configure(None)

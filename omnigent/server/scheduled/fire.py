@@ -105,6 +105,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
 )
 from omnigent.scheduled_context import current_scheduled_run
+from omnigent.server import session_live_state
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -1289,6 +1290,8 @@ async def _run_fire_for_task(
         )
     else:
         await recorder.finish("running", conversation_id=conv.id)
+        # A turn that ended before this write found no running run to settle.
+        session_live_state.settle_scheduled_run_if_turn_ended(conv.id)
     _logger.info("scheduled fire: task %s fired session %s", task.id, conv.id)
 
 
@@ -3857,6 +3860,7 @@ class _ClaimedRunRecorder:
     ) -> None:
         if start is None:
             await self.finish("running", conversation_id=conv.id)
+            session_live_state.settle_scheduled_run_if_turn_ended(conv.id)
             return
         await self.check()
         # The sandbox registers under the run's host ID, so host-ID routing sends
@@ -3911,6 +3915,9 @@ class _ClaimedRunRecorder:
             await _fail_running_run(
                 self._deps, conv.id, error, _STAGED_LAUNCH_ERRORS.after_binding
             )
+            return
+        # Likewise a bound sandbox's turn can end first, finding no running run to settle.
+        session_live_state.settle_scheduled_run_if_turn_ended(conv.id)
 
     async def _fail_saved_prompt(
         self, conversation_id: str, reason: str | Callable[[], Awaitable[str]]
