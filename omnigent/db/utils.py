@@ -1712,6 +1712,26 @@ def delete_fts_by_conversation_ids(session: Session, conv_ids: list[str]) -> Non
         )
 
 
+def delete_fts_by_item_ids(session: Session, item_ids: list[str]) -> None:
+    """
+    Remove the FTS rows of the given items in a single query.
+
+    No-op when ``item_ids`` is empty or the dialect lacks FTS5.
+
+    :param session: An active SQLAlchemy session.
+    :param item_ids: Item IDs whose FTS rows should be removed.
+    """
+    if not item_ids:
+        return
+    if session.bind and _supports_fts5(session.bind.dialect.name):
+        placeholders = ", ".join(f":iid{i}" for i in range(len(item_ids)))
+        params = {f"iid{i}": iid for i, iid in enumerate(item_ids)}
+        session.execute(
+            text(f"DELETE FROM {_FTS_TABLE} WHERE item_id IN ({placeholders})"),
+            params,
+        )
+
+
 # ── Search text extraction ─────────────────────────────
 
 

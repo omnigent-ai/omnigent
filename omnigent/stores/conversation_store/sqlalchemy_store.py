@@ -84,6 +84,7 @@ from omnigent.db.utils import (
     _supports_fts5,
     build_search_snippet,
     delete_fts_by_conversation_ids,
+    delete_fts_by_item_ids,
     ensure_fts_table,
     extract_search_text,
     generate_conversation_id,
@@ -232,6 +233,9 @@ _DELETE_LABEL_BATCH_SIZE = 100
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
+# A failed fork's copied items are removed this many per transaction, up to a budget.
+_DISCARD_FORK_ITEM_BATCH_SIZE = 200
+_DISCARD_FORK_MAX_ITEM_BATCHES = 500
 _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
@@ -2030,25 +2034,46 @@ class SqlAlchemyConversationStore(ConversationStore):
             pass
 
     def _discard_unpublished_fork(self, conversation_id: str) -> None:
-        """Undo a fork whose conversation committed but whose metadata write failed."""
+        """Undo a fork whose conversation committed but whose metadata write failed.
 
-        def write(session: Session) -> None:
-            delete_fts_by_conversation_ids(session, [conversation_id])
-            for model in (SqlConversationItem, SqlConversationLabel):
-                session.execute(
-                    delete(model).where(
-                        model.workspace_id == current_workspace_id(),
-                        model.conversation_id == conversation_id,
+        Items go in bounded batches, one transaction each, then the labels and the
+        conversation row, then the staged journal.
+
+        :raises RuntimeError: When the items outlast the cleanup budget; the fork stays.
+        """
+
+        def delete_items(session: Session) -> bool:
+            item_ids = list(
+                session.scalars(
+                    select(SqlConversationItem.id)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
                     )
-                )
-            session.execute(
-                delete(SqlConversation).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id == conversation_id,
+                    .order_by(SqlConversationItem.id)
+                    .limit(_DISCARD_FORK_ITEM_BATCH_SIZE)
                 )
             )
+            if not item_ids:
+                return False
+            delete_fts_by_item_ids(session, item_ids)
+            session.execute(
+                delete(SqlConversationItem).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id.in_(item_ids),
+                )
+            )
+            return True
 
-        run_write_transaction(self._conv_session_immediate, "discard_unpublished_fork", write)
+        for _ in range(_DISCARD_FORK_MAX_ITEM_BATCHES):
+            if not run_write_transaction(
+                self._conv_session_immediate, "discard_unpublished_fork_items", delete_items
+            ):
+                break
+        else:
+            raise RuntimeError(f"unpublished fork {conversation_id} outlasted its cleanup budget")
+        self._discard_unbound_conversation(conversation_id)
         discard_fork_journal(self._session_immediate, conversation_id)
 
     def get_conversation(
