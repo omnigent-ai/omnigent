@@ -7277,10 +7277,8 @@ function ConversationRowImpl({
   const isProvisionalLabel =
     pendingTitle === null && conversation.title == null && optimisticTitle !== undefined;
   const hasDraft = useHasSessionDraft(conversation.id);
-  const { sessionState, unread, hasUnseenMessages, isMuted } = useSessionIndicatorState(
-    conversation,
-    isActive,
-  );
+  const { sessionState, unread, hasUnseenMessages, isMuted, isIdleStopped } =
+    useSessionIndicatorState(conversation, isActive);
   const canMarkUnread = !unread;
   // Drafts share the row's trailing indicator slot, but the active session's
   // composer already makes its draft visible. Live session state wins while
@@ -7536,7 +7534,7 @@ function ConversationRowImpl({
             (conversation.nested_draft_source_id ||
               conversation.project_draft_name !== undefined) &&
               "italic",
-            isMuted && "text-muted-foreground",
+            (isMuted || isIdleStopped) && "text-muted-foreground",
           )}
         >
           {label}

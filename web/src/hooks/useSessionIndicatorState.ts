@@ -3,9 +3,11 @@
 import { useMemo } from "react";
 
 import type { Conversation } from "@/hooks/useConversations";
+import { isSessionIdleStopped, markRunnerOnline } from "@/hooks/sessionIdleStopped";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { type SessionState, withUnreadState } from "@/hooks/useSessionState";
 import { useConversationReadState } from "@/hooks/useUnseenConversations";
+import { useHasSessionDraft } from "@/lib/sessionDrafts";
 import { isConversationMuted, showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
 import { useChatStore } from "@/store/chatStore";
 
@@ -17,6 +19,8 @@ export interface SessionIndicatorState {
   /** Whether the new-messages dot shows: unread and not muted. */
   hasUnseenMessages: boolean;
   isMuted: boolean;
+  /** Whether the row reads as the muted session style because its agent stopped after being idle. */
+  isIdleStopped: boolean;
 }
 
 /**
@@ -75,5 +79,17 @@ export function useSessionIndicatorState(
   ) {
     sessionState = { kind: "starting" };
   }
-  return { sessionState, unread, hasUnseenMessages, isMuted };
+  // The agent stopped after being idle. Ranked below every other state, the
+  // mute marker, and the draft pencil: when anything else claims the trailing
+  // slot, it already tells the more urgent story. A muted row is already
+  // visually set apart, and its unread dot stays hidden, so the mute wins.
+  if (conversation.runner_online === true) markRunnerOnline(conversation.id);
+  const hasDraft = useHasSessionDraft(conversation.id);
+  const isIdleStopped =
+    sessionState === null && !isMuted && !hasDraft && isSessionIdleStopped(conversation);
+  if (isIdleStopped) {
+    // A read-only viewer (level 1) can't send the message that restarts it.
+    sessionState = { kind: "idle_stopped", canRestart: conversation.permission_level !== 1 };
+  }
+  return { sessionState, unread, hasUnseenMessages, isMuted, isIdleStopped };
 }

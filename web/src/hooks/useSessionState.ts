@@ -25,7 +25,12 @@ export type SessionState =
   // being created before the server confirms `running`. Not derivable from a
   // conversation row (it reads the chat store), so `getSessionState` never
   // returns it; the sidebar row folds it in for the bound session only.
-  | { kind: "starting" };
+  | { kind: "starting" }
+  // The runner stopped after the idle timeout while the host is still up: the
+  // next message relaunches it. Not derived in `getSessionState` (which reads
+  // no liveness) — `useSessionIndicatorState` folds it in from the row's
+  // `runner_online`/`host_online`, ranked below every other state.
+  | { kind: "idle_stopped"; canRestart: boolean };
 
 export function getSessionState(
   conversation:
