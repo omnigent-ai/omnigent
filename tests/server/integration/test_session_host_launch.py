@@ -2013,11 +2013,13 @@ async def test_stop_on_an_idle_session_succeeds_while_its_host_is_offline(
         else:
             assert response.status_code == 503, response.text
             assert response.json()["error"]["code"] == "runner_unavailable"
-        expected = _OFFLINE_STOP_STATEMENTS
-        # A pending approval or background work on the session itself is seen without a read.
-        if features and waiting is None:
-            expected += _RUNNER_SESSIONS_PAGE + (_SUCCESSFUL_STOP_TAIL if accepted else 0)
-        assert len(statements) == expected, statements
+        # The counts include SQLite's connection PRAGMAs; other engines keep the behavior checks.
+        if db_uri.startswith("sqlite"):
+            expected = _OFFLINE_STOP_STATEMENTS
+            # A pending approval or background work on the session itself is seen without a read.
+            if features and waiting is None:
+                expected += _RUNNER_SESSIONS_PAGE + (_SUCCESSFUL_STOP_TAIL if accepted else 0)
+            assert len(statements) == expected, statements
     finally:
         routes_events._interrupt_fenced_sessions.discard(session["id"])
 
