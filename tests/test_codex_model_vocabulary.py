@@ -8,6 +8,7 @@ from omnigent.models.codex_model_vocabulary import (
     EXTENDED_CATALOG_MODELS,
     EXTENDED_MODEL_DEFAULT_EFFORT,
     EXTENDED_MODEL_EFFORTS,
+    bare_model_id,
     clamp_spawn_effort,
     codex_reachable_model_slug,
     codex_spawn_model,
@@ -112,6 +113,44 @@ def test_comparable_model_id_folds_prefix_dots_and_case() -> None:
     assert comparable_model_id("Databricks-GPT-5-6-Sol[1M]") == "gpt-5-6-sol"
 
 
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # A workspace whose model services live in a Unity Catalog schema
+        # other than system.ai lists the model under its full three-part
+        # name, so the catalog and schema fold away like system.ai does.
+        ("my_catalog.default.glm-5-3", "glm-5-3"),
+        ("MAIN.DEFAULT.GLM-5-3", "glm-5-3"),
+        # The system route is itself a three-part name, spelled either way.
+        ("system.ai.glm-5-2", "glm-5-2"),
+        ("glm-5-2", "glm-5-2"),
+        # Codex's own slugs keep their dotted version: the leading segments
+        # carry a hyphen, so they are never catalog/schema identifiers.
+        ("gpt-5.6-luna", "gpt-5.6-luna"),
+        ("gpt-5.4-mini", "gpt-5.4-mini"),
+        # Vendor and marker spellings pass through untouched.
+        ("openai/gpt-4o", "openai/gpt-4o"),
+        ("claude-opus-4-8[1m]", "claude-opus-4-8"),
+        ("databricks-glm-5-2", "glm-5-2"),
+        # Two segments name no schema-qualified model, so nothing folds.
+        ("my_catalog.glm-5-3", "my_catalog.glm-5-3"),
+        ("", ""),
+    ],
+)
+def test_bare_model_id_folds_a_catalog_schema_prefix(model: str, expected: str) -> None:
+    assert bare_model_id(model) == expected
+
+
+def test_a_three_part_name_and_its_route_spelling_compare_equal() -> None:
+    """Either spelling of the same served model must resolve onto the other."""
+    for spellings in (
+        ("system.ai.glm-5-3", "my_catalog.default.glm-5-3", "glm-5-3"),
+        ("databricks-gpt-5-6-luna", "gpt-5.6-luna", "my_catalog.models.gpt-5-6-luna"),
+    ):
+        folded = {comparable_model_id(spelling) for spelling in spellings}
+        assert len(folded) == 1
+
+
 def test_catalog_id_translates_to_the_codex_slug() -> None:
     assert codex_reachable_model_slug("databricks-gpt-5-6-luna", _CATALOG) == "gpt-5.6-luna"
     assert codex_reachable_model_slug("databricks-gpt-5-6-sol", _CATALOG) == "gpt-5.6-sol"
@@ -126,6 +165,33 @@ def test_an_extended_catalog_id_is_already_the_slug() -> None:
     """glm is listed under its catalog spelling, so it must survive intact."""
     assert codex_reachable_model_slug("system.ai.glm-5-2", _CATALOG) == "system.ai.glm-5-2"
     assert codex_reachable_model_slug("glm-5-2", _CATALOG) == "system.ai.glm-5-2"
+
+
+# A workspace whose model services live in a Unity Catalog schema other than
+# system.ai: model/list spells every model with its full three-part name.
+_UNITY_CATALOG: list[dict[str, object]] = [
+    {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"},
+    {"id": "my_catalog.default.kimi-k3", "model": "my_catalog.default.kimi-k3"},
+]
+
+
+def test_a_three_part_row_matches_a_pick_in_route_spelling() -> None:
+    """The row's own slug is what launches; only the pick's spelling varies."""
+    assert codex_reachable_model_slug("system.ai.glm-5-3", _UNITY_CATALOG) == (
+        "my_catalog.default.glm-5-3"
+    )
+    assert codex_reachable_model_slug("databricks-glm-5-3", _UNITY_CATALOG) == (
+        "my_catalog.default.glm-5-3"
+    )
+    assert codex_reachable_model_slug("glm-5-3", _UNITY_CATALOG) == ("my_catalog.default.glm-5-3")
+    assert codex_reachable_model_slug("my_catalog.default.glm-5-3", _UNITY_CATALOG) == (
+        "my_catalog.default.glm-5-3"
+    )
+
+
+def test_a_three_part_row_does_not_match_a_differently_named_model() -> None:
+    """A bare id the list genuinely lacks stays a decline, not a loose match."""
+    assert codex_reachable_model_slug("system.ai.kimi-k3-1-pro", _UNITY_CATALOG) is None
 
 
 def test_an_id_no_row_names_is_not_reachable() -> None:

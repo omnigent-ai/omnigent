@@ -28,7 +28,10 @@ sending a value the CLI drops.
 vocabulary authority: the live ``model/list`` response IS the mapping, so
 :func:`codex_reachable_model_slug` hardcodes no model id. Extended-catalog
 rows (``system.ai.glm-5-2``) are listed under the catalog spelling, so they
-translate to themselves.
+translate to themselves; a workspace whose model services live in a Unity
+Catalog schema other than system.ai lists the same model under its full
+three-part name (``<catalog>.<schema>.<id>``), which folds onto the same bare
+id (:func:`bare_model_id`).
 
 An id no row matches is not reachable from this pane, and the function returns
 ``None`` rather than the id: the routing decision comes from a server-side
@@ -57,6 +60,35 @@ from typing import Any
 #: endpoint's ``databricks-``; the extended catalog's ids are spelled with it.
 _MODEL_ROUTE_PREFIX = "system.ai."
 _CATALOG_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
+
+#: One leading segment of a Unity Catalog three-part name: catalog and schema
+#: identifiers are plain (letters, digits, underscore — no hyphen, no dot), so
+#: codex's own slugs (``gpt-5.6-luna``) and vendor ids (``openai/gpt-4o``)
+#: never qualify. Same shape as the executor's
+#: ``_UNITY_CATALOG_MODEL_RE``, which aliases these ids in codex's catalog.
+_CATALOG_SCHEMA_SEGMENT_RE = re.compile(r"[a-z0-9_]+")
+
+
+def _strip_catalog_schema_prefix(bare: str) -> str:
+    """Drop a leading ``<catalog>.<schema>.`` from a bare model id.
+
+    A workspace whose model services live in a Unity Catalog schema other than
+    system.ai lists the same model under its full three-part name, so
+    ``my_catalog.default.glm-5-3`` and ``system.ai.glm-5-3`` name one model.
+    Only two plain identifier segments qualify: anything else (a codex slug,
+    a two-segment id, a segment with a hyphen) is returned unchanged.
+
+    :param bare: A lower-cased id with the catalog prefix already stripped.
+    :returns: The id without its leading catalog and schema, when it has both.
+    """
+    catalog, dot, rest = bare.partition(".")
+    if not dot or _CATALOG_SCHEMA_SEGMENT_RE.fullmatch(catalog) is None:
+        return bare
+    schema, dot, model_id = rest.partition(".")
+    if not dot or _CATALOG_SCHEMA_SEGMENT_RE.fullmatch(schema) is None or not model_id:
+        return bare
+    return model_id
+
 
 #: A bare gpt id, split into family, major, optional minor, and optional
 #: tier — ``gpt-5-6-luna`` → ``("gpt", "5", "6", "luna")``. Codex dots the
@@ -92,13 +124,16 @@ def bare_model_id(model: str) -> str:
     :param model: Any model id, e.g. ``"databricks-gpt-5-6-luna"``.
     :returns: The bare id, e.g. ``"gpt-5-6-luna"``. A codex slug keeps its
         dotted version (``"gpt-5.6-luna"``); use :func:`comparable_model_id`
-        to fold the two spellings together.
+        to fold the two spellings together. A Unity Catalog three-part name
+        keeps only its model id (``"my_catalog.default.glm-5-3"`` →
+        ``"glm-5-3"``), the same fold either side of a ``system.ai.`` route
+        applies.
     """
     bare = model.strip().lower().removesuffix("[1m]")
     for prefix in _CATALOG_PREFIXES:
         if bare.startswith(prefix):
-            return bare[len(prefix) :]
-    return bare
+            return _strip_catalog_schema_prefix(bare[len(prefix) :])
+    return _strip_catalog_schema_prefix(bare)
 
 
 def comparable_model_id(model: str) -> str:
@@ -110,7 +145,8 @@ def comparable_model_id(model: str) -> str:
     catalog rule.
 
     :param model: Any model id, catalog or codex spelling.
-    :returns: The comparable bare id, e.g. ``"gpt-5-6-luna"``.
+    :returns: The comparable bare id, e.g. ``"gpt-5-6-luna"``; a Unity
+        Catalog three-part name compares on its model id alone.
     """
     return bare_model_id(model).replace(".", "-")
 
