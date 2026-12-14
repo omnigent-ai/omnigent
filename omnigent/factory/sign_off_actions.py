@@ -161,10 +161,18 @@ def approve_sign_off(
                 "This sign-off action is unavailable", code=ErrorCode.INVALID_INPUT
             )
         view = _view(current, ticket)
-        if snapshot != view["snapshot"] or key not in {item["key"] for item in view["pending"]}:
+        requirement = next((item for item in view["pending"] if item["key"] == key), None)
+        if snapshot != view["snapshot"] or requirement is None:
             raise OmnigentError(
                 "The ticket or its requirements changed; reload before signing off",
                 code=ErrorCode.CONFLICT,
+            )
+        if requirement["action"] != "approve":
+            raise OmnigentError(
+                requirement["unavailable_reason"] or "This sign-off action is unavailable",
+                code=ErrorCode.FORBIDDEN
+                if not requirement["eligible"]
+                else ErrorCode.INVALID_INPUT,
             )
         settled = tickets._settle(
             current,

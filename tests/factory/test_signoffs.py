@@ -792,6 +792,16 @@ def test_sign_off_policy_fallback_and_new_default_requirement(
         project_id, actor_user_id=OWNER, changes={"work_rules": rules}
     )
     assert project is not None
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(
+        factory, owner, title="Default push gate", labels=[{"key": "kind", "value": "feature"}]
+    )["id"]
+    view = sign_off_actions.get_sign_offs(factory, owner, ticket)
+    assert view["pending"][0]["key"] == "push-ok" and view["pending"][0]["action"] is None
+    with pytest.raises(OmnigentError, match="verified reviewed head"):
+        sign_off_actions.approve_sign_off(
+            factory, owner, ticket, key="push-ok", snapshot=view["snapshot"]
+        )
     policy = factory_settings(project.config)
     labels = [{"key": "kind", "value": "feature"}, {"key": "approved", "value": "a" * 40}]
     assert not land_gate(
