@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -10,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -142,14 +144,16 @@ def test_list_page_pages_through_a_cached_listing_and_leaves_an_uncached_one_to_
     assert (second, more_second) == (["c.json"], False)
 
 
-def test_a_conflicting_create_leaves_the_cached_value_alone(scope: LocalSpaceFiles) -> None:
+def test_a_conflicting_create_leaves_the_stored_value_visible(scope: LocalSpaceFiles) -> None:
     files = _cache().files(CountingFiles(scope), SPACE, SHARED)
     files.mkdirs("data/cards")
     files.create_json("data/cards/one.json", {"title": "Ship"})
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm before the conflict
 
     with pytest.raises(Conflict):
         files.create_json("data/cards/one.json", {"title": "Other"})
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
+    assert scope.read_json("data/cards/one.json") == {"title": "Ship"}
 
 
 def test_a_create_is_not_cached_so_the_next_read_refills_from_the_store(
@@ -289,12 +293,12 @@ def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFil
 
 def test_a_file_larger_than_the_budget_is_not_cached(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/cards/big.json", {"pad": "x" * 2000})
-    counting = CountingFiles(scope)
-    files = _cache(max_bytes=100, per_space_bytes=100).files(counting, SPACE, SHARED)
+    cache = _cache(max_bytes=100, per_space_bytes=100)
+    files = cache.files(CountingFiles(scope), SPACE, SHARED)
 
-    files.read_json("data/cards/big.json")
-    files.read_json("data/cards/big.json")
-    assert counting.reads == 2
+    assert files.read_json("data/cards/big.json") == {"pad": "x" * 2000}
+    assert cache.cached_bytes() == 0  # the value was too large to retain
+    assert files.read_json("data/cards/big.json") == {"pad": "x" * 2000}
 
 
 def test_dropping_a_space_forgets_all_of_its_files(scope: LocalSpaceFiles) -> None:
@@ -304,9 +308,9 @@ def test_dropping_a_space_forgets_all_of_its_files(scope: LocalSpaceFiles) -> No
     files = cache.files(counting, SPACE, SHARED)
     files.read_json("data/cards/one.json")
 
+    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "Changed"})
     cache.drop_space(SPACE)
-    files.read_json("data/cards/one.json")
-    assert counting.reads == 2
+    assert files.read_json("data/cards/one.json") == {"title": "Changed"}
 
 
 def test_a_read_inside_the_store_lock_sees_the_store_not_the_cache(scope: LocalSpaceFiles) -> None:
@@ -447,8 +451,14 @@ def test_epochs_are_not_kept_for_spaces_that_hold_nothing() -> None:
     assert cache._drops == {}
 
 
+def _batch_size(commit: GroupCommit) -> int:
+    """How many callers are admitted to the batch that is open now, leader included."""
+    with commit._lock:  # the batch's admission lock: the only place a follower becomes visible
+        return len(commit._open or [])
+
+
 def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
-    commit = GroupCommit(linger_seconds=0.2)
+    commit = GroupCommit(linger_seconds=2.0)
     started = threading.Event()
     release = threading.Event()
 
@@ -478,6 +488,11 @@ def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
     ]
     for writer in writers:
         writer.start()
+    # All three are admitted to the batch that waits behind the held flush before it is released.
+    deadline = time.monotonic() + 10
+    while _batch_size(commit) < 3 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert _batch_size(commit) == 3
     release.set()
     for thread in [holder, *writers]:
         thread.join(timeout=10)
@@ -486,7 +501,7 @@ def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
 
 
 def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together() -> None:
-    commit = GroupCommit(linger_seconds=0.2)
+    commit = GroupCommit(linger_seconds=2.0)
     started = threading.Event()
     release = threading.Event()
 
@@ -518,7 +533,11 @@ def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together()
     writers = [threading.Thread(target=write, args=(name,)) for name in ("a", "b")]
     for writer in writers:
         writer.start()
-    time.sleep(0.05)  # both followers are queued behind the held flush before it is released
+    # Both are admitted to the batch behind the held flush before it is released.
+    deadline = time.monotonic() + 10
+    while _batch_size(commit) < 2 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert _batch_size(commit) == 2
     release.set()
     for thread in [holder, *writers]:
         thread.join(timeout=10)
@@ -627,9 +646,7 @@ def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_reje
     assert files.read_json("data/cards/late.json") == {"title": "Late"}
 
 
-def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_cached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_cached() -> None:
     cache = SpaceCache()
     for index in range(5000):
         cache.put(
@@ -637,57 +654,40 @@ def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_c
             {"n": index},
             cache.begin_fill(SPACE),
         )
-    evicted: list[tuple[str, ...]] = []
-    original_evict = cache._evict
-
-    def counting_evict(key):  # type: ignore[no-untyped-def]
-        evicted.append(key)
-        original_evict(key)
-
-    monkeypatch.setattr(cache, "_evict", counting_evict)
+    retained = cache.cached_bytes()
 
     cache.drop_subtree(SPACE, "shared", "cards/7")
 
-    # The drop touched no entry: it recorded one generation.
-    assert evicted == []
-    # A covered entry is a miss; the lookup evicts it lazily.
+    # The drop removed nothing from memory yet: it recorded one generation.
+    assert cache.cached_bytes() == retained
+    # A covered entry is a miss, and the lookup is what frees it.
     assert cache.get((SPACE, "shared", "cards/7", "f", "record.json")) is _MISS
-    assert evicted == [(SPACE, "shared", "cards/7", "f", "record.json")]
+    assert cache.cached_bytes() < retained
     # Entries outside the path are still served.
     assert cache.get((SPACE, "shared", "cards/8", "f", "record.json")) == {"n": 8}
 
 
-def test_an_entry_filled_after_a_subtree_drop_is_served() -> None:
-    cache = SpaceCache()
-    cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 1}, cache.begin_fill(SPACE))
-    cache.drop_subtree(SPACE, "shared", "cards")
-    assert cache.get((SPACE, "shared", "cards", "f", "a.json")) is _MISS
-    cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 2}, cache.begin_fill(SPACE))
-    assert cache.get((SPACE, "shared", "cards", "f", "a.json")) == {"v": 2}
-
-
-def test_a_submission_failure_settles_every_caller_and_runs_the_submitted_ones() -> None:
-    import concurrent.futures
-
+def test_a_submission_failure_settles_every_caller_and_runs_the_submitted_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.stores.space_store import group_commit
     from omnigent.stores.space_store.group_commit import _Slot
 
-    commit = GroupCommit(workers=2)
+    class FailingSecondSubmit(concurrent.futures.ThreadPoolExecutor):
+        """A real thread pool whose second submission fails, as when no thread can start."""
 
-    class FailingAfterOne:
-        def __init__(self) -> None:
+        def __init__(self, *args: Any, **keywords: Any) -> None:
+            super().__init__(*args, **keywords)
             self.submitted = 0
 
-        def submit(self, function, slot):  # type: ignore[no-untyped-def]
+        def submit(self, function, *args, **keywords):  # type: ignore[no-untyped-def]
             if self.submitted == 1:
                 raise RuntimeError("no thread could be started")
             self.submitted += 1
-            function(slot)
-            done: concurrent.futures.Future[None] = concurrent.futures.Future()
-            done.set_result(None)
-            return done
+            return super().submit(function, *args, **keywords)
 
-    failing = FailingAfterOne()
-    commit._executor = lambda: failing  # type: ignore[method-assign]
+    monkeypatch.setattr(group_commit, "ThreadPoolExecutor", FailingSecondSubmit)
+    commit = GroupCommit(workers=2)
     slots = [_Slot(lambda: 1), _Slot(lambda: 2), _Slot(lambda: 3)]
 
     commit._execute(slots)

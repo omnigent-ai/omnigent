@@ -259,6 +259,10 @@ class _OwnerDecision:
     warming: bool = False
     # The grace period is over: the space's cache is reset and caught up before this request.
     catch_up: Callable[[str], bool] | None = None
+    # With catch_up: the tracker a request uses if the catch-up finds ownership has moved.
+    fallback_track: Callable[[str], Callable[[], Awaitable[None]]] | None = None
+    # With catch_up: the acquisition generation now held for the space, or None once it is lost.
+    fallback_generation: Callable[[str], int | None] | None = None
 
 
 def _no_owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:  # noqa: ARG001
@@ -310,8 +314,20 @@ class _SpaceRoute(APIRoute):
                 if decision.catch_up is not None and space_id is not None:
                     # Joined: the job clears the catch-up reservation, even if cancelled.
                     if not await to_thread_joined(decision.catch_up, space_id):
-                        # Ownership changed during the catch-up: read the store this time.
+                        # Ownership changed during the catch-up. This request reads the store, and
+                        # its writes are tracked and watched as an uncached request's are.
                         cache_for_request = None
+                        # Admitted again under the acquisition now held, in this same step.
+                        fallback_generation = decision.fallback_generation
+                        request.state.admitted_generation = (
+                            fallback_generation(space_id) if fallback_generation else None
+                        )
+                        decision = replace(
+                            decision,
+                            watched=decision.cache,
+                            track=decision.fallback_track,
+                            catch_up=None,
+                        )
                 if decision.drop is not None and space_id is not None:
                     # Off the loop: the drop waits for the cache lock, which workers hold.
                     await asyncio.to_thread(decision.drop, space_id)
@@ -706,16 +722,22 @@ def create_spaces_router(
         if uncached_requests.get(space_id):
             # An uncached request may have a commit this cache has not yet dropped: admit nothing.
             return _OwnerDecision(drop=dropping, watched=owner_cache)
-        acquired = acquired_at.get(space_id)
-        if acquired is None:
-            return _OwnerDecision(cache=owner_cache)
-        generation, since = acquired
-        if clock() - since < owner_grace_seconds or space_id in catching_up:
-            return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
-        catching_up[space_id] = generation
+        # Read and reserve under the lock the catch-up uses to retire the acquisition, so a second
+        # catch-up cannot be reserved for a generation that is already being retired.
+        with acquisition_lock:
+            acquired = acquired_at.get(space_id)
+            if acquired is None:
+                return _OwnerDecision(cache=owner_cache)
+            generation, since = acquired
+            if clock() - since < owner_grace_seconds or space_id in catching_up:
+                return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
+            catching_up[space_id] = generation
         # The catch-up runs before the handler, which then reads through the loaded cache.
         return _OwnerDecision(
-            cache=owner_cache, catch_up=lambda sid, gen=generation: _catch_up(sid, gen)
+            cache=owner_cache,
+            catch_up=lambda sid, gen=generation: _catch_up(sid, gen),
+            fallback_track=_track_uncached,
+            fallback_generation=lambda sid: held_generation.get(sid),
         )
 
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
@@ -740,10 +762,15 @@ def create_spaces_router(
         """
         try:
             owner_cache.drop_space(space_id)
-        finally:
+        except BaseException:
+            with acquisition_lock:
+                if catching_up.get(space_id) == generation:
+                    del catching_up[space_id]
+            raise
+        # One locked step retires the reservation and the acquisition marker together.
+        with acquisition_lock:
             if catching_up.get(space_id) == generation:
                 del catching_up[space_id]
-        with acquisition_lock:
             current = acquired_at.get(space_id)
             if current is None or current[0] != generation:
                 return False

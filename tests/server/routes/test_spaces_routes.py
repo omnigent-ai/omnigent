@@ -78,7 +78,11 @@ def _app(
     features: str = "spaces",
     with_store: bool = True,
     space_access: object | None = None,
+    ownership: object | None = None,
+    single_process: bool = True,
 ) -> FastAPI:
+    """The app under test. *ownership* is the provider the owner cache asks (None: this process
+    owns every space), and *single_process* attests to the default provider's write fence."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
         agent_store=SqlAlchemyAgentStore(stores.db_uri),
@@ -90,6 +94,8 @@ def _app(
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         space_store=stores.spaces if with_store else None,
+        space_ownership=ownership,
+        owner_cache_single_process=single_process,
         **({"space_access": space_access} if space_access is not None else {}),
     )
 
