@@ -272,7 +272,13 @@ import {
   writeLastSandboxRepos,
 } from "@/lib/repoPreferences";
 import { readLastSandboxProfile, writeLastSandboxProfile } from "@/lib/sandboxProfilePreferences";
-import { readHarnessOptions, writeHarnessOption, type HarnessOptions } from "@/lib/modePreferences";
+import {
+  readHarnessOptions,
+  readSmartRoutingApproval,
+  writeHarnessOption,
+  writeSmartRoutingApproval,
+  type HarnessOptions,
+} from "@/lib/modePreferences";
 import {
   getNewChatPickerCacheKey,
   readNewChatPermissionCache,
@@ -339,6 +345,9 @@ import {
   CURSOR_NATIVE_EXEC_MODES,
   DEVIN_NATIVE_DEFAULT_PERMISSION_MODE,
   DEVIN_NATIVE_PERMISSION_MODES,
+  SMART_ROUTING_APPROVAL_OPTIONS,
+  SMART_ROUTING_MANUAL,
+  type SmartRoutingApproval,
 } from "@/lib/nativeHarnessModes";
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
@@ -3172,6 +3181,11 @@ function NewChatLandingContent({
   useEffect(() => {
     setSelectedProject(projectParam);
   }, [projectParam]);
+  // Smart Routing's approval pick, shown only to servers that start it in automatic review.
+  const smartRoutingApprovalSupported =
+    info !== "loading" && info.smart_routing_automatic_approval === true;
+  const [smartRoutingApproval, setSmartRoutingApproval] =
+    useState<SmartRoutingApproval>(readSmartRoutingApproval);
   // Claude Code permission mode, selected from the composer permissions menu.
   const [permissionMode, setPermissionMode] = useState<string>(
     () => restoredDraft?.permissionMode ?? CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -4125,8 +4139,18 @@ function NewChatLandingContent({
       ];
     }
     if (smartRoutingHarnessSelected) {
-      // Routing inherits the picked harness's defaults, not a previous selection's mode.
-      return [{ label: "Permission mode", value: AUTO_PERMISSION_MODE.label }];
+      // Routing doesn't carry a previous harness's mode. A server that predates the
+      // Smart Routing approval choice leaves each routed CLI on its own default.
+      const approval = SMART_ROUTING_APPROVAL_OPTIONS.find(
+        (option) => option.value === smartRoutingApproval,
+      );
+      return [
+        {
+          label: "Permission mode",
+          value:
+            smartRoutingApprovalSupported && approval ? approval.label : AUTO_PERMISSION_MODE.label,
+        },
+      ];
     }
     if (supportsModelPicker && !supportsPermissionMode) {
       const modelValue =
@@ -4233,6 +4257,8 @@ function NewChatLandingContent({
     sandboxCatalog,
     sandboxModels.data?.provider_label,
     smartRoutingHarnessSelected,
+    smartRoutingApprovalSupported,
+    smartRoutingApproval,
     supportsPermissionMode,
     supportsApprovalMode,
     supportsCursorMode,
@@ -4786,8 +4812,10 @@ function NewChatLandingContent({
       return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
     }),
   );
-  const directModeOptions = smartRoutingHarnessSelected
-    ? []
+  const directModeOptions: readonly { value: string; label: string }[] = smartRoutingHarnessSelected
+    ? smartRoutingApprovalSupported
+      ? SMART_ROUTING_APPROVAL_OPTIONS
+      : []
     : nativePermissionOptions(selectedNativeHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
@@ -4802,6 +4830,14 @@ function NewChatLandingContent({
     : undefined;
   const codexPlanToggleLabel = codexPlanMode ? "Exit Plan mode" : "Enter Plan mode";
   const selectDirectMode = (mode: string) => {
+    if (smartRoutingHarnessSelected) {
+      const approval = SMART_ROUTING_APPROVAL_OPTIONS.find((option) => option.value === mode);
+      if (approval) {
+        setSmartRoutingApproval(approval.value);
+        writeSmartRoutingApproval(approval.value);
+      }
+      return;
+    }
     if (!selectedNativeHarness) return;
     if (supportsPermissionMode) setPermissionMode(mode);
     else if (supportsApprovalMode) {
@@ -6876,6 +6912,13 @@ function NewChatLandingContent({
                       ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
                           ?.args ?? [])
                       : undefined,
+          // Smart Routing starts the routed CLI in automatic review; Manual asks the
+          // server for the routed CLI's explicit manual mode.
+          ...(smartRoutingHarnessSelected &&
+          smartRoutingApprovalSupported &&
+          smartRoutingApproval === SMART_ROUTING_MANUAL
+            ? { automatic_approval: false }
+            : {}),
           // Model + reasoning effort, persisted on the session row before
           // the runner launches. An unselected ("") knob is omitted so the
           // harness keeps its own configured/default value.
@@ -8344,21 +8387,23 @@ function NewChatLandingContent({
                         <ComposerPermissionPicker
                           label={visiblePermissionRow.label}
                           value={visiblePermissionRow.value}
-                          harness={selectedNativeHarness}
+                          harness={smartRoutingHarnessSelected ? null : selectedNativeHarness}
                           selectedValue={
-                            selectedNativeHarness === "claude-native"
-                              ? permissionMode
-                              : selectedNativeHarness === "codex-native"
-                                ? bypassSandbox
-                                  ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
-                                  : approvalMode
-                                : selectedNativeHarness === "cursor-native"
-                                  ? cursorExecMode
-                                  : selectedNativeHarness === "antigravity-native"
-                                    ? agySkipMode
-                                    : selectedNativeHarness === "devin-native"
-                                      ? devinPermissionMode
-                                      : undefined
+                            smartRoutingHarnessSelected
+                              ? smartRoutingApproval
+                              : selectedNativeHarness === "claude-native"
+                                ? permissionMode
+                                : selectedNativeHarness === "codex-native"
+                                  ? bypassSandbox
+                                    ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+                                    : approvalMode
+                                  : selectedNativeHarness === "cursor-native"
+                                    ? cursorExecMode
+                                    : selectedNativeHarness === "antigravity-native"
+                                      ? agySkipMode
+                                      : selectedNativeHarness === "devin-native"
+                                        ? devinPermissionMode
+                                        : undefined
                           }
                           loading={pickerLoading}
                           interactiveWhileLoading={interactiveWhileLoading}

@@ -23,6 +23,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import (
     HOST_LIVENESS_TTL_S,
     Host,
+    HostNameConflictError,
     HostStore,
     host_is_live,
 )
@@ -539,6 +540,50 @@ def test_upsert_updates_existing_host_on_reconnect(
 
     assert updated.host_id == "ebfb0eac338c147444dc6dbf3f0503fc"
     assert updated.status == "online"
+
+
+def test_known_host_rename_rejects_live_name_and_keeps_existing_row(host_store: HostStore) -> None:
+    first_id, second_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(first_id, "desk", "alice@example.test")
+    original = host_store.upsert_on_connect(second_id, "laptop", "alice@example.test")
+
+    with pytest.raises(HostNameConflictError, match="already used by another host"):
+        host_store.upsert_on_connect(second_id, "desk", "alice@example.test")
+
+    assert host_store.get_host(second_id) == original
+    assert host_store.get_host(first_id).name == "desk"
+    renamed = host_store.upsert_on_connect(second_id, "tablet", "alice@example.test")
+    assert renamed.name == "tablet"
+    assert host_store.get_host(second_id).name == "tablet"
+
+
+def test_known_host_reown_rejects_name_held_by_new_owner(host_store: HostStore) -> None:
+    first_id, second_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(first_id, "desk", "alice@example.test")
+    original = host_store.upsert_on_connect(second_id, "tablet", "bob@example.test")
+
+    with pytest.raises(HostNameConflictError, match="already used by another host"):
+        host_store.upsert_on_connect(
+            second_id, "desk", "alice@example.test", allow_host_id_reown=True
+        )
+
+    assert host_store.get_host(second_id) == original
+
+
+def test_new_host_rejects_name_held_by_tombstone(host_store: HostStore, db_uri: str) -> None:
+    old_id, new_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(old_id, "retired", "alice@example.test")
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost).where(SqlHost.host_id == old_id).values(deleted_at=now_epoch())
+        )
+        session.commit()
+
+    with pytest.raises(HostNameConflictError, match="host being deleted"):
+        host_store.upsert_on_connect(new_id, "retired", "alice@example.test")
+
+    assert host_store.get_host(new_id) is None
+    assert host_store.get_host(old_id, include_deleted=True).deleted_at is not None
 
 
 def test_upsert_persists_configured_harnesses(host_store: HostStore) -> None:

@@ -60,7 +60,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.harness_aliases import is_native_harness
+from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
     HARNESS_CLI_UNRESPONSIVE,
@@ -85,6 +85,10 @@ from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
+from omnigent.native.bridge_labels import (
+    CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY,
+    CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+)
 from omnigent.native.failure_telemetry import (
     FailureContext,
     normalize_failure_context,
@@ -99,6 +103,10 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
+)
+from omnigent.native.permission_modes import (
+    automatic_review_launch_args,
+    manual_review_launch_args,
 )
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.policies.types import (
@@ -488,6 +496,7 @@ from omnigent.spec.types import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
@@ -5794,8 +5803,38 @@ async def _run_managed_launch(
         resolve_managed_agent_label,
     )
 
+    factory_restricted = getattr(sandbox_config, "factory_allowed_providers", None) is not None
+    failure_reason = "failed to load sandbox profile"
+    saved_conversation = None
     try:
         profile = None
+        if factory_restricted:
+            saved_conversation = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            if relaunch_host is None:
+                profile = await saved_profile(
+                    sandbox_profiles, session_id, user_id=owner, bind_host=False
+                )
+            failure_reason = "failed to resolve Factory sandbox provider"
+            provider, selected_profile = await asyncio.to_thread(
+                sandbox_config.factory_provider,
+                relaunch_host.sandbox_provider
+                if relaunch_host is not None
+                else profile["provider"]
+                if profile is not None
+                else provider,
+                owner,
+                saved_conversation.project_id if saved_conversation is not None else None,
+                multi_repo=len(repos) > 1,
+                catalog=sandbox_profiles,
+            )
+            if selected_profile is not None:
+                await asyncio.to_thread(
+                    sandbox_profiles.bind_session, session_id, selected_profile
+                )
+                profile = selected_profile
+        failure_reason = "failed to load sandbox profile"
         if adopt_default_profile and relaunch_host is not None:
             profile = await default_profile_for_unrecorded_host(
                 sandbox_profiles,
@@ -5804,7 +5843,7 @@ async def _run_managed_launch(
                 relaunch_host.sandbox_provider,
                 user_id=owner,
             )
-        if profile is None:
+        if profile is None and (not factory_restricted or relaunch_host is not None):
             profile = await saved_profile(
                 sandbox_profiles,
                 session_id,
@@ -5840,13 +5879,18 @@ async def _run_managed_launch(
         _publish_sandbox_status(session_id, "failed", reason)
         return
     except Exception:  # noqa: BLE001 — background launches must settle their tracker
-        _logger.exception("Failed to load sandbox profile", extra={"session_id": session_id})
-        reason = "failed to load sandbox profile"
+        _logger.exception(
+            "Managed sandbox launch preparation failed", extra={"session_id": session_id}
+        )
+        reason = failure_reason
         tracker.fail(session_id, reason)
         _publish_sandbox_status(session_id, "failed", reason)
         return
 
-    saved_conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if not factory_restricted:
+        saved_conversation = await asyncio.to_thread(
+            conversation_store.get_conversation, session_id
+        )
     if saved_conversation is not None:
         sandbox_config = deployment_with_inference_snapshot(
             sandbox_config,
@@ -7619,6 +7663,7 @@ async def _ensure_runner_session_initialized(
     *,
     suppress_recovery_turn: bool = False,
     require_success: bool = False,
+    raise_on_failure: bool = False,
     trigger: str = "session_ensure",
 ) -> bool:
     """
@@ -7670,6 +7715,8 @@ async def _ensure_runner_session_initialized(
         finishes.
     :param require_success: Raise ``runner_unavailable`` when the handshake
         fails instead of using the message path's best-effort fallback.
+    :param raise_on_failure: Raise as *require_success* does, but leave descendant
+        restoration scheduled, for a sender that retries instead of waiting.
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
@@ -7708,7 +7755,7 @@ async def _ensure_runner_session_initialized(
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.
-            if require_success or conv.inference_snapshot is not None:
+            if require_success or raise_on_failure or conv.inference_snapshot is not None:
                 raise _agent_removed()
             return False
         if not runner_inference_verified(conv, resp):
@@ -7729,7 +7776,7 @@ async def _ensure_runner_session_initialized(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        if require_success or conv.inference_snapshot is not None:
+        if require_success or raise_on_failure or conv.inference_snapshot is not None:
             raise OmnigentError(
                 "The recovered runner did not finish session initialization.",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -13827,6 +13874,58 @@ def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     return not any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS)
 
 
+def _automatic_approval_launch_args(
+    body: SessionCreateInput,
+    *,
+    smart_routing: bool,
+    agent: Agent,
+    selected_harness: str | None,
+    spec: AgentSpec | None,
+) -> list[str] | None:
+    """
+    Launch args that start a top-level session in its harness's review mode.
+
+    A Smart Routing create gets the routed harness's automatic-review mode, or its
+    explicit manual mode when it opts out with ``automatic_approval: false``. Any
+    other create gets the automatic mode only when it asks with ``true``. Applied once
+    the harness is resolved: a Smart Routing create has rebound *agent* to the routed
+    native wrapper, whose own harness wins over a shared bundle's spec.
+
+    :param body: The create request.
+    :param smart_routing: Whether the router picked this session's harness.
+    :param agent: The bound agent, after any Smart Routing rebind.
+    :param selected_harness: The harness the create resolved from the request and spec.
+    :param spec: The agent's own spec, when it loaded.
+    :returns: The CLI args, or ``None`` to keep the harness default.
+    """
+    # Outside Smart Routing the caller picks the harness and its mode, so only an
+    # explicit request changes anything.
+    if not smart_routing and body.automatic_approval is not True:
+        return None
+    # Codex's full bypass rides a label rather than launch args.
+    if body.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return None
+    # A bridged terminal (a CLI-wrapped session or a native /clear replacement)
+    # already runs in the mode it was launched with.
+    if (
+        CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY in body.labels
+        or CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in body.labels
+    ):
+        return None
+    native_agent = native_coding_agent_for_agent_name(agent.name)
+    harness = (
+        native_agent.harness
+        if native_agent is not None
+        else canonicalize_harness(selected_harness) or selected_harness
+    )
+    if spec is not None and canonicalize_harness(_spec_harness(spec)) == harness:
+        if any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS):
+            return None
+    if body.automatic_approval is False:
+        return manual_review_launch_args(harness)
+    return automatic_review_launch_args(harness)
+
+
 def _factory_project_active(factory: Any, project_id: str | None) -> bool:
     """Whether *project_id* is a project with Factory active, as the Factory routes check it."""
     if factory is None or project_id is None or not factory.may_be_enabled():
@@ -14044,8 +14143,10 @@ async def _create_session_from_existing_agent(
             body=body,
             project_id=role_session.project_id,
             project_identity_id=role_session.identity_id,
+            project=getattr(request.state, "role_project", None),
         )
     body = project_resolution.body
+    launch_project = project_resolution.project
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
     identity_expected = project_resolution.project_identity_active_session_id
@@ -14086,6 +14187,7 @@ async def _create_session_from_existing_agent(
         )
         if source_project is not None:
             project_id = created_by_project_id
+            launch_project = source_project
     creation_metadata(
         parent_session_id=body.parent_session_id,
         host_type=body.host_type,
@@ -14208,6 +14310,10 @@ async def _create_session_from_existing_agent(
         if body.parent_session_id is not None
         else None
     )
+    parent_runner_id = _parent_for_routing.runner_id if _parent_for_routing is not None else None
+    if parent_runner_id is not None and user_id is not None and runner_router is not None:
+        if runner_router.runner_owner(parent_runner_id) not in (None, user_id):
+            parent_runner_id = None
     approval_required = project_identity_id is not None or any(
         session is not None and role_requires_approval(session.labels)
         for session in (_parent_for_routing, created_by, continuation)
@@ -14217,6 +14323,13 @@ async def _create_session_from_existing_agent(
         require_role_labels(body.labels)
         require_role_launch_flags(body.terminal_launch_args)
 
+    deployment = getattr(request.app.state, "sandbox_config", None)
+    factory_admission = (
+        body.host_type == "managed"
+        and deployment is not None
+        and getattr(deployment, "factory_allowed_providers", None) is not None
+    )
+    factory_active = project_resolution.factory_active
     if continuation is not None and has_level_cap(continuation.labels):
         from omnigent.server.sandbox_profile_launch import saved_profile
 
@@ -14224,8 +14337,20 @@ async def _create_session_from_existing_agent(
             getattr(request.app.state, "sandbox_profiles", None), continuation.id, user_id=user_id
         )
     else:
+        if factory_admission and factory_active is None and launch_project is not None:
+            factory_active = (
+                factory is not None
+                and factory.may_be_enabled()
+                and await asyncio.to_thread(factory.project_active, launch_project)
+            )
         sandbox_profile = await prepare_profile(
-            request, body, user_id=user_id, inherited_session_id=body.parent_session_id
+            request,
+            body,
+            user_id=user_id,
+            inherited_session_id=body.parent_session_id,
+            inherits_runner=parent_runner_id is not None,
+            project=launch_project,
+            factory_active=factory_active,
         )
     if sandbox_profile is not None and body.host_type == "managed":
         body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
@@ -14466,20 +14591,8 @@ async def _create_session_from_existing_agent(
         if continuation is not None and has_level_cap(continuation.labels)
         else None
     )
-    if body.parent_session_id is not None:
-        parent_conv = _parent_for_routing
-        if parent_conv is not None:
-            inherited_runner_id = parent_conv.runner_id
-            # Defense-in-depth: don't inherit a runner the
-            # caller doesn't own.
-            if (
-                inherited_runner_id is not None
-                and user_id is not None
-                and runner_router is not None
-            ):
-                runner_owner = runner_router.runner_owner(inherited_runner_id)
-                if runner_owner is not None and runner_owner != user_id:
-                    inherited_runner_id = None
+    if _parent_for_routing is not None:
+        inherited_runner_id = parent_runner_id
 
     registry_labels: dict[str, str] = {}
     if body.mcp_registry_services:
@@ -14758,9 +14871,39 @@ async def _create_session_from_existing_agent(
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
             # A creator's mode is refused to a child only in a Factory project, as roles are.
-            inherits_factory_mode = await asyncio.to_thread(
-                _factory_project_active, factory, created_by.project_id
-            )
+            if (
+                factory_admission
+                and factory_active is not None
+                and launch_project is not None
+                and created_by.project_id == launch_project.id
+            ):
+                inherits_factory_mode = factory_active
+            else:
+                inherits_factory_mode = await asyncio.to_thread(
+                    _factory_project_active, factory, created_by.project_id
+                )
+
+    # A person's own top-level Smart Routing session starts in the routed harness's
+    # automatic-review mode, or its explicit manual mode when it opts out, when nothing
+    # above chose a mode; another create gets automatic review only when it asks.
+    # Nested, worker, automation and role sessions keep the rules above.
+    if (
+        needs_launch_args_from_spec
+        and validated_launch_args is None
+        and body.parent_session_id is None
+        and created_by is None
+        and created_by_scheduled_task_id is None
+        and continuation is None
+        and role_session is None
+        and not approval_required
+    ):
+        validated_launch_args = _automatic_approval_launch_args(
+            body,
+            smart_routing=_native_smart_routing,
+            agent=agent,
+            selected_harness=selected_harness,
+            spec=own_spec,
+        )
 
     # No Factory role's session, the Lead's included, and no Factory child that inherits
     # its creator's mode runs in a mode that skips approval, even when the owner asks for

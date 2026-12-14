@@ -25,12 +25,15 @@ export class ApiError extends Error {
   readonly retryAfterMs: number | null;
   /** Optional structured data the server sent as `error.details`. */
   readonly responseDetails: Record<string, unknown> | null;
+  /** The merged-PR "not calculated" 409's build flag; null when the body has none. */
+  readonly building: boolean | null;
   constructor(
     message: string,
     status: number,
     code: string | null,
     retryAfterMs: number | null = null,
     details: Record<string, unknown> | null = null,
+    building: boolean | null = null,
   ) {
     super(message);
     this.name = "ApiError";
@@ -38,6 +41,7 @@ export class ApiError extends Error {
     this.code = code;
     this.retryAfterMs = retryAfterMs;
     this.responseDetails = details;
+    this.building = building;
   }
 }
 
@@ -64,13 +68,15 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let message = `${res.status} ${res.statusText}`.trim();
   let code: string | null = null;
   let details: Record<string, unknown> | null = null;
+  let building: boolean | null = null;
   try {
     const body = (await res.json()) as {
-      error?: { code?: string; message?: string; details?: unknown };
+      error?: { code?: string; message?: string; details?: unknown; building?: unknown };
       detail?: unknown;
       message?: unknown;
       error_code?: unknown;
     };
+    if (typeof body.error?.building === "boolean") building = body.error.building;
     // Validation arrays are not a structured error detail.
     const detail =
       body.detail !== null && typeof body.detail === "object" && !Array.isArray(body.detail)
@@ -92,5 +98,5 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   }
   // `headers` is optional on hand-built Response stand-ins.
   const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, retryAfterMs, details);
+  return new ApiError(message, res.status, code, retryAfterMs, details, building);
 }

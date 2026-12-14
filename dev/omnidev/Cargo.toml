@@ -35,4 +35,4 @@ tokio = { version = "1", features = [
     "sync",
     "signal",
 ] }
-if-addrs = "0.15"
+if-addrs = "0.16"

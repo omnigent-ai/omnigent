@@ -545,6 +545,9 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
+    # Smart Routing creates start in automatic review, and the create field
+    # ``automatic_approval`` opts one out; absent on older servers, which ignore it.
+    smart_routing_automatic_approval: bool = True
     admin_view: bool = False
     # Session comments accept and preserve immutable PR coordinates.
     comment_anchor_metadata: bool = True
@@ -3854,6 +3857,18 @@ def create_app(
             if _provider.owner_identity_resolver is not None
             and getattr(app.state, f"{_provider.name}_store", None) is not None
         }
+
+        def factory_project_enabled(project_id: str | None) -> bool:
+            factory = app.state.factory
+            if factory is None or project_id is None or not factory.may_be_enabled():
+                return False
+            project = factory.project(project_id, refresh_gate=False)
+            return project is not None and factory.project_active(project)
+
+        if app.state.factory is not None:
+            sandbox_config = _dc_replace(
+                sandbox_config, factory_project_enabled=factory_project_enabled
+            )
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
         if "daytona" in sandbox_config.launchable_providers():
