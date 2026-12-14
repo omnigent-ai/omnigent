@@ -2743,6 +2743,11 @@ class SessionResponse(BaseModel):
     # Whether the viewer may start side chats here: only the owner of the
     # session's root can. ``None`` where the response doesn't compute it.
     side_chat_allowed: bool | None = None
+    # Project MCP disables for the next harness launch, as ``{harness, server,
+    # plugin?}`` entries; only with ``include_mcp_project_disabled``, else left out.
+    mcp_project_disabled: list[dict[str, str]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class UpdateSessionRequest(BaseModel):

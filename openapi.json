@@ -14189,6 +14189,23 @@
             "description": "The model this session is actually on. When the harness has reported one (`reported_model`, written by `external_model_change`), that verbatim value serves here and is the only model value clients display; otherwise the bound agent spec's model, e.g. `\"anthropic/claude-sonnet-4-6\"`. `None` when neither exists.",
             "title": "Llm Model"
           },
+          "mcp_project_disabled": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcp Project Disabled"
+          },
           "mcp_startup": {
             "anyOf": [
               {
@@ -24909,6 +24926,17 @@
             "schema": {
               "default": true,
               "title": "Include Usage",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "When `True`, add the session's project MCP disables for its next harness launch. Only the session owner and its bound runner receive them; the field is left out otherwise, and while no MCP harness family is active.",
+            "in": "query",
+            "name": "include_mcp_project_disabled",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Mcp Project Disabled",
               "type": "boolean"
             }
           }
