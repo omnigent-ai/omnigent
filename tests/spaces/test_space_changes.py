@@ -314,7 +314,7 @@ def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) ->
 
 
 def test_a_write_that_fails_before_its_revision_commits_leaves_no_change(
-    spaces: Fixture,
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
@@ -329,15 +329,15 @@ def test_a_write_that_fails_before_its_revision_commits_leaves_no_change(
             "data/catalog/c1/00000001.json",
         )
     else:
-
-        def crash_on_record_commit(path: str) -> None:
-            if path.startswith("data/catalog/") and path.endswith("00000001.json"):
-                raise RuntimeError("simulated crash before the record commits")
-
-        spaces.store.before_create = crash_on_record_commit
+        # The fault lands at the filesystem: the record's own link fails.
+        _fail_local_links(
+            monkeypatch,
+            RuntimeError("simulated crash before the record commits"),
+            "data/catalog/c1/00000001.json",
+        )
     with pytest.raises(RuntimeError):
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-    spaces.store.before_create = None
+    monkeypatch.undo()
 
     # A change is noted only after its commit, so nothing is noted for this write.
     assert advance(owner, app, start)["changed"] == []
@@ -455,6 +455,21 @@ def test_a_damaged_change_entry_does_not_fail_a_committed_write(
     assert call(owner, app, "get", "catalog", id="c1") is not None
 
 
+def _fail_local_links(monkeypatch: pytest.MonkeyPatch, failure: Exception, marker: str) -> None:
+    """Fail the local store's commits — its file links — into paths holding
+    *marker*; every other link goes through."""
+    import omnigent.stores.space_store.local as local_module
+
+    real_link = local_module.os.link
+
+    def link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if marker in str(target):
+            raise failure
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(local_module.os, "link", link)
+
+
 def _fail_uploads(spaces: Fixture, failure: Exception, marker: str) -> None:
     """Fail the volume SDK's uploads whose path contains *marker*, so the
     fault lands inside the store's own write rather than above it."""
@@ -475,7 +490,7 @@ def _fail_uploads(spaces: Fixture, failure: Exception, marker: str) -> None:
     ids=["slots-taken", "io-error"],
 )
 def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
-    spaces: Fixture, failure: Exception
+    spaces: Fixture, failure: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
@@ -495,16 +510,18 @@ def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
         _fail_uploads(spaces, sdk_failure, "/.changes/")
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
     else:
-
-        def fail_change_writes(path: str) -> None:
-            if "/.changes/" in path:
-                raise failure
-
-        spaces.store.before_create = fail_change_writes
+        # The fault lands at the filesystem: every change-note link fails, a
+        # slot collision as the link's own FileExistsError.
+        local_failure = (
+            FileExistsError("slot taken by another writer")
+            if isinstance(failure, Conflict)
+            else failure
+        )
+        _fail_local_links(monkeypatch, local_failure, "/.changes/")
         try:
             call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
         finally:
-            spaces.store.before_create = None
+            monkeypatch.undo()
 
     # The write committed; its change is not noted, so the periodic re-read is what delivers it.
     assert call(owner, app, "get", "catalog", id="c1") is not None
@@ -539,9 +556,12 @@ def test_an_index_retirement_deletes_a_fixed_window_by_number(spaces: Fixture) -
         files.mkdirs(f"{root}/g{number}")
         files.create_json(f"{root}/g{number}/entry.json", {"n": number})
 
-    if spaces.layout.fake is not None:
-        spaces.layout.fake.reset_calls()
-    guard._retire_index_generations(6)
+    listed: list[str] = []
+    spaces.store.after_list = lambda path, entries: listed.append(path)
+    try:
+        guard._retire_index_generations(6)
+    finally:
+        spaces.store.after_list = None
 
     # The committed generation survives.
     assert files.read_json(f"{root}/g6/entry.json") == {"n": 6}
@@ -552,10 +572,5 @@ def test_an_index_retirement_deletes_a_fixed_window_by_number(spaces: Fixture) -
     # Older leftovers remain unread, not removed.
     assert files.read_json(f"{root}/g0/entry.json") == {"n": 0}
     assert files.read_json(f"{root}/g1/entry.json") == {"n": 1}
-    # No retirement lists the index root.
-    if spaces.layout.fake is not None:
-        assert not [
-            call
-            for call in spaces.layout.fake.calls
-            if call.startswith("list:") and call.endswith("/refs")
-        ]
+    # No retirement lists the index root or anything under it.
+    assert not [path for path in listed if path.startswith(root)], listed
