@@ -286,59 +286,6 @@ class _PromptSendProgress:
 
 # Set around a run's dispatch; ``_send_prompt`` marks it just before sending.
 # A shared object rather than a flag, so a mark made in a child task is still seen.
-class _JoinedWrites:
-    """Offloaded label writes: pending writes finish before the check releases them.
-
-    Each write runs shielded, so cancelling the check never aborts one.
-    """
-
-    def __init__(self) -> None:
-        self._pending: set[asyncio.Task] = set()
-
-    async def run(self, call: Callable[..., Any], /, *args: Any) -> Any:
-        task = asyncio.create_task(asyncio.to_thread(call, *args))
-        self._pending.add(task)
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            # Join the in-flight write across repeated cancellations: it
-            # completes before this check ends, and only then re-raises.
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:  # noqa: BLE001 — the write failed; the join is done
-                    break
-            raise
-        finally:
-            self._pending.discard(task)
-
-    async def drain(self) -> None:
-        """Await every in-flight write, across repeated cancellations.
-
-        A cancellation mid-drain keeps the remaining writes waited; the drain
-        re-raises only once every write has finished. Finished writes are
-        discarded here, so one whose owner is not scheduled again cannot spin
-        the loop.
-        """
-        cancelled = False
-        while self._pending:
-            task = next(iter(self._pending))
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-            except Exception:  # noqa: BLE001 — the write's own failure is not the check's
-                self._pending.discard(task)
-                continue
-            # Discard only a finished write: an unfinished one stays and is
-            # awaited again — the shield keeps it running through the
-            # cancellation — so no write is ever abandoned mid-flight.
-            if task.done():
-                self._pending.discard(task)
-        if cancelled:
-            raise asyncio.CancelledError
 
 
 def _check_state_expected(task: ScheduledTask, labels: Any) -> dict[str, str | None]:
@@ -426,10 +373,6 @@ class _FireResult(Enum):
     STARTED = "started"
     INACTIVE = "inactive"
     IN_FLIGHT = "in_flight"
-
-
-class PromptNotAcceptedError(RuntimeError):
-    """The runner returned the prompt without taking it: nothing was sent."""
 
 
 class _CannotLaunchScheduledFire(RuntimeError):
@@ -968,34 +911,27 @@ class TriggerCheckRunner:
         self._abandoned: set[asyncio.Task[bool]] = set()
 
     async def __call__(self, task: ScheduledTask, now: int) -> bool:
-        # The write fence lives here, above the lifecycle child that a
-        # deadline abandons: the task the scheduler awaits cannot finish while
-        # one of this check's label writes is still running. The drain runs
-        # on every exit path, cancellation included.
-        writes = _JoinedWrites()
-        lifecycle = asyncio.create_task(self._lifecycle(task, now, writes))
+        lifecycle = asyncio.create_task(self._lifecycle(task, now))
         try:
-            try:
-                done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
-            except asyncio.CancelledError:
-                # The caller is going away; the child is kept until it
-                # finishes, as on a timeout.
-                self._abandon(lifecycle)
-                raise
-            if lifecycle not in done:
-                self._abandon(lifecycle)
-                return _inconclusive(task, "timeout")
-            if lifecycle.cancelled():
-                # Cancelled by something other than this call; no answer.
-                return _inconclusive(task, "error")
-            try:
-                return lifecycle.result()
-            except Exception:  # noqa: BLE001
-                return _inconclusive(task, "error")
-        finally:
-            await writes.drain()
+            done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            # The caller is going away; the child is kept until it finishes,
+            # as on a timeout. Its writes are conditional, so one that lands
+            # late is a no-op, not a state race.
+            self._abandon(lifecycle)
+            raise
+        if lifecycle not in done:
+            self._abandon(lifecycle)
+            return _inconclusive(task, "timeout")
+        if lifecycle.cancelled():
+            # Cancelled by something other than this call; no answer.
+            return _inconclusive(task, "error")
+        try:
+            return lifecycle.result()
+        except Exception:  # noqa: BLE001
+            return _inconclusive(task, "error")
 
-    async def _lifecycle(self, task: ScheduledTask, now: int, writes: _JoinedWrites) -> bool:
+    async def _lifecycle(self, task: ScheduledTask, now: int) -> bool:
         # Bound here, so the conversation read, runner routing and label writes all act in the
         # task's workspace. The owner's identity is entered first, as a fire enters it.
         with workspace_scope(task.workspace_id):
@@ -1004,7 +940,7 @@ class TriggerCheckRunner:
                     await enter_owner_identity(stack, task, self._fire_identity)
                 except FireIdentityRevoked:
                     return _inconclusive(task, "not_authorized")
-                return await _run_trigger_check(self._deps, task, now, self._settings, writes)
+                return await _run_trigger_check(self._deps, task, now, self._settings)
 
     def _abandon(self, lifecycle: asyncio.Task[bool]) -> None:
         """Cancel a lifecycle task that has not answered, and keep it until it finishes."""
@@ -1250,9 +1186,8 @@ def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
     Only a trigger automation qualifies: a non-trigger continued automation keeps
     the origin behavior even with the flag on. The read goes through the same
     resolver the check uses, so a flag flip between runs is honored without a
-    restart. Without a resolver the origin behavior stands: the flag-dependent
-    fire-path behaviors (recording a refused prompt as a failed run, counting the
-    accepted polls) do not happen.
+    restart. Without a resolver the origin behavior stands: the accepted polls
+    are not counted.
     """
     if not is_trigger_automation(task):
         return False
@@ -1271,7 +1206,6 @@ async def _record_unresolved(
     now: int,
     fingerprint: str,
     polls_needed: int,
-    writes: _JoinedWrites | None = None,
 ) -> None:
     """Record unresolved coverage without replacing outstanding debt."""
     _since_key, seen_key = trigger_check_label_keys(task.id)
@@ -1299,20 +1233,12 @@ async def _record_unresolved(
         )
     }
     try:
-        if writes is not None:
-            await writes.run(
-                deps.conversation_store.set_labels_if,
-                conversation.id,
-                _check_state_expected(task, labels),
-                updates,
-            )
-        else:
-            await asyncio.to_thread(
-                deps.conversation_store.set_labels_if,
-                conversation.id,
-                _check_state_expected(task, labels),
-                updates,
-            )
+        await asyncio.to_thread(
+            deps.conversation_store.set_labels_if,
+            conversation.id,
+            _check_state_expected(task, labels),
+            updates,
+        )
     except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
         return
 
@@ -1322,7 +1248,6 @@ async def _run_trigger_check(
     task: ScheduledTask,
     now: int,
     resolver: TriggerPollResolver,
-    writes: _JoinedWrites | None = None,
 ) -> bool:
     """Whether a trigger automation's source has nothing new since its last check.
 
@@ -1335,7 +1260,7 @@ async def _run_trigger_check(
     runtime-compatibility read of the same agent row are one read.
     """
     with agent_read_scope():
-        return await _run_trigger_check_once(deps, task, now, resolver, writes)
+        return await _run_trigger_check_once(deps, task, now, resolver)
 
 
 async def _run_trigger_check_once(
@@ -1343,15 +1268,9 @@ async def _run_trigger_check_once(
     task: ScheduledTask,
     now: int,
     resolver: TriggerPollResolver,
-    writes: _JoinedWrites | None = None,
 ) -> bool:
     from omnigent.server.routes.sessions import _get_runner_client
 
-    # Every label write below is joined to this check's fence: the check's
-    # entry drains it on every exit path, so no write can land after the
-    # task the scheduler awaits has finished.
-    if writes is None:
-        writes = _JoinedWrites()
     # Every state write is conditional on the labels this check read, and a
     # store without that primitive gets no check at all: its polls could not
     # be recorded without racing a successor's.
@@ -1531,7 +1450,7 @@ async def _run_trigger_check_once(
             # The complete answer covered the incomplete marker's window: the
             # since anchor takes over and the marker's job is done.
             deletes = (seen_key,)
-        written = await writes.run(
+        written = await asyncio.to_thread(
             deps.conversation_store.set_labels_if,
             conversation.id,
             _check_state_expected(task, labels),
@@ -1556,7 +1475,6 @@ async def _run_trigger_check_once(
             now,
             fingerprint,
             polls_needed=0,
-            writes=writes,
         )
         return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
@@ -1580,7 +1498,6 @@ async def _run_trigger_check_once(
             now,
             fingerprint,
             polls_needed=polls_needed,
-            writes=writes,
         )
         return False
     if not _live_check_enabled(resolver, task, now):
@@ -1589,7 +1506,7 @@ async def _run_trigger_check_once(
     # so a later search cannot start after items the debt still holds. The
     # write is conditional: a successor that changed the state in the
     # meantime keeps its own, and this poll still goes out.
-    await writes.run(
+    await asyncio.to_thread(
         deps.conversation_store.set_labels_if,
         conversation.id,
         _check_state_expected(task, labels),
@@ -1777,18 +1694,6 @@ async def _run_fire(
                     recorder,
                     authorized_session_id=authorized_session_id,
                 )
-        except PromptNotAcceptedError:
-            # The run is recorded as failed with its code; a traceback would add
-            # noise to an expected, actionable outcome (the session refused input).
-            _logger.warning(
-                "scheduled fire: task %s: the session did not accept its prompt",
-                task.id,
-                extra=debug_event(
-                    "scheduled_run_prompt_refused",
-                    session_id=None,
-                    task_id=task.id,
-                ),
-            )
         except Exception:
             _logger.exception("scheduled fire: task %s failed", task.id)
         finally:
@@ -4052,8 +3957,6 @@ def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
     if isinstance(exc, RunnerConnectRateLimited):
         return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
-    if isinstance(exc, PromptNotAcceptedError):
-        return {"error": str(exc), "error_code": "prompt_not_accepted"}
     return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
 
 
@@ -4216,12 +4119,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 )
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
                 raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
-        accepted = await _send_prompt(deps, conv, runner_client, task)
-        if not accepted and _checks_enabled_for(deps, task):
-            # A refused prompt must not record delivery for a later trigger check.
-            raise PromptNotAcceptedError(
-                f"session {conv.id} did not accept the prompt for task {task.id}"
-            )
+        await _send_prompt(deps, conv, runner_client, task)
 
     return _dispatch
 
