@@ -1520,6 +1520,11 @@ describe("explicit Preview above the comment limit", () => {
     expect(document.querySelector("[data-md-chunk]")).not.toBeNull();
   });
 
+  it("opens Source for medium Markdown in editable Monaco", async () => {
+    renderViewer(overLimit, true, "medium.md", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
+  });
+
   it("keeps a small Preview on full layout with no hint", async () => {
     renderViewer("# Small", true, "small.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
     expect(await screen.findByRole("heading", { name: "Small" })).toBeVisible();

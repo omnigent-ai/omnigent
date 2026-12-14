@@ -818,8 +818,10 @@ function CodeViewerBody({
     [markdownSourceFallback, lang, content],
   );
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
+  // Markdown above the comment limit has an editable Monaco source, even when the rich
+  // editor still opens it; smaller Markdown keeps its read-only highlighted source.
   const showMonaco =
-    !projectFile && viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
+    !projectFile && viewMode !== "preview" && (largeMarkdownPreview || lang !== "markdown");
   // HTML, markdown, and notebook previews render through their own surfaces and
   // never read the Shiki tokens, so skipping them avoids a wasted full-file pass.
   const isHtmlPreview = viewMode === "preview" && lang === "html";

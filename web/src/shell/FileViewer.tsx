@@ -1486,6 +1486,10 @@ function FileViewerBody({
     }
   }
 
+  const markdownOverCommentLimit = useMemo(
+    () => isMarkdownTooLargeForCommentablePreview(lang, fileContent),
+    [lang, fileContent],
+  );
   // The preview's "switch to edit mode" hint opens the editor the file would open in:
   // Source above the rich-editor limit, the rich editor otherwise.
   const handleRequestEditMode = useCallback(() => {
@@ -2700,9 +2704,7 @@ function FileViewerBody({
                     tocOpen={tocOpen}
                     onTocToggle={() => setTocOpen((prev) => !prev)}
                     onRequestEditMode={
-                      lang === "markdown" &&
-                      (markdownSourceFallback ||
-                        isMarkdownTooLargeForCommentablePreview(lang, fileContent))
+                      lang === "markdown" && (markdownSourceFallback || markdownOverCommentLimit)
                         ? handleRequestEditMode
                         : undefined
                     }
