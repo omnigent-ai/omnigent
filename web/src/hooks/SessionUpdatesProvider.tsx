@@ -42,6 +42,7 @@ import {
   isSessionDeleting,
   markRecentlyCreated,
   withMoveTombstone,
+  withPendingTitle,
 } from "@/hooks/useConversations";
 import { muteReadMarker, onMuteRecheck, reconcileMuteLabel } from "@/lib/sessionMute";
 import {
@@ -128,7 +129,9 @@ function applyItemsToCache(
       item.id,
       nullsToUndefined(
         reconcileMuteLabel(
-          withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          withPendingTitle(
+            withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          ),
           readMarker,
         ),
       ),

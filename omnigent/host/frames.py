@@ -108,6 +108,9 @@ CAP_LONG_SESSION_MESSAGES = "long_session_messages"
 # The host's runners ship the ``import-memory`` framework skill, so the server may
 # list it; an older runner cannot load its content:
 CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# The host's runners ship the ``orchestrator`` framework skill and the
+# ``sys_trigger_subscription_update`` tool, so the server may list the skill:
+CAP_ORCHESTRATOR_SKILL = "orchestrator_skill"
 # The host accepts ``host.chrome_profile_setup_settings`` and passes the setting
 # to its runners' Chrome browser tab:
 CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
@@ -150,6 +153,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_ORCHESTRATOR_SKILL,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
     CAP_CHROME_MANUAL_SIGN_IN,
@@ -1529,6 +1533,7 @@ class HostSkillsFrame:
     sub_agent_name: str | None = None
     skills_filter: str | list[str] = "all"
     workflows_enabled: bool = False
+    session_triggers_enabled: bool = False
 
 
 @dataclass
@@ -2761,6 +2766,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "sub_agent_name": frame.sub_agent_name,
                 "skills_filter": frame.skills_filter,
                 "workflows_enabled": frame.workflows_enabled,
+                "session_triggers_enabled": frame.session_triggers_enabled,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -3525,6 +3531,7 @@ def _decode_known_host_frame(
                 sub_agent_name=_optional_nullable_str(msg, "sub_agent_name"),
                 skills_filter=skills_filter,
                 workflows_enabled=msg.get("workflows_enabled") is True,
+                session_triggers_enabled=msg.get("session_triggers_enabled") is True,
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)

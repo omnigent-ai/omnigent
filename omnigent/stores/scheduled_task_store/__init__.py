@@ -52,6 +52,13 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
 # the session, another session got there first, or the task changed under the run.
 AdoptOutcome = Literal["adopted", "taken", "stale"]
 
+# How :meth:`ScheduledTaskStore.record_event_run` resolved: a new pending run, an
+# occurrence already recorded, the task's per-minute cap reached, a task changed since
+# it was read, or a task no longer active with an event trigger.
+EventRunOutcome = Literal["recorded", "duplicate", "rate_limited", "stale", "inactive"]
+# Encoded trigger configs stay well below their column's 16,383 stored bytes once sealed.
+MAX_TRIGGER_CONFIG_CHARS = 12_000
+
 
 @dataclass(frozen=True)
 class AutomationFailure:
@@ -163,6 +170,7 @@ class ScheduledTaskStore(ABC):
         execution_target: str = "connected_host",
         state: str = "active",
         delegation_ref: str | None = None,
+        trigger_config: dict[str, Any] | None = None,
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
@@ -212,6 +220,8 @@ class ScheduledTaskStore(ABC):
             once a schedule has no remaining occurrences.
         :param delegation_ref: Names the authorization grant a deployment uses to
             act as the owner when the task fires; never a credential.
+        :param trigger_config: The event trigger the task runs on, already
+            validated by its provider. Servers that read it skip the task's rule.
         :param first_run_at: Epoch seconds the first run must fall at, checked
             against the schedule computed from the task's recorded creation timestamp, in
             the same write. ``None`` skips the check. A timer requires it and saves it as
@@ -361,6 +371,7 @@ class ScheduledTaskStore(ABC):
         last_run_at: int | None = None,
         last_run_conversation_id: str | None = _UNSET,
         expected_schedule: ScheduledTask | None = None,
+        trigger_config: dict[str, Any] | None = _UNSET,
         guard: Callable[[ScheduledTask], None] | None = None,
     ) -> ScheduledTask | None:
         """
@@ -375,8 +386,11 @@ class ScheduledTaskStore(ABC):
         clearing a host binding or nulling out a deleted last-run conversation.
 
         Passing ``rrule`` updates the recurring trigger; ``None``
-        leaves it unchanged. ``mcp_services`` replaces the task's MCP services
-        (an empty tuple clears them); ``None`` leaves them unchanged.
+        leaves it unchanged. Passing a ``trigger_config`` makes the task event
+        triggered; an explicit ``None`` removes the trigger, so the task runs on
+        its rule again. ``mcp_services``
+        replaces the task's MCP services (an empty tuple clears them); ``None``
+        leaves them unchanged.
 
         Passing ``agent_id`` rebinds the task to a different agent, which
         switches the harness its future firings run. The fire path reads
@@ -384,7 +398,7 @@ class ScheduledTaskStore(ABC):
         conversation, so past runs keep the agent they actually ran.
 
         ``expected_schedule`` guards the recurrence, session mode, execution
-        target, agent and MCP services read before validation. A mismatch raises
+        target, agent, MCP services and permission mode read before validation. A mismatch raises
         a conflict before any changes are saved; callers must reload and
         revalidate before retrying.
 
@@ -479,6 +493,50 @@ class ScheduledTaskStore(ABC):
         :returns: ``True`` if newly deleted; ``False`` if missing or already deleted.
         """
         ...
+
+    def list_event_triggered_tasks(
+        self, *, provider: str, after: str | None = None, limit: int = 500
+    ) -> tuple[builtins.list[ScheduledTask], str | None]:
+        """The active tasks for one trigger provider among a page of the workspace's tasks.
+
+        Pass the returned cursor as ``after`` for the next page; ``None`` means the last
+        page was read. Stores without event triggers return no tasks, so no event fires.
+        """
+        del provider, after, limit
+        return [], None
+
+    def record_event_run(
+        self,
+        task: ScheduledTask,
+        *,
+        now: int,
+        trigger_key: str,
+        host_id: str | None,
+        max_runs_per_minute: int,
+    ) -> EventRunOutcome:
+        """Record a pending run for one provider event, under the task lock.
+
+        The run waits for the host owner's scheduler to claim it, like a Run now
+        request. ``trigger_key`` is the event's occurrence key, which also names
+        the event, so the run stores no other event data. Runs are unique per key,
+        so a redelivered event is a ``"duplicate"``. Once the task has
+        ``max_runs_per_minute`` runs from the last minute, a further event is
+        dropped as ``"rate_limited"``, and one ``skipped`` run per minute records
+        that. A task no longer active with an event trigger records nothing
+        (``"inactive"``); one whose trigger or continued session changed since
+        *task* was read records nothing either (``"stale"``), so the caller can
+        match the event against the task as stored.
+
+        :param task: The matched task, as listed.
+        :param now: Unix epoch seconds the event is recorded at.
+        :param trigger_key: The event's occurrence key.
+        :param host_id: The run's host, as for any occurrence of the task.
+        :param max_runs_per_minute: The task's per-minute cap on runs.
+        :returns: How the event was recorded. Stores without event triggers
+            return ``"inactive"``.
+        """
+        del task, now, trigger_key, host_id, max_runs_per_minute
+        return "inactive"
 
     def get_default_timezone(self, user_id: str | None) -> str | None:
         """
@@ -649,6 +707,29 @@ class ScheduledTaskStore(ABC):
         :param scheduled_task_id: The task whose run to look for.
         :param conversation_id: The conversation the run fired, e.g. ``"conv_1"``.
         :returns: ``True`` if such a run exists.
+        """
+        ...
+
+    @abstractmethod
+    def get_in_flight_run_for_conversation(
+        self, conversation_id: str, *, running_since: int
+    ) -> ScheduledTaskRun | None:
+        """
+        Return the conversation's ``starting`` or ``running`` run, or ``None``.
+
+        A ``starting`` run is held until recovery settles it. A ``running`` run is held when
+        it began after *running_since*, the stale-run cutoff, which bounds both statuses.
+        """
+        ...
+
+    @abstractmethod
+    def list_failed_runs(
+        self, scheduled_task_id: str, *, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """
+        Return up to *limit* of a task's ``failed`` runs, most recent first.
+
+        The limit bounds the read, so counting a task's failed attempts never loads its history.
         """
         ...
 

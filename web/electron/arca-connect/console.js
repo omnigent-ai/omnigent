@@ -172,10 +172,6 @@ confirmBtn.addEventListener("click", () => {
   window.arcaConnect.confirm();
 });
 cancelBtn.addEventListener("click", () => {
-  if (document.body.dataset.result === "error") {
-    confirmBtn.click();
-    return;
-  }
   window.arcaConnect.cancel();
 });
 
@@ -222,7 +218,8 @@ function ensureTerminal() {
   term.loadAddon(fitAddon);
   term.open(terminalEl);
   fitAddon.fit();
-  window.addEventListener("resize", () => fitAddon.fit());
+  // The pane also shrinks without a window resize, e.g. when a failure message appears.
+  new window.ResizeObserver(() => fitAddon.fit()).observe(terminalEl);
   return term;
 }
 
@@ -239,7 +236,7 @@ window.arcaConnect.onDone(({ ok, error }) => {
   statusEl.dataset.kind = ok ? "ok" : "error";
   statusEl.textContent = ok ? "Your host should appear online shortly." : error;
   confirmBtn.classList.remove("loading");
-  confirmBtn.hidden = true;
+  confirmBtn.hidden = ok;
   if (ok) {
     dismissAt = Date.now() + 10000;
     updateDismissLabel();
@@ -254,9 +251,10 @@ window.arcaConnect.onDone(({ ok, error }) => {
     }, 1000);
   } else {
     confirmBtn.disabled = false;
-    cancelBtn.replaceChildren(
+    confirmBtn.replaceChildren(
       document.getElementById("retry-button-content").content.cloneNode(true),
     );
+    cancelBtn.textContent = "Cancel";
   }
   resizeToContent();
 });

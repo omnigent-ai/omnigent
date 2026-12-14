@@ -219,7 +219,7 @@ class BoardScan:
                 or not stall_minutes > 0
             ):
                 stall_minutes = 30
-            configured = factory_settings(project.config)
+            configured = await asyncio.to_thread(factory_settings, project.config)
             stage_list = project_stages(configured)
             board = stage_list.stages
             stages = {

@@ -32,6 +32,7 @@ class Feature(StrEnum):
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
+    SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
@@ -48,6 +49,7 @@ class Feature(StrEnum):
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
+    SESSION_TRIGGERS = "session_triggers"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
@@ -200,6 +202,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
+        feature=Feature.SIBLING_ROOM_PRECHECK,
+        description=(
+            "Refuse a create into a full session family before storing the session, with "
+            "the error the family join gives"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
         feature=Feature.PEER_SESSION_MESSAGING,
         description=(
             "sys_session_message to non-child sessions; both the server and the runner "
@@ -315,6 +328,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "only once every server sharing the database runs a release that reads them; an "
             "older one fails to decode the rows. Turning it off stops new timers, not "
             "existing ones"
+        ),
+        owner="server",
+        review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_TRIGGERS,
+        description=(
+            "Automations that run on Omnigent session and project events; needs "
+            "automations_v2. Turn it on only once every server on the database runs a "
+            "release with it, and off, with the event automations paused, before a rollback"
         ),
         owner="server",
         review_by_release="0.26.0",
@@ -570,7 +594,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
         review_by_release="0.27.0",
-        follows=Feature.WORKSPACE_SIDEBAR_V2,
     ),
     FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,
