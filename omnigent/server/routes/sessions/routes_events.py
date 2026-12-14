@@ -369,7 +369,7 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.host_store import host_is_live
+from omnigent.stores.host_store import Host, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import UnreadablePullRequestsError
 from omnigent.telemetry import emit as _tel_emit
@@ -646,9 +646,9 @@ def _start_lead_for_forward(
                 unattended=True,
             )
             started = runner_client is not None
-        except WrongReplicaError:
-            return  # Another replica starts it; this one hasn't failed.
-        except Exception:
+        except Exception as error:
+            if isinstance(error, OmnigentError) and error.code == ErrorCode.WRONG_REPLICA:
+                return  # Another replica starts it; this one hasn't failed.
             _logger.info(
                 "Could not start Lead session %s for a Slack request", conv.id, exc_info=True
             )
@@ -676,7 +676,7 @@ async def _raise_if_runner_on_another_replica(
     conv: Conversation,
     app_state: Any,
     conversation_store: ConversationStore,
-) -> None:
+) -> Host | None:
     """
     Re-address a routing miss instead of treating the runner as gone.
 
@@ -691,19 +691,21 @@ async def _raise_if_runner_on_another_replica(
     :param app_state: ``request.app.state`` — supplies the host registry and
         the host store.
     :param conversation_store: Store used to resolve a sub-agent's ancestors.
+    :returns: The routing host's row when it was read, because it has no tunnel here.
     :raises WrongReplicaError: When the routing host is live on another
         replica.
     """
     host_registry = getattr(app_state, "host_registry", None)
     host_store = getattr(app_state, "host_store", None)
     if host_registry is None or host_store is None:
-        return
+        return None
     host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
     if host_id is None or host_registry.get(host_id) is not None:
-        return
+        return None
     host = await asyncio.to_thread(host_store.get_host, host_id)
     if host is not None and host_is_live(host):
         raise WrongReplicaError("session runner is on another replica", host_id=host_id)
+    return host
 
 
 async def _raise_if_runner_re_tunnelled_to_another_replica(
@@ -4044,7 +4046,7 @@ def register_events_routes(
         if forwarding_source_id is not None:
             forwarding_client = await _get_runner_client(session_id, runner_router)
             if forwarding_client is None:
-                await _raise_if_runner_on_another_replica(
+                host = await _raise_if_runner_on_another_replica(
                     conv, request.app.state, conversation_store
                 )
                 from omnigent.server.routes._host_launch import _deployment_is_sharded
@@ -4052,18 +4054,11 @@ def register_events_routes(
                     _raise_if_managed_wake_misses_host_tunnel,
                 )
 
-                host_store = getattr(request.app.state, "host_store", None)
-                if (
-                    conv.host_id is not None
-                    and host_store is not None
-                    and _deployment_is_sharded()
-                ):
+                if host is not None and host.host_id == conv.host_id and _deployment_is_sharded():
                     # A start must run where the host's tunnel lands: re-address the forward first.
-                    host = await asyncio.to_thread(host_store.get_host, conv.host_id)
-                    if host is not None:
-                        await _raise_if_managed_wake_misses_host_tunnel(
-                            conv=conv, host=host, request=request, app_state=request.app.state
-                        )
+                    await _raise_if_managed_wake_misses_host_tunnel(
+                        conv=conv, host=host, request=request, app_state=request.app.state
+                    )
                 _start_lead_for_forward(
                     conv,
                     request.app.state,
