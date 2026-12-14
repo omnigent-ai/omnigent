@@ -81,6 +81,7 @@ from omnigent.models.claude_model_vocabulary import (
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.json_serialization import json_dumps_transport_safe
@@ -250,6 +251,9 @@ ToolExecutor: TypeAlias = Callable[[str, ToolArgs], Awaitable[ToolResult]]
 ElicitationHandler: TypeAlias = Callable[
     [str, ToolArgs],
     Awaitable[bool],
+]
+FormElicitationHandler: TypeAlias = Callable[
+    [str, ElicitationRequestParams], Awaitable[ElicitationResult]
 ]
 
 # Adapter bridge: shows AskUserQuestion as a form; returns input+``answers`` or a deny reason.
@@ -2770,6 +2774,7 @@ class ClaudeSDKExecutor(Executor):
         # the Omnigent elicitation system rather than silently allowed.
         # ``None`` until the adapter installs it on first use.
         self._elicitation_handler: ElicitationHandler | None = None
+        self._form_elicitation_handler: FormElicitationHandler | None = None
         # AskUserQuestion bridge installed by ExecutorAdapter; None until wired.
         self._ask_question_handler: AskQuestionHandler | None = None
         # Retry-status bridge installed by ExecutorAdapter; None until wired.
@@ -3049,7 +3054,10 @@ class ClaudeSDKExecutor(Executor):
                     settings["apiKeyHelper"] = helper
                     options.settings = json.dumps(settings, separators=(",", ":"))
                 client = sdk.ClaudeSDKClient(
-                    options, transport=compaction_transport(options, transcript)
+                    options,
+                    transport=compaction_transport(
+                        options, transcript, elicitation_handler=self._handle_mcp_elicitation
+                    ),
                 )
             except BaseException:
                 options.stderr = original_stderr
@@ -3531,6 +3539,9 @@ class ClaudeSDKExecutor(Executor):
 
         transport = getattr(client, "_transport", None)
         if transport is not None:
+            cancel_elicitations = getattr(transport, "cancel_pending_elicitations", None)
+            if cancel_elicitations is not None:
+                await cancel_elicitations()
             # The SDK's stderr reader changed shape across revs: current
             # claude-agent-sdk (>=0.2.x) exposes a single ``_stderr_task``
             # TaskHandle with ``cancel()``; older revs an anyio
@@ -4055,6 +4066,25 @@ class ClaudeSDKExecutor(Executor):
     # The SDK awaits hook callbacks with no cap, so this is the human-answer
     # ceiling; it matches the native path's 24h permission-hook timeout.
     _ASK_QUESTION_HOOK_TIMEOUT_S: float = 86400.0
+
+    async def _handle_mcp_elicitation(self, payload: Message) -> Message:
+        """Forward CLI-owned MCP prompts through the active Omnigent turn."""
+        handler = self._form_elicitation_handler
+        if handler is None:
+            return {"action": "cancel"}
+        try:
+            params = ElicitationRequestParams(
+                mode=payload.get("mode", "form"),
+                message=payload["message"],
+                requestedSchema=payload.get("requested_schema"),
+                url=payload.get("url"),
+            )
+            async with asyncio.timeout(self._ASK_QUESTION_HOOK_TIMEOUT_S):
+                result = await handler(f"elicit_{uuid.uuid4().hex}", params)
+            return result.model_dump(exclude_none=True)
+        except Exception:
+            logger.exception("MCP elicitation failed; cancelling the request")
+            return {"action": "cancel"}
 
     def _install_ask_user_question_hook(
         self,

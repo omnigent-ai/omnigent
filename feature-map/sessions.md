@@ -498,6 +498,17 @@ the header menu), and each place is a separate entry point.
   device); turning off "Collapse project sessions behind "Show more"" lists
   every loaded session and loads more as the sidebar scrolls, with no Show more
   row.
+- `pinned-spaces-fold`: with the `spaces` feature on, the viewer's pinned
+  spaces list under **Spaces** in the sidebar and fold like a project folder.
+  Spaces' icon turns into a chevron on desktop hover (on touch layouts a chevron
+  follows the label); the chevron, or Left and Right with the row focused,
+  folds and unfolds the pins, and a click elsewhere on the row opens the Spaces
+  page. Folded, only the open space stays listed, and Spaces carries the state
+  of the pins it hides, counting a session that several spaces share once. The
+  choice is kept per device. Expanded, the list shows five pins and a Show more
+  row that adds five more and carries the hidden pins' state; the page holding
+  the open space always shows, and each expand starts at five again. The page
+  size is fixed; the project folder setting does not change it.
 - `bulk-actions`: select several rows, then mark as read or unread, archive,
   unarchive, or delete them.
 - `fork`: fork the whole session or from a message; the fork keeps images and

@@ -19,6 +19,31 @@ export const RATE_LIMITED_AFTER_REFUSALS = 3;
 /** Longest a rate-limited action waits, from its first refusal, before it gives up. */
 export const RATE_LIMITED_WAIT_MAX_MS = 60_000;
 
+/**
+ * How long before the time budget ends its last try comes, so a timer that fires a
+ * little late still sends it: the callers send nothing once the budget has passed.
+ */
+export const RATE_LIMITED_FINAL_TRY_LEAD_MS = 1_000;
+
+/**
+ * When a rate-limited action makes its last try, once its next wait would end past
+ * the time budget: at the budget's edge, unless the server's hint (or a second
+ * without one) already reaches past it. Refused at the edge, the next call gives up.
+ *
+ * @param since - When the budget started: the action's first refusal.
+ * @param retryAfterMs - The latest refusal's `Retry-After`, or 0 when it gave none.
+ * @param now - Clock, for tests.
+ * @returns The last try's time (epoch ms), or `null` to give up.
+ */
+export function rateLimitedFinalTryAt(
+  since: number,
+  retryAfterMs: number,
+  now: number = Date.now(),
+): number | null {
+  const edge = since + RATE_LIMITED_WAIT_MAX_MS - RATE_LIMITED_FINAL_TRY_LEAD_MS;
+  return now + Math.max(retryAfterMs, RATE_LIMIT_BASE_MS) > edge ? null : edge;
+}
+
 let limitedUntil = 0;
 // How long the latest window was; the backoff decays only after that long quiet.
 let lastWindowMs = 0;

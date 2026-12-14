@@ -375,6 +375,14 @@ describe("Factory files", () => {
           client.getQueryData<{ content: string }>([...key, "content", "viewer"])?.content,
         ).toBe(new TextDecoder().decode(state.content as Uint8Array)),
       );
+      if (filename !== "notes.txt") {
+        // Source must replace the table, and Preview must bring it back.
+        await waitFor(() => expect(screen.queryByRole("cell", { name: "café" })).toBeNull());
+        await mode("Preview");
+        expect(await screen.findByRole("cell", { name: "café" })).toBeVisible();
+        await mode("Source");
+        await waitFor(() => expect(screen.queryByRole("cell", { name: "café" })).toBeNull());
+      }
       fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), { button: 0 });
       expect(await screen.findByRole("menuitem", { name: "Source" })).toBeVisible();
       expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();

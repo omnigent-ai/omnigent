@@ -196,6 +196,7 @@ from omnigent.server.routes._sessions.common import (
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
     _RUN_IN_BACKGROUND_TYPE,
+    _RUNNER_SESSION_INIT_TIMEOUT_S,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
@@ -247,6 +248,7 @@ from omnigent.server.routes._sessions.helpers import (
     _persist_external_reasoning_effort_change,
     _persist_external_session_title,
     _persist_external_subagent_start,
+    _persist_native_policy_notice,
     _persist_policy_deny_sentinel,
     _persist_session_status_error_labels,
     _prune_session_read_state,
@@ -2269,6 +2271,28 @@ def register_events_routes(
                 )
                 raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
 
+        async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
+            """Ready the Lead for a forward, refusing the forward if that fails or stalls."""
+            try:
+                if forwarding_source_id is None:
+                    return await attempt
+                # Each step gets the setup request's own budget, which the tunnel doesn't enforce.
+                async with asyncio.timeout(_RUNNER_SESSION_INIT_TIMEOUT_S):
+                    return await attempt
+            except WrongReplicaError:
+                raise  # The sender re-addresses the replica that holds the host.
+            except OmnigentError as error:
+                # A conflict here is a runtime that can't restore the Lead's files.
+                if error.http_status >= 500 or error.code in (
+                    ErrorCode.SESSION_AGENT_MISSING,
+                    ErrorCode.CONFLICT,
+                ):
+                    await refuse_forwarding_unavailable()
+                raise
+            except Exception:
+                await refuse_forwarding_unavailable()
+                raise
+
         async def wait_for_startup(current: Conversation) -> dict[str, Any] | None:
             """Save this input behind *current*'s startup for its launch to deliver, if it has one."""
             if not may_wait_for_startup or startup is None:
@@ -3215,6 +3239,10 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
                 on_input_receipt=_input_receipt if receipt_enabled else None,
+                saved_echo_waits=(
+                    (flags := getattr(request.app.state, "feature_flags", None)) is not None
+                    and flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+                ),
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
@@ -3946,13 +3974,7 @@ def register_events_routes(
                     conv, request.app.state, conversation_store
                 )
                 await refuse_forwarding_unavailable()
-            forwarding_initializer = getattr(request.app.state, "runner_session_initializer", None)
-            if (
-                await native_terminal(conv)
-                and forwarding_initializer is not None
-                and not forwarding_initializer.is_initialized(conv, forwarding_client)
-            ):
-                await refuse_forwarding_unavailable()
+            # A connected Lead this server hasn't set up since restarting is set up below.
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In
         # that case the session-init handshake may still be racing the first
@@ -4427,6 +4449,9 @@ def register_events_routes(
                         "The runner for this session is not available — "
                         "it may have failed to start. See the host logs."
                     )
+                if isinstance(request, StartupInputContext):
+                    # Raise without persisting: the saved input fails once via its delivery path.
+                    raise OmnigentError(failure_message, code=ErrorCode.RUNNER_UNAVAILABLE)
                 offline_error = ErrorData(
                     source="execution",
                     code="runner_failed_to_start",
@@ -4591,20 +4616,22 @@ def register_events_routes(
             if attachment is not None:
                 from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENT_DELIVERY
 
-                await asyncio.to_thread(
-                    require_filesystem_attachment_runtime,
-                    host_id=conv.host_id,
-                    runner_id=conv.runner_id,
-                    host_registry=getattr(request.app.state, "host_registry", None),
-                    tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
-                    runner_router=runner_router,
-                    # Retained files only need restoring; files sent now must
-                    # also reach the harness as files.
-                    capability=(
-                        CAP_FILESYSTEM_ATTACHMENT_DELIVERY
-                        if outgoing_needs_delivery_capability
-                        else None
-                    ),
+                await unless_forward_unavailable(
+                    asyncio.to_thread(
+                        require_filesystem_attachment_runtime,
+                        host_id=conv.host_id,
+                        runner_id=conv.runner_id,
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                        tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
+                        runner_router=runner_router,
+                        # Retained files only need restoring; files sent now must
+                        # also reach the harness as files.
+                        capability=(
+                            CAP_FILESYSTEM_ATTACHMENT_DELIVERY
+                            if outgoing_needs_delivery_capability
+                            else None
+                        ),
+                    )
                 )
         native_terminal_ready = False
         initializer = getattr(request.app.state, "runner_session_initializer", None)
@@ -4622,22 +4649,46 @@ def register_events_routes(
             # Idle reconnects defer initialization until the next interaction.
             # The initializer coalesces completed handshakes for this generation.
             # Input is already persisted; only this forward should start its turn.
-            native_terminal_ready = await _ensure_runner_session_initialized(
+            native_terminal_ready = await unless_forward_unavailable(
+                _ensure_runner_session_initialized(
+                    session_id,
+                    conv,
+                    runner_client,
+                    conversation_store,
+                    initializer=initializer,
+                    suppress_recovery_turn=True,
+                    # A forward is refused for a retry, not saved as a failed turn.
+                    raise_on_failure=forwarding_source_id is not None,
+                    trigger="web_message",
+                )
+            )
+        await unless_forward_unavailable(
+            _ensure_runner_relay_ready(
                 session_id,
-                conv,
+                conv.runner_id,
                 runner_client,
                 conversation_store,
-                initializer=initializer,
-                suppress_recovery_turn=True,
-                trigger="web_message",
+                conversation=conv,
             )
-        await _ensure_runner_relay_ready(
-            session_id,
-            conv.runner_id,
-            runner_client,
-            conversation_store,
-            conversation=conv,
         )
+        if (
+            forwarding_source_id is not None
+            and not native_terminal_ready
+            and body.type == "message"
+            and await native_terminal(conv)
+        ):
+            # Ready the terminal once, without the reconnect wait: a forward is retried instead.
+            terminal = await unless_forward_unavailable(
+                _ensure_native_terminal_ready(runner_client, session_id, conv)
+            )
+            if terminal.error is not None:
+                await refuse_forwarding_unavailable()
+            if terminal.policy_notice is not None:
+                # The runner reports this once, so it's saved here, not left to dispatch.
+                await _persist_native_policy_notice(
+                    session_id, conversation_store, terminal.policy_notice
+                )
+            native_terminal_ready = True
         if message_agent is not None and message_agent.id == conv.agent_id:
             _agent = message_agent
         else:

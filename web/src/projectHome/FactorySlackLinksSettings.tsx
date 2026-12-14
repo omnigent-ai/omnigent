@@ -25,8 +25,10 @@ import {
   writeErrorMessage,
   type FactorySettings,
   type SlackLinkInput,
+  type SlackManagerRecovery,
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { projectHomePath } from "@/projectHome/projectHomeNavigation";
 import { ApiError } from "@/lib/sessionsApi";
 
 function slackChannelInput(value: string, teamInferred: boolean) {
@@ -50,6 +52,44 @@ function slackChannelInput(value: string, teamInferred: boolean) {
     channel_id: archive ? archive[1].toUpperCase() : value,
     ...(teamInferred ? { team_id: "", teamInferred: false } : {}),
   };
+}
+
+const deliveryLists = [
+  [
+    "unknown",
+    "Sent, but the outcome is unknown. These aren’t resent; check the Lead’s threads:",
+    "Deliveries with an unknown outcome",
+  ],
+  ["failed", "Refused by the Lead. These are retried for up to 24 hours:", "Refused deliveries"],
+] as const;
+
+function RepairNotice({ recovery }: { recovery: SlackManagerRecovery }) {
+  return (
+    <div className="mt-1 flex flex-col gap-1 text-xs text-muted-foreground" role="note">
+      {!recovery.complete && (
+        <p>
+          Not a full recovery: Repair couldn’t read the old manager’s tracked threads and delivery
+          records. The new manager started from {recovery.since ?? "the last hour"}. Check the
+          Lead’s threads for anything it missed.
+        </p>
+      )}
+      {recovery.older && (
+        <p>Repair used a record saved by an earlier Repair, so a message may be forwarded twice.</p>
+      )}
+      {deliveryLists.map(([key, label, name]) =>
+        recovery[key].length > 0 ? (
+          <div key={key}>
+            <p>{label}</p>
+            <ul aria-label={name} className="list-disc pl-4">
+              {recovery[key].map((title) => (
+                <li key={title}>{title}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null,
+      )}
+    </div>
+  );
 }
 
 /** Mount Slack-link requests only for an owner whose Factory rollout and project are on. */
@@ -122,6 +162,12 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     retry: false,
     refetchOnWindowFocus: false,
+    refetchInterval: (query) =>
+      query.state.data?.pages.some((page) =>
+        page.data.some((link) => link.manager_state === "starting"),
+      )
+        ? 15000
+        : false,
   });
   const refresh = () =>
     Promise.all([
@@ -165,6 +211,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
   const stateLabels = {
     active: "Active",
     paused: "Paused",
+    starting: "Starting",
     needs_repair: "Needs repair",
     lead_not_started: "Lead not started",
   };
@@ -238,6 +285,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                 {current.manager_reason && (
                   <p className="text-muted-foreground text-xs">{current.manager_reason}</p>
                 )}
+                {current.manager_recovery && <RepairNotice recovery={current.manager_recovery} />}
                 {current.manager_state === "needs_repair" && (
                   <p className="text-xs text-muted-foreground">
                     Connect a host, then use Repair. Repair preserves the link's paused or active
@@ -388,7 +436,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
       </div>
       {link.isError && (
         <p id={linkErrorId} role="alert" className="text-destructive text-sm">
-          {writeErrorMessage(link.error)}
+          <LinkErrorMessage error={link.error} />
         </p>
       )}
       <div>
@@ -403,5 +451,24 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
         </Button>
       </div>
     </section>
+  );
+}
+
+/** A link conflict's message, with the holding project's name linked when the server says which. */
+function LinkErrorMessage({ error }: { error: unknown }) {
+  const text = writeErrorMessage(error);
+  const holder = error instanceof ApiError ? error.responseDetails?.holder_project : undefined;
+  if (holder === null || typeof holder !== "object") return text;
+  const { id, name } = holder as { id?: unknown; name?: unknown };
+  const at = typeof name === "string" && name ? text.indexOf(name) : -1;
+  if (typeof id !== "string" || typeof name !== "string" || at < 0) return text;
+  return (
+    <>
+      {text.slice(0, at)}
+      <Link to={projectHomePath(name, id)} className="underline">
+        {name}
+      </Link>
+      {text.slice(at + name.length)}
+    </>
   );
 }
