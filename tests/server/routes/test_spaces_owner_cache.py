@@ -2909,8 +2909,8 @@ def test_a_socket_from_unknown_ownership_is_rechecked_when_the_space_is_acquired
         registered = threading.Event()
         original_subscribe = SpaceUpdateHub.subscribe
 
-        def registering(self: SpaceUpdateHub, space_id: str, user_id: str) -> Any:
-            subscriber = original_subscribe(self, space_id, user_id)
+        def registering(self: SpaceUpdateHub, space_id: str, user_id: str, *rest: Any) -> Any:
+            subscriber = original_subscribe(self, space_id, user_id, *rest)
             registered.set()
             return subscriber
 
@@ -3002,9 +3002,9 @@ def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
     loop_threads: list[int] = []
     original_subscribe = SpaceUpdateHub.subscribe
 
-    def loop_subscribe(self: SpaceUpdateHub, space_id: str, user_id: str) -> Any:
+    def loop_subscribe(self: SpaceUpdateHub, space_id: str, user_id: str, *rest: Any) -> Any:
         loop_threads.append(threading.get_ident())
-        return original_subscribe(self, space_id, user_id)
+        return original_subscribe(self, space_id, user_id, *rest)
 
     monkeypatch.setattr(SpaceUpdateHub, "subscribe", loop_subscribe)
     with TestClient(app) as client:
@@ -3340,8 +3340,8 @@ def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_wi
 
     original_subscribe = SpaceUpdateHub.subscribe
 
-    def registering(self: SpaceUpdateHub, space_id: str, user_id: str) -> Any:
-        subscriber = original_subscribe(self, space_id, user_id)
+    def registering(self: SpaceUpdateHub, space_id: str, user_id: str, *rest: Any) -> Any:
+        subscriber = original_subscribe(self, space_id, user_id, *rest)
         if subscriber is not None:
             registered.set()
             if lost:
@@ -3628,22 +3628,18 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
 
     original_revoke = grants.revoke_for_space
-    revoked_committed = threading.Event()
-    armed = {"on": False}
-    release_worker = threading.Event()
+    failing = {"on": False}
     real_open = io.open
 
     def committing_revoke(user_id: str, space_id: str) -> bool:
         answer = original_revoke(user_id, space_id)
-        revoked_committed.set()
+        # The revoke is committed; from here the space's metadata cannot be read, so the
+        # re-check the revoke schedules next meets the failure, whenever it runs.
+        failing["on"] = True
         return answer
 
     def failing_metadata_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        # The first space metadata read after the revoke commits — the re-check's — is
-        # held off the loop, then fails at the filesystem once the test releases it.
-        if armed["on"] and str(file).endswith("space.json"):
-            if not release_worker.is_set():
-                release_worker.wait(10)
+        if failing["on"] and str(file).endswith("space.json"):
             raise OSError("metadata read failed")
         return real_open(file, *args, **kwargs)
 
@@ -3663,11 +3659,6 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
                     f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
                 )
                 assert removed.status_code == 204, removed.text
-                # The revoke is committed; the re-check's metadata read is held at the
-                # filesystem. Arm the fault, then let the held read fail.
-                assert revoked_committed.wait(10)
-                armed["on"] = True
-                release_worker.set()
 
                 # Unverifiable access reads as revoked: both watchers are closed.
                 assert member.receive_json()["type"] == "revoked"
@@ -3680,7 +3671,7 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
                 assert owner_closed.value.code == 4403
 
         # Storage restored: the revoked grant stays gone, and the owner watches again.
-        armed["on"] = False
+        failing["on"] = False
         _create(client, space, "After the failure", "c9")
         with pytest.raises(WebSocketDisconnect) as refused:
             with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as again:
@@ -3839,8 +3830,8 @@ def test_denied_sockets_pin_no_stream_capacity(
     registrations = []
     original_subscribe = SpaceUpdateHub.subscribe
 
-    def counting_subscribe(self: SpaceUpdateHub, space_id: str, user_id: str) -> Any:
-        subscriber = original_subscribe(self, space_id, user_id)
+    def counting_subscribe(self: SpaceUpdateHub, space_id: str, user_id: str, *rest: Any) -> Any:
+        subscriber = original_subscribe(self, space_id, user_id, *rest)
         registrations.append(user_id)
         return subscriber
 
@@ -4250,6 +4241,55 @@ def test_the_per_space_socket_bound_is_configurable_and_closes_with_4429(
                         third.send_json(_subscribe(space))
                         third.receive_json()
                 assert refused.value.code == 4429
+
+
+def test_a_delete_its_fence_refuses_leaves_the_space_and_its_sockets(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The write deadline passes as the delete reads the space's metadata, before it moves
+    # anything: the delete is refused as retryable, the space is intact, and its push socket
+    # keeps receiving changes.
+    from omnigent.stores.space_store import deadline as deadline_module
+
+    late = {"armed": False, "offset": 0.0}
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(
+        deadline_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: real_monotonic() + late["offset"]),
+    )
+    real_open = io.open
+
+    def late_at_the_metadata_read(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if late["armed"] and str(file).endswith("space.json"):
+            late["armed"] = False
+            late["offset"] = 3600.0  # the check made under the store's lock now refuses
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", late_at_the_metadata_read)
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
+        space = _published_sync(client)
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(space))
+            assert socket.receive_json()["type"] == "snapshot"
+            late["armed"] = True
+            refused = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+            late["offset"] = 0.0
+            created = _create(client, space, "After", "c1")
+            frame = socket.receive_json()
+            while frame["type"] == "heartbeat":
+                frame = socket.receive_json()
+        still = client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+
+    assert refused.status_code == 503, refused.text
+    assert refused.json()["error"]["details"]["retryable"] is True
+    assert still.status_code == 200
+    assert frame["type"] == "changed"
+    assert frame["changed"]["cards"] == [
+        {"id": created["id"], "version": created["version"], "deleted": False}
+    ]
 
 
 def test_deleting_a_space_closes_its_open_push_sockets_with_4404(

@@ -1998,7 +1998,7 @@ def create_spaces_router(
                 return
             # Registered after authorization, and before the next await, so a loss during
             # the rest of the handshake finds this socket and closes it.
-            subscriber = hub.subscribe(app_id, user_id or RESERVED_USER_LOCAL)
+            subscriber = hub.subscribe(app_id, viewer.user_id, viewer.key)
             if subscriber is None:
                 await websocket.close(code=CLOSE_TOO_MANY)
                 return

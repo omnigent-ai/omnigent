@@ -281,19 +281,38 @@ def test_publishing_after_the_loop_closed_is_ignored() -> None:
 
 
 async def test_a_departed_viewers_log_does_not_hold_capacity_for_the_space() -> None:
+    # A viewer log is keyed by the viewer's registration-aware key, not the username, as the
+    # socket route registers them: a departing viewer's log is released by that key.
     hub = SpaceUpdateHub(max_spaces=2)
-    hub.subscribe(SPACE, "alice")
-    bob = hub.subscribe(SPACE, "bob")
+    hub.subscribe(SPACE, "alice", "alice-key")
+    bob = hub.subscribe(SPACE, "bob", "bob-key")
     assert bob is not None
-    hub.cursor(SPACE, "alice")
-    bob_cursor = hub.cursor(SPACE, "bob")
+    hub.cursor(SPACE, "alice-key")
+    bob_cursor = hub.cursor(SPACE, "bob-key")
 
     hub.unsubscribe(bob)
     await _settle()
 
     assert bob_cursor.viewer.evicted
-    assert hub.subscribe(SPACE, "carol") is not None
-    hub.cursor(SPACE, "carol")  # must not raise HubBusy: bob's log is gone
+    # Alice's socket keeps the space watched; a newcomer still gets a log, here and elsewhere.
+    assert hub.subscribe(SPACE, "carol", "carol-key") is not None
+    hub.cursor(SPACE, "carol-key")  # must not raise HubBusy: bob's log is gone
+
+
+async def test_a_viewer_log_stays_while_another_socket_of_that_viewer_remains() -> None:
+    hub = SpaceUpdateHub(max_spaces=4)
+    first = hub.subscribe(SPACE, "bob", "bob-key")
+    second = hub.subscribe(SPACE, "bob", "bob-key")
+    assert first is not None and second is not None
+    cursor = hub.cursor(SPACE, "bob-key")
+
+    hub.unsubscribe(first)
+    await _settle()
+    assert not cursor.viewer.evicted  # the second socket still reads it
+
+    hub.unsubscribe(second)
+    await _settle()
+    assert cursor.viewer.evicted
 
 
 async def test_closing_a_popular_space_closes_its_sockets_in_chunks() -> None:

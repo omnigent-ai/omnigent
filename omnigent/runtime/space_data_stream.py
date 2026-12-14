@@ -113,6 +113,8 @@ class Subscriber:
     space_id: str
     user_id: str
     registered_at: float = 0.0
+    # The viewer's log key (its registration, not only its username); the user ID by default.
+    viewer_key: str = ""
     revoked: bool = False
     closed: int | None = None
     notice: asyncio.Event = field(default_factory=asyncio.Event)
@@ -140,6 +142,8 @@ class SpaceUpdateHub:
         self._watchers: dict[str, int] = {}
         self._by_space: dict[str, set[Subscriber]] = {}
         self._by_user: dict[tuple[str, str], set[Subscriber]] = {}
+        # Sockets per (space, viewer key): a viewer log is released when its last one leaves.
+        self._by_viewer: dict[tuple[str, str], set[Subscriber]] = {}
         # The spaces a user has a socket on, so one user's invalidation visits only those.
         self._spaces_of_user: dict[str, set[str]] = {}
         self._per_user: dict[str, int] = {}
@@ -254,16 +258,22 @@ class SpaceUpdateHub:
         viewer = self._viewer_log(space_id, viewer_key)
         return Cursor(space=log, viewer=viewer, seq=log.counter)
 
-    def subscribe(self, space_id: str, user_id: str) -> Subscriber | None:
-        """Register a socket; ``None`` when the user is at their cap."""
+    def subscribe(
+        self, space_id: str, user_id: str, viewer_key: str | None = None
+    ) -> Subscriber | None:
+        """Register a socket; ``None`` when the user is at their cap. *viewer_key* names the
+        viewer log the socket reads (the user ID when omitted)."""
         self._loop = asyncio.get_running_loop()
         if self._per_user.get(user_id, 0) >= self._max_per_viewer:
             return None
         if len(self._by_space.get(space_id, ())) >= self._max_subscribers_per_space:
             # Bounds the sockets one close or revocation walks.
             return None
-        subscriber = Subscriber(space_id, user_id, registered_at=time.monotonic())
+        subscriber = Subscriber(
+            space_id, user_id, registered_at=time.monotonic(), viewer_key=viewer_key or user_id
+        )
         self._by_space.setdefault(space_id, set()).add(subscriber)
+        self._by_viewer.setdefault((space_id, subscriber.viewer_key), set()).add(subscriber)
         self._by_user.setdefault((space_id, user_id), set()).add(subscriber)
         self._spaces_of_user.setdefault(user_id, set()).add(space_id)
         self._per_user[user_id] = self._per_user.get(user_id, 0) + 1
@@ -289,8 +299,14 @@ class SpaceUpdateHub:
                     spaces.discard(subscriber.space_id)
                     if not spaces:
                         del self._spaces_of_user[subscriber.user_id]
+        viewer_key = (subscriber.space_id, subscriber.viewer_key)
+        viewers = self._by_viewer.get(viewer_key)
+        if viewers is not None:
+            viewers.discard(subscriber)
+            if not viewers:
+                del self._by_viewer[viewer_key]
                 # The viewer's last socket on the space left: its viewer log is no longer used.
-                viewer = self._viewer_logs.pop(key, None)
+                viewer = self._viewer_logs.pop(viewer_key, None)
                 if viewer is not None:
                     viewer.evicted = True
                     self._wake(viewer)

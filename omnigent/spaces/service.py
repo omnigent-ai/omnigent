@@ -100,7 +100,7 @@ from omnigent.stores.space_store import (
     is_space_id,
 )
 from omnigent.stores.space_store.cache import SpaceCache
-from omnigent.stores.space_store.deadline import unfenced
+from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, unfenced
 
 _log = logging.getLogger(__name__)
 
@@ -931,20 +931,26 @@ class SpaceService:
 
     def _delete_store(self, space_id: str) -> None:
         """Delete the space from the store. A delete can commit and then raise, so the owner
-        cache forgets the space either way."""
+        cache forgets the space either way. A delete its write fence refused moved nothing (the
+        fence is checked before the commit): the space is intact, so it is not reported gone."""
         try:
             self.store.delete(space_id)
-        finally:
+        except WriteDeadlineExceeded:
+            self._forget_deleted(space_id, gone=False)
+            raise
+        except BaseException:
             self._forget_deleted(space_id)
+            raise
+        self._forget_deleted(space_id)
 
-    def _forget_deleted(self, space_id: str) -> None:
+    def _forget_deleted(self, space_id: str, *, gone: bool = True) -> None:
         """Drop the owner cache's state for a space this request deleted, and what this service
-        resolved for it."""
+        resolved for it. *gone* also reports the deletion, ending the space's push sockets."""
         self.__dict__.get("_resolved", {}).pop(space_id, None)
         self.__dict__.get("_publications", {}).pop(space_id, None)
         if self._cache is not None:
             self._cache.drop_space(space_id)
-        if self._on_gone is not None:
+        if gone and self._on_gone is not None:
             self._on_gone(space_id)
 
     def _cached(self, space: Space, files: SpaceFiles, scope: str) -> SpaceFiles:
