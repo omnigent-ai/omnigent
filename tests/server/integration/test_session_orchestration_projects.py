@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.app import create_app
+from omnigent.server.app import _ensure_default_native_agents, create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes import sessions as sessions_module
@@ -46,12 +46,16 @@ def auth_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
     from omnigent.server.auth import UnifiedAuthProvider
 
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    # A new project's main session falls back to a native agent, as on a real server.
+    _ensure_default_native_agents(agent_store, artifact_store, agent_cache)
     return create_app(
-        agent_store=SqlAlchemyAgentStore(db_uri),
+        agent_store=agent_store,
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
-        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        agent_cache=agent_cache,
         permission_store=SqlAlchemyPermissionStore(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header"),
@@ -126,9 +130,14 @@ async def _start_worker(
 
 
 async def _project(auth_client, name: str, config: dict | None = None) -> str:
-    response = await auth_client.post("/v1/projects", json={"name": name, "config": config or {}})
+    response = await auth_client.post("/v1/projects", json={"name": name})
     assert response.status_code == 200, response.text
-    return response.json()["id"]
+    project_id = response.json()["id"]
+    if config:
+        # Saved afterwards, as in settings: the main session made at creation would use them.
+        saved = await auth_client.patch(f"/v1/projects/{project_id}", json={"config": config})
+        assert saved.status_code == 200, saved.text
+    return project_id
 
 
 async def _file(auth_client, db_uri, session_id: str, project_id: str) -> None:
@@ -141,7 +150,10 @@ async def _file(auth_client, db_uri, session_id: str, project_id: str) -> None:
     )
 
 
-_DEFAULTS_THAT_WOULD_CHANGE_THE_WORKER = {"workspace": "/project-default", "git": {"base": "main"}}
+_DEFAULTS_THAT_WOULD_CHANGE_THE_WORKER = {
+    "workspace": "/project-default",
+    "git": {"branch_name": "project-default"},
+}
 _NESTED_ONLY = pytest.mark.parametrize(
     "orchestration_environment", [True], ids=["nested"], indirect=True
 )
@@ -359,11 +371,12 @@ async def test_same_host_worker_in_a_named_project_starts_no_worktree(
 
     auth_client.headers["X-Forwarded-Email"] = "alice"
     source = await _create_session_as(auth_client, "", "alice")
+    # Before the host is online, so the project's own main session doesn't start on it.
+    named = await _project(auth_client, "Elsewhere", _DEFAULTS_THAT_WOULD_CHANGE_THE_WORKER)
     host_id = "a" * 32
     _register_online_host(auth_app, host_id, "alice")
     store = SqlAlchemyConversationStore(db_uri)
     store.set_host_id(source["id"], host_id, workspace="/original")
-    named = await _project(auth_client, "Elsewhere", _DEFAULTS_THAT_WOULD_CHANGE_THE_WORKER)
 
     def answer_host(connection, payload):
         frame = decode_host_frame(payload)
@@ -480,14 +493,10 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
     assert store.get_conversation(source["id"]).live_status == "running"
     assert not captured.get("posts")
 
-    created = await _project_tool(
-        auth_client, source, "sys_session_update", session_id=target["id"], project="Follow-ups"
-    )
-    assert created["project_created"] is True and created["status"] == "updated"
-    filtered = await _project_tool(auth_client, source, "sys_project_list", project="Follow-ups")
-    assert [row["session_id"] for row in filtered["sessions"]] == [target["id"]]
+    filtered = await _project_tool(auth_client, source, "sys_project_list", project="Release prep")
+    assert {row["session_id"] for row in filtered["sessions"]} >= {source["id"], target["id"]}
     again = await _project_tool(
-        auth_client, source, "sys_session_update", session_id=target["id"], project="Follow-ups"
+        auth_client, source, "sys_session_update", session_id=target["id"], project="Release prep"
     )
     assert again["status"] == "unchanged"
     unfiled = await _project_tool(
@@ -495,6 +504,21 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
     )
     assert unfiled["status"] == "updated" and unfiled["project"] is None
     assert store.get_conversation(target["id"]).project_id is None
+
+    created = await _project_tool(
+        auth_client, source, "sys_session_update", session_id=target["id"], project="Follow-ups"
+    )
+    assert created["project_created"] is True and created["status"] == "updated"
+    created_in = store.get_conversation(target["id"]).project_id
+    assert created_in not in (None, existing_id)
+    # Filed in another project, it's out of this agent's reach, as if it didn't exist.
+    filtered = await _project_tool(auth_client, source, "sys_project_list", project="Follow-ups")
+    assert filtered["sessions"] == []
+    refused = await _project_tool(
+        auth_client, source, "sys_session_update", session_id=target["id"], project=""
+    )
+    assert "not found" in refused["error"]
+    assert store.get_conversation(target["id"]).project_id == created_in
 
 
 @_ONE_ENVIRONMENT
