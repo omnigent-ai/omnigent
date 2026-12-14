@@ -33,6 +33,7 @@ class ManagedMemoryAPI:
         self.failure: tuple[int, str] | None = None
         # Limits `failure` to one HTTP method so a write's preliminary GET can still succeed.
         self.fail_method: str | None = None
+        self.permission_failure: tuple[int, str] | None = None
         self.response_override: dict[str, object] | None = None
         self.list_page_cap = 100
         self.race_create: str | None = None
@@ -92,6 +93,8 @@ class ManagedMemoryAPI:
         if not suffix:
             return self._reply(200, {"name": STORE_NAME})
         if suffix == "/permissions/self":
+            if self.permission_failure:
+                return self._error(*self.permission_failure)
             return self._reply(200, {"permission": self.permission})
         if suffix == "/entries" and request.method == "POST":
             entry_id = query["managed_memory_entry_id"]

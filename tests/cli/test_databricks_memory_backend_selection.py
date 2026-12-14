@@ -79,6 +79,15 @@ def test_startup_requires_write_permission(
         _create_memory_store(None, db_uri, memory_config)
 
 
+def test_startup_explains_disabled_store_permission_apis(
+    db_uri: str, memory_config: dict, managed_memory_api: ManagedMemoryAPI
+) -> None:
+    managed_memory_api.permission_failure = (501, "NOT_IMPLEMENTED")
+
+    with pytest.raises(click.ClickException, match="hasn't enabled the Managed Memory store"):
+        _create_memory_store(None, db_uri, memory_config)
+
+
 @pytest.mark.parametrize(
     "failure", [(401, "UNAUTHENTICATED"), (403, "PERMISSION_DENIED"), (404, "NOT_FOUND")]
 )

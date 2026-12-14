@@ -435,6 +435,8 @@ def _create_databricks_memory_store(databricks_config: object) -> MemoryStore:
     from omnigent.stores.memory_store.databricks_store import DatabricksManagedMemoryStore
 
     try:
+        from databricks.sdk.errors import NotImplemented as ApiNotImplemented
+
         client = DatabricksManagedMemoryClient(
             config["store_id"],
             workspace_host=config.get("workspace_host"),
@@ -443,7 +445,14 @@ def _create_databricks_memory_store(databricks_config: object) -> MemoryStore:
         )
         store = DatabricksManagedMemoryStore(client, namespace=config["namespace"])
         client.get_store()
-        permission = client.get_effective_permission()
+        try:
+            permission = client.get_effective_permission()
+        except ApiNotImplemented as exc:
+            # The service answers NOT_IMPLEMENTED while store-permission APIs are off.
+            raise ValueError(
+                "The workspace hasn't enabled the Managed Memory store permission APIs, so the "
+                "server can't verify WRITE access to the configured store."
+            ) from exc
         if permission.get("permission") != "WRITE":
             raise ValueError(
                 "The Managed Memory server identity needs WRITE permission "

@@ -140,7 +140,7 @@ An administrator must grant the server identity `WRITE` permission on the Manage
 Memory store (`WRITE` includes `READ`). Omnigent checks store access and effective
 permission at startup and fails if configuration, authentication, or access is
 unavailable. It does not create stores, change grants, or fall back to local memory.
-The permission-self endpoint must be available in the target workspace.
+The workspace must have the Managed Memory store-permission APIs enabled.
 
 End users sign in to Omnigent normally. They do not need Databricks identities or
 access to the backing Lakebase. The server uses its configured identity for every
