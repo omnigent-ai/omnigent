@@ -1088,7 +1088,7 @@ def create_spaces_router(
             cache=owner_cache,
             catch_up=lambda sid, gen=generation: _start_catch_up(sid, gen),
             fallback_track=_track_uncached,
-            fallback_generation=_admit,
+            fallback_generation=_readmit,
         )
 
     def _admit(space_id: str) -> tuple[int | None, int]:
@@ -1104,6 +1104,19 @@ def create_spaces_router(
             _apply(change)
         return held_generation.get(space_id), stamp
 
+    def _held_for_admission(space_id: str) -> int:
+        """The generation a write admitted now holds. A space owned without an acquisition
+        notice (owned from the start) gets one here, so a loss applied later still retires it:
+        the write's fence never sees the state it was admitted in come back. On the loop."""
+        generation = held_generation.get(space_id)
+        if generation is None:
+            generation = held_generation[space_id] = next(generations)
+        return generation
+
+    def _readmit(space_id: str) -> tuple[int | None, int]:
+        _, stamp = _admit(space_id)
+        return _held_for_admission(space_id), stamp
+
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
         _bind_loop()
         admitted: tuple[int | None, int] = (None, 0)
@@ -1117,7 +1130,14 @@ def create_spaces_router(
         if space_id is not None:
             # A write's deadline and ownership are those of its admission, not its worker's start.
             request.state.admitted_at = write_clock_now()
-            request.state.admitted_generation, request.state.admitted_stamp = admitted
+            generation, stamp = admitted
+            if (
+                request.state.write_fenced
+                and decision.routing_key is None
+                and not decision.unknown
+            ):
+                generation = _held_for_admission(space_id)
+            request.state.admitted_generation, request.state.admitted_stamp = generation, stamp
         # Counted even with the feature off: a write still running when the feature turns on must
         # bar cached serving until it ends. The count is an in-memory dictionary entry.
         if decision.cache is None and decision.routing_key is None and space_id:

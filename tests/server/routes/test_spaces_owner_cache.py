@@ -43,11 +43,11 @@ from omnigent.server.spaces import (
 from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.space_store.cache import SpaceCache
-from omnigent.stores.space_store.local import LocalSpaceStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests._helpers.websocket import receive_json_before
+from tests.server.routes import test_spaces_routes as spaces_routes_tests
 from tests.server.routes.test_spaces_routes import ALICE, BOB, _app, _as, _published, _rpc
 from tests.spaces.grant_store import SpaceGrantStore
 
@@ -68,17 +68,8 @@ def _no_flag_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
 
 
-@pytest.fixture()
-def stores(db_uri: str, tmp_path: Path) -> SimpleNamespace:
-    permissions = SpaceGrantStore(db_uri)
-    for user in (ALICE, "bob@example.com"):
-        permissions.ensure_user(user)
-    return SimpleNamespace(
-        db_uri=db_uri,
-        conversations=SqlAlchemyConversationStore(db_uri),
-        permissions=permissions,
-        spaces=LocalSpaceStore(str(tmp_path / "spaces")),
-    )
+# The space routes' store fixture, shared with those tests.
+stores = spaces_routes_tests.stores
 
 
 _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
@@ -156,10 +147,7 @@ class _Ownership(SpaceOwnership):
 async def test_an_owned_space_through_unknown_and_lost_ownership(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    # One space through the ownership answers a request can meet: owned (cached, writes
-    # persist, routing key on every response), a loss notification (the cache is dropped),
-    # unknown (fresh reads from the store, writes refused) and not owned (refused with the key
-    # the deployment computes).
+    # One space through owned, lost, unknown and not-owned answers.
     class _Keyed(_Ownership):
         def routing_key(self, workspace_id: str | None, space_id: str) -> str:
             return "f" * 32
@@ -530,10 +518,7 @@ async def test_a_deleted_space_leaves_no_cached_copy_however_its_delete_ends(
     publish: bool,
     ending: str,
 ) -> None:
-    # Warm metadata is cached, then the space is deleted (unconditionally, or a draft
-    # conditionally). Either the delete completes, or its directory move commits and the
-    # owner-index unlink then fails with an error the store does not suppress, so the request
-    # raises after the commit. No cached copy may answer afterwards.
+    # "raises-after-it-commits": the owner-index unlink fails after the directory move.
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     original_unlink = Path.unlink
@@ -566,15 +551,6 @@ async def test_a_deleted_space_leaves_no_cached_copy_however_its_delete_ends(
         after = await client.get(base, headers=_as(ALICE))
 
     assert after.status_code == 404
-
-
-async def _until_queued(executor: Any) -> None:
-    """Wait until exactly one job waits in *executor*'s queue (a request reached a worker step)."""
-    for _ in range(500):
-        if executor._work_queue.qsize() == 1:
-            break
-        await asyncio.sleep(0.01)
-    assert executor._work_queue.qsize() == 1
 
 
 async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_reservation(
@@ -633,7 +609,10 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
                 owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
             )
             # The catch-up's reset, the request's only worker job so far, waits behind the blocker.
-            await _until_queued(executor)
+            await poll_until_async(
+                lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
+            )
+            assert executor._work_queue.qsize() == 1
             assert submitted == ["reset"]
             queued.cancel()
             release_blocker.set()
@@ -970,7 +949,10 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
             )
             # The write's catch-up is the only job queued, behind both blocked workers. The
             # acquisition moves only once that catch-up has reserved its generation.
-            await _until_queued(executor)
+            await poll_until_async(
+                lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
+            )
+            assert executor._work_queue.qsize() == 1
             owner.notify_lost(space["id"])
             owner.notify_acquired(space["id"])  # a new acquisition, inside its grace period
             offset[0] += (
@@ -1273,7 +1255,10 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
             client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
         )
         # The first catch-up is queued behind the two blocked workers, and nothing else is queued.
-        await _until_queued(executor)
+        await poll_until_async(
+            lambda: executor._work_queue.qsize() == 1, timeout_s=5, interval_s=0.01
+        )
+        assert executor._work_queue.qsize() == 1
         # The space is lost and taken again while the first catch-up is still queued.
         owner.notify_lost(space["id"])
         owner.notify_acquired(space["id"])
@@ -1933,7 +1918,6 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
         )
         record = created.json()["result"]
 
-        # 1. admit the write while owning, with its body still to arrive
         write = asyncio.create_task(
             former.post(
                 base,
@@ -1949,10 +1933,8 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
             )
         )
         await held.entered.wait()
-        # 2. ownership is lost and no longer known
         former_owner.notify_lost(space["id"])
         former_owner.answer = None
-        # 3. the successor takes the space and serves it past its grace period
         successor_owner.notify_acquired(space["id"])
         offset[0] += 46
         assert (
@@ -1963,12 +1945,13 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
         # The feature is turned off before the body completes, with no request in between. The
         # admitted write keeps the fence it was admitted with.
         former_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-        # 4. the body completes
         gate.set()
         refused = await write
-        # 5. refused, and the successor's read matches what the store holds
         assert refused.status_code == 503, refused.text
-        assert refused.json()["error"]["details"]["reason"] == "ownership_unknown"
+        # The loss retired the generation the write was admitted under, so it is refused as
+        # moved, retryably, before its now unknown ownership is even asked.
+        assert refused.json()["error"]["code"] == "WRITE_DEADLINE"
+        assert refused.json()["error"]["details"]["retryable"] is True
         read = await successor.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
@@ -2030,14 +2013,15 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
     assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
-@pytest.mark.parametrize("notifications", ["applied", "still-queued"])
+@pytest.mark.parametrize("notifications", ["applied", "still-queued", "loss-only"])
 async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notifications: str
 ) -> None:
     # Ownership is lost and taken back while the body is still to arrive: the write was admitted
     # under the earlier acquisition, so it is refused even though ownership is confirmed now.
-    # With "still-queued", the write's worker reaches its fence while the event loop is held, so
-    # the notifications, sent for real from another thread, are queued but not applied yet.
+    # With "still-queued", the notifications are queued but not applied when the write reaches
+    # its fence. With "loss-only", a space owned from the start (no acquisition notice) is lost
+    # while owns() still answers True, and the loss is applied first.
     from concurrent.futures import ThreadPoolExecutor
 
     gate = asyncio.Event()
@@ -2089,12 +2073,16 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
                 owner.notify_lost(space["id"])
                 owner.notify_acquired(space["id"])
                 gate.set()
+            elif notifications == "loss-only":
+                owner.notify_lost(space["id"])  # owns() keeps answering True
+                applied = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+                assert applied.status_code == 200  # a request of the space applied the loss
+                gate.set()
             else:
                 monkeypatch.setattr(io, "open", pause_in_the_write)
                 record_id.append(record["id"])
                 gate.set()
-                while not paused.is_set():
-                    await asyncio.sleep(0.01)
+                await _reached(paused, write)  # bounded; a write failing first raises here
 
                 def hold_the_loop() -> None:
                     # On the event loop thread: no queued change can be applied until this returns.
