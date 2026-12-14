@@ -9470,10 +9470,12 @@ def create_runner_app(
             )
             # Ordinary Pi dialog rejection is an answer, not a tool denial.
             pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
+            # MCP form verdicts belong to the awaiting tool, including stale replies.
+            claude_mcp_form = str(_data.get("elicitation_id", "")).startswith("elicit_claude_mcp_")
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
-                and (runner_owned_approval or not pi_dialog)
+                and (runner_owned_approval or not (pi_dialog or claude_mcp_form))
             ):
                 try:
                     _int_client = await process_manager.get_client(conversation_id, "any")

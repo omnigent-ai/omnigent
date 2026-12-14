@@ -4080,7 +4080,7 @@ class ClaudeSDKExecutor(Executor):
                 url=payload.get("url"),
             )
             async with asyncio.timeout(self._ASK_QUESTION_HOOK_TIMEOUT_S):
-                result = await handler(f"elicit_{uuid.uuid4().hex}", params)
+                result = await handler(f"elicit_claude_mcp_{uuid.uuid4().hex}", params)
             return result.model_dump(exclude_none=True)
         except Exception:
             logger.exception("MCP elicitation failed; cancelling the request")

@@ -381,6 +381,8 @@ async def test_a_declined_elicitation_sends_no_content() -> None:
         (False, "elicit_codex_" + "a" * 32),
         (False, "elicit_eval_" + "a" * 32),
         (False, "elicit_pi_" + "a" * 32),
+        (False, "elicit_claude_mcp_" + "a" * 32),
+        (True, "elicit_claude_mcp_" + "a" * 32),
     ],
 )
 @pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
@@ -429,7 +431,9 @@ async def test_runner_approval_content_and_decline_interrupt_ownership(
         assert [body["type"] for body in harness_client.patched_events] == (
             ["interrupt", "approval"]
             if action == "decline"
-            and (runner_owned or not elicitation_id.startswith("elicit_pi_"))
+            and (
+                runner_owned or not elicitation_id.startswith(("elicit_pi_", "elicit_claude_mcp_"))
+            )
             else ["approval"]
         )
         assert harness_client.patched_events[-1]["content"] == {"answer": "prod"}

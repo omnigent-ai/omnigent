@@ -8721,7 +8721,7 @@ async def test_inherited_mcp_elicitation_preserves_the_user_verdict(mode, action
     result = await executor._handle_mcp_elicitation(payload)
 
     elicitation_id, params = handler.await_args.args
-    assert elicitation_id.startswith("elicit_")
+    assert elicitation_id.startswith("elicit_claude_mcp_")
     assert params == ElicitationRequestParams(
         mode=mode,
         message=payload["message"],
