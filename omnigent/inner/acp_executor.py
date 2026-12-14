@@ -88,6 +88,7 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
+from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.native.native_policy_hook import decode_json_object_arguments
 from omnigent.process_logging import current_process_log_path, display_log_path
 
@@ -152,6 +153,28 @@ _CLIENT_NOTIFICATION_SESSION_CANCEL = "session/cancel"
 # under a permission stance; ``edit`` only under one that auto-accepts edits.
 _READ_TOOL_KINDS = frozenset({"read", "search", "think"})
 _EDIT_TOOL_KIND = "edit"
+# agy's generic MCP tool, whose input names the server and tool it routes to.
+_GENERIC_MCP_TOOL = "call_mcp_tool"
+# Omnigent tools a stance answers without a card. The rest ask unless bypassPermissions,
+# as claude-sdk pre-approves Omnigent's tools only outside its ask-style modes.
+_READ_ONLY_OMNIGENT_TOOLS = frozenset(
+    {
+        "list_comments",
+        "load_skill",
+        "read_skill_file",
+        "sys_agent_get",
+        "sys_agent_list",
+        "sys_journal_read",
+        "sys_list_models",
+        "sys_read_inbox",
+        "sys_session_get_history",
+        "sys_session_get_info",
+        "sys_session_list",
+        "sys_terminal_list",
+        "sys_terminal_read",
+        *MEMORY_READ_TOOL_NAMES,
+    }
+)
 
 # Server-initiated request methods (agent → client).
 _AGENT_REQUEST_REQUEST_PERMISSION = "session/request_permission"
@@ -643,7 +666,9 @@ class AcpExecutor(Executor):
         # request that names only the id can still say what is about to run.
         self._tool_names: dict[str, str] = {}
         self._tool_inputs: dict[str, _AcpJsonObject] = {}
-        self._tool_kinds: dict[str, str] = {}
+        # The agent's own ``name`` and ``kind`` per announced call, so a bare permission
+        # request is judged like a full one.
+        self._tool_fields: dict[str, dict[str, str]] = {}
 
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
@@ -668,6 +693,9 @@ class AcpExecutor(Executor):
         # Tool names the agent can use to reach the Omnigent MCP bridge, snapshotted
         # from what session/new advertised. Empty means nothing is a bridge call.
         self._bridge_tool_aliases: frozenset[str] = frozenset()
+        # The relay's server names and the tools it serves, from the same snapshot.
+        self._bridge_servers: frozenset[str] = frozenset()
+        self._bridge_tools: frozenset[str] = frozenset()
 
     # ------------------------------------------------------------------
     # Low-level ACP transport
@@ -1199,6 +1227,8 @@ class AcpExecutor(Executor):
                     (f"mcp_{server}_{tool}", f"mcp__{server}__{tool}", f"{server}__{tool}")
                 )
         self._bridge_tool_aliases = frozenset(aliases)
+        self._bridge_servers = frozenset(servers)
+        self._bridge_tools = frozenset(tools) if servers else frozenset()
         return mcp_servers
 
     # ------------------------------------------------------------------
@@ -1338,42 +1368,74 @@ class AcpExecutor(Executor):
             args = cached if isinstance(cached, dict) else {}
         return str(name), args
 
-    def _tool_kind(self, tool_call: _AcpJsonObject) -> str | None:
-        """The ACP kind of a permission request's tool, from the request or its ``tool_call``."""
-        kind = tool_call.get("kind")
-        if isinstance(kind, str) and kind:
-            return kind
+    def _announced(self, tool_call: _AcpJsonObject, key: str) -> str | None:
+        """A permission request's ``name`` or ``kind``, from the request or its ``tool_call``."""
+        value = tool_call.get(key)
+        if isinstance(value, str) and value:
+            return value
         call_id = tool_call.get("toolCallId")
-        return self._tool_kinds.get(call_id) if isinstance(call_id, str) else None
+        return self._tool_fields.get(call_id, {}).get(key) if isinstance(call_id, str) else None
 
     def _stance_allows(self, params: _AcpJsonObject) -> bool:
         """Whether the vendor's permission stance answers this request without a card.
 
-        Omnigent's own MCP tools are allowed in every stance mode. Another server's MCP
-        tool always asks, even when its name or kind reads like a read. Reads are
-        allowed in every mode the stance serves; edits only in its auto-edit modes.
-        Called after the TOOL_CALL policy, so a DENY or ASK verdict has already won.
+        Another server's MCP tool always asks, even when its name or kind reads like a
+        read. Omnigent's read-only tools are allowed in every stance mode; its other
+        tools ask. Reads are allowed in every mode the stance serves; edits only in its
+        auto-edit modes. Called after the TOOL_CALL policy, so a DENY or ASK has won.
         """
         stance: AcpPermissionStance | None = self._extension.permission_stance
         mode = self._config.permission_mode
         if stance is None or mode not in stance.session_modes:
             return False
-        tool_name, _ = self._extract_tool_call(params)
+        _, args = self._extract_tool_call(params)
         tool_call = params.get("toolCall") or {}
-        if self._is_bridge_tool_call(tool_name, tool_call):
-            return True
-        if self._is_foreign_mcp_call(tool_call):
+        agent_name = self._announced(tool_call, "name")
+        if self._is_foreign_mcp_call(agent_name, args):
             return False
-        kind = self._tool_kind(tool_call)
-        if kind in _READ_TOOL_KINDS or tool_name in stance.read_tool_names:
+        omnigent_tool = self._omnigent_tool(agent_name, args)
+        if omnigent_tool is not None:
+            return omnigent_tool in _READ_ONLY_OMNIGENT_TOOLS
+        kind = self._announced(tool_call, "kind")
+        if kind in _READ_TOOL_KINDS or (kind is None and agent_name in stance.read_tool_names):
             return True
         return kind == _EDIT_TOOL_KIND and mode in stance.auto_edit_modes
 
-    @staticmethod
-    def _is_foreign_mcp_call(tool_call: _AcpJsonObject) -> bool:
-        """Whether a tool call names an MCP server in its input (agy's generic MCP shape)."""
-        raw = tool_call.get("rawInput")
-        return isinstance(raw, dict) and isinstance(raw.get("ServerName"), str)
+    def _omnigent_tool(self, agent_name: str | None, args: _AcpJsonObject) -> str | None:
+        """The relay tool a permission request calls, judged only by names the agent gives.
+
+        Either the agent's generic MCP tool routed to the relay's server, or the agent's
+        ``mcp_<server>_<tool>`` name. Arguments, ``_meta`` and titles are model-written,
+        so a command naming the relay's tool there is not Omnigent's.
+        """
+        if agent_name == _GENERIC_MCP_TOOL:
+            server, tool = args.get("ServerName"), args.get("ToolName")
+            if not (isinstance(server, str) and server in self._bridge_servers):
+                return None
+            return tool if isinstance(tool, str) and tool in self._bridge_tools else None
+        for server in self._bridge_servers:
+            prefix = f"mcp_{server}_"
+            if agent_name and agent_name.startswith(prefix):
+                tool = agent_name.removeprefix(prefix)
+                if tool in self._bridge_tools:
+                    return tool
+        return None
+
+    def _is_foreign_mcp_call(self, agent_name: str | None, args: _AcpJsonObject) -> bool:
+        """Whether a request names an MCP server or tool that isn't the Omnigent relay's.
+
+        agy's generic MCP tool names its server in its input, and its own name for an MCP
+        tool starts ``mcp_``; either one that isn't a relay tool is another server's.
+        """
+        server = args.get("ServerName")
+        if server is not None and not (isinstance(server, str) and server in self._bridge_servers):
+            return True
+        names_mcp = (
+            server is not None
+            or agent_name == _GENERIC_MCP_TOOL
+            or (agent_name or "").startswith("mcp_")
+        )
+        return names_mcp and self._omnigent_tool(agent_name, args) is None
 
     @property
     def _bypass_permissions(self) -> bool:
@@ -1455,7 +1517,7 @@ class AcpExecutor(Executor):
            elicitation (and **fails closed** when no handler is wired);
            ``ALLOW`` / unspecified falls through.
         2. **Permission stance** (:meth:`_stance_allows`): a vendor's reads, Omnigent's
-           own tools, and edits under an accept-edits mode are answered without a card.
+           read-only tools, and edits under an accept-edits mode are answered without a card.
         3. **Human-consent elicitation**: the agent's own options via
            :attr:`_elicitation_choice_handler`, else a yes/no card via
            :attr:`_elicitation_handler`. Skipped under
@@ -1762,8 +1824,10 @@ class AcpExecutor(Executor):
         self._system_prompt_in_session = False
         self._tool_names.clear()
         self._tool_inputs.clear()
-        self._tool_kinds.clear()
+        self._tool_fields.clear()
         self._bridge_tool_aliases = frozenset()
+        self._bridge_servers = frozenset()
+        self._bridge_tools = frozenset()
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
         """Translate one ``session/update`` payload into ExecutorEvents.
@@ -1823,9 +1887,11 @@ class AcpExecutor(Executor):
             if isinstance(call_id, str) and call_id:
                 self._tool_names[call_id] = str(name)
                 self._tool_inputs[call_id] = args
-                kind = update.get("kind")
-                if isinstance(kind, str) and kind:
-                    self._tool_kinds[call_id] = kind
+                self._tool_fields[call_id] = {
+                    key: value
+                    for key in ("name", "kind")
+                    if isinstance(value := update.get(key), str) and value
+                }
                 metadata: _AcpJsonObject = {"call_id": call_id}
                 # An agent-native tool ran inside the agent's own loop and never
                 # round-trips Omnigent dispatch. Leaving its id in the correlation
@@ -1842,7 +1908,7 @@ class AcpExecutor(Executor):
             ):
                 name = self._tool_names.pop(call_id, "tool")
                 self._tool_inputs.pop(call_id, None)
-                self._tool_kinds.pop(call_id, None)
+                self._tool_fields.pop(call_id, None)
                 events.append(
                     ToolCallComplete(
                         name=name,
