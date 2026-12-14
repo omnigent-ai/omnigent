@@ -4183,19 +4183,26 @@ def test_a_shared_overflow_re_read_keeps_the_revision_its_batch_was_taken_under(
         return real_submit(fn, *args, **keywords)
 
     pool.submit = holding_submit  # type: ignore[method-assign]
-    from omnigent.server import spaces as spaces_routes
-
-    # A window long enough for the whole burst below to land in each socket's first batch.
-    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_COALESCE_SECONDS", 3.0)
     original_send = WebSocket.send
     leader: list[str] = []
+    snapshots_held: set[str] = set()
+    both_held, burst_done = threading.Event(), threading.Event()
 
     async def ordered_send(self: WebSocket, message: dict) -> None:
-        # The first socket to send its overflow frame starts the shared re-read; the other one
-        # is held until that re-read's job is held, so it joins it.
+        # Each socket's first snapshot is held until the burst below has committed, so the
+        # whole burst is each socket's first batch, however slowly it is written. Then the first
+        # socket to send its overflow frame starts the shared re-read; the other one is held
+        # until that re-read's job is held, so it joins it.
         text = message.get("text", "").replace(" ", "")
-        if message.get("type") == "websocket.send" and '"resync":true' in text:
-            label = dict(self.scope["headers"]).get(b"x-test-socket", b"").decode()
+        label = dict(self.scope["headers"]).get(b"x-test-socket", b"").decode()
+        if message.get("type") != "websocket.send":
+            pass
+        elif '"type":"snapshot"' in text and label not in snapshots_held:
+            snapshots_held.add(label)
+            if len(snapshots_held) == 2:
+                both_held.set()
+            await asyncio.to_thread(burst_done.wait, 30)
+        elif '"resync":true' in text:
             if not leader:
                 leader.append(label)
             elif label != leader[0]:
@@ -4234,10 +4241,13 @@ def test_a_shared_overflow_re_read_keeps_the_revision_its_batch_was_taken_under(
                         )
                     )
                     socket.send_json(_subscribe(space))
-                    assert socket.receive_json()["type"] == "snapshot"
                     sockets[label] = socket
+                assert both_held.wait(30)
                 for number in range(SPACE_UPDATES_MAX_IDS_PER_COLLECTION + 10):
                     _create(client, space, f"Card {number}", f"c{number}")
+                burst_done.set()
+                for socket in sockets.values():
+                    assert socket.receive_json()["type"] == "snapshot"
                 assert job_held.wait(30)
                 # The leader resubscribes to the earlier revision before the re-read runs.
                 sockets[leader[0]].send_json(_subscribe(earlier))
@@ -4250,6 +4260,7 @@ def test_a_shared_overflow_re_read_keeps_the_revision_its_batch_was_taken_under(
                 while frame["type"] != "snapshot":
                     frame = receive_json_before(other, deadline)
     finally:
+        burst_done.set()
         job_release.set()
         pool.shutdown(wait=True)
 
