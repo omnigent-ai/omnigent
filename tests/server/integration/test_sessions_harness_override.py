@@ -686,7 +686,8 @@ async def test_acp_permission_mode_is_stamped_on_the_session_and_forwarded_each_
         },
     )
     assert event.status_code == 202, event.text
-    assert captured["body"].get("acp_permission_mode") == "acceptEdits"
+    assert captured["body"]["session_acp_permission_mode"] == "acceptEdits"
+    assert "acp_permission_mode" not in captured["body"]
 
 
 @pytest.mark.parametrize("mode", ACP_PERMISSION_MODES["antigravity-acp"])
@@ -735,7 +736,8 @@ async def test_acp_create_without_a_mode_keeps_the_label_absent(
 ) -> None:
     """A session without a picked mode forwards none, so the agent's own mode applies.
 
-    A client's event data naming a mode doesn't reach the runner either.
+    A client's event data naming a mode, under the key a runner reads or the one older
+    runners read, doesn't reach the runner either.
     """
     captured = _stub_runner_client(monkeypatch)
     agent = await create_test_agent(client)
@@ -758,11 +760,13 @@ async def test_acp_create_without_a_mode_keeps_the_label_absent(
                 "role": "user",
                 "content": [{"type": "input_text", "text": "hi"}],
                 "acp_permission_mode": "bypassPermissions",
+                "session_acp_permission_mode": "bypassPermissions",
             },
         },
     )
     assert event.status_code == 202, event.text
-    assert captured["body"]["acp_permission_mode"] is None
+    assert captured["body"]["session_acp_permission_mode"] is None
+    assert "acp_permission_mode" not in captured["body"]
 
 
 async def test_acp_permission_mode_cannot_be_edited_after_create(
