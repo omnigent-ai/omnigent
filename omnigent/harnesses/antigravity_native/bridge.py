@@ -635,7 +635,9 @@ def seed_isolated_agy_home(
     (backend config such as the GCP project/location block), the user's global
     lifecycle hooks (``config/hooks.json``), and onboarding/migration state
     (NEVER moving or modifying the real files) into
-    ``<bridge_dir>/agy-home/.gemini``.
+    ``<bridge_dir>/agy-home/.gemini``. Workspace trust the user already granted
+    (real settings, host record, sibling sessions) is merged into the isolated
+    ``trustedWorkspaces`` so agy does not ask again.
     The runner keeps agy's real ``HOME`` intact and passes this directory through
     ``--gemini_dir``; on macOS that is required because agy uses keyring-backed
     auth that is not portable to a relocated ``HOME``. The ``mcp_config.json``
@@ -667,6 +669,7 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_settings(real_home, iso_gemini)
     _strip_isolated_agy_status_line(bridge_dir)
     _seed_isolated_agy_mcp_permissions(bridge_dir)
+    _seed_isolated_agy_trusted_workspaces(bridge_dir, real_home)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
     # Seed the migration marker so agy does not churn a from-scratch migration on
@@ -852,6 +855,202 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
             settings_path,
             exc_info=True,
         )
+
+
+# Workspace trust the user granted in agy, kept at the bridge root so it outlives the
+# session that recorded it. Only _seed_isolated_agy_trusted_workspaces writes it.
+_HOST_TRUST_FILE = "trusted_workspaces.json"
+# Snapshot of a bridge's trusted workspaces taken before agy first runs. Entries agy adds
+# after it are decisions the user made in that session.
+_TRUST_BASELINE_FILE = "trust_baseline.json"
+_TRUSTED_WORKSPACES_KEY = "trustedWorkspaces"
+
+
+def _isolated_agy_settings_path(bridge_dir: Path) -> Path:
+    """
+    Return the isolated agy ``settings.json`` for a bridge.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :returns: Path of the settings file under the bridge-owned ``--gemini_dir``.
+    """
+    return agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+
+
+def _read_json_object(path: Path) -> dict[str, object] | None:
+    """
+    Return the JSON object at *path*, or ``None`` when it is absent or unusable.
+
+    An empty file reads as ``{}``. Malformed, unreadable or non-object files are logged
+    and returned as ``None`` so callers skip them instead of overwriting them.
+
+    :param path: JSON file to read.
+    :returns: The parsed object, or ``None``.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        _logger.warning("Skipping unreadable agy file at %s", path)
+        return None
+    if not raw.strip():
+        return {}
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        _logger.warning("Skipping malformed agy file at %s", path)
+        return None
+    if not isinstance(loaded, dict):
+        _logger.warning("Skipping agy file at %s: not a JSON object", path)
+        return None
+    return loaded
+
+
+def _trusted_workspaces_of(document: dict[str, object], path: Path) -> list[object] | None:
+    """
+    Return the ``trustedWorkspaces`` list of a settings or record object.
+
+    :param document: Parsed JSON object read from *path*.
+    :param path: File the object came from, for the log line.
+    :returns: A copy of the list (``[]`` when unset), or ``None`` when it is not a list.
+    """
+    raw = document.get(_TRUSTED_WORKSPACES_KEY)
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return list(raw)
+    _logger.warning("Skipping agy %s at %s: not a list", _TRUSTED_WORKSPACES_KEY, path)
+    return None
+
+
+def _read_trusted_workspaces(path: Path) -> list[object] | None:
+    """
+    Return the trust list stored at *path*.
+
+    :param path: Settings or record file, e.g. ``<bridge>/trusted_workspaces.json``.
+    :returns: ``[]`` when the file is absent, ``None`` when it is unusable.
+    """
+    if not path.exists():
+        return []
+    document = _read_json_object(path)
+    return None if document is None else _trusted_workspaces_of(document, path)
+
+
+def _normalized_trusted_workspace(entry: object) -> str | None:
+    """
+    Return a trust entry as the resolved absolute path agy stores.
+
+    :param entry: One ``trustedWorkspaces`` item, e.g. ``"/Users/me/repo"``.
+    :returns: The resolved path, or ``None`` for a non-string or relative entry.
+    """
+    if not isinstance(entry, str) or not Path(entry).is_absolute():
+        return None
+    try:
+        return str(Path(entry).resolve())
+    except (OSError, RuntimeError):
+        return None
+
+
+def _merge_trusted_workspaces(existing: list[object], additions: list[str]) -> list[object]:
+    """
+    Append the additions that *existing* does not already trust.
+
+    :param existing: Current list; its entries are kept verbatim and in order.
+    :param additions: Resolved workspace paths to add.
+    :returns: *existing* followed by the missing additions.
+    """
+    known = {_normalized_trusted_workspace(entry) for entry in existing}
+    merged = list(existing)
+    for addition in additions:
+        if addition not in known:
+            known.add(addition)
+            merged.append(addition)
+    return merged
+
+
+def _harvest_agy_trust_decisions(root: Path) -> list[str]:
+    """
+    Return workspaces agy trusted in a bridge dir after that dir's baseline was taken.
+
+    A dir without a baseline contributes nothing. Dirs created before the baseline
+    existed may hold entries the old seeder pre-trusted for the launch cwd, which the
+    user never answered.
+
+    :param root: Bridge root holding one directory per session.
+    :returns: Resolved workspace paths in directory-name order, possibly repeated.
+    """
+    harvested: list[str] = []
+    if not root.is_dir():
+        return harvested
+    for bridge_dir in sorted(root.iterdir()):
+        if bridge_dir.is_symlink() or not bridge_dir.is_dir():
+            continue
+        baseline_path = bridge_dir / _TRUST_BASELINE_FILE
+        settings_path = _isolated_agy_settings_path(bridge_dir)
+        baseline_doc = _read_json_object(baseline_path)
+        settings_doc = _read_json_object(settings_path)
+        if baseline_doc is None or settings_doc is None:
+            continue
+        baseline = _trusted_workspaces_of(baseline_doc, baseline_path)
+        current = _trusted_workspaces_of(settings_doc, settings_path)
+        if baseline is None or current is None:
+            continue
+        known = {_normalized_trusted_workspace(entry) for entry in baseline}
+        for entry in current:
+            resolved = _normalized_trusted_workspace(entry)
+            if resolved is not None and resolved not in known:
+                harvested.append(resolved)
+    return harvested
+
+
+def _seed_isolated_agy_trusted_workspaces(bridge_dir: Path, real_home: Path) -> None:
+    """
+    Merge the user's agy workspace trust into this session's isolated settings.
+
+    Sources are the user's real ``settings.json``, the host record, and decisions
+    harvested from every bridge dir on this host. Merge-only: existing entries keep
+    their place and nothing is removed. The host record is rewritten only when a
+    harvest adds to it, and the bridge baseline is written once, before agy runs.
+    Malformed files are left untouched. Best-effort: an OSError is logged and
+    seeding continues.
+
+    :param bridge_dir: Native Antigravity bridge directory being seeded.
+    :param real_home: The user's real home directory, read only.
+    """
+    host_path = bridge_root() / _HOST_TRUST_FILE
+    settings_path = _isolated_agy_settings_path(bridge_dir)
+    baseline_path = bridge_dir / _TRUST_BASELINE_FILE
+    try:
+        host_entries = _read_trusted_workspaces(host_path)
+        host_writable = host_entries is not None
+        host_entries = host_entries or []
+        host_merged = _merge_trusted_workspaces(
+            host_entries, _harvest_agy_trust_decisions(bridge_root())
+        )
+        if host_writable and host_merged != host_entries:
+            atomic_write_json(host_path, {_TRUSTED_WORKSPACES_KEY: host_merged})
+
+        real_path = real_home / ".gemini" / "antigravity-cli" / "settings.json"
+        real_entries = _read_trusted_workspaces(real_path) or []
+        isolated_doc = _read_json_object(settings_path) if settings_path.exists() else {}
+        if isolated_doc is None:
+            return
+        isolated_entries = _trusted_workspaces_of(isolated_doc, settings_path)
+        if isolated_entries is None:
+            return
+        additions = [
+            resolved
+            for entry in [*real_entries, *host_merged]
+            if (resolved := _normalized_trusted_workspace(entry)) is not None
+        ]
+        merged = _merge_trusted_workspaces(isolated_entries, additions)
+        if merged != isolated_entries:
+            isolated_doc[_TRUSTED_WORKSPACES_KEY] = merged
+            atomic_write_json(settings_path, isolated_doc)
+        if not baseline_path.exists():
+            atomic_write_json(baseline_path, {_TRUSTED_WORKSPACES_KEY: merged})
+    except OSError:
+        _logger.warning("Could not seed agy workspace trust for %s", bridge_dir, exc_info=True)
 
 
 _AGY_ONBOARDING_COMPLETION_FLAGS = (
@@ -1373,6 +1572,9 @@ _AGY_SCROLL_INDICATOR_RE = re.compile(r"^[> ]*[↑↓]\s*\d+\s+more\s+lines", re
 # there every time, so the turn must be re-delivered or it is silently lost.
 # Matched case-insensitively against the pane.
 _AGY_VERIFYING_MARKER = "verifying your account eligibility"
+# agy's workspace-trust menu, shown until the user answers it. It replaces the composer,
+# so no footer marker is drawn while it is up (see _agy_trust_prompt_shown).
+_AGY_TRUST_PROMPT_MARKER = "Do you trust the contents of this project?"
 # How long after a submit to watch for a running turn before reading the pane for
 # the verification notice. Both signals render effectively immediately (measured
 # against agy 1.1.8), so this only bounds the fail-open path.
@@ -1803,6 +2005,71 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     return candidates
 
 
+def _pane_workspace(socket_path: str, tmux_target: str) -> str:
+    """
+    Return the pane's current directory, the workspace agy runs in, for messages.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: The directory, or ``"this workspace"`` when tmux cannot report it.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                socket_path,
+                "display-message",
+                "-p",
+                "-t",
+                tmux_target,
+                "#{pane_current_path}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return "this workspace"
+    path = proc.stdout.strip() if proc.returncode == 0 else ""
+    return path or "this workspace"
+
+
+def _agy_trust_prompt_shown(pane: str) -> bool:
+    """
+    Return whether agy is waiting on its unanswered workspace-trust menu.
+
+    The menu replaces the composer, so a pane that still shows a footer is a
+    transcript that merely quotes the question, not the live prompt.
+
+    :param pane: Captured pane text.
+    :returns: ``True`` when the trust question is shown with no composer footer.
+    """
+    if _AGY_TRUST_PROMPT_MARKER not in _collapse_ws(pane):
+        return False
+    return _AGY_IDLE_MARKER not in pane and not _agy_turn_running(pane)
+
+
+def _raise_if_agy_trust_prompt(socket_path: str, tmux_target: str, pane: str) -> None:
+    """
+    Fail before a paste that agy's trust menu would swallow or misread.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param pane: Pane text just captured.
+    :returns: None.
+    :raises RuntimeError: When agy is waiting on its workspace-trust menu.
+    """
+    if not _agy_trust_prompt_shown(pane):
+        return
+    workspace = _pane_workspace(socket_path, tmux_target)
+    raise RuntimeError(
+        f"agy is asking whether to trust {workspace}; open this session's Terminal view "
+        "and choose 'Yes, I trust this folder', then resend your message"
+    )
+
+
 def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
     """
     Best-effort wait until agy's input box is mounted.
@@ -1813,16 +2080,19 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     sends it into the running turn — so neither a steer nor a footer replaced by a
     status line waits out the whole budget. Falls through after *timeout_s* rather
     than raising: the submit step is the real guard, and a changed footer string in
-    a future agy build must not hard-block delivery.
+    a future agy build must not hard-block delivery. The one exception is agy's
+    workspace trust menu, which draws no footer; it is raised at once, not after the budget.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param timeout_s: Maximum seconds to wait for a footer to render.
     :returns: None.
+    :raises RuntimeError: When agy is waiting on its workspace-trust menu.
     """
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
+        _raise_if_agy_trust_prompt(socket_path, tmux_target, pane)
         if _agy_composer_ready(pane):
             return
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -1983,7 +2253,8 @@ def _paste_and_submit(
 
     One delivery attempt, factored out of :func:`inject_user_message_via_tui` so
     a turn agy rejected while verifying the account can be re-delivered verbatim.
-    Assumes the readiness gates already passed.
+    Assumes the readiness gates already passed, but re-checks for the workspace
+    trust menu, which can appear after them.
 
     :param bridge_dir: Native Antigravity bridge directory (holds the temp paste
         file).
@@ -1991,9 +2262,11 @@ def _paste_and_submit(
     :param tmux_target: tmux pane target.
     :param content: User text to deliver. Must be non-empty.
     :returns: None.
-    :raises RuntimeError: When the TUI has exited, a tmux command fails, the
-        pasted draft never renders, or the submit never starts a turn.
+    :raises RuntimeError: When agy is waiting on its workspace-trust menu, the TUI
+        has exited, a tmux command fails, the pasted draft never renders, or the
+        submit never starts a turn.
     """
+    _raise_if_agy_trust_prompt(socket_path, tmux_target, _capture_pane(socket_path, tmux_target))
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
@@ -2100,9 +2373,10 @@ def inject_user_message_via_tui(
         is one ``timeout_s``, not two stacked. Does NOT cover the
         account-verification re-delivery budget.
     :returns: None.
-    :raises RuntimeError: When the tmux target is never advertised, the agy TUI
-        has exited, a tmux command fails, the submit never starts a turn, or agy
-        keeps rejecting the message while verifying the account.
+    :raises RuntimeError: When the tmux target is never advertised, agy is waiting on
+        its workspace-trust menu, the agy TUI has exited, a tmux command fails, the
+        submit never starts a turn, or agy keeps rejecting the message while verifying
+        the account.
     """
     if not content:
         raise RuntimeError("antigravity-native TUI injection requires non-empty content")
