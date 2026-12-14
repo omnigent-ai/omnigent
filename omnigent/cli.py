@@ -7550,6 +7550,11 @@ def import_session_command(
     from omnigent.chat import _remote_headers
     from omnigent.conversation_browser import conversation_url
     from omnigent.entities import NewConversationItem
+    from omnigent.server_rejection import (
+        ServerRejectionError,
+        send_waiting_out_rate_limits,
+        server_rejection,
+    )
     from omnigent.session_import import (
         ImportSource,
         SessionImportNotFoundError,
@@ -7616,6 +7621,8 @@ def import_session_command(
     host_identity = (
         None if no_host else load_host_identity_if_present(_effective_global_config_path())
     )
+    # Set when the user interrupts a batch, so no import keeps waiting out a rate limit.
+    stop = threading.Event()
 
     def _import_one(target: tuple[ImportSource, str]) -> _SessionImportResult:
         # Each target carries its own harness so an "all" batch can span them.
@@ -7641,11 +7648,16 @@ def import_session_command(
             payload["project_id"] = project_id
 
         def _post(items: Sequence[NewConversationItem]) -> httpx.Response:
-            return httpx.post(
-                f"{base_url}/v1/imports",
-                json={**payload, "items": [import_item_payload(item) for item in items]},
-                headers=_remote_headers(server_url=base_url, host_id=None),
-                timeout=120.0,
+            request_body = {**payload, "items": [import_item_payload(item) for item in items]}
+            # A 429 means the server didn't take the import, so re-sending it is safe.
+            return send_waiting_out_rate_limits(
+                lambda: httpx.post(
+                    f"{base_url}/v1/imports",
+                    json=request_body,
+                    headers=_remote_headers(server_url=base_url, host_id=None),
+                    timeout=120.0,
+                ),
+                stop=stop,
             )
 
         trimmed = imported.trimmed
@@ -7669,6 +7681,11 @@ def import_session_command(
             )
 
         if response.is_error:
+            rejection = server_rejection(response)
+            if rejection is not None:
+                # A limit the import couldn't wait out, or the ban.
+                error = ServerRejectionError(rejection)
+                return _SessionImportResult(sid, "failed", message=error.message, raw_exc=error)
             try:
                 body = response.json()
                 detail = body.get("error", {}).get("message") or body.get("detail")
@@ -7714,6 +7731,8 @@ def import_session_command(
                 raise click.ClickException(str(result.raw_exc)) from result.raw_exc
             assert result.raw_exc is not None
             raise result.raw_exc
+        if isinstance(result.raw_exc, ServerRejectionError):
+            raise result.raw_exc
         raise click.ClickException(result.message or "Import failed")
 
     # Distinct sessions are independent conversations on the server (their own
@@ -7726,9 +7745,15 @@ def import_session_command(
     max_workers = min(len(import_targets), _IMPORT_BATCH_MAX_WORKERS)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(_import_one, target): target for target in import_targets}
-        for future in concurrent.futures.as_completed(futures):
-            target = futures[future]
-            results[target] = future.result()
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                target = futures[future]
+                results[target] = future.result()
+        except BaseException:
+            # Ctrl-C: start no queued import, and end the running ones' rate-limit waits.
+            stop.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
     # A per-session network failure (e.g. one large session's read timeout) is
     # reported and counted like any other failure so the rest of the batch still
@@ -7756,6 +7781,15 @@ def import_session_command(
     click.echo(f"Already imported: {already_imported_count}")
     click.echo(f"Failed: {failed_count}")
     if failed_count:
+        rejections = [
+            outcome.raw_exc
+            for outcome in results.values()
+            if isinstance(outcome.raw_exc, ServerRejectionError)
+        ]
+        if len(rejections) == failed_count:
+            raise ServerRejectionError(
+                rejections[-1].rejection, context=f"{failed_count} session(s) failed to import: "
+            )
         raise click.ClickException(f"{failed_count} session(s) failed to import")
 
 

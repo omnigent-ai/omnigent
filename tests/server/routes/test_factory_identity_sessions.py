@@ -66,10 +66,12 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 
@@ -3163,7 +3165,6 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         (False, "input"),
         (False, "input-after-connect"),
         (False, "winner-failure"),
-        (False, "winner-torn-read"),
         (False, "identity"),
         (False, "identity-success"),
         (False, "abandoned"),
@@ -3178,7 +3179,6 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         "durable-input",
         "durable-input-after-pass",
         "winner-failure",
-        "winner-torn-read",
         "identity-result",
         "identity-committed",
         "abandoned",
@@ -3453,50 +3453,14 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         return result
 
     monkeypatch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", bind_winner_first)
-    if race_kind in {"winner-failure", "winner-torn-read"}:
+    if race_kind == "winner-failure":
         redirecting = threading.Event()
         wait_ready = FactoryRuntime.wait_identity_session_ready
         grant = SqlAlchemyPermissionStore.grant
-        winner_deleted = threading.Event()
-        loser_read = threading.local()
 
         async def observe_redirect(self, session_id):
-            if race_kind == "winner-torn-read" and not redirecting.is_set():
-                # The loser's first read of the winner gets its row, then the winner's undo
-                # deletes it before its labels are read: a live-looking row with no labels.
-                get = self._sessions.get_conversation
-
-                def first_read_torn(conversation_id, **kwargs):
-                    loser_read.on = conversation_id == session_id
-                    try:
-                        return get(conversation_id, **kwargs)
-                    finally:
-                        loser_read.on = False
-
-                monkeypatch.setattr(self._sessions, "get_conversation", first_read_torn)
             redirecting.set()
             return await wait_ready(self, session_id)
-
-        if race_kind == "winner-torn-read":
-            from omnigent.stores.conversation_store import sqlalchemy_store as conversation_sql
-
-            fetch_labels = conversation_sql._fetch_labels
-            delete = SqlAlchemyConversationStore.delete_conversation
-
-            def labels_after_the_delete(session, conversation_id, keys=None):
-                if getattr(loser_read, "on", False) and not winner_deleted.is_set():
-                    assert winner_deleted.wait(10)
-                return fetch_labels(session, conversation_id, keys=keys)
-
-            async def delete_then_signal(self, conversation_id, *args, **kwargs):
-                deleted = await delete(self, conversation_id, *args, **kwargs)
-                winner_deleted.set()
-                return deleted
-
-            monkeypatch.setattr(conversation_sql, "_fetch_labels", labels_after_the_delete)
-            monkeypatch.setattr(
-                SqlAlchemyConversationStore, "delete_conversation", delete_then_signal
-            )
 
         def fail_winner_grant(self, user_id, session_id, *args, **kwargs):
             session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
@@ -3550,7 +3514,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         ),
         losing,
     )
-    if race_kind in {"winner-failure", "winner-torn-read"}:
+    if race_kind == "winner-failure":
         assert [response.status_code for response in responses] == [409, 409], [
             r.text for r in responses
         ]
@@ -3667,6 +3631,55 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             sa.event.remove(conversations._engine, "after_cursor_execute", observe_scan)
         assert sent == ["From the second"]
         assert conversations.list_pending_inputs(winner) == []
+
+
+async def test_a_delete_between_the_row_and_label_reads_is_not_a_ready_session(
+    db_uri: str,
+) -> None:
+    """A failed winner deleted after its row is read must not pass for a started session."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    winner = conversations.create_conversation(
+        title="race-winner", labels={PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"}
+    )
+    reads: list[Any] = []
+    get = conversations.get_conversation
+
+    def recorded(conversation_id: str, **kwargs: Any) -> Any:
+        reads.append(get(conversation_id, **kwargs))
+        return reads[-1]
+
+    conversations.get_conversation = recorded  # type: ignore[method-assign]
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner_id: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=conversations,
+    )
+    engine = conversations._conv_engine
+    at_label_read, deleted = threading.Event(), threading.Event()
+
+    def hold_the_label_read(conn, cursor, statement, parameters, context, executemany):
+        # The waiter is the only reader, so hold its first label read until the delete commits.
+        if statement.startswith("SELECT conversation_labels.") and not at_label_read.is_set():
+            at_label_read.set()
+            assert deleted.wait(budget(10))
+
+    sa.event.listen(engine, "before_cursor_execute", hold_the_label_read)
+    try:
+        waiting = asyncio.create_task(factory.wait_identity_session_ready(winner.id))
+        assert await asyncio.to_thread(at_label_read.wait, budget(10))
+        assert await SqlAlchemyConversationStore(db_uri).delete_conversation(winner.id)
+        deleted.set()
+        with pytest.raises(OmnigentError) as refused:
+            await waiting
+    finally:
+        deleted.set()
+        sa.event.remove(engine, "before_cursor_execute", hold_the_label_read)
+        factory.close()
+    assert refused.value.code == ErrorCode.CONFLICT
+    # The first read was torn: the row without its labels. The re-read saw it gone.
+    assert reads[0] is not None and reads[0].labels == {}
+    assert reads[1] is None
 
 
 def _online_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> str:
@@ -4644,6 +4657,55 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
 
 
+# Guards that a sandbox project's role launches its own sandbox; missed because role starts
+# build their create fields apart from the project create that already does this.
+@pytest.mark.parametrize("placement", ["sandbox", "connected-host"])
+async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
+) -> None:
+    from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.server.routes.sessions import routes_core
+
+    client = client_for("factory")
+    app = client._transport.app
+    app.state.sandbox_config = parse_sandbox_config(
+        {
+            "server_url": "https://managed-test.example.com",
+            "providers": [{"provider": "modal"}, {"provider": "daytona"}],
+        }
+    )
+    launches: list[dict[str, Any]] = []
+
+    async def record_launch(**kwargs: Any) -> None:
+        launches.append(kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
+    repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
+    config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
+    if placement == "sandbox":
+        config.update(host_id="__sandbox__", sandbox_provider="daytona")
+    else:
+        config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
+    pid = (
+        await client.post("/v1/projects", json={"name": "P", "config": config}, headers=HEADERS)
+    ).json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    started = await _start(client, pid, "orchestrator")
+    assert started.status_code == 200, started.text
+    if placement == "sandbox":
+        await poll_until_async(lambda: launches, timeout_s=5)
+        (launch,) = launches
+        assert [(repo.url, repo.branch) for repo in launch["repos"]] == [
+            tuple(repository.values())
+        ]
+        assert launch["provider"] == "daytona"
+    else:
+        assert launches == []
+
+
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:
     response = await client.post(
         "/v1/sessions", json={"project_id": project_id, **fields}, headers=HEADERS
@@ -4734,6 +4796,21 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     assert [r.status_code for r in bulk] == [200, 409, 409]
     stored = {s: conversations.get_conversation(s) for s in (plain, solo_role, hidden_role)}
     assert all(row is not None and row.project_id == project_id for row in stored.values())
+
+    # Deleting the project archives and unfiles each family in one request, a role's included.
+    writer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=ALICE, name="Writer", agent_id=IDENTITY_AGENT_ID
+    )
+    leaving_role = await _filed_session(on, project_id, project_identity_id=writer.id)
+    unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
+    deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
+    assert deleting.status_code == 200, deleting.text
+    left = conversations.get_conversation(leaving_role)
+    assert left is not None and left.archived and left.project_id is None
+    # Archiving a representative unfiles its family, so a live role sibling still holds it.
+    holding = await on.patch(f"/v1/sessions/{plain}", json=unfile, headers=HEADERS)
+    assert holding.status_code == 409, holding.text
+    assert {m.project_id for m in conversations.get_session_family(plain)} == {project_id}
 
     # With Factory off, the same moves succeed within the route's statement budget.
     off = client_for(Feature.SIBLING_SESSIONS.value)

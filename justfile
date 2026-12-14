@@ -96,6 +96,12 @@ dev *args: _ensure-omnidev
 dev-mobile: _ensure-omnidev
     omnidev --vite-host 0.0.0.0 --trust-lan-origins
 
+# Host from the latest main, kept current (Linux systemd); see dev/dogfood/README.md.
+[group('dev')]
+[positional-arguments]
+dogfood *args:
+    python3 dev/dogfood/dogfood.py "$@"
+
 [group('dev')]
 crdb-up:
     docker compose -f deploy/cockroachdb/docker-compose.yml up -d --wait --wait-timeout 90

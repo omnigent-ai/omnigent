@@ -428,6 +428,142 @@ async def test_skill_bundle_fetch_survives_a_deleted_ssl_cert_file(
     assert response.request.url.path == "/v1/sessions/conv_abc/agent/contents"
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_skill_bundle_fetch_waits_out_a_short_rate_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
+) -> None:
+    """A 429 on the bundle read is waited out, and every wait and read ends by the deadline."""
+    import httpx
+
+    from omnigent.host import connect as connect_module
+
+    clock = {"now": 0.0}
+    pauses: list[float] = []
+
+    class _VirtualTime:
+        def __getattr__(self, name: str) -> object:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            return clock["now"]
+
+        def sleep(self, seconds: float) -> None:
+            pauses.append(seconds)
+            clock["now"] += seconds
+
+    reads: list[tuple[float, float]] = []
+
+    def respond(_self: object, request: httpx.Request) -> httpx.Response:
+        timeout = request.extensions["timeout"]["read"]
+        reads.append((clock["now"], timeout))
+        clock["now"] += min(1.5, timeout)  # each read takes time, up to its timeout
+        if persistent or len(reads) == 1:
+            return httpx.Response(429, headers={"Retry-After": "2"}, request=request)
+        return httpx.Response(200, content=b"bundle", request=request)
+
+    monkeypatch.setattr(connect_module, "time", _VirtualTime())
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    frame = HostSkillsFrame(
+        request_id="r", harness="session", path=str(tmp_path), session_id="conv_abc"
+    )
+
+    response = _make_host_process()._fetch_skill_bundle(frame)
+
+    deadline = connect_module._SKILLS_ANSWER_BUDGET_S
+    shortest_read = connect_module._SKILL_BUNDLE_MIN_READ_S
+    assert pauses and pauses[0] >= 2
+    # No read may run past the deadline, beyond the shortest read a waiting request keeps.
+    for started, timeout in reads:
+        assert started + timeout <= max(deadline, started + shortest_read)
+    if persistent:
+        assert response.status_code == 429
+        assert len(reads) == len(pauses) + 1
+        assert clock["now"] <= deadline
+    else:
+        assert response.status_code == 200
+        assert len(reads) == 2
+
+
+async def test_skills_deadline_counts_the_wait_for_the_discovery_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request queued behind another discovery reads once, then answers in time."""
+    import httpx
+
+    from omnigent.host import connect as connect_module
+
+    monkeypatch.setattr(connect_module, "_SKILLS_ANSWER_BUDGET_S", 3.0)
+    reads: list[httpx.Request] = []
+
+    def respond(_self: object, request: httpx.Request) -> httpx.Response:
+        reads.append(request)
+        return httpx.Response(429, headers={"Retry-After": "1"}, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    host = _make_host_process()
+    frame = HostSkillsFrame(
+        request_id="r",
+        harness="session",
+        path=str(tmp_path),
+        session_id="session-a",
+        agent_id="agent-a",
+        agent_version="1",
+    )
+    lock_held = threading.Event()
+
+    def hold_lock() -> None:
+        with host._skill_discovery._lock:
+            lock_held.set()
+            time.sleep(1.5)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    lock_held.wait()
+    started = time.monotonic()
+    result = host._handle_skills(frame)
+    elapsed = time.monotonic() - started
+    holder.join()
+
+    assert result.error_code == "rate_limited"
+    # Waiting 1.5 s for the lock left no room to wait out the 1 s hint and read again;
+    # a deadline counted from the read would have read twice.
+    assert len(reads) == 1
+    assert elapsed < 3.0
+
+
+async def test_rate_limited_skill_discovery_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bundle read still refused once the wait runs out is reported as a rate limit."""
+    import httpx
+
+    reads: list[httpx.Request] = []
+
+    def respond(_self: object, request: httpx.Request) -> httpx.Response:
+        reads.append(request)
+        # A hint past the retry budget ends the wait at once.
+        return httpx.Response(429, headers={"Retry-After": "30"}, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    host = _make_host_process()
+    frame = HostSkillsFrame(
+        request_id="r",
+        harness="session",
+        path=str(tmp_path),
+        session_id="session-a",
+        agent_id="agent-a",
+        agent_version="1",
+    )
+
+    result = host._handle_skills(frame)
+
+    assert [read.url.path for read in reads] == ["/v1/sessions/session-a/agent/contents"]
+
+    assert result.status == "failed"
+    assert result.error_code == "rate_limited"
+    assert result.error == "the server is rate limiting this host; try again shortly"
+
+
 async def test_host_skills_does_not_block_tunnel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
