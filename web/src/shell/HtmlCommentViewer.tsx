@@ -125,7 +125,7 @@ export function HtmlCommentViewer({
         scrollKey ? (getSavedScrollTop(scrollKey) ?? 0) : 0,
       ),
     };
-    // reloadToken only forces a new nonce; the srcDoc is built from content alone.
+    // reloadToken isn't read; listing it forces a new nonce (and frame remount) on reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, reloadToken, loadBridgeExternally, scrollKey]);
 
