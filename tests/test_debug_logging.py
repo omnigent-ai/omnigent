@@ -1988,41 +1988,45 @@ def test_a_row_is_redacted_on_the_sender_thread_before_it_is_sent(
         logger.error(
             "request failed: %s", secret, extra={"attributes": {"upstream_response": secret}}
         )
-        sink.close(timeout=5.0)
-    finally:
-        logger.removeHandler(sink)
-
-    assert redacting_threads == {"omnigent-debug-log"}
-    [row] = delivered
-    assert secret not in json.dumps(row)
-    assert row["message"] != "request failed: " + secret
-    assert dl._UNREDACTED_ATTRIBUTES not in row
-
-
-def test_a_row_that_cannot_be_redacted_is_dropped_not_sent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    redact = dl.redact_log_text
-
-    def failing_redact(text: str) -> str:
-        if "unredactable" in text:
-            raise RuntimeError("redaction failed")
-        return redact(text)
-
-    monkeypatch.setattr(dl, "redact_log_text", failing_redact)
-    delivered: list[str] = []
-    sink = dl.DebugLogHandler(
-        "runner", lambda batch: delivered.extend(str(row["message"]) for row in batch)
-    )
-    logger = _sink_logger("test.debug_logging.redaction_failure", sink)
-    try:
-        logger.info("unredactable row")
+        # A stack trace that isn't text can't be redacted, so the row must not be sent.
+        logger.info("malformed row", extra={"captured_stack_trace": 1})
         logger.info("next row")
         sink.close(timeout=5.0)
     finally:
         logger.removeHandler(sink)
 
-    assert delivered == ["next row"]
+    assert redacting_threads == {"omnigent-debug-log"}
+    first, last = delivered
+    assert secret not in json.dumps(first)
+    assert first["message"] != "request failed: " + secret
+    assert last["message"] == "next row"
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "row", (), None)
+    assert set(first) == set(dl.record_to_row(record, source="runner"))
+
+
+def test_rows_that_cannot_be_redacted_do_not_extend_a_batch() -> None:
+    """A batch is bounded by the rows taken off the queue, whether or not they can be sent."""
+    delivered: list[str] = []
+    sink = dl.DebugLogHandler(
+        "runner", lambda batch: delivered.extend(str(row["message"]) for row in batch)
+    )
+    # Stop the worker so the test drives collection itself.
+    sink.close(timeout=5.0)
+    malformed = logging.LogRecord("test", logging.INFO, __file__, 1, "malformed", (), None)
+    malformed.captured_stack_trace = 1
+    for _ in range(dl._BATCH_MAX_RECORDS + 1):
+        sink._queue.put_nowait(dl._capture_row(malformed, "runner"))
+    valid = logging.LogRecord("test", logging.INFO, __file__, 1, "valid", (), None)
+    sink._queue.put_nowait(dl._capture_row(valid, "runner"))
+
+    first = sink._collect_batch(0.0)
+    sink._send(first)
+    second = sink._collect_batch(0.0)
+    sink._send(second)
+
+    assert len(first) == dl._BATCH_MAX_RECORDS
+    assert len(second) == 2
+    assert delivered == ["valid"]
 
 
 def test_close_wakes_idle_worker_promptly() -> None:
