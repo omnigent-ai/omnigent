@@ -24,6 +24,7 @@ import type * as IdentityModule from "@/lib/identity";
 import type * as ClipboardModule from "@/lib/clipboard";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
+import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { sessionActionRestrictions, type SessionActionSource } from "@/lib/sessionCapabilities";
 
 vi.mock("@/hooks/useSessionActionRestrictions", () => ({
@@ -1504,6 +1505,54 @@ describe("narrow session action panel", () => {
     expect(screen.getByTestId("session-tooltip-content")).toHaveTextContent("My Session");
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
   });
+
+  it("updates memoized rows when the sidebar crosses the width threshold", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    const row = within(link.closest("li")!);
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    const panel = screen.getByTestId("session-actions-panel");
+    setSidebarWidth(350);
+    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+    setSidebarWidth(400);
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    expect(row.getByTestId("conversation-actions")).toBeInTheDocument();
+    setSidebarWidth(320);
+    expect(row.queryByTestId("conversation-actions")).toBeNull();
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(
+      within(screen.getByTestId("session-actions-panel")).getByTestId("conversation-actions"),
+    ).toBeInTheDocument();
+  });
+
+  it.each(["sidebar", "title"] as const)(
+    "keeps family actions in the panel with %s placement",
+    (placement) => {
+      writeNestedAgentsPlacement(placement);
+      const family = { id: "family", representative_id: CONV.id, pinned: false };
+      mockConversations([
+        { ...CONV, family },
+        { ...CONV, id: "nested", title: "Nested session", family },
+      ]);
+      renderSidebar(undefined, serverInfo({ sibling_sessions: true }));
+      const parent = screen.getByRole("link", { name: /My Session/ });
+      const nested = screen.queryByRole("link", { name: "Nested session" });
+      if (placement === "sidebar") {
+        expect(parent).toHaveClass("pl-8");
+        expect(nested?.closest("li")).toHaveClass("ml-6");
+      } else {
+        expect(nested).toBeNull();
+        expect(parent).toHaveTextContent("+1");
+      }
+      const link = nested ?? parent;
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      const panel = within(screen.getByTestId("session-actions-panel"));
+      expect(panel.getByTestId("quick-archive-conversation")).toBeInTheDocument();
+      expect(panel.getByTestId("conversation-actions")).toBeInTheDocument();
+      expect(panel.queryByTestId("quick-pin-conversation") !== null).toBe(placement === "title");
+      expect(within(link.closest("li")!).queryByTestId("conversation-actions")).toBeNull();
+    },
+  );
 
   it.each([false, true])("preserves expansion when skimming rows (expanded=%s)", (expanded) => {
     mockConversations([CONV, { ...CONV, id: "conv_2", title: "Other Session" }]);
