@@ -11076,7 +11076,7 @@ def _read_liveness_batch(store: ConversationStore, batch: Mapping[str, object]) 
             return {ids[0]: store.get_runner_liveness(ids[0])}
         found = store.get_runner_liveness_many(ids)
     except RunnerLivenessReadsFailed as exc:
-        # Per-id reads: a session whose own read failed does not fail the others.
+        # Only the sessions whose own reads failed fail; the rest keep their answers.
         return {
             sid: _LivenessReadFailed(exc.errors[sid]) if sid in exc.errors else exc.found.get(sid)
             for sid in ids

@@ -621,6 +621,46 @@ def test_get_runner_liveness_many_matches_single_reads_in_few_queries(
         event.remove(store._conv_engine, "before_cursor_execute", unavailable)
 
 
+def test_get_runner_liveness_many_keeps_other_chunks_when_one_query_fails(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """A failed 100-id query fails only its own ids; earlier and later chunks keep answers."""
+    from sqlalchemy import event
+
+    from omnigent.stores.conversation_store import RunnerLivenessReadsFailed
+
+    ids = [store.create_conversation(runner_id=f"runner_{n}").id for n in range(201)]
+    store.touch_runner_liveness(["runner_0"], 1_000_000)
+    expected = {
+        conversation_id: store.get_runner_liveness(conversation_id) for conversation_id in ids
+    }
+    selects = 0
+
+    def second_query_fails(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        nonlocal selects
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects += 1
+            if selects == 2:
+                raise ConnectionError("metadata database connection reset")
+
+    event.listen(store._engine, "before_cursor_execute", second_query_fails)
+    try:
+        with pytest.raises(RunnerLivenessReadsFailed) as failed:
+            store.get_runner_liveness_many(ids)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", second_query_fails)
+
+    assert selects == 3
+    kept = [*ids[:100], ids[200]]
+    assert failed.value.found == {
+        conversation_id: expected[conversation_id] for conversation_id in kept
+    }
+    assert failed.value.found[ids[0]] == ("runner_0", 1_000_000)
+    assert set(failed.value.errors) == set(ids[100:200])
+    assert all(isinstance(error, ConnectionError) for error in failed.value.errors.values())
+    assert isinstance(failed.value.__cause__, ConnectionError)
+
+
 def test_get_runner_liveness_many_keeps_a_subclass_single_read(
     store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

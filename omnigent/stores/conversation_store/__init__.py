@@ -579,8 +579,8 @@ class ConversationNotFoundError(Exception):
 
 class RunnerLivenessReadsFailed(Exception):
     """
-    Raised by the per-id :meth:`ConversationStore.get_runner_liveness_many`
-    when some sessions' reads failed, with every session's own outcome.
+    Raised by :meth:`ConversationStore.get_runner_liveness_many` when some
+    sessions' reads failed, with every session's own outcome.
 
     :ivar found: Liveness of the sessions read successfully, as
         :meth:`ConversationStore.get_runner_liveness_many` returns it.

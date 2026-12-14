@@ -163,6 +163,7 @@ from omnigent.stores.conversation_store import (
     LoopSessionSupersededError,
     ProfileHostBinding,
     ProjectTextRefreshPage,
+    RunnerLivenessReadsFailed,
     SessionActivity,
     SessionConnectivity,
     SessionTodosUpdate,
@@ -2059,6 +2060,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         A subclass that overrides :meth:`get_runner_liveness` alone (to map
         ids, say) keeps the per-id default, so the batch never skips its
         override; one that overrides both gets the bulk query from ``super()``.
+
+        :raises RunnerLivenessReadsFailed: When any chunk's query failed. Every
+            chunk is still read, and the error carries the other chunks' answers
+            and each failed id's own exception.
         """
         if (
             getattr(self.get_runner_liveness, "__func__", None)
@@ -2068,20 +2073,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         ):
             return super().get_runner_liveness_many(conversation_ids)
         found: dict[str, tuple[str | None, int | None]] = {}
+        errors: dict[str, Exception] = {}
         # One short transaction per chunk, so a large batch never holds a connection.
         for chunk in batched(dict.fromkeys(conversation_ids), _RUNNER_LIVENESS_BATCH_SIZE):
-            with self._session("get_runner_liveness_many") as session:
-                rows = session.execute(
-                    select(
-                        SqlConversationMetadata.id,
-                        SqlConversationMetadata.runner_id,
-                        SqlConversationMetadata.runner_last_seen,
-                    ).where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id.in_(chunk),
-                    )
-                ).all()
+            try:
+                with self._session("get_runner_liveness_many") as session:
+                    rows = session.execute(
+                        select(
+                            SqlConversationMetadata.id,
+                            SqlConversationMetadata.runner_id,
+                            SqlConversationMetadata.runner_last_seen,
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_(chunk),
+                        )
+                    ).all()
+            except Exception as exc:  # noqa: BLE001 — fails only this chunk's ids, below
+                errors.update(dict.fromkeys(chunk, exc))
+                continue
             found.update({row.id: (row.runner_id, row.runner_last_seen) for row in rows})
+        if errors:
+            raise RunnerLivenessReadsFailed(found, errors) from next(iter(errors.values()))
         return found
 
     def get_session_connectivity(
