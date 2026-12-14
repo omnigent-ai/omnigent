@@ -39,7 +39,7 @@ from omnigent.inner.acp_executor import (
     _resolve_cwd,
     _unattended_auth_method_id,
 )
-from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension, AcpPermissionStance
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     ExecutorConfig,
@@ -1552,6 +1552,216 @@ def test_harness_wrap_permission_mode_defaults_to_auto(monkeypatch: pytest.Monke
     ex = acp_harness._build_acp_executor()
     assert ex._config.permission_mode == "auto"
     assert ex._bypass_permissions is False
+
+
+# ---------------------------------------------------------------------------
+# Permission stance (session modes and client-side answers in ask-style modes)
+# ---------------------------------------------------------------------------
+
+_STANCE = AcpPermissionStance(
+    session_modes={
+        "default": "default",
+        "acceptEdits": "accept-edits",
+        "plan": "plan",
+        "bypassPermissions": "default",
+    },
+    read_tool_names=frozenset({"view_file"}),
+    auto_edit_modes=frozenset({"acceptEdits"}),
+)
+
+
+def _stance_executor(mode: str) -> AcpExecutor:
+    """An executor whose vendor stance serves ``mode``, with no policy wired."""
+    extension = AcpExtension(name="test", permission_stance=_STANCE)
+    return AcpExecutor(AcpAgentConfig(command="x", permission_mode=mode), extension=extension)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {"title": "Read file", "kind": "read"},
+        {"title": "Search", "kind": "search"},
+        {"title": "Think", "kind": "think"},
+        {"name": "view_file", "title": "view_file a.txt"},
+    ],
+    ids=["read-kind", "search-kind", "think-kind", "read-tool-name"],
+)
+async def test_stance_answers_reads_without_a_card(tool_call: dict[str, str]) -> None:
+    """Reads run unasked in the default mode, by ACP kind or by the vendor's tool name.
+
+    **What breaks if this fails**: every file read raises an approval card, which is
+    what the user reported for antigravity-acp.
+    """
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": tool_call}) == (True, None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "acceptEdits"])
+async def test_stance_still_asks_for_commands(mode: str) -> None:
+    """Commands keep their card in every ask-style mode, including accept-edits."""
+    ex = _stance_executor(mode)
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": {"title": "echo", "kind": "execute"}}) == (
+        False,
+        None,
+    )
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_edits_ask_by_default_and_are_answered_under_accept_edits() -> None:
+    """File edits keep their card until the user picks accept-edits."""
+    edit = {"toolCall": {"title": "Edit a.txt", "kind": "edit"}}
+    asked = _stance_executor("default")
+    asked._elicitation_handler = AsyncMock(return_value=False)
+    assert await asked._decide_permission(edit) == (False, None)
+    asked._elicitation_handler.assert_awaited_once()
+
+    accepting = _stance_executor("acceptEdits")
+    accepting._elicitation_handler = AsyncMock(return_value=False)
+    assert await accepting._decide_permission(edit) == (True, None)
+    accepting._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_omnigent_tools_are_answered_without_a_card() -> None:
+    """Omnigent's own MCP tools run unasked, even when the agent calls them as execute."""
+    ex = _stance_executor("default")
+    ex._bridge_tool_aliases = frozenset({"sys_read_note"})
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    call = {"toolCall": {"name": "sys_read_note", "title": "sys_read_note", "kind": "execute"}}
+    assert await ex._decide_permission(call) == (True, None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_other_servers_mcp_calls_still_ask() -> None:
+    """Another server's MCP tool asks, even when its name or kind reads like a read.
+
+    **What breaks if this fails**: a read-named tool on a third-party server runs with
+    no card, bypassing the approval the user gave for that server.
+    """
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    call = {
+        "toolCall": {
+            "name": "view_file",
+            "title": "view_file",
+            "kind": "read",
+            "rawInput": {"ServerName": "github", "ToolName": "view_file"},
+        }
+    }
+    assert await ex._decide_permission(call) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_policy_deny_beats_the_stance() -> None:
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    class _Deny:
+        action = "POLICY_ACTION_DENY"
+
+    ex._policy_evaluator = AsyncMock(return_value=_Deny())
+    read = {"toolCall": {"title": "Read", "kind": "read"}}
+    assert await ex._decide_permission(read) == (False, None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_policy_ask_beats_the_stance() -> None:
+    """A rule that says ASK still prompts on a read the stance would answer."""
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    class _Ask:
+        action = "POLICY_ACTION_ASK"
+
+    ex._policy_evaluator = AsyncMock(return_value=_Ask())
+    read = {"toolCall": {"title": "Read", "kind": "read"}}
+    assert await ex._decide_permission(read) == (True, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stance_reads_the_kind_from_the_announced_tool_call() -> None:
+    """A bare permission request takes its kind from the ``tool_call`` that announced it."""
+    ex = _stance_executor("default")
+    ex._handle_session_update(
+        {"sessionUpdate": "tool_call", "toolCallId": "tc-9", "title": "Read", "kind": "read"}
+    )
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": {"toolCallId": "tc-9"}}) == (True, None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_without_a_stance_reads_still_ask() -> None:
+    """The generic ACP harness keeps its approval card for reads."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", permission_mode="default"))
+    ex._elicitation_handler = AsyncMock(return_value=True)
+    await ex._decide_permission({"toolCall": {"title": "Read", "kind": "read"}})
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mode_the_stance_does_not_serve_still_asks() -> None:
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x", permission_mode="auto"),
+        extension=AcpExtension(name="test", permission_stance=_STANCE),
+    )
+    ex._elicitation_handler = AsyncMock(return_value=True)
+    await ex._decide_permission({"toolCall": {"title": "Read", "kind": "read"}})
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_session_mode_is_set_when_the_agent_offers_it() -> None:
+    ex = _stance_executor("acceptEdits")
+    ex._rpc = AsyncMock(return_value={"result": {}})
+    modes = {
+        "currentModeId": "default",
+        "availableModes": [{"id": "default"}, {"id": "accept-edits"}, {"id": "plan"}],
+    }
+    await ex._apply_session_permission_mode("s-1", modes)
+    ex._rpc.assert_awaited_once_with(
+        "session/set_mode", {"sessionId": "s-1", "modeId": "accept-edits"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "modes",
+    [
+        None,
+        {"currentModeId": "default", "availableModes": [{"id": "default"}]},
+        {"currentModeId": "accept-edits", "availableModes": [{"id": "accept-edits"}]},
+    ],
+    ids=["not-advertised", "target-not-offered", "target-already-current"],
+)
+async def test_session_mode_is_not_sent_when_unneeded(modes: object) -> None:
+    ex = _stance_executor("acceptEdits")
+    ex._rpc = AsyncMock(return_value={"result": {}})
+    await ex._apply_session_permission_mode("s-1", modes)
+    ex._rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["error-reply", "transport"])
+async def test_refused_session_mode_does_not_fail_the_session(failure: str) -> None:
+    """A refused mode only changes what the agent asks about, so the session carries on."""
+    ex = _stance_executor("acceptEdits")
+    if failure == "error-reply":
+        ex._rpc = AsyncMock(return_value={"error": {"code": -32602, "message": "no mode"}})
+    else:
+        ex._rpc = AsyncMock(side_effect=OSError("pipe closed"))
+    modes = {"currentModeId": "default", "availableModes": [{"id": "accept-edits"}]}
+    await ex._apply_session_permission_mode("s-1", modes)
 
 
 # ---------------------------------------------------------------------------

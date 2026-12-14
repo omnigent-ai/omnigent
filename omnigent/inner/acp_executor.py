@@ -63,7 +63,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
-from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension, AcpPermissionStance
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
@@ -135,6 +135,8 @@ _AGENT_METHOD_INITIALIZE = "initialize"
 _AGENT_METHOD_AUTHENTICATE = "authenticate"
 _AGENT_METHOD_SESSION_NEW = "session/new"
 _AGENT_METHOD_SESSION_PROMPT = "session/prompt"
+# ACP ``session/set_mode`` selects one of the session modes ``session/new`` advertised.
+_AGENT_METHOD_SET_MODE = "session/set_mode"
 # Browser/device-login method ids that cannot complete on a headless sandbox.
 _ACP_INTERACTIVE_AUTH_METHODS = frozenset({"grok.com"})
 # ACP error code an agent returns when a request requires ``authenticate``
@@ -145,6 +147,11 @@ _ACP_AUTH_REQUIRED_CODE = -32000
 _CLIENT_NOTIFICATION_SESSION_UPDATE = "session/update"
 # Notification sent *from* the client to the agent to abort the current turn.
 _CLIENT_NOTIFICATION_SESSION_CANCEL = "session/cancel"
+
+# ACP tool-call kinds a permission request can carry. Reads are answered without a card
+# under a permission stance; ``edit`` only under one that auto-accepts edits.
+_READ_TOOL_KINDS = frozenset({"read", "search", "think"})
+_EDIT_TOOL_KIND = "edit"
 
 # Server-initiated request methods (agent → client).
 _AGENT_REQUEST_REQUEST_PERMISSION = "session/request_permission"
@@ -236,10 +243,11 @@ class AcpAgentConfig:
         ``OMNIGENT_RUNNER_ENV_PASSTHROUGH``. Names only; values come from the
         host environment.
     :param permission_mode: Omnigent permission stance, e.g. ``"auto"``
-        (default) or ``"bypassPermissions"``. Only the latter changes anything:
-        it skips the human approval card for a request no policy had an opinion
-        on, matching claude-sdk's ``can_use_tool`` gate. Policy still runs in
-        every mode, so a DENY still blocks and an explicit ASK still prompts.
+        (default) or ``"bypassPermissions"``. ``bypassPermissions`` skips the
+        human approval card for a request no policy had an opinion on, matching
+        claude-sdk's ``can_use_tool`` gate. Other modes change only what a vendor
+        stance answers without a card (:class:`AcpPermissionStance`). Policy still
+        runs in every mode, so a DENY still blocks and an explicit ASK still prompts.
     :param inject_system_prompt: Fold the Omnigent system prompt into the first
         ACP turn (ACP has no dedicated system-prompt field). On by default. Set
         to ``False`` for agents like Pi forks (``omp``) that fully own their own
@@ -635,6 +643,7 @@ class AcpExecutor(Executor):
         # request that names only the id can still say what is about to run.
         self._tool_names: dict[str, str] = {}
         self._tool_inputs: dict[str, _AcpJsonObject] = {}
+        self._tool_kinds: dict[str, str] = {}
 
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
@@ -1090,8 +1099,43 @@ class AcpExecutor(Executor):
         if isinstance(result, dict):
             self._note_config_options(result.get("configOptions"))
             self._note_session_models(result.get("models"))
+            await self._apply_session_permission_mode(self._session_id, result.get("modes"))
         self._initial_model = self._active_model
         return self._session_id
+
+    async def _apply_session_permission_mode(self, session_id: str, modes: object) -> None:
+        """Move the agent's own session into the mode the permission stance maps to.
+
+        Best effort, and only when ``session/new`` advertised the target and it is not
+        already current. The client still answers each request, so a refused mode only
+        changes which requests the agent raises.
+
+        :param session_id: The session just created.
+        :param modes: The ``modes`` value from ``session/new``'s result.
+        """
+        stance = self._extension.permission_stance
+        target = stance.session_modes.get(self._config.permission_mode) if stance else None
+        if target is None or not isinstance(modes, dict):
+            return
+        advertised = modes.get("availableModes")
+        offered = {m.get("id") for m in advertised or [] if isinstance(m, dict)}
+        if target not in offered or modes.get("currentModeId") == target:
+            return
+        try:
+            response = await self._rpc(
+                _AGENT_METHOD_SET_MODE, {"sessionId": session_id, "modeId": target}
+            )
+        except Exception as exc:  # noqa: BLE001 — the stance still answers each request
+            logger.warning("acp[%s] %s failed: %s", self._config.name, _AGENT_METHOD_SET_MODE, exc)
+            return
+        if "error" in response:
+            logger.warning(
+                "acp[%s] %s to %s refused (%s); answering permission requests client-side",
+                self._config.name,
+                _AGENT_METHOD_SET_MODE,
+                target,
+                response["error"].get("message", response["error"]),
+            )
 
     def _note_session_models(self, models: object) -> None:
         """Record the model catalog an agent returns from ``session/new``.
@@ -1294,6 +1338,43 @@ class AcpExecutor(Executor):
             args = cached if isinstance(cached, dict) else {}
         return str(name), args
 
+    def _tool_kind(self, tool_call: _AcpJsonObject) -> str | None:
+        """The ACP kind of a permission request's tool, from the request or its ``tool_call``."""
+        kind = tool_call.get("kind")
+        if isinstance(kind, str) and kind:
+            return kind
+        call_id = tool_call.get("toolCallId")
+        return self._tool_kinds.get(call_id) if isinstance(call_id, str) else None
+
+    def _stance_allows(self, params: _AcpJsonObject) -> bool:
+        """Whether the vendor's permission stance answers this request without a card.
+
+        Omnigent's own MCP tools are allowed in every stance mode. Another server's MCP
+        tool always asks, even when its name or kind reads like a read. Reads are
+        allowed in every mode the stance serves; edits only in its auto-edit modes.
+        Called after the TOOL_CALL policy, so a DENY or ASK verdict has already won.
+        """
+        stance: AcpPermissionStance | None = self._extension.permission_stance
+        mode = self._config.permission_mode
+        if stance is None or mode not in stance.session_modes:
+            return False
+        tool_name, _ = self._extract_tool_call(params)
+        tool_call = params.get("toolCall") or {}
+        if self._is_bridge_tool_call(tool_name, tool_call):
+            return True
+        if self._is_foreign_mcp_call(tool_call):
+            return False
+        kind = self._tool_kind(tool_call)
+        if kind in _READ_TOOL_KINDS or tool_name in stance.read_tool_names:
+            return True
+        return kind == _EDIT_TOOL_KIND and mode in stance.auto_edit_modes
+
+    @staticmethod
+    def _is_foreign_mcp_call(tool_call: _AcpJsonObject) -> bool:
+        """Whether a tool call names an MCP server in its input (agy's generic MCP shape)."""
+        raw = tool_call.get("rawInput")
+        return isinstance(raw, dict) and isinstance(raw.get("ServerName"), str)
+
     @property
     def _bypass_permissions(self) -> bool:
         """Whether the user opted out of approval cards for this agent.
@@ -1373,7 +1454,9 @@ class AcpExecutor(Executor):
            ``POLICY_ACTION_DENY`` denies; ``POLICY_ACTION_ASK`` defers to
            elicitation (and **fails closed** when no handler is wired);
            ``ALLOW`` / unspecified falls through.
-        2. **Human-consent elicitation**: the agent's own options via
+        2. **Permission stance** (:meth:`_stance_allows`): a vendor's reads, Omnigent's
+           own tools, and edits under an accept-edits mode are answered without a card.
+        3. **Human-consent elicitation**: the agent's own options via
            :attr:`_elicitation_choice_handler`, else a yes/no card via
            :attr:`_elicitation_handler`. Skipped under
            ``permission_mode="bypassPermissions"`` — but only for a request no
@@ -1419,6 +1502,11 @@ class AcpExecutor(Executor):
                 return await self._ask_user(tool_name, tool_input, params)
             # ALLOW / UNSPECIFIED / unknown → fall through to elicitation.
 
+        if self._stance_allows(params):
+            logger.info(
+                "acp permission allowed (%s): tool=%s", self._config.permission_mode, tool_name
+            )
+            return True, None
         if can_ask and not self._bypass_permissions:
             return await self._ask_user(tool_name, tool_input, params)
         if can_ask:
@@ -1674,6 +1762,7 @@ class AcpExecutor(Executor):
         self._system_prompt_in_session = False
         self._tool_names.clear()
         self._tool_inputs.clear()
+        self._tool_kinds.clear()
         self._bridge_tool_aliases = frozenset()
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
@@ -1734,6 +1823,9 @@ class AcpExecutor(Executor):
             if isinstance(call_id, str) and call_id:
                 self._tool_names[call_id] = str(name)
                 self._tool_inputs[call_id] = args
+                kind = update.get("kind")
+                if isinstance(kind, str) and kind:
+                    self._tool_kinds[call_id] = kind
                 metadata: _AcpJsonObject = {"call_id": call_id}
                 # An agent-native tool ran inside the agent's own loop and never
                 # round-trips Omnigent dispatch. Leaving its id in the correlation
@@ -1750,6 +1842,7 @@ class AcpExecutor(Executor):
             ):
                 name = self._tool_names.pop(call_id, "tool")
                 self._tool_inputs.pop(call_id, None)
+                self._tool_kinds.pop(call_id, None)
                 events.append(
                     ToolCallComplete(
                         name=name,
