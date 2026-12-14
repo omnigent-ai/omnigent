@@ -125,6 +125,27 @@ async def test_session_snapshot_read_costs_one_checkout_for_admin(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [OWNER, ADMIN], ids=["owner", "admin"])
+async def test_session_items_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: dict[str, str],
+) -> None:
+    """The access check, the session row and the page share one worker hop."""
+    session_id = await _create_session(auth_client)
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
+    request = f"/v1/sessions/{session_id}/items?limit=100&order=desc"
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+        response = await auth_client.get(request, headers=caller)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["object"] == "list"
+    _assert_one_checkout(meter, f"GET {request}")
+
+
+@pytest.mark.asyncio
 async def test_session_sidebar_list_costs_one_checkout(
     auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
