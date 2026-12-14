@@ -40,8 +40,8 @@ def transient_failure(
 
     A connect failure sent nothing, so any request may go again, except to this machine:
     a refused loopback connection means no local server is running, not a rollout blip.
-    A 502, 503 or 504, a reset or a read timeout leaves a write's outcome unknown, so
-    only reads and idempotent writes go again.
+    A 502, 503 or 504, or a reset or a read timeout before the response arrives, leaves a
+    write's outcome unknown, so only reads and idempotent writes go again.
 
     :param method: The request's HTTP method, e.g. ``"GET"``.
     :param status: The response status, e.g. ``503``; ``None`` for a transport failure.

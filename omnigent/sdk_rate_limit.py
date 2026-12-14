@@ -9,7 +9,9 @@ response pass straight through.
 With the ``transient_error_retries`` feature on (``OMNIGENT_FEATURES``), the same budget
 also rides out a 502, 503 or 504, a reset or a read timeout on a read or an idempotent
 write, and a connect failure on any request: the gateway answers those during a server
-rollout, and a person shouldn't see the command fail for them.
+rollout, and a person shouldn't see the command fail for them. That covers failures before
+the response's headers arrive. A failure while reading a body isn't retried: the inner
+transports hand back the body as a stream, which may already be reaching the caller.
 """
 
 from __future__ import annotations
