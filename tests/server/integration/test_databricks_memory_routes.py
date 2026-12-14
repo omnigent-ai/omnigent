@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from omnigent.cli import _create_memory_store
 from omnigent.errors import ErrorCode
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.stores.memory_store import MemoryStore
 from tests.server.integration import test_memory_routes as journeys
 from tests.stores.managed_memory_api import (
@@ -62,6 +64,26 @@ def memory_store_override(
             },
         },
     )
+
+
+async def test_feature_off_makes_no_managed_memory_calls(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, managed_memory_api: ManagedMemoryAPI
+) -> None:
+    auth_app.state.feature_flags = resolve_feature_flags({})
+    calls_after_startup = len(managed_memory_api.requests)
+
+    refused = [
+        await auth_client.get("/v1/memory/entries", headers=ALICE),
+        await auth_client.get("/v1/memory/entry", params={"path": "/p"}, headers=ALICE),
+        await auth_client.put(
+            "/v1/memory/entry", json={"path": "/p", "content": "x"}, headers=ALICE
+        ),
+        await auth_client.delete("/v1/memory/entry", params={"path": "/p"}, headers=ALICE),
+        await auth_client.post("/v1/memory/search", json={"query": "x"}, headers=ALICE),
+    ]
+
+    assert [response.status_code for response in refused] == [404] * len(refused)
+    assert managed_memory_api.requests[calls_after_startup:] == []
 
 
 async def test_each_users_partition_uses_the_same_server_credential(

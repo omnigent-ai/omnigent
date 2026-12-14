@@ -34,6 +34,7 @@ class ManagedMemoryAPI:
         # Limits `failure` to one HTTP method so a write's preliminary GET can still succeed.
         self.fail_method: str | None = None
         self.permission_failure: tuple[int, str] | None = None
+        self.token_error_body: str | None = None
         self.response_override: dict[str, object] | None = None
         self.list_page_cap = 100
         self.race_create: str | None = None
@@ -68,9 +69,13 @@ class ManagedMemoryAPI:
     def _dispatch(self, request: requests.PreparedRequest) -> tuple[int, dict[str, str], str]:
         url = urlsplit(request.url or "")
         if url.path == "/.well-known/databricks-config":
-            return self._reply(200, {"workspace_id": "1234567890"})
+            metadata: dict[str, object] = {"workspace_id": "1234567890"}
+            if self.token_error_body is not None:
+                metadata["oidc_endpoint"] = f"{HOST}/oidc"
+            return self._reply(200, metadata)
         query = {key: values[0] for key, values in parse_qs(url.query).items()}
-        body = json.loads(request.body) if request.body else {}
+        is_json = "json" in request.headers.get("Content-Type", "")
+        body = json.loads(request.body) if request.body and is_json else {}
         self.requests.append(
             {
                 "method": request.method,
@@ -80,6 +85,16 @@ class ManagedMemoryAPI:
                 "authorization": request.headers.get("Authorization"),
             }
         )
+        if url.path == "/oidc/.well-known/oauth-authorization-server":
+            return self._reply(
+                200,
+                {
+                    "authorization_endpoint": f"{HOST}/oidc/v1/authorize",
+                    "token_endpoint": f"{HOST}/oidc/v1/token",
+                },
+            )
+        if url.path == "/oidc/v1/token" and self.token_error_body is not None:
+            return 400, {"Content-Type": "text/plain"}, self.token_error_body
         if self.failure and self.fail_method in (None, request.method):
             return self._error(*self.failure)
         if request.headers.get("Authorization") != f"Bearer {SERVICE_TOKEN}":

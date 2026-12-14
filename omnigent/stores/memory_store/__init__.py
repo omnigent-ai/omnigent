@@ -400,6 +400,15 @@ def create_memory_store(
     return HindsightMemoryStore(client)
 
 
+class _StartupRefusal(ValueError):
+    """A startup message we wrote ourselves, safe to show verbatim.
+
+    The SDK raises plain ``ValueError`` from authentication and construction with the
+    token endpoint's diagnostic or raw response body, so only this subclass may bypass
+    the generic connection error.
+    """
+
+
 def _create_databricks_memory_store(databricks_config: object) -> MemoryStore:
     """Validate the configured store and its server credential before serving requests.
 
@@ -422,7 +431,8 @@ def _create_databricks_memory_store(databricks_config: object) -> MemoryStore:
         value = config.get(key)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"memory.databricks.{key} is required.")
-    if "/" in config["store_id"]:
+    # Checked here so the SDK-facing block below owns every remaining ValueError.
+    if "/" in config["store_id"] or config["store_id"] in (".", ".."):
         raise ValueError("memory.databricks.store_id must be a bare store identifier.")
     if len(config["namespace"]) > 128:
         raise ValueError("memory.databricks.namespace must be at most 128 characters.")
@@ -449,16 +459,16 @@ def _create_databricks_memory_store(databricks_config: object) -> MemoryStore:
             permission = client.get_effective_permission()
         except ApiNotImplemented as exc:
             # The service answers NOT_IMPLEMENTED while store-permission APIs are off.
-            raise ValueError(
+            raise _StartupRefusal(
                 "The workspace hasn't enabled the Managed Memory store permission APIs, so the "
                 "server can't verify WRITE access to the configured store."
             ) from exc
         if permission.get("permission") != "WRITE":
-            raise ValueError(
+            raise _StartupRefusal(
                 "The Managed Memory server identity needs WRITE permission "
                 "on the configured store."
             )
-    except ValueError:
+    except _StartupRefusal:
         raise
     except ImportError as exc:
         raise ValueError(

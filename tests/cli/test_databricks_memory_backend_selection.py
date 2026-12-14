@@ -105,6 +105,30 @@ def test_auth_or_store_failures_abort_startup_without_exposing_backend_details(
     assert "private-test-credential" not in str(error.value)
 
 
+def test_token_exchange_failures_do_not_expose_the_token_endpoint_response(
+    db_uri: str,
+    memory_config: dict,
+    managed_memory_api: ManagedMemoryAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABRICKS_CLIENT_ID", "service-principal")
+    monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "private-client-secret")
+    memory_config["databricks"]["auth_type"] = "oauth-m2m"
+    managed_memory_api.token_error_body = "secret-backend-detail"
+
+    with pytest.raises(click.ClickException, match="Cannot connect") as error:
+        _create_memory_store(None, db_uri, memory_config)
+
+    assert any(r["path"] == "/oidc/v1/token" for r in managed_memory_api.requests)
+    for text in (error.value.message, str(error.value), repr(error.value)):
+        assert "secret-backend-detail" not in text
+        assert "private-client-secret" not in text
+    # The chained SDK error keeps the detail for debugging, outside the user-facing message.
+    startup_error = error.value.__cause__
+    assert startup_error is not None
+    assert "secret-backend-detail" in str(startup_error.__cause__)
+
+
 @pytest.mark.parametrize(
     "config",
     [
