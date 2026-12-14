@@ -1667,8 +1667,10 @@ feature overrides cannot enable unavailable ticket routes.
   its row, click Archive, and expect the dialog; Cancel leaves the row.
 - **`row-quick-actions`:** `web/src/shell/Sidebar.rowActions.test.tsx`
   ("narrow session action panel") covers immediate actions, delayed expansion in
-  the same surface, the 400px boundary, skim swaps, menus/dialogs, pinning,
-  keyboard focus, and mobile/touch/editing exclusions. Archive handler coverage
+  the same surface, the 400px boundary, skim swaps, menus/dialogs, keyboard focus,
+  mobile/editing exclusions, and inline controls on touch clients. The 320px case
+  in `tests/e2e_ui/sessions/test_sidebar_row_layout.py` checks the flush panel edge
+  and pointer travel onto its actions through expansion. Archive handler coverage
   at 320px and 400px is in `web/src/shell/Sidebar.archive.test.tsx`;
   `web/src/pages/SettingsPage.test.tsx` covers Reset to defaults, and
   `web/src/lib/settingsPortability.test.ts` covers export and import.

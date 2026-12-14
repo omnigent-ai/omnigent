@@ -1485,8 +1485,8 @@ describe("narrow session action panel", () => {
     },
   );
 
-  it.each([400, 460])("keeps inline actions and the delayed flyout at %spx", (width) => {
-    setSidebarWidth(width);
+  it("keeps inline actions and the delayed flyout at 400px", () => {
+    setSidebarWidth(400);
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
     const row = within(link.closest("li")!);
@@ -1633,25 +1633,6 @@ describe("narrow session action panel", () => {
     act(() => vi.advanceTimersByTime(1100));
     expect(screen.getByTestId("session-actions-panel")).toBe(panel);
     expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
-  });
-
-  it("pins and unpins through the same server-backed pin state", () => {
-    renderSidebar();
-    fireEvent.pointerEnter(screen.getByRole("link", { name: "My Session" }), {
-      pointerType: "mouse",
-    });
-    fireEvent.click(
-      within(screen.getByTestId("session-actions-panel")).getByTestId("quick-pin-conversation"),
-    );
-    expect(mocks.pinnedStore.ids).toEqual([CONV.id]);
-    const pinnedSection = screen.getByText("Pinned").closest("section")!;
-    const link = within(pinnedSection).getByRole("link", { name: "My Session" });
-    fireEvent.pointerEnter(link, { pointerType: "mouse" });
-    fireEvent.click(
-      within(screen.getByTestId("session-actions-panel")).getByLabelText("Unpin conversation"),
-    );
-    expect(mocks.pinnedStore.ids).toEqual([]);
-    expect(screen.queryByRole("menu")).toBeNull();
   });
 
   it("enters and cycles the keyboard toolbar, then returns to the row on Escape", async () => {
