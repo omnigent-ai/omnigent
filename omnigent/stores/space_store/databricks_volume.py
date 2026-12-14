@@ -1534,8 +1534,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if len(segments) != len(parts):
             return False
         return all(
-            _GENERATION_SUFFIX.fullmatch(segment[len(part) :]) is not None
-            or segment == part
+            _GENERATION_SUFFIX.fullmatch(segment[len(part) :]) is not None or segment == part
             for segment, part in zip(segments, parts, strict=True)
         )
 

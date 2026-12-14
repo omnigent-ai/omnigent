@@ -605,7 +605,8 @@ def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> Non
     while store._drain_step():
         pass
     assert not [
-        path for path, entry in files.tree().items()
+        path
+        for path, entry in files.tree().items()
         if "/.trash/" in path and not entry.is_directory
     ], "every note drained"
     retired = f"{doomed}.g1"
@@ -1451,7 +1452,8 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
         pass
     assert handle.read_json("docs/x/a.json") == {"n": 5}
     assert not [
-        path for path, entry in files.tree().items()
+        path
+        for path, entry in files.tree().items()
         if "/.trash/" in path and not entry.is_directory
     ], "every note drained"
     live_root = f"{VOLUME_ROOT}/spaces/{space.id}/files/docs"
@@ -1804,11 +1806,16 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     assert not [path for path in files.tree() if f"/spaces/{unrelated.id}/files/notes" in path]
     # Both rejected notes stay, and the protected content is untouched.
     assert victim_files.read_json("cards/x.json") == {"n": 1}
-    assert len([
-        path
-        for path, entry in files.tree().items()
-        if "/.trash/" in path and not entry.is_directory
-    ]) == 2
+    assert (
+        len(
+            [
+                path
+                for path, entry in files.tree().items()
+                if "/.trash/" in path and not entry.is_directory
+            ]
+        )
+        == 2
+    )
 
     # A rejected prefix larger than the candidate window cannot fence a
     # valid note out of the listing either: the window widens past the
@@ -1840,9 +1847,9 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
         if not [path for path in files.tree() if f"/spaces/{final.id}/files/cards" in path]:
             break
         store._drain_step()
-    assert not [
-        path for path in files.tree() if f"/spaces/{final.id}/files/cards" in path
-    ], "the valid note behind the large rejected prefix drained"
+    assert not [path for path in files.tree() if f"/spaces/{final.id}/files/cards" in path], (
+        "the valid note behind the large rejected prefix drained"
+    )
     assert victim_files.read_json("cards/x.json") == {"n": 1}
 
 
