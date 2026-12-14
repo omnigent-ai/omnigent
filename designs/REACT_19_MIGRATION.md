@@ -137,15 +137,17 @@ React swapped at the pnpm level. 8 workers, `CI=true`, Node 22.
 
 | Failure | Result |
 |---|---|
-| Alias, shim or bootstrap missing, or a new entry or specifier not shimmed | Installed React = 18 |
+| Whole alias/shim layer or bootstrap missing, or a new entry that skips the bootstrap | Installed React = 18 |
+| Some `react*` specifier not shimmed (partial alias layer, e.g. a new subpath) | Build fails (PR 7 build check). Not a runtime fallback: an unshimmed `react-dom/client` loads React 18's wrapper, which `require`s the shimmed `react-dom`, gets DOM 19 and has no `createRoot` (as in F2) |
 | Selector input missing, invalid, or not exactly `"19"`/`true` | 18 |
+| Stored `"18"` while the server default is 19 | 18 (an explicit choice beats the default) |
 | `localStorage`/`sessionStorage` throws | 18 |
 | Server doesn't inject the default (older server, mixed fleet) | 18 |
 | `import()` of the 19 chunk rejects (network, 404, stale deploy) | Nothing from 19 evaluated → 18 |
 | React was imported before the bootstrap (shim already pinned 18) | Stay on 18, `console.warn`; throw in dev and tests |
 | `version` mismatch after loading 19 | Not committed → 18 |
-| Evaluation throws after the first 19 global is set | `sessionStorage["omnigent:react19-failed"]=1` + reload → 18 for the browser session |
-| App crashes on 19 | Error-boundary action or `?react=18` → 18, stored opt-in cleared |
+| Evaluation throws after the first 19 global is set | `sessionStorage["omnigent:react19-failed"]=1` + reload → 18 for the browser session. If writing the marker throws: `location.replace` with `?react=18`. Never reload without one of the two |
+| App crashes on 19 | Error-boundary action or `?react=18` → 18, stored as `"18"` |
 | React 19 code leaks into an eager chunk | Build fails (PR 7 build check) |
 | App code imports `react-19*` directly | Lint fails (PR 7) |
 
@@ -168,7 +170,7 @@ Must demonstrate all of these before PRs 6–8:
 - [ ] **19 chunk:**
   - one `import()` fetches everything; a fetch failure evaluates nothing;
   - CJS-wrapped modules evaluate lazily and in order (react → runtimes/dom → client).
-- [ ] **Build check:** fails on a 19 module outside the `react-19` chunk, and on a missing React 18 in the entry's static closure.
+- [ ] **Build check:** fails on a 19 module outside the `react-19` chunk, on a missing React 18 in the entry's static closure, and on an unshimmed `react*` specifier (e.g. drop the `react-dom/client` alias).
 - [ ] `react-is` handling decided (F6).
 - [ ] Sizes compared with baseline: eager entry, lazy 19 chunk, total.
 - [ ] Headless smoke (Node + jsdom, as B did): render with hooks, context, `forwardRef` and `flushSync` on each version, including one real built app chunk.
@@ -221,7 +223,7 @@ All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local fu
 
 ### PR 6: `react-19` alias, tests on 19 only
 
-- `web/package.json` devDependencies: `"react-19": "npm:react@19.2.9"`, `"react-dom-19": "npm:react-dom@19.2.9"`. Add `react-is-19` if step 0 requires it. The installed `react`/`react-dom` stay `catalog:` 18.
+- `web/package.json` devDependencies: `"react-19": "npm:react@19.2.9"`, `"react-dom-19": "npm:react-dom@19.2.9"`, unless PR 7 already added them. Add `react-is-19` if step 0 requires it. The installed `react`/`react-dom` stay `catalog:` 18.
 - Run `dev/lint/lint_pnpm_override_consistency.py`; follow `CONTRIBUTING.md` dependency notes.
 - New `web/test/react19-hooks.mjs`: `module.registerHooks({ resolve })` maps `^react(/.*)?$` → `react-19…` and `^react-dom(/.*)?$` → `react-dom-19…`, by realpath.
 - `web/vite.config.ts` `test` block (`:361`):
@@ -240,6 +242,7 @@ All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local fu
 
 ### PR 7: shims + fail-safe bootstrap (runtime still always 18)
 
+- Adds the `react-19`/`react-dom-19` aliases (as in PR 6) if PR 6 hasn't landed.
 - Shims for `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `react-dom/client` (plus `react-is` per F6).
   - CJS form: `module.exports = globalThis.__OMNIGENT_REACT_OVERRIDE ??= require("react-18")`, one global per specifier.
   - Location and form come from step 0: likely a tiny local workspace package so Vite dev pre-bundles it.
@@ -254,23 +257,25 @@ All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local fu
   - If an override global is already set → stay on 18 (warn; throw in dev and tests).
   - One `import()` of the `react-19` chunk; a rejection → 18.
   - Evaluate `react` → set its global → jsx runtimes and `react-dom` → `react-dom/client`. Check `version.startsWith("19.")` at each step.
-  - A throw after the first global is set → the `sessionStorage` marker + `location.reload()`.
+  - A throw after the first global is set → write the `sessionStorage` marker, then `location.reload()`. If the write throws → `location.replace` with `?react=18` instead.
 - Build check, a plugin in `web/vite.config.ts` (`generateBundle`):
   - fail if a module under the realpath of `react-19`/`react-dom-19` lands outside the `react-19` chunk;
-  - fail if the entry's static closure doesn't contain React 18.
+  - fail if the entry's static closure doesn't contain React 18;
+  - fail if a module of the installed `react`/`react-dom` (realpath) is imported by anything other than a shim (through its `react-18*` alias) or a module of the same package. This catches any `react*` specifier without a shim.
 - Lint: imports of `react-19*` are allowed only in `web/src/reactOverride/**`.
 - Unchanged: the embed (externals, D8), and the Electron overlay and server-selector builds (installed 18).
 - Tests:
-  - unit tests for `setupReactOverride` with an injected loader: chunk rejection, version mismatch, early import, evaluation throw;
+  - unit tests for `setupReactOverride` with an injected loader: chunk rejection, version mismatch, early import, evaluation throw, evaluation throw with a throwing `sessionStorage` (→ `?react=18`);
   - the build check runs on every `vite build`.
 
 ### PR 8: toggle (default 18)
 
 - New `web/src/reactOverride/selectReactVersion.js`, a pure function inlined into `index.html` before module scripts via `transformIndexHtml`:
-  - `?react=18` or the `sessionStorage` failure marker → 18. `?react=18` also removes the stored opt-in.
-  - `?react=19` → 19, and stores `localStorage["omnigent:react-version"]="19"`.
-  - `localStorage["omnigent:react-version"] === "19"` → 19.
+  - `?react=18` or the `sessionStorage` failure marker → 18. `?react=18` also stores `localStorage["omnigent:react-version"]="18"`.
+  - `?react=19` → 19, and stores `"19"`.
+  - Stored `"18"` → 18; stored `"19"` → 19. Both are checked before the server default.
   - `window.__OMNIGENT_REACT19_DEFAULT === true` (server-injected) → 19.
+  - Storage writes are best-effort: if one throws, the URL parameter still decides that load.
   - Anything else, including exceptions → 18.
   - It sets `window.__OMNIGENT_REACT_VERSION`.
 - Server default:
@@ -281,11 +286,11 @@ All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local fu
   - mixed fleet: a missing injection means 18.
   - The server default can move to PR 9 if PR 8 should stay client-only.
 - UI:
-  - a ⌘K command "Use React 19 / Use React 18 (reload)" that writes the `localStorage` key;
+  - a ⌘K command "Use React 19 / Use React 18 (reload)" that stores `"19"` or `"18"`;
   - `web/src/components/RenderErrorBoundary.tsx` shows "Reload on React 18" when running on 19 (navigates with `?react=18`).
 - Deprecation note: name the release in which the 18 path is removed (D12).
 - Tests:
-  - a unit test of `selectReactVersion` over the input matrix, a throwing storage, and garbage values;
+  - a unit test of `selectReactVersion` over the input matrix (including stored `"18"` with the server default on), a throwing storage, and garbage values;
   - `tests/server/integration/test_app.py` and `test_base_path.py`: the injection with the flag on and off, and under a base path.
 
 ### PR 9 (later): default to 19
@@ -304,10 +309,10 @@ All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local fu
 step 0 ─┐
 PR 4 (urgent, independent)
 PR 1, PR 2, PR 3, PR 5 (any order)
-        └─> PR 6 ─> PR 7 ─> PR 8 ─> … PR 9 ─> PR 10
+        └─> PR 6, PR 7 (either order) ─> PR 8 ─> … PR 9 ─> PR 10
 ```
 
-- PR 6 and PR 7 are independent of each other. Both need step 0.
+- PR 6 and PR 7 can land in either order. Both need step 0. Whichever lands first adds the `react-19`/`react-dom-19` aliases (D11).
 - PR 6 needs PR 1–3 merged, so the suite is green on 19.
 
 ## Managed host follow-ups (outside this repo)
