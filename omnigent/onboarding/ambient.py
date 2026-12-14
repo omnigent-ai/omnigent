@@ -8,10 +8,11 @@ asking the user to paste keys they already have.
 
 Detection is almost entirely pure standard library (``os``, ``socket``,
 ``pathlib``) and performs no network I/O beyond a single non-blocking
-localhost TCP probe for Ollama. The one exception is macOS Claude detection:
-Claude Code stores its subscription OAuth in the macOS Keychain (not a file),
-so on macOS — and only when the file check comes up empty — Claude detection
-falls back to a ``claude auth status`` subprocess (see
+localhost TCP probe for Ollama. The one exception is macOS and Windows Claude
+detection: Claude Code stores its subscription OAuth in the OS credential store
+(macOS Keychain / Windows Credential Manager, not a file), so on macOS and
+Windows — and only when the file check comes up empty — Claude detection falls
+back to a ``claude auth status`` subprocess (see
 :func:`_claude_login_detected`). Linux detection stays purely file-based and
 subprocess-free.
 
@@ -775,39 +776,42 @@ def claude_code_managed_mcp_present() -> bool:
 def _claude_login_detected() -> bool:
     """Return whether a usable Claude Code subscription login is present.
 
-    File-first, with a macOS Keychain fallback. Claude Code stores its OAuth
-    credential in ``~/.claude/.credentials.json`` on Linux but in the **macOS
-    Keychain** on macOS — so the fast, no-subprocess file check
+    File-first, with a macOS/Windows OS-credential-store fallback. Claude Code
+    stores its OAuth credential in ``~/.claude/.credentials.json`` on Linux,
+    but in the **macOS Keychain** on macOS and **Windows Credential Manager**
+    on Windows — so the fast, no-subprocess file check
     (:func:`claude_auth_has_credential`) is accurate on Linux yet silently
-    misses a real, working subscription on a Mac, where that file does not
-    exist. That gap is why ``configure harnesses`` failed to auto-detect a
-    Claude subscription that the same machine could sign in to without a web
-    login (the CLI had already cached the credential in the Keychain).
+    misses a real, working subscription on macOS or Windows, where that file
+    does not exist. That gap is why ``configure harnesses`` and readiness
+    checks failed to auto-detect a Claude subscription that the same machine
+    could sign in to without a web login.
 
     To close the gap without slowing the common path, this checks the file
-    first and, only on macOS and only when the file check comes up empty, falls
-    back to the authoritative CLI status check
+    first and, only on macOS or Windows and only when the file check comes up
+    empty, falls back to the authoritative CLI status check
     (:func:`omnigent.onboarding.harness_install.harness_cli_logged_in`, which
     runs ``claude auth status`` — the command that reads wherever the CLI
-    actually stored the credential, Keychain included). The fallback costs one
-    subprocess and runs only on macOS when the file is absent (the normal macOS
-    case), so Linux detection stays purely file-based and subprocess-free.
+    actually stored the credential, OS credential store included). The fallback
+    costs one subprocess and runs only on macOS or Windows when the file is
+    absent, so Linux detection stays purely file-based and subprocess-free.
 
     The fallback is a no-op when the ``claude`` binary is not on ``PATH``
-    (``harness_cli_logged_in`` returns ``False`` there), so a Keychain
+    (``harness_cli_logged_in`` returns ``False`` there), so an OS-stored
     credential is detected only when the CLI that wrote it is still installed.
 
     :returns: ``True`` when a usable Claude subscription login is present — via
-        the credentials file on any platform, or via the macOS Keychain through
-        the CLI status fallback; ``False`` otherwise.
+        the credentials file on any platform, or via the macOS Keychain /
+        Windows Credential Manager through the CLI status fallback; ``False``
+        otherwise.
     """
     if claude_auth_has_credential(_claude_credentials_path()):
         return True
-    if sys.platform == "darwin":
-        # macOS stores the Claude OAuth token in the Keychain, not the file
-        # checked above. Ask the CLI itself (``claude auth status`` reads the
-        # Keychain) rather than reimplement Keychain access here. Lazy import
-        # keeps this module's import graph light and pays nothing off-macOS.
+    if sys.platform in ("darwin", "win32"):
+        # macOS stores the Claude OAuth token in the Keychain and Windows
+        # stores it in Windows Credential Manager, not the file checked above.
+        # Ask the CLI itself (``claude auth status`` reads the OS store) rather
+        # than reimplementing OS credential access here. Lazy import keeps this
+        # module's import graph light and pays nothing on Linux.
         from omnigent.onboarding.harness_install import harness_cli_logged_in
 
         return harness_cli_logged_in(ANTHROPIC_FAMILY)
@@ -841,10 +845,10 @@ def prewarm_detect_providers() -> None:
     """Start :func:`detect_providers` on a background thread.
 
     The next ``detect_providers()`` call consumes the result instead of
-    re-running the sweep — on macOS the Claude Keychain fallback shells out
-    to ``claude auth status`` (~0.6-0.9s), which a claude-native runner
-    would otherwise pay inside terminal creation while the user watches the
-    "Starting up…" spinner.
+    re-running the sweep — on macOS and Windows the Claude credential-store
+    fallback shells out to ``claude auth status`` (~0.6-0.9s), which a
+    claude-native runner would otherwise pay inside terminal creation while the
+    user watches the "Starting up…" spinner.
 
     One-shot by design: the result is a point-in-time snapshot, so only the
     first detection after the prewarm uses it and later calls run fresh.
@@ -882,9 +886,10 @@ def detect_providers() -> list[DetectedProvider]:
        variables that are set and non-empty are reported, in the order they
        appear in ``PROVIDER_ENV_VARS``.
     2. A logged-in Claude CLI — ``~/.claude/.credentials.json`` carries a
-       usable login (see :func:`claude_auth_has_credential`), or, on macOS,
-       the credential lives in the Keychain and ``claude auth status`` reports
-       a login (see :func:`_claude_login_detected`).
+       usable login (see :func:`claude_auth_has_credential`), or, on macOS and
+       Windows, the credential lives in the OS credential store and
+       ``claude auth status`` reports a login (see
+       :func:`_claude_login_detected`).
     3. A custom, auth-carrying model provider in ``~/.codex/config.toml``
        (see :func:`codex_config_custom_provider`) — e.g. the Databricks AI
        Gateway provider that a Codex setup writes. Ordered
@@ -895,8 +900,9 @@ def detect_providers() -> list[DetectedProvider]:
     5. A reachable local Ollama (``localhost:11434`` TCP-connectable).
 
     No network I/O is performed except the single Ollama probe (see
-    :func:`_ollama_reachable`). On macOS, a ``claude auth status`` subprocess
-    may run as the Claude Keychain fallback (see :func:`_claude_login_detected`).
+    :func:`_ollama_reachable`). On macOS and Windows, a ``claude auth status``
+    subprocess may run as the Claude OS-store fallback (see
+    :func:`_claude_login_detected`).
 
     :returns: One :class:`DetectedProvider` per credential found, in the
         priority order above. Empty when nothing is detected.
@@ -959,9 +965,10 @@ def _detect_providers_now() -> list[DetectedProvider]:
 
     # 2. Claude Code credential. Prefer the managed-settings gateway — read
     #    straight from the enterprise settings file (no subprocess, works on
-    #    Linux where there is no Keychain, and it is what Claude Code actually
-    #    applies at launch). Fall back to a CLI login otherwise (which on macOS
-    #    reads the Keychain via ``claude auth status``). Either way it is
+    #    Linux where there is no OS credential store, and it is what Claude Code
+    #    actually applies at launch). Fall back to a CLI login otherwise (which
+    #    on macOS/Windows reads the OS credential store via
+    #    ``claude auth status``). Either way it is
     #    surfaced as a ``subscription``: the credential lives in Claude Code's
     #    own files and Claude Code applies it itself, so omnigent must NOT adopt
     #    a gateway/cli-config provider shape for it — native routing defers to

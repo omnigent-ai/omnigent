@@ -63,6 +63,7 @@ def clean_env(tmp_path, monkeypatch: pytest.MonkeyPatch):
     from omnigent.onboarding import harness_install
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for var in _PROVIDER_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(ambient, "_ollama_reachable", lambda: False)
@@ -361,20 +362,24 @@ def test_codex_auth_effective_mode_missing_file(clean_env) -> None:
     assert ambient.codex_auth_effective_mode(clean_env / ".codex" / "auth.json") is None
 
 
-def test_claude_macos_keychain_login_detected(clean_env, monkeypatch: pytest.MonkeyPatch) -> None:
-    """On macOS with no creds file, a Keychain login (CLI status) is detected.
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_claude_os_store_login_detected(
+    clean_env, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    """On macOS and Windows with no creds file, an OS-store login (CLI status) is detected.
 
-    The bug this fixes: Claude Code stores its OAuth in the macOS Keychain, not
-    ``~/.claude/.credentials.json``, so the file check misses a real, working
-    subscription — and ``configure harnesses`` failed to auto-detect it even
-    though the same machine could sign in without a web login. With the file
-    absent, detection must fall back to the CLI status check on macOS. Failure
-    means the Keychain subscription is silently dropped again.
+    The bug this fixes: Claude Code stores its OAuth in the macOS Keychain /
+    Windows Credential Manager, not ``~/.claude/.credentials.json``, so the file
+    check misses a real, working subscription — and ``configure harnesses`` /
+    readiness failed to auto-detect it even though the same machine could sign
+    in without a web login. With the file absent, detection must fall back to
+    the CLI status check on both macOS and Windows. Failure means the OS-store
+    subscription is silently dropped again.
     """
-    monkeypatch.setattr(ambient.sys, "platform", "darwin")
+    monkeypatch.setattr(ambient.sys, "platform", platform)
     # No ~/.claude/.credentials.json under the tmp HOME → file check is False,
-    # forcing the macOS Keychain fallback. The fallback asks the CLI (which
-    # reads the Keychain); stub it so no real ``claude auth status`` runs.
+    # forcing the OS credential-store fallback. The fallback asks the CLI (which
+    # reads the Keychain / Credential Manager); stub it so no real ``claude auth status`` runs.
     from omnigent.onboarding import harness_install
 
     seen_keys: list[str] = []
@@ -397,16 +402,17 @@ def test_claude_macos_keychain_login_detected(clean_env, monkeypatch: pytest.Mon
     ]
 
 
-def test_claude_macos_keychain_absent_not_detected(
-    clean_env, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_claude_os_store_absent_not_detected(
+    clean_env, monkeypatch: pytest.MonkeyPatch, platform: str
 ) -> None:
-    """On macOS with no creds file and a logged-out CLI, claude is NOT detected.
+    """On macOS and Windows with no creds file and a logged-out CLI, claude is NOT detected.
 
-    The Keychain fallback runs (file is absent) but the CLI reports no login, so
-    detection must stay empty — no phantom subscription. Failure means the macOS
+    The OS-store fallback runs (file is absent) but the CLI reports no login, so
+    detection must stay empty — no phantom subscription. Failure means the
     fallback fabricates a subscription whenever the file happens to be missing.
     """
-    monkeypatch.setattr(ambient.sys, "platform", "darwin")
+    monkeypatch.setattr(ambient.sys, "platform", platform)
     from omnigent.onboarding import harness_install
 
     seen_keys: list[str] = []
@@ -424,9 +430,9 @@ def test_claude_macos_keychain_absent_not_detected(
 def test_claude_linux_no_keychain_cli_fallback(clean_env, monkeypatch: pytest.MonkeyPatch) -> None:
     """On Linux the CLI-status fallback never runs — detection stays file-only.
 
-    The macOS Keychain fallback is gated on ``sys.platform == "darwin"``: Linux
-    stores the credential in the file, so a subprocess fallback would be both
-    wrong (Linux is file-accurate) and a needless cost. The stub raises if
+    The OS-store fallback is gated on ``sys.platform in ("darwin", "win32")``:
+    Linux stores the credential in the file, so a subprocess fallback would be
+    both wrong (Linux is file-accurate) and a needless cost. The stub raises if
     called, so any Linux invocation of the CLI fallback fails the test.
     """
     monkeypatch.setattr(ambient.sys, "platform", "linux")
@@ -440,17 +446,18 @@ def test_claude_linux_no_keychain_cli_fallback(clean_env, monkeypatch: pytest.Mo
     assert detect_providers() == []
 
 
-def test_claude_macos_file_present_skips_cli_fallback(
-    clean_env, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_claude_os_store_file_present_skips_cli_fallback(
+    clean_env, monkeypatch: pytest.MonkeyPatch, platform: str
 ) -> None:
-    """On macOS a usable creds file is detected without invoking the CLI.
+    """On macOS and Windows a usable creds file is detected without invoking the CLI.
 
     Detection is file-first: when ``~/.claude/.credentials.json`` already
-    carries a usable login, the macOS path must short-circuit and never pay the
-    ``claude auth status`` subprocess. The stub raises if called, so a redundant
-    fallback fails the test.
+    carries a usable login, the macOS/Windows path must short-circuit and never
+    pay the ``claude auth status`` subprocess. The stub raises if called, so a
+    redundant fallback fails the test.
     """
-    monkeypatch.setattr(ambient.sys, "platform", "darwin")
+    monkeypatch.setattr(ambient.sys, "platform", platform)
     from omnigent.onboarding import harness_install
 
     def _must_not_call(key: str) -> bool:
