@@ -56,8 +56,9 @@ class AcpPermissionStance:
 
     :param session_modes: Omnigent mode -> the agent's own session mode id, sent with
         ``session/set_mode`` when ``session/new`` advertises that id.
-    :param read_tool_names: Tool names that only read, allowed in every mode the stance
-        serves. ACP's ``read``, ``search`` and ``think`` kinds count too.
+    :param read_tool_names: The agent's names for tools that only read, allowed in every
+        mode the stance serves when the request has no kind. ACP's ``read``, ``search``
+        and ``think`` kinds count too.
     :param auto_edit_modes: Omnigent modes that also allow requests of kind ``edit``.
     """
 
