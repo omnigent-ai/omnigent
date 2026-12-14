@@ -117,8 +117,8 @@ export const AUTO_PERMISSION_MODE = {
 export const AUTO_PERMISSION_MODE_OPTIONS = [AUTO_PERMISSION_MODE] as const;
 
 // Smart Routing's approval choice on servers that start it in the routed
-// harness's automatic-review mode. Manual opts the create out, so the routed CLI
-// keeps its own default.
+// harness's automatic-review mode. Manual opts the create out, and the server
+// starts the routed CLI in its explicit manual mode instead of the CLI's default.
 export const SMART_ROUTING_AUTO_REVIEW = "auto-review";
 export const SMART_ROUTING_MANUAL = "manual";
 export type SmartRoutingApproval = typeof SMART_ROUTING_AUTO_REVIEW | typeof SMART_ROUTING_MANUAL;

@@ -104,7 +104,10 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
 )
-from omnigent.native.permission_modes import automatic_review_launch_args
+from omnigent.native.permission_modes import (
+    automatic_review_launch_args,
+    manual_review_launch_args,
+)
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.policies.types import (
     ElicitationRequest,
@@ -13840,12 +13843,13 @@ def _automatic_approval_launch_args(
     spec: AgentSpec | None,
 ) -> list[str] | None:
     """
-    Launch args that start a top-level session in its harness's automatic-review mode.
+    Launch args that start a top-level session in its harness's review mode.
 
-    A Smart Routing create gets them unless it opts out; any other create only when it
-    asks with ``automatic_approval``. Applied once the harness is resolved: a Smart
-    Routing create has rebound *agent* to the routed native wrapper, whose own harness
-    wins over a shared bundle's spec.
+    A Smart Routing create gets the routed harness's automatic-review mode, or its
+    explicit manual mode when it opts out with ``automatic_approval: false``. Any
+    other create gets the automatic mode only when it asks with ``true``. Applied once
+    the harness is resolved: a Smart Routing create has rebound *agent* to the routed
+    native wrapper, whose own harness wins over a shared bundle's spec.
 
     :param body: The create request.
     :param smart_routing: Whether the router picked this session's harness.
@@ -13854,9 +13858,9 @@ def _automatic_approval_launch_args(
     :param spec: The agent's own spec, when it loaded.
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
-    if body.automatic_approval is False:
-        return None
-    if body.automatic_approval is None and not smart_routing:
+    # Outside Smart Routing the caller picks the harness and its mode, so only an
+    # explicit request changes anything.
+    if not smart_routing and body.automatic_approval is not True:
         return None
     # Codex's full bypass rides a label rather than launch args.
     if body.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
@@ -13877,6 +13881,8 @@ def _automatic_approval_launch_args(
     if spec is not None and canonicalize_harness(_spec_harness(spec)) == harness:
         if any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS):
             return None
+    if body.automatic_approval is False:
+        return manual_review_launch_args(harness)
     return automatic_review_launch_args(harness)
 
 
@@ -14815,9 +14821,10 @@ async def _create_session_from_existing_agent(
                 _factory_project_active, factory, created_by.project_id
             )
 
-    # A person's own top-level session that uses Smart Routing, or asks for it, starts
-    # in its harness's automatic-review mode when nothing above chose a mode. Nested,
-    # worker, automation and role sessions keep the rules above.
+    # A person's own top-level Smart Routing session starts in the routed harness's
+    # automatic-review mode, or its explicit manual mode when it opts out, when nothing
+    # above chose a mode; another create gets automatic review only when it asks.
+    # Nested, worker, automation and role sessions keep the rules above.
     if (
         needs_launch_args_from_spec
         and validated_launch_args is None

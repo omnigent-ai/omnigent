@@ -463,7 +463,11 @@ async def test_smart_routing_starts_in_the_routed_harness_automatic_review(
 @pytest.mark.parametrize(
     ("extra", "expected_args"),
     [
-        pytest.param({"automatic_approval": False}, None, id="opt-out"),
+        pytest.param(
+            {"automatic_approval": False},
+            PERMISSION_LAUNCH_ARGS["claude-native"]["default"],
+            id="manual",
+        ),
         pytest.param(
             {"permission_mode": "plan"},
             PERMISSION_LAUNCH_ARGS["claude-native"]["plan"],
@@ -480,7 +484,7 @@ async def test_smart_routing_automatic_review_yields_to_the_request(
     extra: dict[str, Any],  # type: ignore[explicit-any]
     expected_args: list[str] | None,
 ) -> None:
-    """An opt-out or a mode the request names replaces the routed automatic review."""
+    """Manual, or a mode the request names, replaces the routed automatic review."""
     wrappers = await _native_wrappers(
         client, db_uri, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
     )
@@ -492,9 +496,32 @@ async def test_smart_routing_automatic_review_yields_to_the_request(
     assert created.json()["terminal_launch_args"] == expected_args
 
 
-async def test_smart_routing_automatic_review_yields_to_the_agent_spec_mode(
+async def test_smart_routing_manual_starts_routed_codex_asking_for_approval(
     client: httpx.AsyncClient,
     db_uri: str,
+) -> None:
+    """Manual names Codex's person-reviewed preset rather than trusting its config."""
+    wrappers = await _native_wrappers(
+        client, db_uri, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    routing_client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="sized task"))
+
+    created = await _create_smart_routing_session(
+        client, wrappers, routing_client, automatic_approval=False
+    )
+
+    assert created.status_code == 201, created.text
+    assert (
+        created.json()["terminal_launch_args"]
+        == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
+    )
+
+
+@pytest.mark.parametrize("automatic_approval", [None, False], ids=["auto-review", "manual"])
+async def test_smart_routing_review_mode_yields_to_the_agent_spec_mode(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    automatic_approval: bool | None,
 ) -> None:
     """A routed harness whose spec names its own mode, even its default, keeps that mode."""
     wrappers = await _native_wrappers(
@@ -507,7 +534,9 @@ async def test_smart_routing_automatic_review_yields_to_the_agent_spec_mode(
     )
     routing_client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="sized task"))
 
-    created = await _create_smart_routing_session(client, wrappers, routing_client)
+    created = await _create_smart_routing_session(
+        client, wrappers, routing_client, automatic_approval=automatic_approval
+    )
 
     assert created.status_code == 201, created.text
     assert created.json()["terminal_launch_args"] is None

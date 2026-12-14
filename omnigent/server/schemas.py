@@ -1791,8 +1791,11 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         harness's automatic-review mode (Claude Code ``auto``, Codex
         ``approve-for-me``, Cursor ``auto-review``, Devin ``smart``), applied
         after the harness is resolved. ``None`` (the default) turns it on only
-        for a Smart Routing create, in the routed harness's mode; ``false`` opts
-        that session out, and ``true`` asks for it on any other create.
+        for a Smart Routing create, in the routed harness's mode, and ``true``
+        asks for it on any other create. ``false`` starts a Smart Routing create
+        in the routed harness's explicit manual mode (Claude Code ``default``,
+        Codex ``ask-for-approval``; harnesses without such a flag keep their
+        default) and changes nothing on any other create.
         ``terminal_launch_args``, ``permission_mode`` and an agent spec's own
         mode win. Ignored for child, worker, automation and Factory role
         sessions, which keep their own permission rules, and for harnesses

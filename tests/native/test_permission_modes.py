@@ -11,6 +11,7 @@ from omnigent.native.permission_modes import (
     automatic_review_launch_args,
     created_session_launch_args,
     inherited_permission_mode,
+    manual_review_launch_args,
     without_codex_permission_args,
 )
 
@@ -127,6 +128,21 @@ def test_a_mode_that_skips_approval_is_not_inherited(
 )
 def test_automatic_review_launch_args(harness: str, expected: list[str] | None) -> None:
     assert automatic_review_launch_args(harness) == expected
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"),
+    [
+        ("claude-native", ["--permission-mode", "default"]),
+        ("codex-native", PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]),
+        # No flag names their prompting default, so they keep it.
+        ("cursor-native", None),
+        ("devin-native", None),
+        ("claude-sdk", None),
+    ],
+)
+def test_manual_review_launch_args(harness: str, expected: list[str] | None) -> None:
+    assert manual_review_launch_args(harness) == expected
 
 
 @pytest.mark.parametrize(

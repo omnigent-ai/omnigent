@@ -151,7 +151,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Ask for approval, Approve for me, and Full Access.
   With Smart Routing as the harness, New Chat offers Auto review (the default:
   the routed CLI starts in its automatic-review mode) and Manual, which sends
-  `automatic_approval: false` so the CLI keeps its own default. The pick is
+  `automatic_approval: false` so the server starts the routed CLI in its explicit
+  manual mode (Claude Code `--permission-mode default`, Codex Ask for approval)
+  rather than whatever the CLI's own settings default to. The pick is
   remembered under `smart-routing`; servers without the choice show the locked
   Default row and receive no field.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the

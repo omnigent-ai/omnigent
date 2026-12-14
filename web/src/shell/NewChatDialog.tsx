@@ -6900,7 +6900,8 @@ function NewChatLandingContent({
                       ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
                           ?.args ?? [])
                       : undefined,
-          // Smart Routing starts the routed CLI in automatic review; Manual opts out.
+          // Smart Routing starts the routed CLI in automatic review; Manual asks the
+          // server for the routed CLI's explicit manual mode.
           ...(smartRoutingHarnessSelected &&
           smartRoutingApprovalSupported &&
           smartRoutingApproval === SMART_ROUTING_MANUAL
