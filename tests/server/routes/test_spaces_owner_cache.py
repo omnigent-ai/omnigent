@@ -2011,55 +2011,88 @@ async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notifications: str
 ) -> None:
     # Ownership is lost and taken back while the body is still to arrive: the write was admitted
-    # under the earlier acquisition, so it is refused even though ownership is confirmed now,
-    # also while the loss and the acquisition are notified but the loop has not applied them.
-    from omnigent.server import spaces as spaces_routes
+    # under the earlier acquisition, so it is refused even though ownership is confirmed now.
+    # With "still-queued", the write's worker reaches its fence while the event loop is held, so
+    # the notifications, sent for real from another thread, are queued but not applied yet.
+    from concurrent.futures import ThreadPoolExecutor
 
-    if notifications == "still-queued":
-        real_post = spaces_routes._OwnershipInbox.post
-
-        def queue_without_waking(self: Any, change: tuple) -> bool:
-            real_post(self, change)
-            return False  # no drain is scheduled: the changes wait in the queue
-
-        monkeypatch.setattr(spaces_routes._OwnershipInbox, "post", queue_without_waking)
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     held = _HeldBodies(app, gate)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=held), base_url="http://test"
-    ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
-        write = asyncio.create_task(
-            client.post(
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)  # one worker: a job behind it runs after it
+    loop.set_default_executor(executor)
+    paused, resume = threading.Event(), threading.Event()
+    record_id: list[str] = []
+    real_open = io.open
+
+    def pause_in_the_write(file: Any, *args: Any, **kwargs: Any) -> Any:
+        # The write's own worker reads the record before it writes: hold it there once.
+        if record_id and record_id[0] in str(file) and not paused.is_set():
+            paused.set()
+            resume.wait(10)
+        return real_open(file, *args, **kwargs)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=held), base_url="http://test"
+        ) as client:
+            space = await _published(client)
+            base = f"/v1/spaces/{space['id']}/rpc"
+            created = await client.post(
                 base,
-                json=_rpc(
-                    space,
-                    "replace",
-                    id=record["id"],
-                    if_version=record["version"],
-                    value={"title": "v2"},
-                    operation_id="r2",
-                ),
-                headers={**_as(ALICE), "X-Delay-Body": "1"},
+                json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+                headers=_as(ALICE),
             )
-        )
-        await held.entered.wait()
-        owner.notify_lost(space["id"])
-        owner.notify_acquired(space["id"])
-        gate.set()
-        refused = await write
-        readback = await client.post(
-            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-        )
+            record = created.json()["result"]
+            write = asyncio.create_task(
+                client.post(
+                    base,
+                    json=_rpc(
+                        space,
+                        "replace",
+                        id=record["id"],
+                        if_version=record["version"],
+                        value={"title": "v2"},
+                        operation_id="r2",
+                    ),
+                    headers={**_as(ALICE), "X-Delay-Body": "1"},
+                )
+            )
+            await held.entered.wait()
+            if notifications == "applied":
+                owner.notify_lost(space["id"])
+                owner.notify_acquired(space["id"])
+                gate.set()
+            else:
+                monkeypatch.setattr(io, "open", pause_in_the_write)
+                record_id.append(record["id"])
+                gate.set()
+                while not paused.is_set():
+                    await asyncio.sleep(0.01)
+
+                def hold_the_loop() -> None:
+                    # On the event loop thread: no queued change can be applied until this returns.
+                    notifier = threading.Thread(
+                        target=lambda: (
+                            owner.notify_lost(space["id"]),
+                            owner.notify_acquired(space["id"]),
+                        )
+                    )
+                    notifier.start()
+                    notifier.join()  # both notifications are done, and wait in the queue
+                    resume.set()  # the write goes on to its fence
+                    executor.submit(lambda: None).result(timeout=10)  # and has finished
+
+                loop.call_soon(hold_the_loop)
+            refused = await write
+            readback = await client.post(
+                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+            )
+    finally:
+        resume.set()
+        executor.shutdown(wait=True)  # the loop is per-test, so its default executor goes with it
 
     assert refused.status_code == 503, refused.text
     assert refused.json()["error"]["code"] == "WRITE_DEADLINE"

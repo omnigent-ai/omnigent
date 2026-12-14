@@ -7,17 +7,23 @@ from omnigent.server.spaces import _OwnershipInbox
 
 def test_queued_ownership_changes_are_handed_out_in_bounded_batches_oldest_first() -> None:
     inbox = _OwnershipInbox()
-    for index in range(200):
-        inbox.post(("acquired", f"space-{index}", float(index)))
+    # Only the first change asks for a drain; the rest join it, however many arrive.
+    scheduled = [inbox.post(("acquired", f"space-{index}", float(index))) for index in range(200)]
+    assert scheduled == [True] + [False] * 199
     inbox.post(("caught_up", "space-0", 1, None, None))
 
     first = inbox.take_batch(64)
 
     assert [change[1] for change in first] == [f"space-{index}" for index in range(64)]
+    # A drain has started, so the next change asks for the next drain.
+    assert inbox.post(("lost", "space-x")) is True
     remaining = []
     while inbox.pending():
         remaining.extend(inbox.take_batch(64))
-    assert [change[1] for change in remaining[:-1]] == [f"space-{i}" for i in range(64, 200)]
+    assert [change[1] for change in remaining if change[0] == "acquired"] == [
+        f"space-{i}" for i in range(64, 200)
+    ]
+    assert remaining[-2] == ("lost", "space-x")
     assert remaining[-1][0] == "caught_up"  # reports follow the ownership changes
 
 
@@ -38,11 +44,3 @@ def test_a_spaces_queued_ownership_changes_keep_only_the_latest() -> None:
     assert inbox.take("space-a") is None
     assert inbox.take_batch(64) == [("acquired", "space-b", 2.0)]
     assert not inbox.pending()
-
-
-def test_one_drain_is_scheduled_however_many_changes_arrive() -> None:
-    inbox = _OwnershipInbox()
-    scheduled = [inbox.post(("acquired", f"space-{index}", 0.0)) for index in range(100)]
-    assert scheduled == [True] + [False] * 99
-    inbox.take_batch(64)  # a drain has started: the next change asks for the next drain
-    assert inbox.post(("lost", "space-x")) is True

@@ -2676,13 +2676,20 @@ def test_deletion_removes_the_accounts_own_records_in_other_peoples_spaces(
     assert progress(bob) == ["b1"]
 
 
-def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleaned_up(
-    db_uri: str, tmp_path, monkeypatch
+@pytest.mark.parametrize("ending", ["fails-after-the-commit", "fence-expires-after-the-commit"])
+def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
+    db_uri: str, tmp_path, monkeypatch, ending: str
 ) -> None:
-    """A viewer write on its way when the account was deleted recreates the account's files,
-    commits its record, then fails; the cleanup is queued again regardless."""
+    """A viewer write on its way when the account was deleted recreates the account's files and
+    commits its record. Whether it then fails, or its write fence expires before the cleanup is
+    queued again, the cleanup is queued regardless, and another viewer's files stay."""
+    import os
+    from types import SimpleNamespace
+
     from omnigent.spaces import service as service_module
     from omnigent.stores.space_store import NotFound as SpaceNotFound
+    from omnigent.stores.space_store import deadline as deadline_module
+    from omnigent.stores.space_store.deadline import write_fence
 
     accounts = SqlAlchemyAccountStore(db_uri)
     permissions = SpaceGrantStore(db_uri)
@@ -2703,24 +2710,46 @@ def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleane
     )
     app = bob.publish(app["id"], {"revision_id": created["id"], "if_version": None})
     permissions.grant_for_space("alice", app["id"], 1)
+    bob.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.create",
+        {"collection": "progress", "id": "b1", "value": {}, "operation_id": "b1"},
+    )
     # Alice's request resolved her registration before the deletion.
     old_alice = service("alice")
     assert accounts.delete_user("alice") is True
+    late_write = {"collection": "progress", "id": "a1", "value": {}, "operation_id": "a1"}
 
-    real_create = service_module.ImmutableDocumentStore.create
+    if ending == "fails-after-the-commit":
+        real_create = service_module.ImmutableDocumentStore.create
 
-    def commit_then_fail(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        real_create(self, *args, **kwargs)
-        raise OSError("synthetic failure after the record committed")
+        def commit_then_fail(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            real_create(self, *args, **kwargs)
+            raise OSError("synthetic failure after the record committed")
 
-    monkeypatch.setattr(service_module.ImmutableDocumentStore, "create", commit_then_fail)
-    with pytest.raises(OSError):
-        old_alice.service.rpc(
-            app["id"],
-            app["published_revision"],
-            "data.v1.create",
-            {"collection": "progress", "id": "a1", "value": {}, "operation_id": "a1"},
-        )
+        monkeypatch.setattr(service_module.ImmutableDocumentStore, "create", commit_then_fail)
+        with pytest.raises(OSError):
+            old_alice.service.rpc(
+                app["id"], app["published_revision"], "data.v1.create", late_write
+            )
+    else:
+        # The fence's clock passes its deadline right after the record's file is linked into
+        # the recreated viewer files, so the cleanup's requeue would run under an expired fence.
+        clock = [1000.0]
+        monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        real_link = os.link
+
+        def late_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+            real_link(source, target, *args, **keywords)
+            if "/viewer-data/progress/a1/" in str(target):
+                clock[0] += 60  # the record committed; the requeue of its cleanup comes next
+
+        monkeypatch.setattr(os, "link", late_after_the_record)
+        with write_fence(5.0, lambda: True, admitted_at=1000.0):
+            old_alice.service.rpc(
+                app["id"], app["published_revision"], "data.v1.create", late_write
+            )
     monkeypatch.undo()
 
     from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -2729,6 +2758,8 @@ def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleane
     files = store.user_files("alice", owner_registration=old_alice.registration)
     with pytest.raises(SpaceNotFound):
         files.list_page("spaces", after=None, limit=1)
+    bobs = store.user_files("bob", owner_registration=bob.registration)
+    assert bobs.list_page("spaces", after=None, limit=1)[0] == [app["id"]]
 
 
 @pytest.mark.parametrize("write", ["draft", "space_session"])
