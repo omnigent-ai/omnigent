@@ -32,6 +32,13 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 TICKET_ACTIONS = (PRODUCT_OK_LABEL, RISK_OK_LABEL)
 
 
+class UnavailableSignOffAction(OmnigentError):
+    """An unsupported action key, reported as request validation by HTTP routes."""
+
+    def __init__(self, message: str = "This sign-off action is unavailable") -> None:
+        super().__init__(message, code=ErrorCode.INVALID_INPUT)
+
+
 def _snapshot(caller: FactoryCaller, ticket: Ticket) -> str:
     context = {
         "project": caller.project.id,
@@ -141,6 +148,19 @@ def approve_sign_off(
     )
     if caller.source_session_id is not None:
         raise OmnigentError("Only a person can give this sign-off", code=ErrorCode.FORBIDDEN)
+    initial = {
+        entry.id: entry
+        for entry in sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
+    }
+    if (
+        key not in initial
+        or initial[key].commit_bound
+        or (
+            default_sign_offs(sign_off_policy(factory_settings(caller.project.config)))
+            and key not in TICKET_ACTIONS
+        )
+    ):
+        raise UnavailableSignOffAction()
     current = caller
 
     def check_project(session: Session, project: Project) -> None:
@@ -157,9 +177,7 @@ def approve_sign_off(
             for entry in sign_off_list(sign_off_policy(factory_settings(current.project.config)))
         }
         if key not in entries or entries[key].commit_bound:
-            raise OmnigentError(
-                "This sign-off action is unavailable", code=ErrorCode.INVALID_INPUT
-            )
+            raise UnavailableSignOffAction()
         view = _view(current, ticket)
         requirement = next((item for item in view["pending"] if item["key"] == key), None)
         if snapshot != view["snapshot"] or requirement is None:
@@ -168,11 +186,10 @@ def approve_sign_off(
                 code=ErrorCode.CONFLICT,
             )
         if requirement["action"] != "approve":
-            raise OmnigentError(
-                requirement["unavailable_reason"] or "This sign-off action is unavailable",
-                code=ErrorCode.FORBIDDEN
-                if not requirement["eligible"]
-                else ErrorCode.INVALID_INPUT,
+            if not requirement["eligible"]:
+                raise OmnigentError(requirement["unavailable_reason"], code=ErrorCode.FORBIDDEN)
+            raise UnavailableSignOffAction(
+                requirement["unavailable_reason"] or "This sign-off action is unavailable"
             )
         settled = tickets._settle(
             current,

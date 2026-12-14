@@ -97,7 +97,9 @@ async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = T
 
 
 @pytest.mark.asyncio
-async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None:
+async def test_explicit_ticket_sign_off_routes(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """HTTP sign-offs enforce project isolation, human authority and stale-view refusal."""
     client, _provider, _app = await server("factory")
     project = await _project(client, db_uri)
@@ -131,6 +133,65 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     # A downgraded reader can inspect requirements, but cannot replay an old Manager action.
     _share(db_uri, project, LEVEL_READ)
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
+    # Configured ticket actions accept their own keys while unsupported actions remain 422.
+    from omnigent.factory.sign_off_config import sign_off_list
+
+    entries = [entry.model_dump(mode="json") for entry in sign_off_list()]
+    entries.append(
+        {
+            "id": "privacy-ok",
+            "name": "Privacy",
+            "givers": {"managers": True},
+            "required_when_label": "privacy",
+        }
+    )
+    settings_path = f"/v1/projects/{project}/factory/settings"
+    initial_settings = await client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE)
+    saved = await client.patch(settings_path, json={"sign_offs": entries}, headers=AS_ALICE)
+    assert saved.status_code == 200, saved.text
+    custom = await client.post(
+        path, json={"title": "Private change", "labels": [{"key": "privacy"}]}, headers=AS_ALICE
+    )
+    assert custom.status_code == 200, custom.text
+    custom_action = path + f"/{custom.json()['id']}/sign-offs"
+    pending = await client.get(custom_action, headers=AS_ALICE)
+    accepted_custom = await client.post(
+        custom_action,
+        json={"key": "privacy-ok", "snapshot": pending.json()["snapshot"]},
+        headers=AS_ALICE,
+    )
+    assert accepted_custom.status_code == 200 and accepted_custom.json()["pending"] == []
+    stale_save = await client.patch(
+        settings_path,
+        json={
+            "sign_offs": entries,
+            "expected_sign_offs_fingerprint": initial_settings.json()["sign_offs_fingerprint"],
+        },
+        headers=AS_ALICE,
+    )
+    assert stale_save.status_code == 409
+    _share(db_uri, project, LEVEL_MANAGE)
+    original_update = _app.state.factory.settings.update
+
+    def revoke_before_write(*args: Any, **kwargs: Any) -> Any:
+        _share(db_uri, project, LEVEL_READ)
+        return original_update(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_app.state.factory.settings, "update", revoke_before_write)
+        revoked_save = await client.patch(
+            settings_path,
+            json={
+                "sign_offs": entries,
+                "expected_sign_offs_fingerprint": saved.json()["sign_offs_fingerprint"],
+            },
+            headers=AS_BOB,
+        )
+    assert revoked_save.status_code == 403
+    current_settings = await client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE)
+    assert (
+        current_settings.json()["sign_offs_fingerprint"] == saved.json()["sign_offs_fingerprint"]
+    )
 
 
 def _share(db_uri: str, project_id: str, level: int) -> None:

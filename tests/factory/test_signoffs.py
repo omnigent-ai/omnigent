@@ -591,9 +591,7 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
             assert not decision.may_land
 
 
-def test_configurable_sign_offs_journey(
-    board: tuple[FactoryRuntime, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str]) -> None:
     from omnigent.factory.project_settings import factory_settings
     from omnigent.factory.sign_off_config import sign_off_list
     from omnigent.factory.signoffs import land_gate
@@ -608,6 +606,24 @@ def test_configurable_sign_offs_journey(
         "givers": {"managers": False, "people": [EDITOR]},
         "required_when_label": "privacy",
     }
+    stale_editor = _caller(board, EDITOR)
+    trigger_ticket = tickets.create_ticket(factory, _caller(board, OWNER), title="Policy race")[
+        "id"
+    ]
+    factory.settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"sign_offs": [*defaults, {**custom, "givers": {"managers": False}}]},
+    )
+    tickets.update_ticket(
+        factory, _caller(board, OWNER), trigger_ticket, add_labels=[{"key": "privacy"}]
+    )
+    before = tickets.get_ticket(factory, _caller(board, OWNER), trigger_ticket)
+    with pytest.raises(OmnigentError, match="remove or change privacy"):
+        tickets.update_ticket(factory, stale_editor, trigger_ticket, remove_labels=["privacy"])
+    after = tickets.get_ticket(factory, _caller(board, OWNER), trigger_ticket)
+    assert after["labels"] == before["labels"]
+    assert after["last_position"] == before["last_position"]
     factory.settings.update(
         project_id,
         actor_user_id=MANAGER,
@@ -615,10 +631,14 @@ def test_configurable_sign_offs_journey(
         changes={"sign_offs": [*defaults, custom]},
     )
     owner, manager = [_caller(board, person) for person in (OWNER, MANAGER)]
-    # Named approvers beyond the bounded roster page still receive the ask.
-    monkeypatch.setattr(
-        factory, "project_members", lambda *_args, **_kwargs: {OWNER: LEVEL_MANAGE}
-    )
+    # The named approver is beyond the real bounded roster page.
+    from omnigent.factory.asks import ASK_MEMBERS_MAX
+
+    for number in range(ASK_MEMBERS_MAX):
+        factory.access_provider.grant(
+            owner.project, f"early-{number:03}@example.com", LEVEL_READ, actor=OWNER
+        )
+    assert EDITOR not in factory.project_members(owner.project, limit=ASK_MEMBERS_MAX)
     ticket = tickets.create_ticket(
         factory,
         owner,
@@ -798,7 +818,7 @@ def test_sign_off_policy_fallback_and_new_default_requirement(
     )["id"]
     view = sign_off_actions.get_sign_offs(factory, owner, ticket)
     assert view["pending"][0]["key"] == "push-ok" and view["pending"][0]["action"] is None
-    with pytest.raises(OmnigentError, match="verified reviewed head"):
+    with pytest.raises(sign_off_actions.UnavailableSignOffAction):
         sign_off_actions.approve_sign_off(
             factory, owner, ticket, key="push-ok", snapshot=view["snapshot"]
         )
@@ -834,7 +854,10 @@ def test_sign_off_policy_fallback_and_new_default_requirement(
             title="Fallback panel",
             labels=[{"key": "kind", "value": "feature"}, {"key": "risk"}],
         )["id"]
-        assert sign_off_actions.get_sign_offs(factory, caller, ticket)["pending"]
+        assert [
+            item["key"]
+            for item in sign_off_actions.get_sign_offs(factory, caller, ticket)["pending"]
+        ] == ["risk-ok"]
     # A corrupt human list cannot discard an otherwise valid blocking work-rule profile.
     rules["kinds"][0]["land"]["owner"]["allowed"] = False
     broken = {"sign_offs": None, "work_rules": rules}
@@ -953,10 +976,11 @@ def test_saved_default_sign_offs_preserve_ask_routing() -> None:
                 "asker": None,
                 "question": question,
             }
-            assert (
-                route_ask(labels, **kwargs).payload()
-                == route_ask(labels, settings=policy, **kwargs).payload()
-            )
+            actual = route_ask(labels, **kwargs)
+            assert actual.payload() == route_ask(labels, settings=policy, **kwargs).payload()
+            question_only = not trigger and question == "Which wording?"
+            assert actual.reason == ("question" if question_only else "product-ok")
+            assert actual.responders == ((EDITOR,) if question_only else (OWNER, MANAGER))
 
 
 def test_partial_custom_sign_off_keeps_product_gate(
@@ -965,6 +989,7 @@ def test_partial_custom_sign_off_keeps_product_gate(
     from omnigent.factory.sign_off_config import sign_off_list
 
     factory, project_id = board
+    stale_owner = _caller(board, OWNER)
     entries = [entry.model_dump(mode="json") for entry in sign_off_list()]
     entries.append(
         {
@@ -991,7 +1016,7 @@ def test_partial_custom_sign_off_keeps_product_gate(
             {"key": "needs-human", "value": "product approval and Privacy"},
         ],
     )
-    tickets.update_ticket(factory, owner, follow, add_labels=[{"key": "privacy-ok"}])
+    tickets.update_ticket(factory, stale_owner, follow, add_labels=[{"key": "privacy-ok"}])
     updated = tickets.get_ticket(factory, owner, follow)
     assert updated["requested_by"] == EDITOR
     assert "needs-human" in {label["key"] for label in updated["labels"]}

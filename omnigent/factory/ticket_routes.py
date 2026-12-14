@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
@@ -619,14 +620,26 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: person,
     ) -> dict[str, Any]:
         """Give a ticket-wide sign-off under the existing label policy; stale views get 409."""
-        return await run_write(
-            background,
-            request,
-            caller,
-            sign_off_actions.approve_sign_off,
-            ticket_id,
-            **body.model_dump(),
-        )
+        try:
+            return await run_write(
+                background,
+                request,
+                caller,
+                sign_off_actions.approve_sign_off,
+                ticket_id,
+                **body.model_dump(),
+            )
+        except sign_off_actions.UnavailableSignOffAction as exc:
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "value_error",
+                        "loc": ("body", "key"),
+                        "msg": exc.message,
+                        "input": body.key,
+                    }
+                ]
+            ) from exc
 
     @router.get(ticket_path + "/pull-requests")
     async def list_pull_requests(

@@ -87,6 +87,7 @@ from omnigent.factory.signoffs import (
     NEEDS_HUMAN_LABEL,
     given_sign_offs,
     pending_sign_offs,
+    protected_label_keys,
     sign_off_policy,
 )
 from omnigent.factory.stages import (
@@ -1100,21 +1101,20 @@ def update_ticket(
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     current, current_reads = caller, reads
-    entries = sign_off_list(sign_off_policy(factory_settings(caller.project.config)))
-    guarded = {
-        APPROVED_LABEL,
-        KIND_LABEL,
-        *GATE_LABELS,
-        *(entry.id for entry in entries),
-        *(entry.required_when_label for entry in entries),
-    }
-    approving = bool(guarded & ({label["key"] for label in added} | removed))
+    touched = {label["key"] for label in added} | removed
+    approving = bool(protected_label_keys(factory_settings(caller.project.config)) & touched)
+    policy_checked = False
 
     def check_project(session: Session, project: Project) -> None:
-        nonlocal current, current_reads
-        current, current_reads = _approval_context(
-            factory, caller, project, session, added, removed
-        )
+        nonlocal current, current_reads, policy_checked
+        current = replace(caller, project=project)
+        policy_checked = bool(protected_label_keys(factory_settings(project.config)) & touched)
+        if policy_checked:
+            current, current_reads = _approval_context(
+                factory, caller, project, session, added, removed
+            )
+        elif NEEDS_HUMAN_LABEL in touched and project.config != caller.project.config:
+            current_reads = _reads(factory, current, added, removed, session=session)
 
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
     ask_field = next(
@@ -1145,7 +1145,7 @@ def update_ticket(
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
             submitted={label["key"] for label in added},
-            locked=approving,
+            locked=policy_checked,
         )
         comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None
@@ -1197,7 +1197,8 @@ def update_ticket(
             actor=caller.actor,
             edit=edit,
             lock_project=stage_id is not None or final or approving,
-            check_project=check_project if approving else None,
+            shared_project_lock=bool(touched),
+            check_project=check_project if touched else None,
             latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
         )
     if written is None:

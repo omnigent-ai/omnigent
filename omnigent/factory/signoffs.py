@@ -114,6 +114,18 @@ def _forbidden(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.FORBIDDEN)
 
 
+def protected_label_keys(settings: Mapping[str, Any]) -> set[str]:
+    """Labels whose changes need current sign-off or classification authority."""
+    entries = sign_off_list(sign_off_policy(settings))
+    return {
+        APPROVED_LABEL,
+        KIND_LABEL,
+        *GATE_LABELS,
+        *(entry.id for entry in entries),
+        *(entry.required_when_label for entry in entries if entry.required_when_label),
+    }
+
+
 def given_sign_offs(
     caller: FactoryCaller,
     before: Iterable[Mapping[str, Any]],
