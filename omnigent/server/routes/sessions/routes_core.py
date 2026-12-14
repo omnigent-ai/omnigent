@@ -31,6 +31,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
+from starlette.websockets import WebSocketState
 
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
@@ -4376,8 +4377,16 @@ def register_core_routes(
                 "session-updates stream disconnected",
                 extra=debug_event("session_updates", phase="disconnected"),
             )
-            with contextlib.suppress(RuntimeError):
-                await websocket.close()
+            # A close to a client that already left has no receiver. When the
+            # client drops before uvicorn's legacy websockets protocol finishes
+            # its handshake, close() raises AttributeError on the missing
+            # transfer_data_task; that is teardown noise, not a failed stream.
+            if (
+                websocket.client_state != WebSocketState.DISCONNECTED
+                and websocket.application_state != WebSocketState.DISCONNECTED
+            ):
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    await websocket.close()
 
     # ── Codex-native goal controls ───────────────────────────────
 
