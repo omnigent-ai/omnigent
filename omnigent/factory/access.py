@@ -299,8 +299,17 @@ async def require_project(
                 )
         if source is not None:
             # An agent filed in another project needs that project's board-reader link.
-            origin = getattr(request.state, "verified_agent_origin", None)
-            home_project_id = origin.source.project_id if origin and origin.source else None
+            scoped_source = request.app.state.agent_session_scope.source(request)
+            if scoped_source is not None and scoped_source.unresolved:
+                raise not_found()
+            home_project_id = (
+                next(
+                    (project for session, project in scoped_source.sessions if session == source),
+                    None,
+                )
+                if scoped_source is not None
+                else None
+            )
             if home_project_id is not None and home_project_id != caller.project.id:
                 from omnigent.factory import board_reads
 

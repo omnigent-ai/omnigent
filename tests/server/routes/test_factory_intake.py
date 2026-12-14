@@ -287,6 +287,10 @@ async def test_intake_driver_failure_contract(board: Board, db_uri: str, transpo
         ("source", "create", True, True),
         ("source", "patch", False, False),
         ("source", "patch", True, True),
+        # Guards inherited board links; missed because only directly filed agents were tested.
+        ("child", "create", False, False),
+        # Guards live inherited links; missed because linked agents never lost their link.
+        ("child", "patch", True, True),
         ("unfiled", "create", False, True),
         ("target", "create", False, True),
         ("plain", "create", True, True),
@@ -298,7 +302,10 @@ async def test_agent_writes_to_another_board_need_the_link(
     """An agent's ticket write on another board needs its reader link, unless it is unfiled."""
     _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
     conversations = SqlAlchemyConversationStore(db_uri)
-    if home == "unfiled":
+    if home == "child":
+        board.agent = _agent_in(db_uri, board.source, parent_session_id=board.session_id)
+        conversations.set_conversation_project(board.session_id, None)
+    elif home == "unfiled":
         conversations.set_conversation_project(board.session_id, None)
     elif home == "target":
         conversations.set_conversation_project(board.session_id, board.target)
@@ -322,5 +329,15 @@ async def test_agent_writes_to_another_board_need_the_link(
     if allowed:
         assert response.status_code == 200, response.text
     else:
+        assert response.status_code == 404, response.text
+        assert _state(board) == before
+    if home == "child" and linked:
+        board.factory.settings.update(
+            board.target, actor_user_id=BOB, changes={"board_readers": []}
+        )
+        before = _state(board)
+        response = await board.client.patch(
+            f"{url}/{board.ticket}", headers=board.agent, json={"title": "Refused"}
+        )
         assert response.status_code == 404, response.text
         assert _state(board) == before
