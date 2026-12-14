@@ -702,55 +702,40 @@ class AuditRowTest(ImportPatchTestCase):
         ):
             return asyncio.run(scenario())
 
-    def test_a_mapped_failure_in_a_host_session_keeps_its_code(self) -> None:
-        mapped: tuple[tuple[str, Callable[[], Exception], int, str, bool], ...] = (
-            (
-                "cancelled",
-                lambda: _make_rpc_error("CANCELLED"),
-                499,
-                ErrorCode.UPSTREAM_CANCELLED,
-                True,
-            ),
-            (
-                "denied",
-                lambda: _make_rpc_error("PERMISSION_DENIED"),
-                403,
-                ErrorCode.UPSTREAM_PERMISSION_DENIED,
-                False,
-            ),
-            # A ValueError, so it must not read as a malformed transcript.
-            (
-                "undecodable",
-                lambda: EnvelopeDecodeError("stored row is corrupt"),
-                500,
-                ErrorCode.STORED_CONTENT_UNREADABLE,
-                False,
-            ),
-        )
+    def test_a_mapped_failure_in_a_host_session_is_internal(self) -> None:
+        # One session's storage failure is that session's `internal`, even one the
+        # server would answer a whole request with (an upstream cancel or denial, an
+        # undecodable row, which is a ValueError and so not a malformed transcript).
+        errors: dict[str, Callable[[], Exception]] = {
+            "cancelled": lambda: _make_rpc_error("CANCELLED"),
+            "denied": lambda: _make_rpc_error("PERMISSION_DENIED"),
+            "undecodable": lambda: EnvelopeDecodeError("stored row is corrupt"),
+        }
         for step, failing in (
             ("lookup", _EXTERNAL_ID_LOOKUP),
             ("save", r"INSERT INTO conversations\b"),
         ):
-            for name, make_error, status, code, retryable in mapped:
+            for name, make_error in errors.items():
                 with self.subTest(step=step, error=name):
-                    # The buffered route answers before its body, as on any route.
                     buffered = self._host_import(
                         "/v1/imports/local", failing=failing, error=make_error()
                     )
-                    assert buffered.status_code == status, buffered.text
-                    error = buffered.json()["error"]
-                    assert error["code"] == code
-                    assert "import_code" not in error
-                    # The stream has sent its 200, so each session says what stopped it.
+                    assert buffered.status_code == 200, buffered.text
+                    failures = buffered.json()["failures"]
                     events = ndjson(
                         self._host_import(
                             "/v1/imports/local/stream", failing=failing, error=make_error()
                         )
                     )
                     failed = [e for e in events if e["event"] == "failed"]
-                    assert [(e["code"], e["retryable"]) for e in failed] == [(code, retryable)] * 2
+                    for failure in [*failures, *failed]:
+                        assert (failure["code"], failure["retryable"]) == (
+                            ImportErrorCode.INTERNAL,
+                            True,
+                        )
+                        assert failure["error_id"].startswith("err_")
+                    assert len(failures) == len(failed) == 2
                     assert events[-1]["event"] == "done" and events[-1]["complete"] is True
-                    assert not [e for e in events if e["event"] == "error"]
 
     def test_the_store_hook_still_classifies_an_upstream_denial_first(self) -> None:
         denied = _make_rpc_error("PERMISSION_DENIED")
