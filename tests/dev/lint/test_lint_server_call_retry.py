@@ -197,6 +197,59 @@ async def to_server(server_client, process_manager, conv_id):
     assert _flagged(source) == [21]
 
 
+def test_a_nested_harness_binding_does_not_exempt_the_outer_server_client() -> None:
+    source = """\
+async def outer(client, process_manager):
+    async def local():
+        client = await process_manager.get_client("session", "any")
+        return await client.get("/v1/info")
+
+    return await client.get("/v1/info")
+"""
+    assert _flagged(source) == [6]
+
+
+def test_a_helper_retried_at_one_call_site_stays_flagged_for_its_bare_ones() -> None:
+    source = """\
+from omnigent.util.http_retry import wait_out_rate_limits
+
+
+async def send(client):
+    return await client.get("/v1/info")
+
+
+async def safe(client):
+    return await wait_out_rate_limits(lambda: send(client))
+
+
+async def unsafe(client):
+    return await send(client)
+
+
+async def ping(client):
+    return await client.get("/v1/me")
+
+
+async def retried_ping(client):
+    return await wait_out_rate_limits(ping)
+
+
+async def bare_ping(client):
+    return await ping(client)
+
+
+async def only_retried(client):
+    return await client.get("/v1/hosts")
+
+
+async def run(client):
+    await wait_out_rate_limits(lambda: only_retried(client))
+    await wait_out_rate_limits(partial(only_retried, client))
+"""
+    # send and ping each have a bare caller; only_retried is retried wherever it's used.
+    assert _flagged(source) == [5, 17]
+
+
 def test_a_helper_also_called_from_a_plain_client_stays_flagged() -> None:
     source = """\
 async def post_events(client, session_id):

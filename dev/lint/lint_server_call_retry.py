@@ -196,7 +196,7 @@ def _is_server_call(call: ast.Call) -> bool:
 def _local_clients(functions: tuple[ast.AST, ...]) -> set[str]:
     """Names in *functions* bound to a harness or runner client rather than a server client."""
     local = set(_LOCAL_CLIENT_NAMES)
-    for node in (sub for function in functions for sub in ast.walk(function)):
+    for node in (sub for function in functions for sub in _own_scope(function)):
         if isinstance(node, ast.Assign):
             targets, value = node.targets, node.value
         elif isinstance(node, (ast.With, ast.AsyncWith)):
@@ -212,6 +212,16 @@ def _local_clients(functions: tuple[ast.AST, ...]) -> set[str]:
         if _calls_local_factory(value):
             local.update(target.id for target in targets if isinstance(target, ast.Name))
     return local
+
+
+def _own_scope(function: ast.AST) -> Iterator[ast.AST]:
+    """Nodes in *function*'s own body, not inside the functions or classes it defines."""
+    stack = list(ast.iter_child_nodes(function))
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            stack.extend(ast.iter_child_nodes(node))
 
 
 def _calls_local_factory(node: ast.AST) -> bool:
@@ -238,9 +248,9 @@ def _passed_to_canonical(tree: ast.AST, names: set[str], modules: set[str]) -> s
         if not (isinstance(node, ast.Call) and _uses(node.func, names, modules)):
             continue
         for argument in [*node.args, *(kw.value for kw in node.keywords)]:
-            if isinstance(argument, ast.Lambda) and isinstance(argument.body, ast.Call):
-                argument = argument.body.func  # lambda: send(client)
-            elif isinstance(argument, ast.Call) and argument.args:  # partial(send, client)
+            # ``lambda: send(client)`` is a wrapped call site of ``send``, which the all-callers
+            # check in _covered_functions weighs with its other call sites.
+            if isinstance(argument, ast.Call) and argument.args:  # partial(send, client)
                 argument = argument.args[0]
             if isinstance(argument, ast.Name):
                 passed.add(argument.id)
@@ -334,8 +344,8 @@ def _covered_functions(
     for node in functions:
         by_name.setdefault(node.name, []).append(node)
     unique = {name: nodes[0] for name, nodes in by_name.items() if len(nodes) == 1}
-    passed_ids = {id(unique[name]) for name in passed if name in unique}
-    direct = {id(node) for node in functions if _uses(node, names, modules)} | passed_ids
+    passed_names = {name for name in passed if name in unique}
+    direct = {id(node) for node in functions if _uses(node, names, modules)}
     callers: dict[str, list[_Site]] = {}
     for site in sites:
         callee = _local_callee(site.call)
@@ -345,14 +355,14 @@ def _covered_functions(
     changed = True
     while changed:
         changed = False
-        for name, calls in callers.items():
+        for name in sorted(set(callers) | passed_names):
             helper = id(unique[name])
-            if helper in helpers or helper in direct or not calls:
+            calls = callers.get(name, [])
+            if helper in helpers or helper in direct or not (calls or name in passed_names):
                 continue
+            # A function passed to a helper is covered only if its direct calls are too.
             if all(
-                site.wrapped
-                or any(id(f) in passed_ids or id(f) in helpers for f in site.functions)
-                for site in calls
+                site.wrapped or any(id(f) in helpers for f in site.functions) for site in calls
             ):
                 helpers.add(helper)
                 changed = True
