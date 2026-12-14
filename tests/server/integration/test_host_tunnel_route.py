@@ -1099,6 +1099,28 @@ async def test_host_tunnel_reports_registration_failure(
     assert registry.get(_HOST_ID) is None
 
 
+async def test_host_tunnel_rejects_duplicate_name_without_retry(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+) -> None:
+    app, registry, store = host_app
+    store.upsert_on_connect("a" * 32, "desk", "local")
+    store.upsert_on_connect(_HOST_ID, "laptop", "local")
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await comm.send_input({"type": "websocket.receive", "text": _make_hello("desk")})
+
+    sent = await comm.receive_output(timeout=budget(1.0))
+    error = decode_host_frame(sent["text"])
+    assert isinstance(error, HostConnectionErrorFrame)
+    assert error.stage == "registration"
+    assert error.retryable is False
+    assert "already used by another host" in error.error
+    close = await comm.receive_output(timeout=budget(1.0))
+    assert close["type"] == "websocket.close"
+    assert close["code"] == 4009
+    assert registry.get(_HOST_ID) is None
+    assert store.get_host(_HOST_ID).name == "laptop"
+
+
 async def test_registry_failure_marks_persisted_host_offline(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     monkeypatch: pytest.MonkeyPatch,
