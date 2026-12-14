@@ -269,8 +269,14 @@ async def test_hostless_session_attaches_a_profile_provider_with_its_default_pro
 
 @pytest.mark.parametrize(
     "factory_providers",
-    [False, True, "fresh-forbidden", "saved-forbidden"],
-    ids=["single-provider", "factory-saved-provider", "fresh-forbidden", "saved-forbidden"],
+    [False, True, "fresh-forbidden", "saved-forbidden", "inactive-project"],
+    ids=[
+        "single-provider",
+        "factory-saved-provider",
+        "fresh-forbidden",
+        "saved-forbidden",
+        "inactive-project",
+    ],
 )
 async def test_retried_attach_reuses_the_saved_profile(
     env, db_uri, monkeypatch, factory_providers
@@ -349,7 +355,7 @@ async def test_retried_attach_reuses_the_saved_profile(
             (failed := env.conversations.get_conversation(session_id)) is not None
             and (failed.host_id, failed.runner_id) == (None, None)
             and (
-                factory_providers != "saved-forbidden"
+                factory_providers not in ("saved-forbidden", "inactive-project")
                 or failed.labels.get(STARTUP_LABEL) == "failed"
             )
         )
@@ -367,6 +373,20 @@ async def test_retried_attach_reuses_the_saved_profile(
         response = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
         assert response.status_code == 400, response.text
         assert "isn't allowed for Factory projects" in response.text
+        assert env.conversations.get_conversation(session_id) == before_session
+        assert env.persisted() == before
+        assert env.recording.allocations == []
+        return
+    if factory_providers == "inactive-project":
+        # A session outside an active Factory project keeps the default-provider mismatch.
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=_OWNER, changes={"enabled": False}
+        )
+        before = env.persisted()
+        before_session = env.conversations.get_conversation(session_id)
+        response = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+        assert response.status_code == 400, response.text
+        assert "already has a sandbox profile" in response.text
         assert env.conversations.get_conversation(session_id) == before_session
         assert env.persisted() == before
         assert env.recording.allocations == []

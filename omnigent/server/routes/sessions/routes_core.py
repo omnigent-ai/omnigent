@@ -7031,12 +7031,14 @@ def register_core_routes(
                 if profile_catalog is not None
                 else None
             )
-            if (
-                body.sandbox_provider is None
-                and saved_profile is not None
-                and sandbox_config is not None
-                and sandbox_config.factory_allowed_providers is not None
-            ):
+            factory_active = None
+            if sandbox_config is not None and sandbox_config.factory_allowed_providers is not None:
+                factory_active = sandbox_config.factory_project_enabled is not None and (
+                    await asyncio.to_thread(
+                        sandbox_config.factory_project_enabled, conv.project_id
+                    )
+                )
+            if body.sandbox_provider is None and saved_profile is not None and factory_active:
                 body.sandbox_provider = saved_profile["provider"]
             requested_provider = body.sandbox_provider or (
                 sandbox_config.default.provider if sandbox_config is not None else None
@@ -7047,7 +7049,7 @@ def register_core_routes(
                     f"'{saved_profile['provider']}'; attach a sandbox from that provider.",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            if sandbox_config is not None and sandbox_config.factory_allowed_providers is not None:
+            if sandbox_config is not None and factory_active is not None:
                 from omnigent.server.auth import RESERVED_USER_LOCAL
 
                 body.sandbox_provider, _ = await asyncio.to_thread(
@@ -7055,6 +7057,7 @@ def register_core_routes(
                     body.sandbox_provider,
                     user_id or RESERVED_USER_LOCAL,
                     conv.project_id,
+                    factory_active=factory_active,
                     catalog=profile_catalog,
                 )
         elif (
