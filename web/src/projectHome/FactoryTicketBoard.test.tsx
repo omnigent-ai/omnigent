@@ -3117,6 +3117,13 @@ describe("Factory Summary navigation", () => {
     expect(
       recorded.filter(({ method, path }) => path.startsWith(memoryBase) && method !== "GET"),
     ).toEqual([]);
+    // Searching from Memory shows the ticket results on the Board.
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
+      target: { value: "login redirect" },
+    });
+    expect(await screen.findByRole("region", { name: "Ticket search results" })).toBeVisible();
+    expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByTestId("location").textContent).not.toContain("tab=");
   });
 
   // Guards entries with descendants across pages; missed because memory fixtures had only leaves.

@@ -629,14 +629,14 @@ function ProjectHomeActionsMenu({
   );
 }
 
-/** Searching a Factory project returns from Home, Summary or Rules to its ticket results. */
+/** Searching a Factory project returns from Home, Summary, Rules or Memory to its ticket results. */
 export function useProjectTicketSearchNavigation() {
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   return (query: string) => {
     if (
       query.trim() !== "" &&
-      ["home", "summary", "rules"].includes(searchParams.get("tab") ?? "")
+      ["home", "summary", "rules", "memory"].includes(searchParams.get("tab") ?? "")
     ) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
