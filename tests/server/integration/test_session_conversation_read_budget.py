@@ -449,3 +449,11 @@ async def test_usage_report_loads_each_session_tree_once(
         f"with sub-agents (expected one each); the harness roll-up should reuse the tree "
         f"the sums were computed from. statements={scans}"
     )
+    # The page's other trees come from one bounded batched read of the root index.
+    batched = [
+        s
+        for s in (" ".join(raw.split()) for raw in statements)
+        if "FROM conversations" in s and "root_conversation_id IN" in s.split(" WHERE ", 1)[-1]
+    ]
+    assert len(batched) == 1, batched
+    assert " LIMIT " in batched[0], batched

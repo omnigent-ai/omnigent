@@ -11148,6 +11148,75 @@ def test_spawn_tree_usage_for_roots_matches_each_tree_listing(
     assert conversation_store.list_spawn_tree_usage_for_roots([]) == {}
 
 
+def test_spawn_tree_usage_for_roots_reads_in_bounded_pages_and_leaves_out_large_trees(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No member read returns more than its limit; a tree at the limit is left out.
+
+    Trees just under the limit span reads and keep their listing order; the large
+    tree's rest is skipped rather than read.
+    """
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_TREE_USAGE_BATCH_ROWS", 4)
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: 1_700_000_000
+    )
+    roots = {}
+    for name, children in [("small", 1), ("under", 2), ("large", 6), ("last", 2), ("lone", 0)]:
+        root = conversation_store.create_conversation(title=name)
+        for i in range(children):
+            child = conversation_store.create_conversation(
+                kind="sub_agent", parent_conversation_id=root.id
+            )
+            conversation_store.set_session_usage(child.id, {"total_cost_usd": (i + 1) / 8})
+        roots[name] = root.id
+    trees = conversation_store.list_spawn_tree_usage_for_roots(list(roots.values()))
+
+    assert trees is not None and set(trees) == set(roots.values()) - {roots["large"]}
+    for name, root_id in roots.items():
+        if name == "large":
+            continue
+        listed = conversation_store.list_conversations(
+            limit=100, kind=None, root_conversation_id=root_id, include_archived=True
+        ).data
+        assert [(m.id, m.parent_conversation_id, m.session_usage) for m in trees[root_id]] == [
+            (c.id, c.parent_conversation_id, c.session_usage) for c in listed
+        ]
+
+
+def test_spawn_tree_usage_for_roots_member_reads_never_exceed_their_limit(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each member read asks for at most the limit plus one probe row, however large a tree is."""
+    from sqlalchemy import event as sa_event
+
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_TREE_USAGE_BATCH_ROWS", 3)
+    big = conversation_store.create_conversation(title="big")
+    for _ in range(10):
+        conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=big.id)
+    small = conversation_store.create_conversation(title="small")
+    conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=small.id)
+    limits: list[Any] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if " LIMIT " in statement and "root_conversation_id" in statement:
+            limits.append(statement)
+
+    sa_event.listen(conversation_store._conv_engine, "before_cursor_execute", record)
+    try:
+        trees = conversation_store.list_spawn_tree_usage_for_roots([big.id, small.id])
+    finally:
+        sa_event.remove(conversation_store._conv_engine, "before_cursor_execute", record)
+
+    assert trees is not None and set(trees) == {small.id}
+    assert len(trees[small.id]) == 2
+    # The big tree's first read fills the limit, so its other 7 members are never read.
+    assert 1 <= len(limits) <= 2, limits
+
+
 def test_spawn_tree_usage_for_roots_follows_subclass_listing(
     conversation_store: SqlAlchemyConversationStore, db_uri: str
 ) -> None:
