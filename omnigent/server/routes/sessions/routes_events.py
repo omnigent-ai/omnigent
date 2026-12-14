@@ -404,6 +404,8 @@ _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str,
 )
 # One background start per Lead that a Slack forward found without a connected runner.
 _forward_starts: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
+# Each Lead's failed starts in a row and when the next may run, as unattended relaunches back off.
+_forward_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache()
 
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
@@ -613,7 +615,12 @@ def _start_lead_for_forward(
     if running is not None and not running.done():
         return
 
+    failed = _forward_start_failures.get(conv.id)
+    if failed is not None and time.monotonic() < failed[1]:
+        return
+
     async def start() -> None:
+        started = False
         try:
             host_registry = getattr(app_state, "host_registry", None)
             host_conn = (
@@ -626,7 +633,7 @@ def _start_lead_for_forward(
                 status = await _query_host_runner_status(host_conn, host_registry, conv.runner_id)
                 if status in ("alive", "sign_in_pending"):
                     return
-            await ensure_runner_connected(
+            runner_client, _ = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,
                 app_state=app_state,
@@ -634,10 +641,20 @@ def _start_lead_for_forward(
                 runner_router=runner_router,
                 unattended=True,
             )
+            started = runner_client is not None
         except Exception:
             _logger.info(
                 "Could not start Lead session %s for a Slack request", conv.id, exc_info=True
             )
+        if started:
+            _forward_start_failures.pop(conv.id, None)
+        else:
+            from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
+
+            # A runner that keeps exiting isn't relaunched on every poll.
+            failures = (failed[0] if failed is not None else 0) + 1
+            retry_at = time.monotonic() + unattended_relaunch_backoff_s(failures)
+            _forward_start_failures[conv.id] = (failures, retry_at)
 
     task = asyncio.create_task(start(), name=f"forward-start-{conv.id}")
     _forward_starts[conv.id] = task

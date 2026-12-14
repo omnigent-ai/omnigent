@@ -1222,13 +1222,16 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("host_reports", [None, "dead", "alive", "sign_in_pending"])
+@pytest.mark.parametrize(
+    "host_reports", [None, "dead", "alive", "sign_in_pending", "dead-keeps-exiting"]
+)
 async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it_is_up(
     manager: Any, monkeypatch: pytest.MonkeyPatch, host_reports: str | None
 ) -> None:
     """A forward to a Lead whose runner isn't connected starts it the way a person's message
     would, in the background, once across polls, and is delivered once it's up. A runner its
-    host reports alive or signing in is left to come up on its own."""
+    host reports alive or signing in is left to come up on its own, and one that keeps exiting
+    isn't relaunched on every poll."""
     from omnigent.server.routes.sessions import routes_events
 
     env, sent, starts = manager, [], []
@@ -1242,13 +1245,14 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
         return runner if up.is_set() else None
 
     async def host_status(*_: Any) -> str | None:
-        return host_reports
+        return "dead" if host_reports == "dead-keeps-exiting" else host_reports
 
     async def person_path_start(**kwargs: Any) -> tuple[None, Any]:
         # The person-message recovery ladder has its own tests; here it brings the runner up.
         starts.append(kwargs["unattended"])
         started.set()
-        await up.wait()
+        if host_reports != "dead-keeps-exiting":
+            await up.wait()
         return None, kwargs["conv"]
 
     monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", runner_client)
@@ -1265,6 +1269,14 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
                 response = await poll()
                 assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
                 await asyncio.sleep(0)
+            if host_reports == "dead-keeps-exiting":
+                # The relaunched runner exited again: later polls wait out the backoff.
+                while routes_events._forward_starts.get(env.router) is not None:
+                    await asyncio.sleep(0.01)
+                for _ in range(2):
+                    assert (await poll()).status_code == 409
+                assert starts == [True], "one relaunch, not one per poll"
+                return
             if host_reports in ("alive", "sign_in_pending"):
                 while routes_events._forward_starts.get(env.router) is not None:
                     await asyncio.sleep(0.01)
