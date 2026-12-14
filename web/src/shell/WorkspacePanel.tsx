@@ -213,6 +213,15 @@ interface OpenTabCloseActions {
 }
 
 const NO_CLOSING_TERMINALS: readonly string[] = [];
+/** Frames a content-search focus request keeps trying before it gives up. */
+const SEARCH_FOCUS_FRAMES = 10;
+/** User actions that cancel a pending content-search focus request. */
+const SEARCH_FOCUS_ABANDON_EVENTS = ["pointerdown", "keydown", "focusin"] as const;
+
+/** Whether *event* is the content-search shortcut, Cmd/Ctrl+Shift+F. */
+function isContentSearchChord(event: globalThis.KeyboardEvent): boolean {
+  return event.code === "KeyF" && hasCommandModifier(event) && event.shiftKey && !event.altKey;
+}
 
 const OPEN_TAB_ACTIVE_CLASS =
   "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground";
@@ -1140,10 +1149,8 @@ interface WorkspacePanelProps {
   maximized: boolean;
   /** Toggle the rail's maximized state. */
   onToggleMaximized: () => void;
-  /** Maximizes the rail and leaves the sidebar as it is, for in-app space opens and space full screen. */
+  /** Maximizes the rail and leaves the sidebar as it is, for space full screen. */
   onMaximizeKeepingSidebar?: () => void;
-  /** Maximizes the rail and collapses the sidebar without reopening it on exit (fresh-tab space link). */
-  onMaximizeCollapsingSidebar?: () => void;
   /** Whether the sidebar is open, for a full screen space's bar. */
   sidebarOpen?: boolean;
   /** Opens the sidebar from a full screen space's bar. */
@@ -1311,7 +1318,6 @@ function WorkspacePanelImpl({
   maximized,
   onToggleMaximized,
   onMaximizeKeepingSidebar,
-  onMaximizeCollapsingSidebar,
   sidebarOpen,
   onOpenSidebar,
   permissionLevel,
@@ -1343,11 +1349,9 @@ function WorkspacePanelImpl({
     onShow: () => onRightRailTabChange("space"),
     onReveal,
     maximized,
-    onMaximizedChange: (next, options) => {
+    onMaximizedChange: (next) => {
       if (next === maximized) return;
-      if (next && options?.keepSidebar && onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
-      else if (next && !options?.keepSidebar && onMaximizeCollapsingSidebar)
-        onMaximizeCollapsingSidebar();
+      if (next && onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
       else onToggleMaximized();
     },
     // Phones have no rail: a requested space covers the session in its own drawer.
@@ -1431,6 +1435,19 @@ function WorkspacePanelImpl({
     else if (tab.kind === "opening") chromeBrowser.selectOpening(tab.openingKey);
     openChromeBrowser();
   };
+  // The session whose Chrome browser takes the cursor in its address bar once, if its tab is new.
+  const [chromeAddressFocus, setChromeAddressFocus] = useState<string | null>(null);
+  const clearChromeAddressFocus = useCallback(() => setChromeAddressFocus(null), []);
+  // Leaving it, or the session, before its page showed drops the ask, so a later visit leaves
+  // focus where it is.
+  const chromeShownRef = useRef({ selected: chromeBrowserSelected, conversationId });
+  useEffect(() => {
+    const shown = chromeShownRef.current;
+    if (shown.conversationId !== conversationId || (shown.selected && !chromeBrowserSelected)) {
+      setChromeAddressFocus(null);
+    }
+    chromeShownRef.current = { selected: chromeBrowserSelected, conversationId };
+  }, [chromeBrowserSelected, conversationId]);
   // A new Chrome tab, as Open new and ⌘T make one, shown in the rail until the host opens it.
   // Opening the Chrome browser while it isn't in the rail shows what the session already
   // has, or the host's own blank tab.
@@ -1439,6 +1456,9 @@ function WorkspacePanelImpl({
     // Once the Chrome browser is in the rail, even before the host has listed its tabs.
     if (chromeBrowser.open || url !== undefined || onResult !== undefined) {
       chromeBrowser.openTab({ url }, onResult);
+    } else {
+      // The pane focuses a new tab it opens itself; this one is the host's, if it's new.
+      setChromeAddressFocus(conversationId);
     }
     openChromeBrowser();
   };
@@ -1742,15 +1762,7 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (!showContentSearch || !showFilesPanel || pending || isMobile) return;
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (
-        event.code !== "KeyF" ||
-        !hasCommandModifier(event) ||
-        !event.shiftKey ||
-        event.altKey ||
-        event.repeat ||
-        event.isComposing
-      )
-        return;
+      if (!isContentSearchChord(event) || event.repeat || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
       onRightRailTabChange("content-search");
@@ -1780,9 +1792,39 @@ function WorkspacePanelImpl({
       setContentSearchFocusSession(null);
       return;
     }
-    if (!open || inert) return;
-    contentSearchInputRef.current?.focus();
-    setContentSearchFocusSession(null);
+    // A reopening rail may not take focus on its first frame, so retry for a few frames.
+    let frame = 0;
+    let attempts = 0;
+    // A press, key or focus move by the user while the request waits wins over the retry.
+    // Window capture sees keys that other window-capture shortcuts stop from propagating.
+    const abandon = (event: Event) => {
+      if (event.type === "focusin" && event.target === contentSearchInputRef.current) return;
+      // Pressing or holding the shortcut again asks for the same focus, so it keeps the retry.
+      if (event instanceof globalThis.KeyboardEvent && isContentSearchChord(event)) return;
+      cancelAnimationFrame(frame);
+      setContentSearchFocusSession(null);
+    };
+    for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
+      window.addEventListener(type, abandon, true);
+    }
+    const focusSearch = () => {
+      const input = contentSearchInputRef.current;
+      input?.focus();
+      attempts += 1;
+      if ((input !== null && document.activeElement === input) || attempts >= SEARCH_FOCUS_FRAMES) {
+        setContentSearchFocusSession(null);
+        return;
+      }
+      frame = requestAnimationFrame(focusSearch);
+    };
+    // A rail that is closed or inert, such as a narrow window still widening, waits to try.
+    if (open && !inert) focusSearch();
+    return () => {
+      cancelAnimationFrame(frame);
+      for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {
+        window.removeEventListener(type, abandon, true);
+      }
+    };
   }, [
     contentSearchFocusSession,
     conversationId,
@@ -1994,8 +2036,12 @@ function WorkspacePanelImpl({
       ((rightRailTab === "browser" && browsers.selected === null) ||
         (rightRailTab === "chrome-browser" && !chromeBrowserTabShown && !chromeBrowserWaiting) ||
         (rightRailTab === "sidechat" && sideChats.selected === null) ||
-        // A saved space tab waits for the session's spaces before it counts as gone.
-        (rightRailTab === "space" && spaceRail.selected === null && !spaceRail.loading)) &&
+        // A saved space tab waits for the session's spaces: a failed load leaves them unknown, and
+        // the tab is kept until a later load says whether it is gone.
+        (rightRailTab === "space" &&
+          spaceRail.selected === null &&
+          spaceRail.listKnown &&
+          !spaceRail.loading)) &&
       selectedFilePath === null &&
       selectedTerminalKey === null
     ) {
@@ -2008,6 +2054,7 @@ function WorkspacePanelImpl({
     chromeBrowserWaiting,
     sideChats.selected,
     spaceRail.selected,
+    spaceRail.listKnown,
     spaceRail.loading,
     selectedFilePath,
     selectedTerminalKey,
@@ -2890,6 +2937,8 @@ function WorkspacePanelImpl({
                   onTabsChange={chromeBrowser.applyReport}
                   onNewTabsDropped={chromeBrowser.dropOpening}
                   onNewTabSent={chromeBrowser.markNewTabSent}
+                  focusAddress={chromeAddressFocus === conversationId}
+                  onFocused={clearChromeAddressFocus}
                 />
               </RenderErrorBoundary>
             ) : scopeView === "github" ? (

@@ -54,6 +54,7 @@ from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, publi
 from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+from omnigent.stores.project_store.factory_seal import open_factory_settings
 from omnigent.stores.project_store.sqlalchemy_store import (
     decode_config,
     encode_config,
@@ -298,7 +299,7 @@ def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
 
 def _settings(project: SqlProject) -> dict[str, Any]:
     settings = decode_config(project.config).get(FACTORY_CONFIG_KEY)
-    return settings if isinstance(settings, dict) else {}
+    return open_factory_settings(settings) if isinstance(settings, dict) else {}
 
 
 def identity_key(identity_id: str | None) -> str | None:
@@ -450,9 +451,9 @@ def identity_ids(session: Session, project_id: str) -> list[str]:
 def _forget_identity(session: Session, project: SqlProject, identity_id: str) -> None:
     """Drop the Factory settings that name a deleted identity."""
     config = decode_config(project.config)
-    settings = config.get(FACTORY_CONFIG_KEY)
-    if not isinstance(settings, dict):
+    if not isinstance(config.get(FACTORY_CONFIG_KEY), dict):
         return
+    settings = open_factory_settings(config[FACTORY_CONFIG_KEY])
     normalized = normalize_extra_reviewers(session, project.id, settings)
     retired = retired_identities(settings)
     named = retired.pop(identity_id, None) is not None
@@ -933,8 +934,8 @@ class SqlAlchemyProjectIdentityStore:
         """Change the given fields; replace the editable session override overlay.
 
         Managers in person edit protected identities: the Lead, router and Reviewer.
-        An agent (*by_agent*) may edit only unprotected identities an agent created,
-        and never their owner-only overrides. Omitted owner-only keys are preserved
+        An agent (*by_agent*) may edit any unprotected identity, whoever created it,
+        but never its owner-only overrides. Omitted owner-only keys are preserved
         unless the owner edits in person. The Lead keeps its name.
 
         :returns: The identity, or ``None`` when it doesn't exist.
@@ -972,10 +973,6 @@ class SqlAlchemyProjectIdentityStore:
             if by_agent and (role := protected.get(row.id)) is not None:
                 raise OmnigentError(
                     f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
-                )
-            if by_agent and row.created_by_session_id is None:
-                raise OmnigentError(
-                    "Agents can't edit an identity a person created", code=ErrorCode.FORBIDDEN
                 )
             if stored_name is not None and stored_name != row.name:
                 if row.id == LEAD_IDENTITY_UUID:
