@@ -1,8 +1,9 @@
 // The sidebar's idle-stopped treatment: a session whose agent stopped after the
-// idle timeout shows the row's muted session style plus a disconnected icon in
-// the trailing slot, while a live idle session, a working session, and a
-// session still inside its startup grace show nothing (or their own state).
-import { cleanup, screen, within } from "@testing-library/react";
+// idle timeout dims like a muted session and names the reason to screen
+// readers, while a live idle session, a working session, and a session still
+// inside its startup grace read normally. The liveness updates ride the same
+// row object, so these tests also pin the row memo comparator.
+import { act, cleanup, screen, within } from "@testing-library/react";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -43,15 +44,6 @@ function conv(id: string, title: string, partial: Partial<Conversation> = {}): C
   };
 }
 
-const ASLEEP = conv("conv_asleep", "Asleep session", {
-  runner_online: false,
-  host_online: true,
-});
-const LIVE_IDLE = conv("conv_live", "Live idle session", {
-  runner_online: true,
-  host_online: true,
-});
-
 function mockConversations(conversations: Conversation[]) {
   useConvMock.mockImplementation(() => conversationPage(conversations));
 }
@@ -60,27 +52,31 @@ function rowFor(title: string): HTMLElement {
   return screen.getByRole("link", { name: new RegExp(title) }).closest("li") as HTMLElement;
 }
 
-function idleStoppedBadge(row: HTMLElement): Element | null {
-  return row.querySelector('[data-testid="session-state-badge"][data-state="idle_stopped"]');
-}
-
 function titleSpan(row: HTMLElement, title: string): HTMLElement | null {
   const link = within(row).getByRole("link", { name: new RegExp(title) });
   return link.querySelector("span.relative");
 }
 
-function seedBothRead() {
-  seedReadState([
-    { id: ASLEEP.id, updated_at: ASLEEP.updated_at },
-    { id: LIVE_IDLE.id, updated_at: LIVE_IDLE.updated_at },
-  ]);
+function isDimmed(row: HTMLElement, title: string): boolean {
+  return titleSpan(row, title)?.classList.contains("text-muted-foreground") ?? false;
+}
+
+function idleStoppedText(row: HTMLElement): Element | null {
+  const link = within(row).getByRole("link", { name: new RegExp("Asleep session") });
+  return (
+    [...link.querySelectorAll("span.sr-only")].find((el) =>
+      el.textContent?.includes("Agent stopped after being idle"),
+    ) ?? null
+  );
 }
 
 beforeEach(() => {
   resetRunnerEverOnlineForTests();
   resetReadStateForTests();
-  seedBothRead();
-  mockConversations([ASLEEP, LIVE_IDLE]);
+  mockConversations([
+    conv("conv_asleep", "Asleep session", { runner_online: true, host_online: true }),
+  ]);
+  seedReadState([{ id: "conv_asleep", updated_at: 1_700_000_000 }]);
 });
 
 afterEach(() => {
@@ -89,34 +85,85 @@ afterEach(() => {
 });
 
 describe("sidebar idle-stopped row", () => {
-  it("shows the muted title style and the stopped icon on a runner-down, host-up row", () => {
-    renderSidebar();
+  it("dims with the muted style on same-row liveness updates, live → runner down → host down", () => {
+    const { setOpen } = renderSidebar();
 
+    // Live idle: a live runner never dims.
     const row = rowFor("Asleep session");
-    const badge = idleStoppedBadge(row);
-    expect(badge).not.toBeNull();
-    expect(badge).toHaveAttribute(
-      "aria-label",
-      "Agent stopped after being idle. Your next message restarts it.",
-    );
-    expect(badge?.querySelector("svg.lucide-unplug")).not.toBeNull();
-    // The row reuses the muted session style for its title.
-    expect(titleSpan(row, "Asleep session")).toHaveClass("text-muted-foreground");
+    expect(isDimmed(row, "Asleep session")).toBe(false);
+    expect(idleStoppedText(row)).toBeNull();
+
+    // The runner's idle shutdown changes only the row's liveness fields.
+    mockConversations([
+      conv("conv_asleep", "Asleep session", { runner_online: false, host_online: true }),
+    ]);
+    act(() => setOpen(false));
+    act(() => setOpen(true));
+
+    expect(isDimmed(row, "Asleep session")).toBe(true);
+    expect(idleStoppedText(row)).toHaveTextContent("Agent stopped after being idle");
+
+    // A host-offline update must clear the treatment the same way.
+    mockConversations([
+      conv("conv_asleep", "Asleep session", { runner_online: false, host_online: false }),
+    ]);
+    act(() => setOpen(false));
+    act(() => setOpen(true));
+
+    expect(isDimmed(row, "Asleep session")).toBe(false);
+    expect(idleStoppedText(row)).toBeNull();
   });
 
-  it("shows nothing on a live idle session", () => {
+  it("dims once the startup grace lapses with no data change", () => {
+    vi.useFakeTimers();
+    try {
+      const createdAt = 1_800_000_000;
+      vi.setSystemTime((createdAt + 10) * 1000);
+      mockConversations([
+        conv("conv_asleep", "Asleep session", {
+          runner_online: false,
+          host_online: true,
+          created_at: createdAt,
+        }),
+      ]);
+      renderSidebar();
+
+      const row = rowFor("Asleep session");
+      expect(isDimmed(row, "Asleep session")).toBe(false);
+      expect(idleStoppedText(row)).toBeNull();
+
+      // Only the clock moves past the 45 s startup grace.
+      act(() => vi.advanceTimersByTime(36_000));
+
+      expect(isDimmed(row, "Asleep session")).toBe(true);
+      expect(idleStoppedText(row)).toHaveTextContent("Agent stopped after being idle");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("dims inside the grace once the runner was seen online and dropped", () => {
+    markRunnerOnline("conv_asleep");
+    const createdAt = Math.floor(Date.now() / 1000) - 10;
+    mockConversations([
+      conv("conv_asleep", "Asleep session", {
+        runner_online: false,
+        host_online: true,
+        created_at: createdAt,
+      }),
+    ]);
     renderSidebar();
 
-    const row = rowFor("Live idle session");
-    expect(idleStoppedBadge(row)).toBeNull();
-    expect(row.querySelector('[data-testid="session-state-badge"]')).toBeNull();
-    expect(titleSpan(row, "Live idle session")).not.toHaveClass("text-muted-foreground");
+    expect(isDimmed(rowFor("Asleep session"), "Asleep session")).toBe(true);
   });
 
-  it("keeps the working session's own state instead of the stopped icon", () => {
+  it("keeps a working session's own state instead of dimming it", () => {
     mockConversations([
-      { ...ASLEEP, status: "running" as const },
-      { ...LIVE_IDLE, status: "running" as const, background_work_running: true },
+      conv("conv_asleep", "Asleep session", {
+        status: "running" as const,
+        runner_online: false,
+        host_online: true,
+      }),
     ]);
     renderSidebar();
 
@@ -124,61 +171,39 @@ describe("sidebar idle-stopped row", () => {
     expect(
       row.querySelector('[data-testid="session-state-badge"][data-state="running"]'),
     ).not.toBeNull();
-    expect(idleStoppedBadge(row)).toBeNull();
+    expect(isDimmed(row, "Asleep session")).toBe(false);
+    expect(idleStoppedText(row)).toBeNull();
   });
 
-  it("keeps the unread dot over the stopped icon", () => {
-    markConversationUnread(ASLEEP.id, ASLEEP.updated_at);
+  it("keeps the unread dot over the dimming", () => {
+    markConversationUnread("conv_asleep", 1_700_000_000);
+    mockConversations([
+      conv("conv_asleep", "Asleep session", { runner_online: false, host_online: true }),
+    ]);
     renderSidebar();
 
     const row = rowFor("Asleep session");
     expect(
       row.querySelector('[data-testid="session-state-badge"][data-state="unseen"]'),
     ).not.toBeNull();
-    expect(idleStoppedBadge(row)).toBeNull();
+    expect(isDimmed(row, "Asleep session")).toBe(false);
+    expect(idleStoppedText(row)).toBeNull();
   });
 
-  it("waits out the startup grace for a fresh session whose runner never registered", () => {
+  it("leaves an already-muted row to its own treatment", () => {
     mockConversations([
-      conv("conv_fresh", "Fresh session", {
+      conv("conv_asleep", "Asleep session", {
         runner_online: false,
         host_online: true,
-        created_at: Math.floor(Date.now() / 1000) - 10,
+        labels: { "omnigent.muted": "1" },
       }),
     ]);
-    renderSidebar();
-
-    expect(idleStoppedBadge(rowFor("Fresh session"))).toBeNull();
-  });
-
-  it("shows inside the grace once the runner was seen online and dropped", () => {
-    markRunnerOnline(ASLEEP.id);
-    mockConversations([
-      {
-        ...ASLEEP,
-        created_at: Math.floor(Date.now() / 1000) - 10,
-      },
-    ]);
-    renderSidebar();
-
-    expect(idleStoppedBadge(rowFor("Asleep session"))).not.toBeNull();
-  });
-
-  it("tells a read-only viewer the agent stopped, without the restart line", () => {
-    mockConversations([{ ...ASLEEP, permission_level: 1 }]);
-    renderSidebar();
-
-    const badge = idleStoppedBadge(rowFor("Asleep session"));
-    expect(badge).not.toBeNull();
-    expect(badge).toHaveAttribute("aria-label", "Agent stopped after being idle");
-  });
-
-  it("keeps the muted row's bell icon instead of the stopped icon", () => {
-    mockConversations([{ ...ASLEEP, labels: { "omnigent.muted": "1" } }]);
     renderSidebar({ info: { ...FALLBACK_SERVER_INFO, session_mute: true } });
 
     const row = rowFor("Asleep session");
     expect(within(row).getByTestId("conversation-muted-icon")).toBeInTheDocument();
-    expect(idleStoppedBadge(row)).toBeNull();
+    // The row is dimmed by the viewer's mute, not by the idle stop, so its
+    // screen-reader text must not claim one.
+    expect(idleStoppedText(row)).toBeNull();
   });
 });

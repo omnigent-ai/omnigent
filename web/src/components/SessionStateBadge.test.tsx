@@ -126,28 +126,4 @@ describe("SessionStateBadge — per-state rendering", () => {
       "border-muted-foreground",
     );
   });
-
-  it("renders idle-stopped as a muted unplug icon telling the viewer a send restarts it", () => {
-    const { container } = renderBadge({ kind: "idle_stopped", canRestart: true });
-    const badge = screen.getByRole("img", {
-      name: "Agent stopped after being idle. Your next message restarts it.",
-    });
-    expect(badge).toHaveAttribute("data-state", "idle_stopped");
-    const icon = container.querySelector("svg.lucide-unplug");
-    expect(icon).toHaveClass("size-3.5", "shrink-0", "text-muted-foreground");
-    expect(icon).toHaveAttribute("aria-hidden", "true");
-  });
-
-  it("drops the restart line for a read-only viewer, who can't send one", () => {
-    renderBadge({ kind: "idle_stopped", canRestart: false });
-    expect(screen.getByRole("img", { name: "Agent stopped after being idle" })).toHaveAttribute(
-      "data-state",
-      "idle_stopped",
-    );
-    expect(
-      screen.queryByRole("img", {
-        name: "Agent stopped after being idle. Your next message restarts it.",
-      }),
-    ).toBeNull();
-  });
 });

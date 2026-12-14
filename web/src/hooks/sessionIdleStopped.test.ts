@@ -3,11 +3,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
+  idleStoppedGraceEndsAt,
   isSessionIdleStopped,
   markRunnerOnline,
   resetRunnerEverOnlineForTests,
 } from "@/hooks/sessionIdleStopped";
-import { IMPORT_SOURCE_LABEL_KEY } from "@/hooks/useSessionLiveness";
+import { IMPORT_SOURCE_LABEL_KEY, STARTING_GRACE_S } from "@/hooks/useSessionLiveness";
 
 const OLD_CREATED_AT = 1_700_000_000;
 
@@ -22,6 +23,10 @@ function row(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function secondsAgo(seconds: number, now: number): number {
+  return Math.floor(now / 1000) - seconds;
+}
+
 beforeEach(() => {
   resetRunnerEverOnlineForTests();
 });
@@ -31,48 +36,54 @@ afterEach(() => {
 });
 
 describe("isSessionIdleStopped", () => {
-  it("is true for a runner-down, host-up row created outside the startup grace", () => {
-    expect(isSessionIdleStopped(row())).toBe(true);
+  it("is true only for a runner-down row whose host is up and isn't an import", () => {
+    const now = Date.now();
+    expect(isSessionIdleStopped(row(), now)).toBe(true);
+    // The runner- and host-liveness pairs the check must never claim.
+    expect(isSessionIdleStopped(row({ runner_online: true }), now)).toBe(false);
+    expect(isSessionIdleStopped(row({ runner_online: undefined }), now)).toBe(false);
+    expect(isSessionIdleStopped(row({ host_online: undefined }), now)).toBe(false);
+    expect(isSessionIdleStopped(row({ host_online: false }), now)).toBe(false);
+    expect(isSessionIdleStopped(row({ host_online: null }), now)).toBe(false);
+    // An imported transcript has no live runner anywhere.
+    expect(isSessionIdleStopped(row({ labels: { [IMPORT_SOURCE_LABEL_KEY]: "1" } }), now)).toBe(
+      false,
+    );
   });
 
-  it("is false while the runner is online", () => {
-    expect(isSessionIdleStopped(row({ runner_online: true }))).toBe(false);
+  it("suppresses a never-observed runner during the startup grace and shows after it", () => {
+    const now = Date.now();
+    expect(isSessionIdleStopped(row({ created_at: secondsAgo(10, now) }), now)).toBe(false);
+    expect(isSessionIdleStopped(row({ created_at: secondsAgo(60, now) }), now)).toBe(true);
   });
 
-  it("is false while liveness is unobserved", () => {
-    expect(isSessionIdleStopped(row({ runner_online: undefined }))).toBe(false);
-    expect(isSessionIdleStopped(row({ host_online: undefined }))).toBe(false);
-  });
-
-  it("is false when the host is down or the session has no host", () => {
-    expect(isSessionIdleStopped(row({ host_online: false }))).toBe(false);
-    expect(isSessionIdleStopped(row({ host_online: null }))).toBe(false);
-  });
-
-  it("is false for an imported transcript, whose row can read offline while host-bound", () => {
-    expect(isSessionIdleStopped(row({ labels: { [IMPORT_SOURCE_LABEL_KEY]: "1" } }))).toBe(false);
-  });
-
-  it("waits out the startup grace for a runner never seen online", () => {
-    const fresh = Math.floor(Date.now() / 1000) - 10;
-    expect(isSessionIdleStopped(row({ created_at: fresh }))).toBe(false);
-  });
-
-  it("shows once the grace lapses without the runner ever registering", () => {
-    const stale = Math.floor(Date.now() / 1000) - 60;
-    expect(isSessionIdleStopped(row({ created_at: stale }))).toBe(true);
-  });
-
-  it("shows inside the grace once the runner was seen online and dropped", () => {
+  it("bypasses the grace once the runner was seen online and dropped", () => {
     markRunnerOnline("conv_a");
-    const fresh = (Math.floor(Date.now() / 1000) - 10) * 1000;
-    expect(isSessionIdleStopped(row({ created_at: fresh }))).toBe(true);
+    const now = Date.now();
+    expect(isSessionIdleStopped(row({ created_at: secondsAgo(10, now) }), now)).toBe(true);
   });
 
   it("stays quiet for a row without a usable created_at until the runner registers once", () => {
-    expect(isSessionIdleStopped(row({ created_at: 0 }))).toBe(false);
-    expect(isSessionIdleStopped(row({ created_at: undefined }))).toBe(false);
+    const now = Date.now();
+    expect(isSessionIdleStopped(row({ created_at: 0 }), now)).toBe(false);
+    expect(isSessionIdleStopped(row({ created_at: undefined }), now)).toBe(false);
     markRunnerOnline("conv_a");
-    expect(isSessionIdleStopped(row({ created_at: 0 }))).toBe(true);
+    expect(isSessionIdleStopped(row({ created_at: 0 }), now)).toBe(true);
+  });
+});
+
+describe("idleStoppedGraceEndsAt", () => {
+  it("reports the candidate row's grace end in epoch ms and nothing pending otherwise", () => {
+    const now = Date.now();
+    const createdAt = secondsAgo(10, now);
+    expect(idleStoppedGraceEndsAt(row({ created_at: createdAt }))).toBe(
+      (createdAt + STARTING_GRACE_S) * 1000,
+    );
+    // A runner seen online has no grace; neither does a non-candidate row.
+    markRunnerOnline("conv_a");
+    expect(idleStoppedGraceEndsAt(row({ created_at: createdAt }))).toBe(0);
+    expect(idleStoppedGraceEndsAt(row({ host_online: false }))).toBe(0);
+    // Without a usable created_at the row can't be timed.
+    expect(idleStoppedGraceEndsAt(row({ created_at: 0 }))).toBe(0);
   });
 });

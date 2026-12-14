@@ -3,7 +3,12 @@
 import { useMemo } from "react";
 
 import type { Conversation } from "@/hooks/useConversations";
-import { isSessionIdleStopped, markRunnerOnline } from "@/hooks/sessionIdleStopped";
+import {
+  idleStoppedGraceEndsAt,
+  isSessionIdleStopped,
+  markRunnerOnline,
+} from "@/hooks/sessionIdleStopped";
+import { useRenderWhenGraceEnds } from "@/hooks/useSessionLiveness";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { type SessionState, withUnreadState } from "@/hooks/useSessionState";
 import { useConversationReadState } from "@/hooks/useUnseenConversations";
@@ -79,17 +84,15 @@ export function useSessionIndicatorState(
   ) {
     sessionState = { kind: "starting" };
   }
-  // The agent stopped after being idle. Ranked below every other state, the
-  // mute marker, and the draft pencil: when anything else claims the trailing
-  // slot, it already tells the more urgent story. A muted row is already
-  // visually set apart, and its unread dot stays hidden, so the mute wins.
+  // The agent stopped after being idle. Eligible only when no other state
+  // claims the row, it isn't muted (already visually set apart, unread hidden),
+  // and it has no draft: those all tell the more urgent story.
   if (conversation.runner_online === true) markRunnerOnline(conversation.id);
   const hasDraft = useHasSessionDraft(conversation.id);
   const isIdleStopped =
     sessionState === null && !isMuted && !hasDraft && isSessionIdleStopped(conversation);
-  if (isIdleStopped) {
-    // A read-only viewer (level 1) can't send the message that restarts it.
-    sessionState = { kind: "idle_stopped", canRestart: conversation.permission_level !== 1 };
-  }
+  // A fresh row's grace expiry changes no data, so without the shared
+  // grace-expiry timer the dimming would wait for an unrelated re-render.
+  useRenderWhenGraceEnds(idleStoppedGraceEndsAt(conversation), 0);
   return { sessionState, unread, hasUnseenMessages, isMuted, isIdleStopped };
 }

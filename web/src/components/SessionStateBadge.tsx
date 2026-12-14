@@ -9,7 +9,7 @@ import type { SessionState } from "@/hooks/useSessionState";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { cn } from "@/lib/utils";
 import type { ReactElement } from "react";
-import { CircleAlertIcon, SquareTerminalIcon, UnplugIcon } from "lucide-react";
+import { CircleAlertIcon, SquareTerminalIcon } from "lucide-react";
 
 export interface SessionStateBadgeProps {
   state: SessionState;
@@ -127,23 +127,6 @@ function describe(state: SessionState, inSidebar: boolean): Visual {
         tooltip: "New messages",
         render: () => <Dot tone="bg-brand-accent" />,
       };
-    case "idle_stopped": {
-      const tooltip = state.canRestart
-        ? "Agent stopped after being idle. Your next message restarts it."
-        : "Agent stopped after being idle";
-      return {
-        kind: state.kind,
-        ariaLabel: tooltip,
-        tooltip,
-        render: () => (
-          <UnplugIcon
-            aria-hidden
-            strokeWidth={1.5}
-            className="size-3.5 shrink-0 text-muted-foreground"
-          />
-        ),
-      };
-    }
   }
 }
 

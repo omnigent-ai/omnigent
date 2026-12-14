@@ -7539,6 +7539,8 @@ function ConversationRowImpl({
         >
           {label}
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
+          {/* The dimming is visual only; name the reason for screen readers. */}
+          {isIdleStopped && <span className="sr-only">Agent stopped after being idle</span>}
         </span>
         {familyMenuCount !== undefined && (
           <span
@@ -8141,7 +8143,10 @@ function ConversationRowImpl({
 // these (not object identity), so a live-updates merge that only touches an
 // unrendered field (e.g. an updated_at bump) doesn't re-render the row.
 // Keep in sync with the row + its helpers (conversationDisplayLabel,
-// getSessionState, isOwnedByViewer, isSessionStoppable).
+// getSessionState, isOwnedByViewer, isSessionStoppable, isSessionIdleStopped).
+// Liveness and `created_at` are rendered indirectly — the idle-stopped
+// dimming reads them — and a runner's idle shutdown changes them without any
+// other field moving.
 const RENDERED_CONVERSATION_FIELDS: readonly (keyof Conversation)[] = [
   "id",
   "title",
@@ -8161,6 +8166,9 @@ const RENDERED_CONVERSATION_FIELDS: readonly (keyof Conversation)[] = [
   "project_draft_name",
   "shared_with_others",
   "family",
+  "runner_online",
+  "host_online",
+  "created_at",
 ];
 
 function conversationRenderEqual(a: Conversation, b: Conversation): boolean {
