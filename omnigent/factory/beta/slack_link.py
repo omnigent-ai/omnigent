@@ -25,7 +25,6 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any
-from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -222,8 +221,8 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
 
 
 def _claim_conflict_message(
-    factory: FactoryRuntime, holder_project_id: str | None, actor: str | None, base_path: str = ""
-) -> str:
+    factory: FactoryRuntime, holder_project_id: str | None, actor: str | None
+) -> tuple[str, dict[str, Any] | None]:
     """Name the holding project and its owner only to a caller who can open it.
 
     Anyone else gets the generic message, since the link route doesn't check that the
@@ -234,31 +233,31 @@ def _claim_conflict_message(
         "project, so unlink it there first."
     )
     if holder_project_id is None:
-        return fallback
+        return fallback, None
     holder = factory.project(holder_project_id, refresh_gate=False)
     if holder is None:
-        return fallback
+        return fallback, None
     # Without sign-in the owner and the caller are both unnamed, and still the same person.
     if holder.user_id == actor:
         return (
             f"That Slack channel is linked to your project {holder.name}. "
             "Open its Slack settings and unlink it there first."
-        )
+        ), None
     if not holder.user_id:
-        return fallback
+        return fallback, None
     level = (
         factory.access_provider.level(holder, actor)
         if factory.enabled_for(holder.user_id)
         else None
     )
     if level is None or level < LEVEL_READ:
-        return fallback
+        return fallback, None
     owner_name = person_display_name(holder.user_id)
+    # The client links the project's name from these details; the text reads fine without.
     return (
-        f"That Slack channel is linked to project {holder.name}, owned by {owner_name}. "
-        f"Open {base_path}/projects/{quote(holder.name, safe='')}?projectId={holder.id} "
-        "and ask them to unlink it."
-    )
+        f"That Slack channel is linked to {holder.name}, owned by {owner_name}. "
+        f"Ask {owner_name} to unlink it first."
+    ), {"holder_project": {"id": holder.id, "name": holder.name}}
 
 
 def _claim_link(
@@ -270,7 +269,6 @@ def _claim_link(
     channel_name: str | None,
     actor: str | None,
     factory: FactoryRuntime,
-    base_path: str = "",
 ) -> dict[str, Any]:
     """Link the project to *channel_id*, claiming the channel; an existing link to it is
     returned as it is.
@@ -297,10 +295,8 @@ def _claim_link(
         existing = _link_for(store, project_id, channel_id)
         if existing is not None:
             return existing
-        raise OmnigentError(
-            _claim_conflict_message(factory, error.holder_project_id, actor, base_path),
-            code=ErrorCode.CONFLICT,
-        ) from None
+        message, details = _claim_conflict_message(factory, error.holder_project_id, actor)
+        raise OmnigentError(message, code=ErrorCode.CONFLICT, details=details) from None
     if claimed is None:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     record(
@@ -639,8 +635,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             channel_name=channel_name,
             actor=caller.user_id,
             factory=request.app.state.factory,
-            # The configured prefix, which a proxy may already have stripped from the request.
-            base_path=getattr(request.app.state, "base_path", ""),
         )
         try:
             if placement_error is not None:

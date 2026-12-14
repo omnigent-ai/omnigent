@@ -4152,11 +4152,13 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error = (
+        error: dict[str, Any] = (
             _wrong_replica_error_body(request, exc)
             if isinstance(exc, WrongReplicaError)
             else {"code": exc.code, "message": exc.message}
         )
+        if getattr(exc, "details", None):
+            error["details"] = exc.details
         # A rate limit says when to retry, as the server's own 429s do. It relays a
         # limit that work for this request hit, not a server budget, so it names no
         # ``error.limit``.

@@ -481,8 +481,6 @@ async def test_slack_link_conflict_identifies_only_accessible_holders(
         target = (await caller.post("/v1/projects", json={"name": "Target"})).json()["id"]
         app.state.factory.settings.update(target, actor_user_id=actor, changes={"enabled": True})
         if relationship == "member":
-            # An unprefixed request, as behind a proxy that strips the configured base path.
-            app.state.base_path = "/proxy/6767"
             entity = app.state.factory.project(holder)
             SqlProjectShareProvider(db_uri).grant(entity, actor, LEVEL_READ, actor=ALICE)
         if relationship == "undecidable":
@@ -505,8 +503,7 @@ async def test_slack_link_conflict_identifies_only_accessible_holders(
             "Open its Slack settings and unlink it there first."
         ),
         "member": (
-            "That Slack channel is linked to project Board, owned by Alice. "
-            f"Open /proxy/6767/projects/Board?projectId={holder} and ask them to unlink it."
+            "That Slack channel is linked to Board, owned by Alice. Ask Alice to unlink it first."
         ),
         "unrelated": (
             "That Slack channel is linked to another project. A channel belongs to one "
@@ -517,7 +514,14 @@ async def test_slack_link_conflict_identifies_only_accessible_holders(
             "project, so unlink it there first."
         ),
     }
-    assert refused.json()["error"]["message"] == expected[relationship]
+    body = refused.json()["error"]
+    assert body["message"] == expected[relationship]
+    # Only a member who can open the holder gets its link details; other errors keep their shape.
+    assert body.get("details") == (
+        {"holder_project": {"id": holder, "name": "Board"}} if relationship == "member" else None
+    )
+    if relationship == "undecidable":
+        assert set(body) == {"code", "message"}
     if relationship in {"unrelated", "undecidable"}:
         assert "Board" not in refused.text and holder not in refused.text
         assert "Alice" not in refused.text and ALICE not in refused.text
