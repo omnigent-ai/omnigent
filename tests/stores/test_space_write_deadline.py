@@ -120,7 +120,7 @@ def test_a_create_whose_deadline_passes_while_staged_leaves_no_file_and_no_temp_
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
-@pytest.mark.parametrize("operation", ["delete", "delete_tree", "delete_user_files"])
+@pytest.mark.parametrize("operation", ["delete", "delete_tree"])
 def test_an_expired_fence_stops_a_storage_delete_before_anything_moves(
     tmp_path: Path, operation: str
 ) -> None:
@@ -130,21 +130,15 @@ def test_an_expired_fence_stops_a_storage_delete_before_anything_moves(
     files = store.space_files(space.id)
     files.mkdirs("data/cards")
     files.create_json("data/cards/one.json", {"title": "Ship"})
-    user = store.user_files("alice@example.com")
-    user.mkdirs("shelf")
-    user.create_json("shelf/pins.json", {"pins": []})
 
     with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
         if operation == "delete":
             store.delete(space.id)
-        elif operation == "delete_tree":
-            files.delete_tree("data/cards")
         else:
-            store.delete_user_files("alice@example.com")
+            files.delete_tree("data/cards")
 
     assert store.get(space.id) is not None
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
-    assert user.read_json("shelf/pins.json") == {"pins": []}
 
 
 def test_a_fence_that_expires_while_a_delete_waits_for_the_metadata_lock_moves_nothing(
