@@ -109,6 +109,7 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
+    TRANSIENT_WRITE_RETRIES = "transient_write_retries"
 
 
 class FeatureIntent(StrEnum):
@@ -221,6 +222,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
+        feature=Feature.TRANSIENT_WRITE_RETRIES,
+        description=(
+            "In the web UI, send a write that names what it replaces (rename, pin, archive, "
+            "settings) again after a 502, 503, 504 or a lost connection, within the 429 "
+            "retry budget"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
         follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(

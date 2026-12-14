@@ -100,7 +100,8 @@ export type FeatureKey =
   | "terminal_file_upload"
   | "comparison_patch_diffs"
   | "github_read_budget"
-  | "inbox_subagent_read_only";
+  | "inbox_subagent_read_only"
+  | "transient_write_retries";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -747,6 +748,14 @@ export function comparisonPatchDiffsEnabled(): boolean {
 /** Whether pull request reads spend the host's GitHub budget sparingly, as the server says. */
 export function githubReadBudgetEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "github_read_budget");
+}
+
+/**
+ * Whether a write that names what it replaces rides out a 502, 503, 504 or a lost
+ * connection like a 429, as the server says. Read at each failure.
+ */
+export function transientWriteRetriesEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "transient_write_retries");
 }
 
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {

@@ -15,7 +15,7 @@
  * into a login redirect.
  */
 
-import { observeServerResponse } from "./serverRestart";
+import { isNetworkFailure, observeServerResponse } from "./serverRestart";
 import { supersededWriteError } from "./supersededWrite";
 import {
   parseRetryAfterMs,
@@ -28,7 +28,7 @@ import {
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
 import { WRONG_REPLICA_CODE } from "./apiError";
-import { getCachedServerInfo } from "./capabilities";
+import { getCachedServerInfo, transientWriteRetriesEnabled } from "./capabilities";
 import {
   getOmnigentHostConfig,
   hostFetch,
@@ -715,7 +715,9 @@ export interface AuthenticatedRequestInit extends RequestInit {
    * when it sets several. A newer write sharing any key supersedes this one while
    * it waits out a rate limit, since its retry would land after the newer write and
    * undo it; this one then rejects with a superseded-write error. A write without a
-   * key retries on its own.
+   * key retries on its own. With `transient_write_retries` on, a write with a key
+   * also rides out a 502, 503, 504 or a lost connection the same way, since it only
+   * sets fields; a write without one is never sent again after those.
    */
   replaces?: string | readonly string[];
 }
@@ -766,24 +768,69 @@ const latestReplacements = new Map<string, number>();
 const waitingReplacements = new Map<string, AbortController>();
 let replacementSeq = 0;
 
+/** Gateway answers a write that names what it replaces rides out with `transient_write_retries`. */
+const TRANSIENT_WRITE_STATUSES: ReadonlySet<number> = new Set([502, 503, 504]);
+
+/** One try's outcome: the server's answer, or a lost connection a keyed write may ride out. */
+type TryOutcome = { response: Response } | { lostConnection: unknown };
+
+/**
+ * Send one try. With `transient_write_retries` on, a write that names what it replaces
+ * reports a lost connection as an outcome to retry rather than throwing it.
+ */
+async function sendTry(
+  send: () => Promise<Response>,
+  write: ReplacementWrite | null,
+  signal: AbortSignal | null | undefined,
+): Promise<TryOutcome> {
+  try {
+    return { response: await send() };
+  } catch (error) {
+    if (write !== null && !signal?.aborted && isNetworkFailure(error)) {
+      if (transientWriteRetriesEnabled()) return { lostConnection: error };
+    }
+    throw error;
+  }
+}
+
+/**
+ * Whether to send again: after a 429, which means the write wasn't taken, and, with
+ * `transient_write_retries` on, after a 502, 503, 504 or a lost connection when the write
+ * names what it replaces. Such a write sets fields, so sending it twice has the effect of
+ * sending it once, and a newer write to the same fields supersedes it while it waits.
+ */
+function shouldRetry(outcome: TryOutcome, write: ReplacementWrite | null): boolean {
+  if (!("response" in outcome)) return true;
+  if (outcome.response.status === 429) return true;
+  return (
+    write !== null &&
+    TRANSIENT_WRITE_STATUSES.has(outcome.response.status) &&
+    transientWriteRetriesEnabled()
+  );
+}
+
 /** Send, and while a rate limiter refuses it, send again once the page's window passes. */
 async function sendRetryingRateLimits(
   send: () => Promise<Response>,
   signal: AbortSignal | null | undefined,
   write: ReplacementWrite | null,
 ): Promise<Response> {
-  let response = await send();
+  let outcome = await sendTry(send, write, signal);
   const since = Date.now();
   // The minute's budget ends the retries; the doubling backoff fits at most 7 in it, then
   // one last try at its edge.
-  for (let retry = 0; response.status === 429; retry += 1) {
-    const retryAfterMs = parseRetryAfterMs(response.headers?.get("Retry-After") ?? null);
+  for (let retry = 0; shouldRetry(outcome, write); retry += 1) {
+    const retryAfterMs =
+      "response" in outcome
+        ? parseRetryAfterMs(outcome.response.headers?.get("Retry-After") ?? null)
+        : null;
     // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
     if (!(await waitToRetry(write, since, retry, retryAfterMs, signal))) break;
     // eslint-disable-next-line no-await-in-loop -- the retry itself
-    response = await sendRetry(send, write);
+    outcome = await sendTry(() => sendRetry(send, write), write, signal);
   }
-  return response;
+  if (!("response" in outcome)) throw outcome.lostConnection;
+  return outcome.response;
 }
 
 /**
@@ -805,8 +852,8 @@ async function sendRetry(
     if (superseded()) throw supersededWriteError();
     throw error;
   }
-  // A 429 is handled by the next wait, which checks the same thing.
-  if (response.status !== 429 && superseded()) throw supersededWriteError(response.ok);
+  // An answer to retry is handled by the next wait, which checks the same thing.
+  if (!shouldRetry({ response }, write) && superseded()) throw supersededWriteError(response.ok);
   return response;
 }
 
