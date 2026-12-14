@@ -6037,13 +6037,14 @@ async def test_sys_session_send_model_rejected_for_wrong_family(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("catalog_lists_model", [True, False], ids=["listed", "unlisted"])
+@pytest.mark.parametrize("inherited", [False, True], ids=["explicit", "inherited"])
 async def test_sys_session_send_accepts_non_claude_model_from_claude_code_catalog(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, catalog_lists_model: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, catalog_lists_model: bool, inherited: bool
 ) -> None:
     """A claude-native worker on managed settings accepts what its Claude Code catalog lists.
 
-    ``sys_list_models`` offers that catalog unfiltered, so dispatch must agree;
-    an id the catalog does not list still meets the family rule.
+    ``sys_list_models`` offers that catalog unfiltered, so dispatch and parent-model
+    inheritance must agree; an id the catalog does not list still meets the family rule.
     """
     from omnigent.harnesses.claude_native.main import claude_catalog_fingerprint
     from omnigent.models import model_catalog_store
@@ -6082,6 +6083,15 @@ async def test_sys_session_send_accepts_non_claude_model_from_claude_code_catalo
     monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_parent_catalog":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_parent_catalog",
+                    "harness": "claude-native",
+                    "model_override": model,
+                },
+            )
         if request.method == "GET" and request.url.path.endswith("/child_sessions"):
             return httpx.Response(200, json={"data": []})
         if request.method == "POST" and request.url.path == "/v1/sessions":
@@ -6101,7 +6111,9 @@ async def test_sys_session_send_accepts_non_claude_model_from_claude_code_catalo
                     {
                         "agent": "worker",
                         "title": "task",
-                        "args": {"input": "do the task", "model": model},
+                        "args": {"input": "do the task"}
+                        if inherited
+                        else {"input": "do the task", "model": model},
                     }
                 ),
                 server_client=server_client,
@@ -6116,7 +6128,10 @@ async def test_sys_session_send_accepts_non_claude_model_from_claude_code_catalo
     if catalog_lists_model:
         assert not output.startswith("Error:"), output
         assert json.loads(output)["status"] == "launching"
-        assert [body["model_override"] for body in create_bodies] == [model]
+        assert [body.get("model_override") for body in create_bodies] == [model]
+    elif inherited:
+        assert json.loads(output)["status"] == "launching", output
+        assert [body.get("model_override") for body in create_bodies] == [None]
     else:
         assert output.startswith("Error:"), output
         assert "only runs Claude models" in output

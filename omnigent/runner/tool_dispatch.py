@@ -2162,7 +2162,9 @@ async def _inherited_parent_model(
         parent_model = validate_model_override(raw_model)
     except ValueError:
         return None
-    if child_harness is not None and _dispatch_model_mismatch(child_harness, parent_model):
+    if child_harness is not None and _dispatch_model_mismatch(
+        child_harness, parent_model, sub_spec
+    ):
         _logger.info(
             "sys_session_send: not inheriting parent model %r for sub-agent %r "
             "(family mismatch with harness %s); child runs its default",
