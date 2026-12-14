@@ -43,6 +43,12 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     parent_session_id: str | None = None
     root_session_id: str | None = None
     inference_config: dict[str, object] | None = None
+    # The session's project MCP disables as ``{harness, server, plugin?}`` entries. Left
+    # out when the server didn't resolve them, which applies no project disables;
+    # ``[]`` means resolved and empty.
+    mcp_project_disabled: list[dict[str, object]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Recorded cost of this session alone, excluding sessions it spawned; a
     # native harness resumes its running cost total from it.
     own_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)

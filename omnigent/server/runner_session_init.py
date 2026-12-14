@@ -26,6 +26,7 @@ from omnigent.errors import (
 )
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.server.project_mcp_disabled import with_mcp_project_disabled
 from omnigent.server.session_instructions import (
     SessionInstructionsRead,
     read_session_init_payload,
@@ -506,7 +507,11 @@ class RunnerSessionInitializer:
                             tunnel_registry=self._registry,
                         )
                 body, instructions_read = await read_session_init_payload(
-                    payload, conversation, store_slots=store_slots
+                    await with_mcp_project_disabled(
+                        payload, conversation, store_slots=store_slots
+                    ),
+                    conversation,
+                    store_slots=store_slots,
                 )
                 session_payload = await with_execution_source(
                     body,
