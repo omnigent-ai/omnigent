@@ -251,5 +251,5 @@ def test_acp_refusal_names_the_acp_choices() -> None:
 def test_acp_turn_flag_always_carries_the_labels_mode(
     labels: dict[str, str] | None, expected: str | None
 ) -> None:
-    """The key is always present, so a client's event data spread before it can't set it."""
-    assert acp_permission_turn_flag(labels) == {"acp_permission_mode": expected}
+    """The server-only key is always present, so client data spread before it can't set it."""
+    assert acp_permission_turn_flag(labels) == {"session_acp_permission_mode": expected}

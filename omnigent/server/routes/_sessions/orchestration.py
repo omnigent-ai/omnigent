@@ -9528,7 +9528,7 @@ async def _forward_event_to_runner(
                 )
 
     from omnigent.native.permission_modes import (
-        ACP_PERMISSION_MODE_TURN_KEY,
+        SERVER_OWNED_ACP_TURN_KEYS,
         acp_permission_turn_flag,
     )
     from omnigent.tools.browser_agent_tools import (
@@ -9536,8 +9536,9 @@ async def _forward_event_to_runner(
         host_chrome_turn_flag,
     )
 
-    # The ACP mode is server-owned: only the session's label sets it.
-    forwarded_data.pop(ACP_PERMISSION_MODE_TURN_KEY, None)
+    # The ACP mode is server-owned: only the session's label sets it, for new and old runners.
+    for key in SERVER_OWNED_ACP_TURN_KEYS:
+        forwarded_data.pop(key, None)
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
     # POST handler expects the harness event shape, not the
