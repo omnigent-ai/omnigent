@@ -7678,12 +7678,15 @@ def import_session_command(
         except httpx.RequestError as exc:
             # A dropped or failed connection is transient: report it as such, not as a
             # stale host.
-            transient = transport_failure_of(exc)
+            raw_exc: BaseException = exc
+            if (transient := transport_failure_of(exc)) is not None:
+                raw_exc = ServerRejectionError(transient)
+                raw_exc.__cause__ = exc  # keeps the httpx error in the diagnostics log
             return _SessionImportResult(
                 sid,
                 "unreachable",
                 message=f"Could not reach the Omnigent server: {exc}",
-                raw_exc=exc if transient is None else ServerRejectionError(transient),
+                raw_exc=raw_exc,
             )
 
         if response.is_error:

@@ -141,7 +141,7 @@ def test_rejection_of_reports_a_failed_connection_as_transient(error: httpx.HTTP
     :param error: The transport failure.
     :returns: None.
     """
-    wrapped = RuntimeError("Could not read the session.")
+    wrapped = click.ClickException("Could not read the session.")
     wrapped.__cause__ = error
 
     rejection = transport_failure_of(wrapped)
@@ -150,7 +150,7 @@ def test_rejection_of_reports_a_failed_connection_as_transient(error: httpx.HTTP
     assert not rejection.banned
     assert rejection.message.startswith(f"Couldn't reach the server ({type(error).__name__}")
     assert rejection.message.endswith("retry shortly.")
-    # A command's own message for the failure keeps its exit code.
+    # A command's own ClickException for the failure keeps its exit code in main().
     assert rejection_of(wrapped) is None
 
 
