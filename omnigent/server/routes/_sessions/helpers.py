@@ -2415,6 +2415,65 @@ def _resolve_harness(*args: Any, **kwargs: Any) -> str | None:
     return _facade._resolve_harness(*args, **kwargs)
 
 
+async def require_session_harness_admitted(
+    request: Any,
+    conv: Conversation,
+    *,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+    agent: Agent | None = None,
+) -> None:
+    """Refuse a launch of *conv*'s harness unless the server's allowlist admits it.
+
+    Call after authorization and before any side effect of starting the
+    session's harness: a runner bind, a live model wake, a runner launch, or a
+    sandbox provision. Checks the session's wrapper label, then its declared
+    harness. An ``auto`` session launches its declared harness until routing
+    picks one, so that harness (not the override) is checked, and routing needs
+    at least one allowed candidate.
+
+    With no allowlist active this returns before reading the agent or the session.
+
+    :param request: The incoming request, which carries the allowlist.
+    :param conv: The session being launched. Its labels and override are used as loaded.
+    :param agent_store: Store used to resolve the session's agent.
+    :param agent_cache: Cache used to load the agent's spec.
+    :param agent: The session's agent row when the caller already holds it.
+    :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) if the harness is not allowed
+        or cannot be determined while an allowlist is active.
+    """
+    from dataclasses import replace
+
+    from omnigent.server.server_config import (
+        filter_allowed_harnesses,
+        require_harness_in_allowlist,
+        require_wrapper_label_allowed,
+        resolve_allowed_harnesses,
+    )
+
+    allowed = resolve_allowed_harnesses(request)
+    if allowed is None:
+        return
+    require_wrapper_label_allowed(allowed, conv.labels)
+    routes_auto = conv.harness_override == "auto"
+    if routes_auto:
+        from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+        if not filter_allowed_harnesses(request, _AUTO_ROUTING_HARNESSES):
+            raise OmnigentError(
+                "No harness allowed on this server is available for auto harness selection",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    launch_harness = await asyncio.to_thread(
+        _resolve_harness,
+        replace(conv, harness_override=None) if routes_auto else conv,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        agent=agent,
+    )
+    require_harness_in_allowlist(allowed, launch_harness)
+
+
 def _resolve_harness_impl(
     conv: Conversation | None,
     *,

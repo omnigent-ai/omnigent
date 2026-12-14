@@ -1305,6 +1305,13 @@ def create_hosts_router(
                 host_id=host_id,
                 host_type="external",
             )
+        # The session may predate the server's harness allowlist, so admit its
+        # declared harness before any host command or binding write.
+        from omnigent.server.routes._sessions.helpers import require_session_harness_admitted
+
+        await require_session_harness_admitted(
+            request, target.conv, agent_store=agent_store, agent_cache=agent_cache
+        )
         if agent_store is not None and agent_cache is not None:
             from omnigent.server.runtime_compatibility import require_session_runtime_support
 

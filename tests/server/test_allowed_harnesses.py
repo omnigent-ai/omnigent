@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from omnigent.host.frames import (
+    HostLaunchRunnerFrame,
+    HostLaunchRunnerResultFrame,
+    HostStatFrame,
+    HostStatResultFrame,
+    decode_host_frame,
+    encode_host_frame,
+)
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import _ensure_default_agents, create_app
@@ -3234,3 +3243,222 @@ async def test_scheduled_create_with_permission_mode_reads_agent_no_more_than_un
     with pytest.raises(_CannotLaunchScheduledFire) as refused:
         await _create_session_resources(deps, task, labels={}, workflow=None)
     assert refused.value.error_code == "harness_not_allowed"
+
+
+def _build_host_app(tmp_path: Path, *, allowed_harnesses: Any) -> Any:
+    """Build the production app with a host store and a managed-sandbox config."""
+    from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.stores.host_store import HostStore
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    return create_app(
+        agent_store=agent_store,
+        conversation_store=conversation_store,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        agent_cache=agent_cache,
+        default_agents_seeded=True,
+        allowed_harnesses=allowed_harnesses,
+        server_config={},
+        host_store=HostStore(db_uri),
+        sandbox_config=parse_sandbox_config(
+            {
+                "provider": "modal",
+                "server_url": "https://managed-test.example.com",
+                "modal": {"image": "docker.io/test/omnigent-host:latest"},
+            }
+        ),
+    )
+
+
+def _take_host_launch_frames(comm: Any) -> list[HostLaunchRunnerFrame]:
+    """Return the runner launch frames sent to the connected host so far, without waiting.
+
+    ``receive_output`` with a timeout cancels the app when it expires, which would drop the
+    tunnel, so this reads the output queue directly. A frame the route sends is enqueued before
+    the route responds, so the queue is complete once the request has returned.
+    """
+    frames: list[HostLaunchRunnerFrame] = []
+    while not comm.output_queue.empty():
+        output = comm.output_queue.get_nowait()
+        if output["type"] == "websocket.send":
+            frame = decode_host_frame(output["text"])
+            if isinstance(frame, HostLaunchRunnerFrame):
+                frames.append(frame)
+    return frames
+
+
+async def _answer_host_launch(comm: Any) -> None:
+    """Answer the host requests a runner launch makes, then acknowledge the launch.
+
+    The route stats the workspace on the host before it launches, so a stat request is
+    answered as an existing directory; the launch frame is answered as launched.
+    """
+    for _ in range(30):
+        output = await comm.receive_output(timeout=10.0)
+        if output["type"] != "websocket.send":
+            continue
+        frame = decode_host_frame(output["text"])
+        if isinstance(frame, HostStatFrame):
+            reply: Any = HostStatResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                exists=True,
+                type="directory",
+                canonical_path=frame.path,
+            )
+        elif isinstance(frame, HostLaunchRunnerFrame):
+            reply = HostLaunchRunnerResultFrame(
+                request_id=frame.request_id,
+                status="launched",
+                runner_id="runner_token_test",
+            )
+        else:
+            continue
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
+        if isinstance(frame, HostLaunchRunnerFrame):
+            return
+    raise AssertionError("the host never received a runner launch frame")
+
+
+async def test_tightened_policy_refuses_runner_launch_and_managed_move_before_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner launch or sandbox move for a session whose harness is now disallowed is refused.
+
+    The session is created while unrestricted, so its harness predates the tightened
+    allowlist. Refusal must come before any host command, sandbox provision, or
+    binding write. With the harness allowed again, both paths reach their launch step.
+    """
+    from omnigent.runtime import get_conversation_store
+    from tests._helpers.polling import poll_until_async
+    from tests.server.helpers import FakeSandboxLauncher, install_fake_modal_launcher
+    from tests.server.integration.test_host_session_binding import _HOST_ID, _connect_host
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_host_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    fake = FakeSandboxLauncher()
+    install_fake_modal_launcher(monkeypatch, fake)
+    comm = await _connect_host(app, app.state.host_registry)
+    store = get_conversation_store()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        created_runner = await client.post(
+            "/v1/sessions", json={"agent_id": agents["polly"], "title": "launch"}
+        )
+        assert created_runner.status_code == 201, created_runner.text
+        runner_sid = created_runner.json()["id"]
+        created_move = await client.post(
+            "/v1/sessions", json={"agent_id": agents["polly"], "title": "move"}
+        )
+        assert created_move.status_code == 201, created_move.text
+        move_sid = created_move.json()["id"]
+        runner_before = store.get_conversation(runner_sid)
+        move_before = store.get_conversation(move_sid)
+        assert runner_before is not None and move_before is not None
+        _take_host_launch_frames(comm)
+
+        state["allowed"] = ["codex"]
+        refused_launch = await client.post(
+            f"/v1/hosts/{_HOST_ID}/runners",
+            json={"session_id": runner_sid, "workspace": "/tmp"},
+        )
+        assert refused_launch.status_code == 400, refused_launch.text
+        assert "claude-sdk" in refused_launch.text
+        assert _take_host_launch_frames(comm) == []
+        runner_after = store.get_conversation(runner_sid)
+        assert runner_after is not None
+        assert runner_after.runner_id == runner_before.runner_id
+        assert runner_after.host_id == runner_before.host_id
+
+        refused_move = await client.post(f"/v1/sessions/{move_sid}/managed-host", json={})
+        assert refused_move.status_code == 400, refused_move.text
+        assert "claude-sdk" in refused_move.text
+        assert fake.provisioned_names == [] and fake.commands == []
+        move_after = store.get_conversation(move_sid)
+        assert move_after is not None
+        assert move_after.host_id is None and move_after.runner_id is None
+
+        # With the harness allowed again, both paths reach their launch step.
+        state["allowed"] = ["claude-sdk", "codex"]
+        answering = asyncio.create_task(_answer_host_launch(comm))
+        allowed_launch = await client.post(
+            f"/v1/hosts/{_HOST_ID}/runners",
+            json={"session_id": runner_sid, "workspace": "/tmp"},
+        )
+        await answering
+        assert allowed_launch.status_code == 200, allowed_launch.text
+        bound = store.get_conversation(runner_sid)
+        assert bound is not None and bound.runner_id is not None
+        assert bound.runner_id.startswith("runner_token_")
+
+        fake.fail_on_host_start = True
+        moved = await client.post(f"/v1/sessions/{move_sid}/managed-host", json={})
+        assert moved.status_code == 202, moved.text
+        launch = app.state.managed_launches.get(move_sid)
+        assert launch is not None
+        await asyncio.wait_for(launch.settled.wait(), timeout=60)
+        await poll_until_async(lambda: bool(fake.provisioned_names), timeout_s=30)
+
+
+async def test_unrestricted_runner_launch_does_no_harness_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no allowlist active, a runner launch performs no harness admission.
+
+    An active allowlist may add at most the one agent-row read the admission needs.
+    """
+    from omnigent.server.routes._sessions import helpers as helpers_module
+    from tests.server.integration.test_host_session_binding import _HOST_ID, _connect_host
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_host_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    comm = await _connect_host(app, app.state.host_registry)
+    admissions: list[str] = []
+    real_resolve = helpers_module._resolve_harness
+
+    def _counting_resolve(conv: Any, **kwargs: Any) -> Any:
+        admissions.append(conv.id)
+        return real_resolve(conv, **kwargs)
+
+    monkeypatch.setattr(helpers_module, "_resolve_harness", _counting_resolve)
+    reads = _count_agent_reads(monkeypatch)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+
+        async def _reads_for_one_launch(title: str) -> int:
+            created = await client.post(
+                "/v1/sessions", json={"agent_id": agents["polly"], "title": title}
+            )
+            assert created.status_code == 201, created.text
+            before = len(reads)
+            answering = asyncio.create_task(_answer_host_launch(comm))
+            launched = await client.post(
+                f"/v1/hosts/{_HOST_ID}/runners",
+                json={"session_id": created.json()["id"], "workspace": "/tmp"},
+            )
+            await answering
+            assert launched.status_code == 200, launched.text
+            return len(reads) - before
+
+        unrestricted = await _reads_for_one_launch("unrestricted")
+        assert admissions == [], "an unrestricted launch must not resolve the harness"
+        state["allowed"] = ["claude-sdk"]
+        restricted = await _reads_for_one_launch("restricted")
+    assert len(admissions) == 1
+    assert restricted - unrestricted <= 1, (unrestricted, restricted)
