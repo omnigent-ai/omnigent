@@ -3399,8 +3399,9 @@ def create_app(
             # inside shutdown_all().
             await _mcp_pool.shutdown_all()
             if space_store is not None:
+                # Off the loop: closing can join threads and close database connections.
                 try:
-                    space_store.close()
+                    await asyncio.to_thread(space_store.close)
                 except Exception:
                     _logger.exception("Space store failed to close at shutdown")
 

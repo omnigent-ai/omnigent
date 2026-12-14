@@ -235,7 +235,9 @@ def _marker_generation(names: Sequence[str]) -> int | None:
     return max(generations) if generations else None
 
 
-# How long any lock waits; past it a writer answers busy and exclusive() yields False.
+# How long each lock waits; past it a writer answers busy and exclusive() yields
+# False. PostgreSQL's lock_timeout applies per lock, so a request blocked on
+# several path locks in turn can wait this long for each.
 _LOCK_WAIT_S = 5
 # SQLSTATE of a lock_timeout expiry on an advisory lock request.
 _LOCK_NOT_AVAILABLE = "55P03"
@@ -561,12 +563,14 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     def close(self) -> None:
         """Stop the read-wave threads and dispose the lock engine the store built.
 
-        An engine or lock coordinator the caller passed in stays the caller's.
+        Blocking: it joins the threads and closes the pool's connections, so
+        call it off any event loop. An engine or lock coordinator the caller
+        passed in stays the caller's.
         """
         with self._executor_lock:
             executor, self._executor = self._executor, None
         if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+            executor.shutdown(wait=True, cancel_futures=True)
         with self._bind_lock:
             engine = self._engine if self._owns_engine else None
             if engine is not None:

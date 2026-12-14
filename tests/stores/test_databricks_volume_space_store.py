@@ -146,14 +146,7 @@ def test_construction_touches_no_storage() -> None:
     assert db_store._engine is None and db_store._coordinator is None
 
 
-def test_close_stops_the_wave_threads_and_disposes_only_an_engine_it_built(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from sqlalchemy import create_engine
-
-    import omnigent.db.utils as db_utils
-
-    # The wave threads stop, and a store still in use after close starts them again.
+def test_close_stops_the_wave_threads_and_a_later_call_starts_them_again() -> None:
     store, _, _ = make_volume_space_store(maintain=False)
     first, second = store.create(ALICE, "Board"), store.create(ALICE, "Report")
     assert store.get_many([first.id, second.id]).keys() == {first.id, second.id}
@@ -161,37 +154,44 @@ def test_close_stops_the_wave_threads_and_disposes_only_an_engine_it_built(
     assert executor is not None
     store.close()
     assert store._executor is None and executor._shutdown
-    assert store.get(first.id) == first
+    assert store.get_many([first.id, second.id]).keys() == {first.id, second.id}
+    store.close()
 
-    # An engine the store built from its database URI is disposed with it.
-    built = create_engine("sqlite://")
-    disposed: list[str] = []
-    monkeypatch.setattr(built, "dispose", lambda: disposed.append("built"))
-    monkeypatch.setattr(db_utils, "create_small_pool_engine", lambda *_a, **_k: built)
-    own = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI,
-        db_uri="postgresql+psycopg://user:pass@example.invalid/omnigent",
-        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
-        maintain=False,
-    )
-    own._lock_source()
-    own.close()
-    assert disposed == ["built"]
-    assert own._engine is None and own._coordinator is None
 
-    # An engine the caller passed in stays open for the caller.
-    given = create_engine("postgresql+psycopg://user:pass@example.invalid/omnigent")
-    monkeypatch.setattr(given, "dispose", lambda: disposed.append("given"))
-    borrowed = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI,
-        engine=given,
-        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
-        maintain=False,
-    )
-    borrowed._lock_source()
-    borrowed.close()
-    assert disposed == ["built"]
-    assert borrowed._engine is given
+def test_close_releases_the_lock_pool_it_built_and_leaves_a_passed_one_open(db_uri: str) -> None:
+    given = _postgres_engine(db_uri)
+    try:
+        # The store builds its own pool from the database URI; closing it
+        # closes that pool's connections.
+        own = volume_module.DatabricksVolumeSpaceStore(
+            VOLUME_URI,
+            db_uri=db_uri,
+            workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
+            maintain=False,
+        )
+        own.create(ALICE, "Board")
+        assert own._engine is not None
+        pool = own._engine.pool
+        assert pool.checkedin() >= 1, "a lock session ran and returned its connection"
+        own.close()
+        assert pool.checkedin() == 0 and own._engine is None
+
+        # A pool the caller passed in keeps its connections and still serves.
+        borrowed = volume_module.DatabricksVolumeSpaceStore(
+            VOLUME_URI,
+            engine=given,
+            workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
+            maintain=False,
+        )
+        borrowed.create(ALICE, "Board")
+        idle = given.pool.checkedin()
+        assert idle >= 1
+        borrowed.close()
+        assert given.pool.checkedin() == idle and borrowed._engine is given
+        with given.connect() as connection:
+            assert connection.exec_driver_sql("select 1").scalar() == 1
+    finally:
+        given.dispose()
 
 
 # ── Files API collisions ───────────────────────────────────
@@ -2415,20 +2415,12 @@ def genuine_note() -> _GenuineNote:
     return _GenuineNote()
 
 
-def test_a_genuine_cleanup_note_passes_both_checks(genuine_note: _GenuineNote) -> None:
-    note = genuine_note
-    assert volume_module._plan_well_formed(note.plan)
-    assert note.store._note_paths_bound(note.plan)
-    assert note.store._note_paths_bound({**note.plan, "frontier": [f"{note.doomed}/sub"]})
-    user_note = {"kind": "user", "key": "0" * 32, "generation": 0, "doomed": note.doomed}
-    assert volume_module._plan_well_formed(user_note)
-
-
 # A note's field types are checked before any field is used, and its
 # identity before its commit record is read.
 @pytest.mark.parametrize(
     "change",
     [
+        {},
         {"parts": 7},
         {"parts": [1]},
         {"frontier": 7},
@@ -2449,6 +2441,7 @@ def test_a_genuine_cleanup_note_passes_both_checks(genuine_note: _GenuineNote) -
         {"scope": "users/not-a-key"},
     ],
     ids=[
+        "genuine",
         "parts-not-a-list",
         "part-not-a-string",
         "frontier-not-a-list",
@@ -2472,17 +2465,20 @@ def test_a_genuine_cleanup_note_passes_both_checks(genuine_note: _GenuineNote) -
 def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched(
     genuine_note: _GenuineNote, change: dict
 ) -> None:
-    assert not volume_module._plan_well_formed({**genuine_note.plan, **change})
+    # The genuine note itself is the case with no change, and it passes.
+    assert volume_module._plan_well_formed({**genuine_note.plan, **change}) is (change == {})
 
 
 @pytest.mark.parametrize(
-    "key", ["../x", "A" * 32, "0" * 31, 7], ids=["path", "uppercase", "short", "not-a-string"]
+    "key",
+    ["0" * 32, "../x", "A" * 32, "0" * 31, 7],
+    ids=["well-formed", "path", "uppercase", "short", "not-a-string"],
 )
-def test_a_user_cleanup_note_with_a_malformed_key_is_refused(
+def test_a_user_cleanup_note_needs_a_well_formed_key(
     genuine_note: _GenuineNote, key: object
 ) -> None:
     user_note = {"kind": "user", "key": key, "generation": 0, "doomed": genuine_note.doomed}
-    assert not volume_module._plan_well_formed(user_note)
+    assert volume_module._plan_well_formed(user_note) is (key == "0" * 32)
 
 
 # The doomed root and frontier must be exactly what the note's own deletion
@@ -2491,6 +2487,8 @@ def test_a_user_cleanup_note_with_a_malformed_key_is_refused(
 @pytest.mark.parametrize(
     "change",
     [
+        lambda n: {},
+        lambda n: {"frontier": [f"{n.doomed}/sub"]},
         lambda n: {"doomed": n.elsewhere},
         lambda n: {"doomed": f"{n.data}/olx"},
         lambda n: {"doomed": f"{n.data}/old.g1"},
@@ -2502,6 +2500,8 @@ def test_a_user_cleanup_note_with_a_malformed_key_is_refused(
         lambda n: {"frontier": [f"{n.doomed}x"]},
     ],
     ids=[
+        "genuine",
+        "frontier-inside-its-own-tree",
         "another-scopes-tree",
         "same-length-sibling",
         "live-generation",
@@ -2513,11 +2513,13 @@ def test_a_user_cleanup_note_with_a_malformed_key_is_refused(
         "frontier-sibling-sharing-the-text-prefix",
     ],
 )
-def test_a_cleanup_note_naming_anything_but_its_own_tree_is_refused(
+def test_a_cleanup_note_is_bound_to_exactly_its_own_tree(
     genuine_note: _GenuineNote, change: Callable[[_GenuineNote], dict]
 ) -> None:
     note = genuine_note
-    assert not note.store._note_paths_bound({**note.plan, **change(note)})
+    altered = change(note)
+    within = altered == {} or altered.get("frontier") == [f"{note.doomed}/sub"]
+    assert note.store._note_paths_bound({**note.plan, **altered}) is within
 
 
 def test_a_partway_create_failure_leaves_no_visible_space() -> None:

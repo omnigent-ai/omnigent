@@ -264,7 +264,7 @@ to disappear physically after it is already gone logically (a cleanup note
 the store cannot validate moves to `.trash-kept/` in the volume, bytes intact,
 for an operator to inspect); each uncached
 store operation costs a Files API round trip (roughly 200 ms); and a writer
-can wait up to 5 s for a deletion's lock. A rule-index rebuild retires a
+can wait up to 5 s for each lock a deletion holds on its path. A rule-index rebuild retires a
 fixed window of four older generations by number, so its work never grows
 with the index; generations further below and pre-generation folders are not
 cleaned on rebuild — lookups never read them, and the space's deletion
@@ -292,8 +292,10 @@ further one waits up to 15 s for a connection, then answers busy.
 
 Writers hold their path's locks shared and deletions hold them exclusive;
 each file or directory operation releases its locks when it ends, and a
-record write keeps only its record lock throughout. A wait past 5 s answers
-a retryable 503 with `Retry-After: 1`. Reads take no locks: a deletion
+record write keeps only its record lock throughout. A wait past 5 s on any
+one lock answers a retryable 503 with `Retry-After: 1`; PostgreSQL times each
+lock separately, so a request blocked on several path segments in turn can
+wait 5 s for each. Reads take no locks: a deletion
 commits by creating a generation marker, which every read consults first.
 Advisory locks are not a fence: if a lock session drops mid-operation (a
 database failover, say), its locks release while that operation's Files API

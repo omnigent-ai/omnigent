@@ -54,7 +54,9 @@ def case(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[SpaceStoreC
     """
     if request.param == "local":
         store = LocalSpaceStore(str(tmp_path / "spaces"))
-        yield SpaceStoreCase(kind="local", store=store, root=tmp_path / "spaces")
+        local = SpaceStoreCase(kind="local", store=store, root=tmp_path / "spaces")
+        yield local
+        local.close()
         return
     # The Databricks extra and a test database are needed only for the volume
     # cases; local cases collect and run without either.
@@ -65,13 +67,15 @@ def case(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[SpaceStoreC
 
     store, files, coordinator = make_volume_space_store(db_uri=lock_db)
     engine = coordinator if isinstance(coordinator, Engine) else None
-    yield SpaceStoreCase(
+    volume = SpaceStoreCase(
         kind="volume",
         store=store,
         fake=files,
         locks=None if engine is not None else coordinator,
         engine=engine,
     )
+    yield volume
+    volume.close()
     if engine is not None:
         engine.dispose()
 

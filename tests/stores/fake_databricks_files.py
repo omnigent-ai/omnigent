@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -562,6 +562,8 @@ class SpaceStoreCase:
     # The Postgres engine behind the store's real advisory locks, when the test
     # database is one; the case's teardown disposes it.
     engine: object | None = None
+    # Stores :meth:`reopen` handed out, closed with the case.
+    reopened: list[SpaceStore] = field(default_factory=list)
 
     def reopen(self) -> SpaceStore:
         """A second store over the same storage, as another process."""
@@ -574,17 +576,21 @@ class SpaceStoreCase:
         )
 
         assert self.fake is not None
-        if self.locks is not None:
-            return _VolumeSpaceStore(
-                VOLUME_URI,
-                lock_coordinator=self.locks,
-                workspace_client=FakeWorkspaceClient(self.fake),
-            )
-        return _VolumeSpaceStore(
-            VOLUME_URI,
-            engine=self.engine,
-            workspace_client=FakeWorkspaceClient(self.fake),
+        coordination: dict[str, object] = (
+            {"lock_coordinator": self.locks} if self.locks is not None else {"engine": self.engine}
         )
+        store = _VolumeSpaceStore(
+            VOLUME_URI,
+            workspace_client=FakeWorkspaceClient(self.fake),
+            **coordination,  # type: ignore[arg-type]
+        )
+        self.reopened.append(store)
+        return store
+
+    def close(self) -> None:
+        """Close the case's store and every store reopened from it."""
+        for store in (self.store, *self.reopened):
+            store.close()
 
     def write_raw(self, path: str, data: bytes, *, last_modified_ms: int | None = None) -> None:
         """Place raw bytes at a storage path, as a stopped writer or corruption."""

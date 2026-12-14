@@ -339,6 +339,13 @@ class Fixture:
         self.store = store
         self.layout = layout
         self.access = GrantedAccess(store)
+        # Stores :meth:`second_store` handed out, closed with the fixture.
+        self._second_stores: list[SpaceStore] = []
+
+    def close(self) -> None:
+        """Close the fixture's store and every second store it opened."""
+        for store in (self.store, *self._second_stores):
+            store.close()
 
     def service(self, user: int = 1, sessions: SessionStateReader | None = None) -> SpaceService:
         return SpaceService(self.store, self.access, SpaceViewer(person(user)), sessions)
@@ -388,11 +395,13 @@ class Fixture:
             if self.layout.engine is not None
             else {"lock_coordinator": self.layout.locks}
         )
-        return DatabricksVolumeSpaceStore(
+        store = DatabricksVolumeSpaceStore(
             VOLUME_URI,
             workspace_client=FakeWorkspaceClient(self.layout.fake),
             **coordination,  # type: ignore[arg-type]
         )
+        self._second_stores.append(store)
+        return store
 
 
 @pytest.fixture
@@ -426,7 +435,9 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
                 VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
             )
             layout = StoreLayout(fake=files, locks=locks)
-    yield Fixture(store, layout)
+    fixture = Fixture(store, layout)
+    yield fixture
+    fixture.close()
     if layout.engine is not None:
         layout.engine.dispose()
 

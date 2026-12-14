@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -178,23 +180,67 @@ async def test_a_disabled_server_hides_every_route_before_reading_the_body(
     assert not list((stores.root / "spaces").glob("*"))
 
 
-class _ClosingStore(LocalSpaceStore):
-    """A local store that records the server closing it."""
+class _HeldDisposal:
+    """A lock pool that takes a while to close, as a slow database does.
 
-    closed = 0
+    Closing waits for the event loop to tick three more times, so it ends
+    promptly only when the server closes the store off the loop.
+    """
 
-    def close(self) -> None:
-        self.closed += 1
+    def __init__(self) -> None:
+        self.ticks = 0
+        self.loop_ran_while_closing: bool | None = None
+
+    def dispose(self) -> None:
+        wanted = self.ticks + 3
+        deadline = time.monotonic() + 5
+        while self.ticks < wanted and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.loop_ran_while_closing = self.ticks >= wanted
 
 
-async def test_the_server_closes_its_space_store_at_shutdown(
-    runtime_init: None, stores: SimpleNamespace, tmp_path: Path
+async def test_the_server_closes_its_space_store_at_shutdown_off_the_loop(
+    runtime_init: None,
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = _ClosingStore(str(tmp_path / "closing"))
+    from sqlalchemy import create_engine
+
+    import omnigent.db.utils as db_utils
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    from tests.stores.fake_databricks_files import FakeDatabricksFiles, FakeWorkspaceClient
+
+    held = _HeldDisposal()
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(engine, "dispose", held.dispose)
+    monkeypatch.setattr(db_utils, "create_small_pool_engine", lambda *_a, **_k: engine)
+    store = DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        db_uri="postgresql+psycopg://user:pass@example.invalid/omnigent",
+        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
+        maintain=False,
+    )
     app = _app(SimpleNamespace(**{**vars(stores), "spaces": store}), tmp_path)
-    async with app.router.lifespan_context(app):
-        assert store.closed == 0
-    assert store.closed == 1
+
+    async def tick() -> None:
+        while True:
+            held.ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.create_task(tick())
+    try:
+        async with app.router.lifespan_context(app):
+            # The store opens both resources it owns: the lock engine and the read threads.
+            store._lock_source()
+            assert store.get_many(["a" * 32, "b" * 32]) == {}
+            executor = store._executor
+            assert executor is not None
+    finally:
+        ticker.cancel()
+    assert held.loop_ran_while_closing is True, "the store closed on the event loop"
+    assert executor._shutdown and store._executor is None
+    assert store._engine is None
 
 
 async def test_a_volume_store_does_no_work_while_spaces_is_off(
