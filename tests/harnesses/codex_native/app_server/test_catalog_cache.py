@@ -410,6 +410,15 @@ def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
     assert [
         row.get("isDefault") for row in mark_launch_default(same_key, "SYSTEM.AI.GLM-5-3")
     ] == [None, True]
+    # Fold-before-leaf: a comparable alias listed second outranks a
+    # custom-qualified leaf match listed first.
+    leaf_first: list[dict[str, object]] = [
+        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"},
+        {"id": "databricks-glm-5-3", "model": "databricks-glm-5-3"},
+    ]
+    assert [
+        row.get("isDefault") for row in mark_launch_default(leaf_first, "system.ai.glm-5-3")
+    ] == [None, True]
     # A route-spelled pin still marks the only row naming that model.
     leafed: list[dict[str, object]] = [
         {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}

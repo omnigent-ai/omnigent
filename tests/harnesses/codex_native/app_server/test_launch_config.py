@@ -606,41 +606,62 @@ def test_build_codex_native_server_pins_a_profile_resolved_custom_catalog_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A custom-catalog service stays itself from discovery to the launch pin.
+    A custom-catalog service stays itself from its cached listing to the pin.
 
-    A workspace that serves the model under a full Unity Catalog name
-    resolves the route-spelled pick onto that id through the real
-    materialization chain, and the pin keeps the resolved spelling:
-    translating it onto the route would send the side-chat fork and every
-    config reader to a different service than the one the profile resolved.
+    Live discovery is not broadened for custom-qualified ids; they enter
+    through the existing cached-state fallback, which this test feeds
+    directly. Only the credential boundary (no live workspace, so the
+    listing falls back) and the state/config files are controlled — the
+    listing, its fallback, the ordering, the resolution and the pin all
+    run real. The route-spelled pick pins the resolved custom-catalog
+    spelling: translating it onto the route would send the side-chat fork
+    and every config reader to a different service than the one the
+    profile resolved.
     """
-    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.onboarding import ucode_state
 
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server._find_codex_cli",
         lambda: sys.executable,
     )
-    # The materialization itself runs real; only the pieces that would need a
-    # live workspace are faked: the profile's host, its gateway config, and
-    # the workspace's model listing (the seam just above
-    # ``_resolve_databricks_codex_model``/``select_servable_model``, which
-    # both run for real on the faked ids).
-    monkeypatch.setattr(
-        codex_native_app_server,
-        "_databricks_gateway_host",
-        lambda profile: "https://ws.example",
-    )
-    monkeypatch.setattr(
-        codex_native_app_server,
-        "_databricks_codex_gateway",
-        lambda host, profile: ("https://gw.example", "auth-command", None, None),
-    )
-    monkeypatch.setattr(
-        codex_native_app_server,
-        "_databricks_servable_codex_models",
-        lambda host, profile: codex_native_app_server.DatabricksCodexModelListing(
-            ids=("my_catalog.default.glm-5-2",)
+    # The profile's host comes from an isolated config file.
+    config = tmp_path / "databrickscfg"
+    config.write_text("[oss]\nhost = https://ws.example\n", encoding="utf-8")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config))
+    # ucode's cached state: the workspace's codex listing (carrying the
+    # custom-qualified id, as a cached copy of a custom-catalog listing)
+    # and its codex gateway entry, which the real gateway reader picks up.
+    state_dir = tmp_path / "ucode"
+    state_dir.mkdir()
+    state = state_dir / "state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "workspaces": {
+                    "https://ws.example": {
+                        "codex_models": ["my_catalog.default.glm-5-2"],
+                        "agents": {
+                            "codex": {
+                                "base_url": "https://gw.example",
+                                "auth_command": "auth-command",
+                            }
+                        },
+                    }
+                }
+            }
         ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ucode_state, "_STATE_PATH", state)
+
+    def _no_credentials(profile: str) -> object:
+        raise RuntimeError("no live workspace in tests")
+
+    # Live discovery fails at the credential boundary, so the listing comes
+    # from the cached state above.
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        _no_credentials,
     )
 
     app_server = build_codex_native_server(

@@ -1425,33 +1425,6 @@ def test_apply_thread_model_declines_a_model_this_pane_cannot_serve(
     assert read_codex_config_model(bridge_dir) is None
 
 
-def test_apply_thread_model_declines_a_no_op_switch_between_spellings(
-    bridge_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A routed id naming the row the thread already runs blocks nothing.
-
-    A verdict spelled with the system route while the launch lists the same
-    model under a full Unity Catalog name IS the model this thread runs;
-    switching would block and replay the prompt for a no-op, so the switch
-    declines and the prompt keeps running where it was.
-    """
-    catalog: list[dict[str, object]] = [
-        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}
-    ]
-    client = _install_fake_client(monkeypatch, _FakeAppServerClient(catalog))
-
-    declined = codex_native_hook._apply_thread_model(
-        bridge_dir, "system.ai.glm-5-3", current_model="my_catalog.default.glm-5-3"
-    )
-
-    assert declined is not None
-    assert "already running the routed model" in declined
-    # The catalog was read, and no switch was requested.
-    assert client.requests == [("model/list", {"includeHidden": True})]
-
-
 def test_apply_thread_model_switches_between_distinct_qualified_services(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,

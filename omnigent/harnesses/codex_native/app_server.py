@@ -842,14 +842,12 @@ def _materialize_codex_profile_for_start(
 def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object] | None:
     """Return the catalog entry naming *model*, across both Codex schemas.
 
-    An entry spelled exactly like *model* (case-insensitively) wins over a
-    folded alias, so a catalog listing one model under two spellings lends
-    the entry the running spelling declares — its own ladder or upgrade.
-    Ties below the exact match resolve in fold order — the prefix/dot fold
-    first, then the catalog-leaf fold for ids a workspace lists under a
-    full Unity Catalog name. The leaf tier never matches two
-    differently-qualified ids against each other, so a model the catalog
-    does not carry lends no other service's ladder.
+    Row selection prefers an exact spelling, then a comparable spelling,
+    then a leaf match unless both ids are qualified
+    (:func:`omnigent.models.codex_model_vocabulary.select_model_row`), so a
+    catalog listing one model under two spellings lends the entry the
+    running spelling declares — its own ladder or upgrade — and a model
+    the catalog does not carry lends no other service's ladder.
     """
     if isinstance(catalog, dict):
         models = catalog.get("models")
@@ -857,36 +855,23 @@ def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object]
         models = catalog
     if not isinstance(models, list):
         return None
-    from omnigent.models.codex_model_vocabulary import (
-        catalog_leaf_model_id,
-        comparable_model_id,
-        is_catalog_qualified,
-    )
+    from omnigent.models.codex_model_vocabulary import select_model_row
 
-    model_key = comparable_model_id(model)
-    leaf = catalog_leaf_model_id(model)
-    exact = model.strip().lower()
-    model_qualified = is_catalog_qualified(model)
-    folded: dict[str, object] | None = None
-    leafed: dict[str, object] | None = None
-    for entry in models:
-        if not isinstance(entry, dict):
-            continue
-        names = (entry.get("slug"), entry.get("id"), entry.get("model"))
-        for name in names:
-            if not isinstance(name, str):
-                continue
-            if name.strip().lower() == exact:
-                return entry
-            if folded is None and comparable_model_id(name) == model_key:
-                folded = entry
-            if (
-                leafed is None
-                and catalog_leaf_model_id(name) == leaf
-                and not (model_qualified and is_catalog_qualified(name))
-            ):
-                leafed = entry
-    return folded if folded is not None else leafed
+    return select_model_row(
+        model,
+        (
+            (
+                (
+                    name
+                    for name in (entry.get("slug"), entry.get("id"), entry.get("model"))
+                    if isinstance(name, str)
+                ),
+                entry,
+            )
+            for entry in models
+            if isinstance(entry, dict)
+        ),
+    )
 
 
 def _codex_model_upgrade_target(catalog: object, model: str) -> str | None:
@@ -2077,72 +2062,48 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     """
     Reduce ``model/list`` rows to exactly one ``isDefault`` marker.
 
-    The launch-pinned model wins when a row names it (either spelling), and
-    a row spelled exactly like the pin wins over a folded alias — one model
-    listed under two spellings must mark the row the configuration selected.
-    The leaf tier never matches a differently-qualified pinned service onto
-    another catalog's row. A pinned model no visible row names (a hidden
-    configured default is explicitly supported) marks NO default: crowning
-    a different visible model would let the launch path pin a model the
-    configuration never selected. Without a pin, keep Codex's own first
-    default: that is the model an unpinned Codex launch runs. Rows are
-    otherwise verbatim.
+    The launch-pinned model wins when a row names it, preferring an exact
+    spelling, then a comparable spelling, then a leaf match unless both ids
+    are qualified
+    (:func:`omnigent.models.codex_model_vocabulary.select_model_row`). A
+    pinned model no visible row names (a hidden configured default is
+    explicitly supported) marks NO default: crowning a different visible
+    model would let the launch path pin a model the configuration never
+    selected. Without a pin, keep Codex's own first default: that is the
+    model an unpinned Codex launch runs. Rows are otherwise verbatim.
 
     :param rows: Raw ``model/list`` rows.
     :param pinned_model: The model the session runs, or ``None``.
     :returns: The rows with a single default marked.
     """
-    from omnigent.models.codex_model_vocabulary import (
-        catalog_leaf_model_id,
-        comparable_model_id,
-        is_catalog_qualified,
-    )
+    from omnigent.models.codex_model_vocabulary import select_model_row
 
-    codex_default_index: int | None = None
-    pinned_index: int | None = None
-    pinned_exact_index: int | None = None
-    pinned_leaf_index: int | None = None
-    pinned_key = comparable_model_id(pinned_model) if pinned_model else None
-    pinned_exact = pinned_model.strip().lower() if pinned_model else None
-    pinned_leaf = catalog_leaf_model_id(pinned_model) if pinned_model else None
-    pinned_qualified = is_catalog_qualified(pinned_model) if pinned_model else False
-    marked: list[_JsonObject] = []
-    for index, row in enumerate(rows):
-        cleaned = {key: value for key, value in row.items() if key != "isDefault"}
-        marked.append(cleaned)
-        if codex_default_index is None and row.get("isDefault") is True:
-            codex_default_index = index
-        for spelling in (row.get("id"), row.get("model")):
-            if not isinstance(spelling, str):
-                continue
-            if (
-                pinned_exact_index is None
-                and pinned_exact is not None
-                and spelling.strip().lower() == pinned_exact
-            ):
-                pinned_exact_index = index
-            if pinned_index is None and pinned_key is not None:
-                if comparable_model_id(spelling) == pinned_key:
-                    pinned_index = index
-            if pinned_leaf_index is None and pinned_leaf is not None:
-                if catalog_leaf_model_id(spelling) == pinned_leaf and not (
-                    pinned_qualified and is_catalog_qualified(spelling)
-                ):
-                    pinned_leaf_index = index
-    if pinned_key is not None:
+    default_index: int | None
+    if pinned_model:
         # The effective model is authoritative even when hidden from the
         # visible rows; never substitute a model the config did not select.
-        # An exactly-spelled row outranks the first folded alias, which in
-        # turn outranks the first catalog-leaf match.
-        default_index = (
-            pinned_exact_index
-            if pinned_exact_index is not None
-            else pinned_index
-            if pinned_index is not None
-            else pinned_leaf_index
+        default_index = select_model_row(
+            pinned_model,
+            (
+                (
+                    (
+                        spelling
+                        for spelling in (row.get("id"), row.get("model"))
+                        if isinstance(spelling, str)
+                    ),
+                    index,
+                )
+                for index, row in enumerate(rows)
+            ),
         )
     else:
-        default_index = codex_default_index
+        default_index = next(
+            (index for index, row in enumerate(rows) if row.get("isDefault") is True),
+            None,
+        )
+    marked: list[_JsonObject] = [
+        {key: value for key, value in row.items() if key != "isDefault"} for row in rows
+    ]
     if default_index is not None:
         marked[default_index]["isDefault"] = True
     return marked

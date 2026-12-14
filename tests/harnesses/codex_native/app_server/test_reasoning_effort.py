@@ -144,6 +144,23 @@ def test_effort_uses_the_entry_spelled_like_the_running_model() -> None:
     assert app_server.clamp_codex_effort_for_model("xhigh", "SYSTEM.AI.GLM-5-3", same_key) == (
         "high"
     )
+    # Fold-before-leaf: a comparable entry listed second outranks a
+    # custom-qualified leaf match listed first.
+    leaf_first = [
+        {
+            "id": "my_catalog.default.glm-5-3",
+            "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
+        },
+        {
+            "id": "databricks-glm-5-3",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": value} for value in ("low", "medium", "high")
+            ],
+        },
+    ]
+    assert app_server.clamp_codex_effort_for_model("xhigh", "system.ai.glm-5-3", leaf_first) == (
+        "high"
+    )
     # A route-spelled pick against a custom-only catalog borrows that entry's
     # ladder through the leaf fallback.
     custom_only = [

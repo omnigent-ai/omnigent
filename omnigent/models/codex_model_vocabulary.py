@@ -47,8 +47,8 @@ Stdlib-only so hook subprocesses can import it on the spawn/routing paths.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
-from typing import Any
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Any, TypeVar
 
 #: Catalog prefixes stripped before comparing ids. Same list as
 #: :data:`omnigent.models.claude_model_vocabulary._CATALOG_PREFIXES`, and equal to
@@ -231,6 +231,60 @@ def clamp_spawn_effort(effort: str | None, model: str | None) -> str | None:
     return EXTENDED_MODEL_DEFAULT_EFFORT.get(bare, effort)
 
 
+_T = TypeVar("_T")
+
+
+def select_model_row(
+    model: str,
+    candidates: Iterable[tuple[Iterable[str], _T]],
+) -> _T | None:
+    """Pick the listed row that names *model*, in three preference tiers.
+
+    An exact (case-insensitive) spelling match outranks every folded alias,
+    so a request naming one of two listed spellings of the same model
+    selects the row it named, whichever order the list carries. Below that,
+    the prefix/dot fold (:func:`comparable_model_id`) outranks the
+    catalog-leaf fold (:func:`catalog_leaf_model_id`), so a same-service
+    alias beats a different-catalog leaf match. The leaf tier never
+    matches two differently-qualified ids against each other
+    (:func:`is_catalog_qualified`): a request naming a service the list
+    does not carry selects nothing rather than another catalog's row.
+
+    :param model: The requested id, in any spelling.
+    :param candidates: ``(spellings, result)`` pairs, one per listed row:
+        *spellings* are the ids that row is known by (non-string and blank
+        spellings are skipped), and *result* is what the caller receives
+        when that row is selected.
+    :returns: The selected row's *result* — the first exact match, else the
+        first comparable match, else the first allowed leaf match — or
+        ``None`` when no row names the model in any tier (an empty list
+        included), or *model* is not a non-blank string.
+    """
+    if not isinstance(model, str) or not model.strip():
+        return None
+    exact = model.strip().lower()
+    target = comparable_model_id(model)
+    leaf = catalog_leaf_model_id(model)
+    qualified = is_catalog_qualified(model)
+    folded: _T | None = None
+    leafed: _T | None = None
+    for spellings, result in candidates:
+        for spelling in spellings:
+            if not isinstance(spelling, str) or not spelling.strip():
+                continue
+            if spelling.strip().lower() == exact:
+                return result
+            if folded is None and comparable_model_id(spelling) == target:
+                folded = result
+            if (
+                leafed is None
+                and catalog_leaf_model_id(spelling) == leaf
+                and not (qualified and is_catalog_qualified(spelling))
+            ):
+                leafed = result
+    return folded if folded is not None else leafed
+
+
 def codex_reachable_model_slug(
     model: str,
     options: Iterable[Mapping[str, Any]],  # type: ignore[explicit-any]  # raw model/list rows
@@ -246,46 +300,22 @@ def codex_reachable_model_slug(
     :param options: Raw ``model/list`` rows, e.g.
         ``[{"id": "gpt-5.6-luna", "model": "gpt-5.6-luna"}]``.
     :returns: The matching row's ``id``, or ``None`` when no row names the
-        same model (an empty catalog included). A row spelled exactly like
-        *model* (case-insensitively) wins over a folded alias, so a pick
-        naming one of two listed spellings of the same model launches on
-        the row it named, whichever order the list carries. Ties below the
-        exact match resolve in fold order — the prefix/dot fold first, then
-        the catalog-leaf fold — so a same-service alias still beats a
-        different-catalog leaf match. The leaf tier never matches two
-        differently-qualified ids against each other
-        (:func:`is_catalog_qualified`): a pick naming a service the list
-        does not carry is a decline, not a substitute.
+        same model (an empty catalog included). Row selection prefers an
+        exact spelling, then a comparable spelling, then a leaf match
+        unless both ids are qualified (:func:`select_model_row`).
     """
-    if not isinstance(model, str) or not model.strip():
-        return None
-    pick = model.strip()
-    exact = pick.lower()
-    target = comparable_model_id(pick)
-    leaf = catalog_leaf_model_id(pick)
-    pick_qualified = is_catalog_qualified(pick)
-    folded: str | None = None
-    leafed: str | None = None
-    for option in options:
-        if not isinstance(option, Mapping):
-            continue
-        slug = option.get("id")
-        if not isinstance(slug, str) or not slug.strip():
-            continue
-        # ``model`` is the servable id behind the row when codex reports one
-        # separately from its own slug; matching either side keeps the
-        # translation working whichever spelling the deployment lists.
-        for spelling in (slug, option.get("model")):
-            if not isinstance(spelling, str):
+
+    def _rows() -> Iterator[tuple[Iterator[str], str]]:
+        for option in options:
+            if not isinstance(option, Mapping):
                 continue
-            if spelling.strip().lower() == exact:
-                return slug.strip()
-            if folded is None and comparable_model_id(spelling) == target:
-                folded = slug.strip()
-            if (
-                leafed is None
-                and catalog_leaf_model_id(spelling) == leaf
-                and not (pick_qualified and is_catalog_qualified(spelling))
-            ):
-                leafed = slug.strip()
-    return folded if folded is not None else leafed
+            slug = option.get("id")
+            if not isinstance(slug, str) or not slug.strip():
+                continue
+            # ``model`` is the servable id behind the row when codex reports one
+            # separately from its own slug; matching either side keeps the
+            # translation working whichever spelling the deployment lists.
+            spellings = (s for s in (slug, option.get("model")) if isinstance(s, str))
+            yield spellings, slug.strip()
+
+    return select_model_row(model, _rows())

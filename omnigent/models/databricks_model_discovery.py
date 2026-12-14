@@ -549,44 +549,20 @@ def select_servable_model(requested: str, servable: Iterable[str]) -> str | None
     Compared on the bare id with codex's dotted versions folded, so a request
     naming the legacy ``databricks-`` spelling or a codex slug resolves to the
     ``system.ai.`` id serving that same model — only the served spelling is
-    routable.
+    routable. Row selection prefers an exact spelling, then a comparable
+    spelling, then a leaf match unless both ids are qualified
+    (:func:`omnigent.models.codex_model_vocabulary.select_model_row`), so an
+    explicitly selected service is never swapped for a differently-spelled
+    sibling, and a request naming a service the workspace does not serve
+    passes through for the caller to decline.
 
     :param requested: Model id in any vocabulary, e.g.
         ``"databricks-gpt-5-6-luna"`` or ``"gpt-5.6-luna"``.
     :param servable: Ids the workspace serves, e.g. the result of
         :func:`discover_databricks_codex_models`.
     :returns: The servable id for *requested*, or ``None`` when the workspace
-        serves no such model. A served id spelled exactly like *requested*
-        (case-insensitively) wins over a folded alias, so an explicitly
-        selected service is never swapped for a differently-spelled sibling.
-        Ties below the exact match resolve in fold order — the prefix/dot
-        fold first, then the catalog-leaf fold for ids a workspace lists
-        under a full Unity Catalog name. The leaf tier never matches two
-        differently-qualified ids against each other, so a request naming
-        a service the workspace does not serve passes through for the
-        caller to decline.
+        serves no such model.
     """
-    from omnigent.models.codex_model_vocabulary import (
-        catalog_leaf_model_id,
-        comparable_model_id,
-        is_catalog_qualified,
-    )
+    from omnigent.models.codex_model_vocabulary import select_model_row
 
-    wanted = comparable_model_id(requested)
-    leaf = catalog_leaf_model_id(requested)
-    exact = requested.strip().lower()
-    requested_qualified = is_catalog_qualified(requested)
-    folded: str | None = None
-    leafed: str | None = None
-    for model_id in servable:
-        if model_id.strip().lower() == exact:
-            return model_id
-        if folded is None and comparable_model_id(model_id) == wanted:
-            folded = model_id
-        if (
-            leafed is None
-            and catalog_leaf_model_id(model_id) == leaf
-            and not (requested_qualified and is_catalog_qualified(model_id))
-        ):
-            leafed = model_id
-    return folded if folded is not None else leafed
+    return select_model_row(requested, (((model_id,), model_id) for model_id in servable))
