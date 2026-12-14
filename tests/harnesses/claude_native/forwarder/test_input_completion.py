@@ -1,6 +1,8 @@
 """Candidate Claude Stops retain caps until an exact next-input receipt."""
 
 import json
+import os
+import threading
 
 import pytest
 
@@ -253,3 +255,61 @@ async def test_an_armed_observer_keeps_the_existing_forwarder_wire_payload(tmp_p
             disarm("wire-session")
     assert bodies[0] == bodies[1]
     assert "native_input_receipt" not in bodies[1]["data"]
+
+
+def _user_line(text):
+    return json.dumps(
+        {
+            "type": "user",
+            "uuid": text,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        }
+    )
+
+
+@pytest.mark.parametrize("method", ["receipt", "acknowledge"])
+@pytest.mark.parametrize("swap", ["symlink", "fifo"])
+def test_a_sandboxed_transcript_swapped_after_its_stop_is_not_read_outside_the_root(
+    tmp_path, method, swap, monkeypatch
+):
+    """A transcript swapped for a link or FIFO after its Stop is never read on the host."""
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    root_folder = tmp_path / "projects" / "-workspace"
+    root_folder.mkdir(parents=True)
+    bridge_dir = bridge.bridge_dir_for_bridge_id("conv_swapped_transcript")
+    bridge.set_sandboxed_transcript_root(bridge_dir, root_folder)
+    # The pinned root the host reads through, as a sandboxed session's record yields it.
+    root = bridge.sandboxed_transcript_root(bridge_dir)
+    transcript = root_folder / "session.jsonl"
+    transcript.write_text(_user_line("legit") + "\n", encoding="utf-8")
+    boundaries = ClaudeInputBoundaries()
+    legit = boundaries.candidate(str(transcript), 0, root)
+    # Sanity: the legitimate transcript is readable through the root before the swap.
+    assert legit["first_main_kind"] == "input"
+    transcript.unlink()
+    if swap == "symlink":
+        outside = tmp_path / "outside.jsonl"
+        outside.write_text(_user_line("host-only") + "\n", encoding="utf-8")
+        transcript.symlink_to(outside)
+    else:
+        os.mkfifo(transcript)
+
+    outcome = {}
+
+    def run():
+        if method == "receipt":
+            outcome["boundaries"] = boundaries.receipt(str(transcript), 0, root)["boundaries"]
+        else:
+            boundaries.acknowledge(str(transcript), 10**6, root)
+            outcome["boundaries"] = boundaries.receipt(str(transcript), 0, root)["boundaries"]
+
+    # A FIFO open blocks on the base code, so the read runs on a thread with a deadline.
+    reader = threading.Thread(target=run, daemon=True)
+    reader.start()
+    reader.join(timeout=5)
+    assert not reader.is_alive(), "reading a swapped transcript blocked the forwarder"
+    if method == "receipt":
+        assert all("first_main_kind" not in entry for entry in outcome["boundaries"])
+    else:
+        # The host-only user line must not discard the candidate's anchor.
+        assert len(outcome["boundaries"]) == 1

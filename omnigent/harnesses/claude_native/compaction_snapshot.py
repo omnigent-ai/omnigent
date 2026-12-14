@@ -67,15 +67,23 @@ def read_transcript_records(
     *,
     keep: Callable[[dict[str, object]], bool] | None = None,
     skip_undecodable: bool = False,
+    transcript_root: Path | None = None,
 ) -> dict[str, dict[str, object]]:
     """Return a Claude transcript's records that carry a ``uuid``, keyed by it.
 
     A line that isn't valid JSON is skipped. One that isn't valid UTF-8 raises
     ``UnicodeDecodeError`` unless ``skip_undecodable``, as the transcript parser does.
-    ``keep``, when given, picks the records to return.
+    ``keep``, when given, picks the records to return. ``transcript_root``, set
+    for a sandboxed session, confines the read to that root.
     """
     records: dict[str, dict[str, object]] = {}
-    with transcript_path.open("rb") as transcript:
+    if transcript_root is None:
+        opened = transcript_path.open("rb")
+    else:
+        from omnigent.harnesses.claude_native.bridge import open_transcript
+
+        opened = open_transcript(transcript_path, transcript_root)
+    with opened as transcript:
         for line in transcript:
             try:
                 record = json.loads(line.decode("utf-8"))

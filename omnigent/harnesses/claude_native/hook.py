@@ -33,6 +33,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_permission_hook_config,
     read_seen_claude_session_ids,
     record_hook_event,
+    sandboxed_transcript_root,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -240,7 +241,9 @@ def record_hook_payload(
     if payload.get("hook_event_name") == "Stop" and isinstance(transcript_path, str):
         try:
             (bridge_dir / ARMED_MARKER).stat()
-            anchor = _offset_after_last_main_reply(transcript_path)
+            anchor = _offset_after_last_main_reply(
+                transcript_path, sandboxed_transcript_root(bridge_dir)
+            )
         except Exception:  # noqa: BLE001 - instrumentation must not affect Claude.
             anchor = None
         if anchor is not None:
@@ -254,7 +257,7 @@ def record_hook_payload(
         rotated_session_id = _rotate_session_on_clear(bridge_dir)
         if rotated_session_id:
             payload["omnigent_clear_rotated_to"] = rotated_session_id
-    elif _is_claude_branch_session_start(payload):
+    elif _is_claude_branch_session_start(payload, sandboxed_transcript_root(bridge_dir)):
         payload["omnigent_fork_detected"] = True
         rotated_session_id = _rotate_session_on_fork(bridge_dir)
         if rotated_session_id:
@@ -302,7 +305,9 @@ def _annotate_resume_session_context(bridge_dir: Path, payload: dict[str, object
     payload["omnigent_claude_session_was_seen"] = new_claude_session_id in seen
 
 
-def _is_claude_branch_session_start(payload: dict[str, object]) -> bool:
+def _is_claude_branch_session_start(
+    payload: dict[str, object], transcript_root: Path | None = None
+) -> bool:
     """
     Return whether a ``SessionStart`` payload represents Claude ``/fork``.
 
@@ -314,6 +319,8 @@ def _is_claude_branch_session_start(payload: dict[str, object]) -> bool:
 
     :param payload: Hook payload read from Claude Code stdin, e.g.
         ``{"hook_event_name": "SessionStart", "source": "resume"}``.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed.
     :returns: ``True`` when the event should fork the active Omnigent session.
     """
     if payload.get("hook_event_name") != "SessionStart" or payload.get("source") != "resume":
@@ -331,6 +338,7 @@ def _is_claude_branch_session_start(payload: dict[str, object]) -> bool:
         time.time(),
         source_claude_session_id=current_claude_session_id,
         wait_timeout_s=_FORK_TRANSCRIPT_WAIT_S,
+        transcript_root=transcript_root,
     )
 
 
@@ -340,6 +348,7 @@ def _payload_transcript_has_recent_branch_command(
     *,
     source_claude_session_id: str | None = None,
     wait_timeout_s: float = 0.0,
+    transcript_root: Path | None = None,
 ) -> bool:
     """
     Return whether Claude's transcript reports a fork signal.
@@ -358,6 +367,8 @@ def _payload_transcript_has_recent_branch_command(
         non-empty source id.
     :param wait_timeout_s: Maximum seconds to wait for Claude to
         flush the fork marker, e.g. ``1.0``.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed.
     :returns: ``True`` when the transcript contains a recent
         ``/branch`` or ``/fork`` signal for the hook session.
     """
@@ -374,11 +385,13 @@ def _payload_transcript_has_recent_branch_command(
             path,
             claude_session_id=claude_session_id,
             source_claude_session_id=source_claude_session_id,
+            transcript_root=transcript_root,
         ) or transcript_has_recent_local_command(
             path,
             claude_session_id=claude_session_id,
             recorded_at=recorded_at,
             command_names=_FORK_COMMAND_NAMES,
+            transcript_root=transcript_root,
         ):
             return True
         if time.monotonic() >= deadline:

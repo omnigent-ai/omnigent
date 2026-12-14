@@ -191,6 +191,23 @@ def _persist(
     asyncio.run(run())
 
 
+def _sandbox_bridge(monkeypatch: pytest.MonkeyPatch, bridge: Path, transcript: Path) -> None:
+    """Confine *bridge* to its transcript's project folder, as a sandboxed launch does."""
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", bridge.parent)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", bridge.parent)
+    monkeypatch.setattr(claude_native_bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
+    monkeypatch.setattr(claude_native_bridge, "_TRANSCRIPT_ROOT_RECORDS", {})
+    claude_native_bridge.set_sandboxed_transcript_root(bridge, transcript.parent)
+
+    def unconfined_reader(_session_id: str) -> list[object]:
+        raise AssertionError("a sandboxed session must not use the SDK's file reader")
+
+    monkeypatch.setattr("claude_agent_sdk.get_session_messages", unconfined_reader)
+
+
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["unsandboxed", "sandboxed"])
 @pytest.mark.parametrize("segment_only", [False, True])
 @pytest.mark.parametrize("continuation_parent", [None, "summary", "result"])
 def test_retained_turn_and_tool_pair_survive_save_and_resume(
@@ -198,6 +215,7 @@ def test_retained_turn_and_tool_pair_survive_save_and_resume(
     monkeypatch: pytest.MonkeyPatch,
     segment_only: bool,
     continuation_parent: str | None,
+    sandboxed: bool,
 ) -> None:
     entries = _transcript(segment_only=segment_only)
     if continuation_parent:
@@ -209,8 +227,11 @@ def test_retained_turn_and_tool_pair_survive_save_and_resume(
                 "message": {"role": "user", "content": "post-compaction request"},
             }
         )
-    bridge, _ = _write_transcript(tmp_path, monkeypatch, entries)
+    bridge, transcript = _write_transcript(tmp_path, monkeypatch, entries)
+    if sandboxed:
+        _sandbox_bridge(monkeypatch, bridge, transcript)
     posted: list[dict[str, Any]] = []
+    # Without the fallback, a snapshot that can't be built raises instead of posting.
     _persist(bridge, posted)
     messages = posted[0]["data"]["compacted_messages"]
     by_uuid = {
