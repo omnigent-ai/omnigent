@@ -4767,7 +4767,6 @@ function ConversationList({
                                       >
                                         <button
                                           type="button"
-                                          aria-label="Show projects shared with me"
                                           onClick={(event) => {
                                             event.preventDefault();
                                             event.stopPropagation();

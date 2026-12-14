@@ -251,7 +251,7 @@ it.each(["project home", "Factory Lead session"])(
     const shared = await screen.findByTitle(`Shared project: ${other.name}`);
     expect(shared).toHaveTextContent(`${other.name}Casey Morgan`);
     const action = within(shared.parentElement!).getByRole("button", {
-      name: "Show projects shared with me",
+      name: "Show shared",
     });
     expect(action).toHaveTextContent(/^Show shared$/);
     expect(action.closest("a")).toBeNull();
@@ -261,9 +261,7 @@ it.each(["project home", "Factory Lead session"])(
       /^Show projects shared with me$/,
     );
     expect(shared).not.toContainElement(action);
-    expect(screen.getAllByRole("button", { name: "Show projects shared with me" })).toEqual([
-      action,
-    ]);
+    expect(screen.getAllByRole("button", { name: "Show shared" })).toEqual([action]);
     expect(screen.getAllByTitle(/^Shared project:/)).toHaveLength(1);
     expect(localStorage.getItem("omnigent:sidebar-owner")).toBe("mine");
     expect(sharing.sharedListRequests).toBe(0);
@@ -296,7 +294,7 @@ it("remembers the open shared project's quick action after reloading", async () 
   fireEvent.click(screen.getByRole("link", { name: "Open shared project" }));
   await screen.findByTitle(`Shared project: ${other.name}`);
   expect(sharing.sharedListRequests).toBe(0);
-  const action = screen.getByRole("button", { name: "Show projects shared with me" });
+  const action = screen.getByRole("button", { name: "Show shared" });
   expect.soft(action.closest("a")).toBeNull();
   expect.soft(action).toHaveTextContent(/^Show shared$/);
   const propagatedClick = vi.fn();
