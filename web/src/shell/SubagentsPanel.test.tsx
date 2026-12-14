@@ -28,6 +28,8 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   useChildSessions: vi.fn(),
 }));
 
+vi.mock("@/hooks/useSubagentTreeSeed", () => ({ useSubagentTreeSeed: () => "unseeded" }));
+
 // The panel reads costs through this hook; tests set what it returns.
 const agentCosts = vi.hoisted(() => ({ current: undefined as AgentCosts | undefined }));
 vi.mock("@/hooks/useAgentCosts", async (importOriginal) => ({
@@ -788,13 +790,12 @@ describe("SubagentsPanel", () => {
     expect(row.querySelector('[data-harness-icon="pi"]')).toBeNull();
   });
 
-  it("fetches child sessions without polling (push-driven via watch-set)", () => {
+  it("polls child sessions when the tree read is unavailable", () => {
     useChildSessionsMock.mockReturnValue({ children: [], isLoading: false, error: null });
 
     renderPanel({ rootSessionId: "conv_root" });
 
-    expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root");
-    expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root", expect.any(Number));
+    expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root", 30_000);
   });
 
   it("highlights the main row when conversationId === rootSessionId (on the parent)", () => {
@@ -1548,8 +1549,8 @@ describe("SubagentsPanel", () => {
     ).toEqual(["c1", "c2", "c3"]);
     // The depth-3 row's child query is disabled (null id) instead of
     // fetching c3's children.
-    expect(useChildSessionsMock).toHaveBeenCalledWith(null);
-    expect(useChildSessionsMock).not.toHaveBeenCalledWith("c3");
+    expect(useChildSessionsMock).toHaveBeenCalledWith(null, 30_000);
+    expect(useChildSessionsMock).not.toHaveBeenCalledWith("c3", expect.anything());
   });
 
   it("shows the router's model on a routed sub-agent row, and nothing when unrouted", () => {

@@ -46,6 +46,7 @@ import { shortModelName } from "@/components/CostRoutingControl";
 import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
+import { type SubagentTreeSeedState, useSubagentTreeSeed } from "@/hooks/useSubagentTreeSeed";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import type { SessionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -79,9 +80,14 @@ interface SubagentsPanelProps {
 }
 
 type ViewMode = "list" | "graph";
+const TREE_POLL_MS = 30_000;
 
 export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanelProps) {
-  const { children, isLoading, error } = useChildSessions(rootSessionId);
+  const treeSeed = useSubagentTreeSeed(rootSessionId, TREE_POLL_MS);
+  const { children, isLoading, error } = useChildSessions(
+    rootSessionId,
+    treeSeed === "seeded" ? null : TREE_POLL_MS,
+  );
   // Loaded only with the session overview feature on.
   const costs = useAgentCosts(rootSessionId).data ?? undefined;
   const [viewMode, setViewMode] = useState<ViewMode>("list");
@@ -153,6 +159,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             collapsedRows={collapsedRows}
             onToggleCollapsed={toggleCollapsedRow}
             costs={costs}
+            treeSeed={treeSeed}
           />
         ))}
       </ul>
@@ -474,6 +481,7 @@ function SubagentRow({
   collapsedRows,
   onToggleCollapsed,
   costs,
+  treeSeed,
 }: {
   child: ChildSessionInfo;
   /** Levels below the root, 1 = direct child of "main". */
@@ -485,6 +493,7 @@ function SubagentRow({
   collapsedRows: Record<string, boolean>;
   onToggleCollapsed: (id: string) => void;
   costs: AgentCosts | undefined;
+  treeSeed: SubagentTreeSeedState;
 }) {
   const collapsed = collapsedRows[child.id] ?? false;
   const status = childStatus(child);
@@ -500,7 +509,10 @@ function SubagentRow({
   // This child's own sub-agents, rendered as the next tree level.
   // Disabled (null id) at the depth cap so the fan-out of fetches is
   // bounded; ``useChildSessions`` skips the query entirely for null.
-  const { children: grandchildren } = useChildSessions(depth < MAX_TREE_DEPTH ? child.id : null);
+  const { children: grandchildren } = useChildSessions(
+    depth < MAX_TREE_DEPTH && treeSeed !== "pending" ? child.id : null,
+    treeSeed === "unseeded" ? TREE_POLL_MS : null,
+  );
   const hasGrandchildren = grandchildren.length > 0;
   const ToggleIcon = collapsed ? ChevronRightIcon : ChevronDownIcon;
   return (
@@ -640,6 +652,7 @@ function SubagentRow({
             collapsedRows={collapsedRows}
             onToggleCollapsed={onToggleCollapsed}
             costs={costs}
+            treeSeed={treeSeed}
           />
         ))}
     </>
