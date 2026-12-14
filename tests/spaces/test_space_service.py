@@ -17,7 +17,12 @@ from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
 from omnigent.spaces.documents import StoreLimits, WriteOutcome
-from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
+from omnigent.spaces.service import (
+    FrontendRevisionChanged,
+    SpaceError,
+    SpaceService,
+    SpaceViewer,
+)
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -455,6 +460,37 @@ def test_new_server_capabilities_do_not_automatically_expand_an_existing_publica
         app["id"], {"revision_id": app["published_revision"], "if_version": app["version"]}
     )
     assert "sessions.read" in service.content(app["id"])["capabilities"]
+
+
+def test_a_data_read_check_needs_a_revision_id_its_publication_and_its_read_approval(
+    spaces: Fixture,
+) -> None:
+    # What a push socket's subscribe is checked against before anything is read: the answers a
+    # data.v1 read call gives, for each way the check can fail.
+    service = spaces.service()
+    app = publish_board(service)
+    service.require_data_read(app["id"], app["published_revision"])
+    with pytest.raises(InvalidInput):
+        service.require_data_read(app["id"], "not a revision")
+    write_only = service.create_revision(
+        app["id"],
+        {
+            "html": "<main>Synthetic write-only revision</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.write"],
+            "collections": CARDS,
+        },
+    )
+    with pytest.raises(FrontendRevisionChanged):
+        service.require_data_read(app["id"], write_only["id"])  # not the published one
+    republished = service.publish(
+        app["id"], {"revision_id": write_only["id"], "if_version": app["version"]}
+    )
+    with pytest.raises(SpaceError) as denied:
+        service.require_data_read(app["id"], republished["published_revision"])
+    assert (denied.value.code, denied.value.status) == ("PERMISSION_DENIED", 403)
+    with pytest.raises(NotFound):
+        spaces.service(2).require_data_read(app["id"], app["published_revision"])
 
 
 def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) -> None:

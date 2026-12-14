@@ -1847,7 +1847,14 @@ def create_spaces_router(
                 ),
             )
         except BaseException:
-            if outcome.created:
+            work = getattr(request.state, "space_work", None)
+            if work is not None and not work.done():
+                # Cancelled while its shielded worker runs: the worker may still commit, and its
+                # sockets go once it ends, whatever it committed.
+                work.add_done_callback(
+                    lambda _work: hub.reconnect_space(app_id) if outcome.created else None
+                )
+            elif outcome.created:
                 # The publication committed and a later step failed: its sockets still go.
                 hub.reconnect_space(app_id)
             raise

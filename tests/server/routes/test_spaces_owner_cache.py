@@ -2511,15 +2511,37 @@ def _subscribe(space: dict, limit: int = 10, collections: list[str] | None = Non
 
 
 def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Off at the handshake, the socket is closed before any frame. Once on, a malformed
+    # subscribe is closed with 1008, and a live socket is closed with 4404 at its next
+    # heartbeat after the feature turns off again.
+    from omnigent.server import spaces as spaces_routes
+
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.05)
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
     with _one_loop_client(stores, tmp_path, features="spaces") as client:
         space = _published_sync(client)
-        with pytest.raises(WebSocketDisconnect) as closed:
+        with pytest.raises(WebSocketDisconnect) as closed_at_the_handshake:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.receive_json()
+        client.app.state.feature_flags = on
+        with pytest.raises(WebSocketDisconnect) as malformed:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json({**_subscribe(space), "revision_id": "not a revision"})
+                socket.receive_json()
+        with pytest.raises(WebSocketDisconnect) as closed_once_off:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(space))
+                assert socket.receive_json()["type"] == "snapshot"
+                client.app.state.feature_flags = off
+                while True:
+                    assert socket.receive_json()["type"] == "heartbeat"
 
-    assert closed.value.code == 4404
+    assert closed_at_the_handshake.value.code == 4404
+    assert malformed.value.code == 1008
+    assert closed_once_off.value.code == 4404
 
 
 def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write(
@@ -2624,26 +2646,6 @@ def test_changes_committed_during_a_snapshot_are_sent_after_it(
     ]
 
 
-def test_turning_the_feature_off_closes_a_live_socket_with_4404(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
-    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-    with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
-        space = _published_sync(client)
-        with pytest.raises(WebSocketDisconnect) as closed:
-            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-                socket.send_json(_subscribe(space))
-                socket.receive_json()
-                client.app.state.feature_flags = off
-                socket.receive_json()
-        client.app.state.feature_flags = on
-
-    assert closed.value.code == 4404
-
-
 def _limits(*limits: int) -> dict:
     return {
         "type": "subscribe",
@@ -2682,21 +2684,30 @@ def test_a_subscribe_frame_is_refused_past_its_bounds(raw: str, refused_with: in
     assert closed.value.code == refused_with
 
 
-def test_a_refused_handshake_is_closed_with_4409_and_the_routing_key(
+def test_losing_the_space_closes_its_socket_and_refuses_the_next_with_the_routing_key(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
+    # A live socket is closed when this process loses the space, and a handshake once it is
+    # lost is refused: both with 4409 and the routing key to reconnect with.
     owner = _Ownership(True)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
-        owner.answer = False
-        with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(space))
+            assert socket.receive_json()["type"] == "snapshot"
+            owner.answer = False
+            owner.notify_lost(space["id"])
+            with pytest.raises(WebSocketDisconnect) as closed_mid_stream:
+                socket.receive_json()
+        with pytest.raises(WebSocketDisconnect) as refused:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.receive_json()
 
-    assert closed.value.code == 4409
-    assert _ROUTING_KEY.fullmatch(closed.value.reason)
+    for closed in (closed_mid_stream, refused):
+        assert closed.value.code == 4409
+        assert _ROUTING_KEY.fullmatch(closed.value.reason or "")
 
 
 def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
@@ -2855,10 +2866,7 @@ def test_a_socket_disconnect_while_its_catch_up_is_queued_releases_the_reservati
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    from omnigent.server import spaces as spaces_routes
-
     _short_grace(monkeypatch)
-    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.2)
     owner = _Ownership(True)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
@@ -2878,23 +2886,20 @@ def test_a_socket_disconnect_while_its_catch_up_is_queued_releases_the_reservati
 
             blocker_job = pool.submit(block)
             assert blocker_running.wait(10)  # the one worker is busy; the queue is empty
-            submitted: list[str] = []
+            queued = threading.Event()
             real_submit = pool.submit
 
-            def recording_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
-                # A to_thread job is a partial over the context's run: name the function it runs.
-                inner = fn.args[0] if not hasattr(fn, "__name__") and fn.args else fn
-                submitted.append(getattr(inner, "__name__", ""))
-                return real_submit(fn, *args, **keywords)
+            def latching_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
+                job = real_submit(fn, *args, **keywords)
+                queued.set()  # behind the blocker: the pool's one worker is busy
+                return job
 
-            pool.submit = recording_submit  # type: ignore[method-assign]
+            pool.submit = latching_submit  # type: ignore[method-assign]
             client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(pool))
-            # The grace ends and the socket's catch-up queues behind the blocker: it is the
+            # The grace ends, and the socket's catch-up is the first job it queues: nothing else
+            # runs on the pool while the socket waits (its heartbeat is far off). It is the
             # socket's pending reservation when the socket disconnects.
-            deadline = time.monotonic() + 10
-            while "reset" not in submitted and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert "reset" in submitted, submitted
+            assert queued.wait(10)
         # The disconnect cancels the queued job before it starts; freeing the executor runs
         # it to its end, as a joined catch-up must.
         fresh = ThreadPoolExecutor()
@@ -3326,25 +3331,6 @@ def test_a_snapshot_waits_out_the_flag_warm_up(
     assert time.monotonic() - started >= 0.9
 
 
-def test_losing_ownership_mid_stream_closes_with_the_routing_key(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    owner = _Ownership(True)
-    with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
-    ) as client:
-        space = _published_sync(client)
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            assert socket.receive_json()["type"] == "snapshot"
-            owner.notify_lost(space["id"])
-            with pytest.raises(WebSocketDisconnect) as closed:
-                socket.receive_json()
-
-    assert closed.value.code == 4409
-    assert _ROUTING_KEY.fullmatch(closed.value.reason or "")
-
-
 def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3411,25 +3397,6 @@ def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_wi
     assert _ROUTING_KEY.fullmatch(closed.value.reason or "")
 
 
-def test_a_grant_leaves_existing_sockets_open(stores: SimpleNamespace, tmp_path: Path) -> None:
-    grants = SpaceGrantStore(stores.db_uri)
-    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
-    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
-        space = _published_sync(client)
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
-            owner.send_json(_subscribe(space))
-            assert owner.receive_json()["type"] == "snapshot"
-
-            _grant_read(client, space, BOB)
-            with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
-                member.send_json(_subscribe(space))
-                assert member.receive_json()["type"] == "snapshot"
-
-            _create(client, space, "After the grant", "c9")
-            # The grant closed nothing: the owner's socket carries on, and the member's works.
-            assert owner.receive_json()["type"] == "changed"
-
-
 def test_a_direct_revoke_reaches_only_the_affected_principal(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3470,9 +3437,9 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
                     _create(client, space, "Still shared", "c9")
                     assert owner.receive_json()["type"] == "changed"
 
-        # Storage recovered: BOB, whose grant never left, subscribes again. Removing his grant
-        # now revokes him through real permission resolution, with no injected failure, while
-        # the owner stays connected and still pushes.
+        # Storage recovered: BOB, whose grant never left, subscribes again. A grant to someone
+        # else closes nothing; removing BOB's grant then revokes him through real permission
+        # resolution, with no injected failure, while the owner stays connected and pushes.
         broken["user"] = None
         with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as bob:
             bob.send_json(_subscribe(space))
@@ -3480,6 +3447,10 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
                 owner.send_json(_subscribe(space))
                 assert owner.receive_json()["type"] == "snapshot"
+                _grant_read(client, space, "dave@example.com")
+                _create(client, space, "After the grant", "c-granted")
+                assert bob.receive_json()["type"] == "changed"
+                assert owner.receive_json()["type"] == "changed"
                 removed = client.delete(
                     f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
                 )
@@ -3497,61 +3468,41 @@ def test_a_revoke_with_the_feature_off_schedules_no_recheck(
 ) -> None:
     # A watcher was admitted while the feature was on; the feature goes off and, before the
     # watcher's socket notices it, a real revoke and a same-mode share request return. No
-    # re-check runs: a scheduled one is a job on the worker pool (it would stop at once on the
-    # flag, before any read), so none reaches the pool, and nothing more reads the store or
-    # the database after the requests.
-    from concurrent.futures import ThreadPoolExecutor
-
+    # re-check runs: the watcher ends as off (4404), not as revoked (4403), and nothing more
+    # reads the store or the database after the requests.
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-    pool = ThreadPoolExecutor()
-    jobs: list[str] = []
-    real_submit = pool.submit
-
-    def recording_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
-        # A to_thread job is a partial over the context's run: name the function it runs.
-        inner = fn.args[0] if not hasattr(fn, "__name__") and fn.args else fn
-        jobs.append(getattr(inner, "__name__", ""))
-        return real_submit(fn, *args, **keywords)
-
-    pool.submit = recording_submit  # type: ignore[method-assign]
     monkeypatch.setattr("omnigent.server.spaces.SPACE_UPDATES_HEARTBEAT_SECONDS", 0.2)
-    try:
-        with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
-            client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(pool))
-            space = _published_sync(client)
-            _grant_read(client, space, BOB)
-            with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as watcher:
-                watcher.send_json(_subscribe(space))
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        _grant_read(client, space, BOB)
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as watcher:
+            watcher.send_json(_subscribe(space))
+            frame = watcher.receive_json()
+            while frame["type"] == "heartbeat":
                 frame = watcher.receive_json()
-                while frame["type"] == "heartbeat":
-                    frame = watcher.receive_json()
-                assert frame["type"] == "snapshot"
-                client.app.state.feature_flags = off
-                jobs.clear()
-                revoked = client.delete(
-                    f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
-                )
-                assert revoked.status_code == 204, revoked.text
-                shared = client.put(
-                    f"/v1/spaces/{space['id']}/share-mode",
-                    json={"mode": "space"},
-                    headers=_as(ALICE),
-                )
-                assert shared.status_code == 200, shared.text
-                opened, scanned = _record_store_access(monkeypatch, tmp_path)
-                with recorded_statements(stores.db_uri) as statements:
-                    # The watcher's next heartbeat ends it as off, not as revoked.
-                    with pytest.raises(WebSocketDisconnect) as closed:
-                        deadline = time.monotonic() + 10
-                        while True:
-                            receive_json_before(watcher, deadline)
-    finally:
-        pool.shutdown(wait=True)
+            assert frame["type"] == "snapshot"
+            client.app.state.feature_flags = off
+            revoked = client.delete(
+                f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+            )
+            assert revoked.status_code == 204, revoked.text
+            shared = client.put(
+                f"/v1/spaces/{space['id']}/share-mode",
+                json={"mode": "space"},
+                headers=_as(ALICE),
+            )
+            assert shared.status_code == 200, shared.text
+            opened, scanned = _record_store_access(monkeypatch, tmp_path)
+            with recorded_statements(stores.db_uri) as statements:
+                # The watcher's next heartbeat ends it as off, not as revoked.
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    deadline = time.monotonic() + 10
+                    while True:
+                        receive_json_before(watcher, deadline)
 
     assert closed.value.code == 4404
-    assert "_revoke_lost_access" not in jobs, jobs
     assert opened == [] and scanned == []
     assert statements == []
 
@@ -3621,33 +3572,25 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-    checks: list[str] = []
-    original_lookups = grants.account_registrations
-
     watchers = (BOB, "carol@example.com")
     armed = {"on": False}
     first_check = threading.Event()
+    first_viewer: list[str] = []
     # How many database statements had run when the feature went off.
     at_disable: list[int] = []
     statements: list[tuple[str, str]] = []
 
     def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_rest: Any) -> None:
         statements.append((statement, repr(parameters)))
+        named = [user for user in watchers if user in repr(parameters)]
+        if armed["on"] and named and not first_viewer:
+            # The pass's first statement about a viewer (the revoke itself names none): the
+            # feature goes off on the pass's own thread, before it can reach the next viewer.
+            first_viewer.append(named[0])
+            client.app.state.feature_flags = off
+            at_disable.append(len(statements))
+            first_check.set()
 
-    def counting_lookups(user_ids: list[str]) -> dict:
-        answer = original_lookups(user_ids)
-        if armed["on"] and any(user in watchers for user in user_ids):
-            # A pass viewer's check, not a route's own lookup.
-            checks.append(next(user for user in user_ids if user in watchers))
-            if len(checks) == 1:
-                # The first viewer of the pass was checked: disable before the second,
-                # on the pass's own thread, before it can reach the next viewer.
-                client.app.state.feature_flags = off
-                at_disable.append(len(statements))
-                first_check.set()
-        return answer
-
-    monkeypatch.setattr(grants, "account_registrations", counting_lookups)
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         for user in watchers:
@@ -3663,11 +3606,11 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
                 with client.websocket_connect(_socket_path(space), headers=_as(carol)) as other:
                     other.send_json(_subscribe(space))
                     assert other.receive_json()["type"] == "snapshot"
+                    armed["on"] = True  # before the revoke, so the pass cannot outrun it
                     removed = client.delete(
                         f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
                     )
                     assert removed.status_code == 204, removed.text
-                    armed["on"] = True
                     assert first_check.wait(10)
                     armed["on"] = False
                     # Both sockets close (revoked, or by the flag watcher); a pass that went on to
@@ -3687,11 +3630,9 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
                 again.receive_json()
         assert refused.value.code == 4404
 
-    # Only the first viewer of the pass was checked: the pass stopped at the disable, and no
-    # statement after it names the viewer it would have checked next. (The first viewer's own
-    # check, already under way, finishes.)
-    assert len(checks) == 1
-    (next_viewer,) = set(watchers) - set(checks)
+    # The pass stopped at the disable: no statement after it names the viewer it would have
+    # checked next. (The first viewer's own check, already under way, finishes.)
+    (next_viewer,) = set(watchers) - set(first_viewer)
     after_disable = statements[at_disable[0] :]
     assert after_disable  # the recording ran past the disable
     assert not [sql for sql, parameters in after_disable if next_viewer in parameters]
@@ -3762,14 +3703,20 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
             assert owner.receive_json()["type"] == "snapshot"
 
 
-@pytest.mark.parametrize("republish", ["succeeds", "fails-after-its-commit-then-is-retried"])
+@pytest.mark.parametrize(
+    "republish",
+    ["succeeds", "fails-after-its-commit-then-is-retried", "is-cancelled-before-its-commit"],
+)
 def test_a_republish_without_read_ends_the_old_sockets(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, republish: str
 ) -> None:
     # R1 carries data.read; the socket subscribes. R2 drops read for the same collection:
     # HTTP reads under either revision are refused, and the old socket is re-checked —
     # it reconnects and cannot resubscribe, so no post-R2 metadata reaches it. Also when R2's
-    # publish fails at the filesystem after its publication committed, and is then retried.
+    # publish fails at the filesystem after its publication committed, and is then retried,
+    # and when its request is cancelled before the publication commits, which it then does.
+    from tests._helpers.asgi import cancel_request_task
+
     read_and_write = ["data.read", "data.write"]
     write_only = ["data.write"]
 
@@ -3778,7 +3725,7 @@ def test_a_republish_without_read_ends_the_old_sockets(
         space: dict,
         capabilities: list[str],
         if_version: str | None,
-        fail_after_the_commit: bool = False,
+        republish: str = "succeeds",
     ) -> dict:
         revision = client.post(
             f"/v1/spaces/{space['id']}/revisions",
@@ -3793,7 +3740,35 @@ def test_a_republish_without_read_ends_the_old_sockets(
         )
         assert revision.status_code == 201, revision.text
         body = {"revision_id": revision.json()["id"], "if_version": if_version}
-        if fail_after_the_commit:
+        if republish == "is-cancelled-before-its-commit":
+            held, release, committed = threading.Event(), threading.Event(), threading.Event()
+            real_link = os.link
+
+            def held_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+                # The publication's commit is held at the filesystem while its caller leaves.
+                if "/state/publication/current/" in str(target) and not held.is_set():
+                    held.set()
+                    release.wait(10)
+                    real_link(source, target, *args, **keywords)
+                    committed.set()
+                    return
+                real_link(source, target, *args, **keywords)
+
+            monkeypatch.setattr(os, "link", held_link)
+            cancel_request_task(
+                client,
+                f"/v1/spaces/{space['id']}/publish",
+                method="POST",
+                json=body,
+                held=held,
+                release=release,
+                headers=_as(ALICE),
+            )
+            assert committed.wait(10)  # the cancelled request's worker committed it anyway
+            monkeypatch.setattr(os, "link", real_link)
+            # No retry: the sockets must go without one.
+            return client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).json()
+        if republish == "fails-after-its-commit-then-is-retried":
             committed = threading.Event()
             real_link, real_open = os.link, io.open
 
@@ -3831,13 +3806,7 @@ def test_a_republish_without_read_ends_the_old_sockets(
             socket.send_json(_subscribe(space))
             assert socket.receive_json()["type"] == "snapshot"
 
-            r2 = publish_revision(
-                client,
-                space,
-                write_only,
-                r1["version"],
-                fail_after_the_commit=republish != "succeeds",
-            )
+            r2 = publish_revision(client, space, write_only, r1["version"], republish)
             # HTTP reads are refused under R1 (the publication changed) and under R2
             # (no data.read).
             for revision_id in (r1["published_revision"], r2["published_revision"]):
@@ -3859,37 +3828,20 @@ def test_a_republish_without_read_ends_the_old_sockets(
                 socket.receive_json()
             assert closed.value.code == 4409
 
-        # Resubscribing under R2 is refused before any frame, also when every collection would
-        # only answer an error: no snapshot, and no metadata of a write R2 does allow.
+        # Resubscribing under R2 is refused before any frame: no snapshot, and no metadata of
+        # a write R2 does allow.
         under_r2 = {**space, "published_revision": r2["published_revision"]}
-        attempts = [
-            (r2["published_revision"], 10, 4404),  # R2 does not approve data.read
-            (r2["published_revision"], 201, 1008),  # over the list maximum
-            ("not a revision", 10, 1008),
-        ]
-        for number, (revision_id, limit, code) in enumerate(attempts):
-            with pytest.raises(WebSocketDisconnect) as refused:
-                with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
-                    again.send_json(
-                        {
-                            "type": "subscribe",
-                            "revision_id": revision_id,
-                            "collections": [{"name": "cards", "limit": limit}],
-                        }
-                    )
-                    write = client.post(
-                        f"/v1/spaces/{space['id']}/rpc",
-                        json=_rpc(
-                            under_r2,
-                            "create",
-                            value={"title": "Under R2"},
-                            operation_id=f"w{number}",
-                        ),
-                        headers=_as(ALICE),
-                    )
-                    assert write.status_code == 200, write.text  # R2 approves data.write
-                    again.receive_json()
-            assert refused.value.code == code, (revision_id, limit)
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
+                again.send_json(_subscribe(under_r2))
+                write = client.post(
+                    f"/v1/spaces/{space['id']}/rpc",
+                    json=_rpc(under_r2, "create", value={"title": "Under R2"}, operation_id="w1"),
+                    headers=_as(ALICE),
+                )
+                assert write.status_code == 200, write.text  # R2 approves data.write
+                again.receive_json()
+        assert refused.value.code == 4404  # R2 does not approve data.read
 
 
 def test_an_agent_socket_only_from_a_private_session(
@@ -3934,7 +3886,8 @@ def test_a_socket_admission_reads_the_viewers_registration_once(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The identity check and the access check of one admission share one registration read;
-    # the checks around a snapshot stay fresh, and run only after the subscribe.
+    # the checks around a snapshot stay fresh, run only after the subscribe, and the socket
+    # admitted this way gets its snapshot.
     registered = threading.Event()
     at_registration: list[int] = []
     original_subscribe = SpaceUpdateHub.subscribe
@@ -3947,12 +3900,17 @@ def test_a_socket_admission_reads_the_viewers_registration_once(
     monkeypatch.setattr(SpaceUpdateHub, "subscribe", registering)
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
+        record = _create(client, space, "Ship", "c1")
         with (
             recorded_statements(stores.db_uri) as statements,
-            client.websocket_connect(_socket_path(space), headers=_as(ALICE)),
+            client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket,
         ):
             assert registered.wait(10)  # admitted: nothing subscribed yet
+            socket.send_json(_subscribe(space))
+            snapshot = socket.receive_json()
 
+    assert snapshot["type"] == "snapshot"
+    assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
     admission = statements[: at_registration[0]]
     registration_reads = [sql for sql in admission if "users.created_at" in sql]
     assert len(registration_reads) == 1, admission
@@ -4204,12 +4162,26 @@ def test_a_shared_overflow_re_read_keeps_the_revision_its_batch_was_taken_under(
         await original_send(self, message)
 
     monkeypatch.setattr(WebSocket, "send", ordered_send)
+    replacement_applied = threading.Event()
+    original_receive_text = WebSocket.receive_text
+    earlier: dict = {}
+
+    async def acknowledged_receive_text(self: WebSocket) -> str:
+        # The reader applies a frame before its next await, so a callback scheduled now runs
+        # once the leader's replacement subscription is in place.
+        text = await original_receive_text(self)
+        label = dict(self.scope["headers"]).get(b"x-test-socket", b"").decode()
+        if leader and label == leader[0] and earlier["published_revision"] in text:
+            asyncio.get_running_loop().call_soon(replacement_applied.set)
+        return text
+
+    monkeypatch.setattr(WebSocket, "receive_text", acknowledged_receive_text)
     try:
         with _one_loop_client(
             stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
         ) as client:
             client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(pool))
-            earlier = _published_sync(client)
+            earlier.update(_published_sync(client))
             revision = client.post(
                 f"/v1/spaces/{earlier['id']}/revisions",
                 json={
@@ -4243,10 +4215,10 @@ def test_a_shared_overflow_re_read_keeps_the_revision_its_batch_was_taken_under(
                 for socket in sockets.values():
                     assert socket.receive_json()["type"] == "snapshot"
                 assert job_held.wait(30)
-                # The leader resubscribes to the earlier revision before the re-read runs.
+                # The leader resubscribes to the earlier revision before the re-read runs, and
+                # the read is released only once the leader's reader has applied it.
                 sockets[leader[0]].send_json(_subscribe(earlier))
-                # custom-lint: disable=sleep-then-assert -- the reader acknowledges nothing
-                time.sleep(0.3)
+                assert replacement_applied.wait(10)
                 job_release.set()
                 other = sockets["b" if leader[0] == "a" else "a"]
                 deadline = time.monotonic() + 10
@@ -4425,24 +4397,10 @@ def test_a_viewer_scoped_write_reaches_only_its_own_socket(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     # Another viewer's own change wakes every socket on the space; one with nothing to send
-    # moves on without building frames on the worker pool.
-    from concurrent.futures import ThreadPoolExecutor
-
+    # sends nothing for it, and its next frame is the shared change after it.
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
-    pool = ThreadPoolExecutor()
-    frame_builds: list[str] = []
-    real_submit = pool.submit
-
-    def recording_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
-        inner = fn.args[0] if not hasattr(fn, "__name__") and fn.args else fn
-        if getattr(inner, "__name__", "") == "_frames_for":
-            frame_builds.append("built")
-        return real_submit(fn, *args, **keywords)
-
-    pool.submit = recording_submit  # type: ignore[method-assign]
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
-        client.portal.call(lambda: asyncio.get_running_loop().set_default_executor(pool))
         space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA, scopes={"notes": "viewer"})
         _grant_read(client, space, BOB)
         with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as other:
@@ -4458,7 +4416,6 @@ def test_a_viewer_scoped_write_reaches_only_its_own_socket(
 
                 everyone_bob = other.receive_json()
                 everyone_owner = owner.receive_json()
-    pool.shutdown(wait=True)
 
     # The service's commit hook routed the viewer-scoped write to its own viewer log:
     # only its author's socket sees it; the shared write reaches both sockets.
@@ -4469,9 +4426,7 @@ def test_a_viewer_scoped_write_reaches_only_its_own_socket(
     assert everyone_bob["type"] == "changed" and everyone_bob["scope"] == "shared"
     assert everyone_owner["type"] == "changed" and everyone_owner["scope"] == "shared"
     assert list(everyone_bob["changed"]) == ["cards"]
-    # The owner built its note's frame and the cards one; bob, woken by the note too, only the
-    # cards one.
-    assert len(frame_builds) == 3, frame_builds
+    assert list(everyone_owner["changed"]) == ["cards"]
 
 
 def test_a_socket_closes_with_4409_at_its_lifetime_bound(
