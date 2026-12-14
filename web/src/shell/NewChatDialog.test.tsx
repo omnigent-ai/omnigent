@@ -11429,6 +11429,31 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
   }
 
+  it("keeps the phone composer docked with glass and safe-area padding", async () => {
+    renderLanding({ factory_available: true });
+    const landing = screen.getByTestId("new-chat-landing");
+    const composer = screen.getByTestId("new-chat-landing-composer");
+    const surface = screen.getByTestId("new-chat-landing-composer-surface");
+    expect(landing).toHaveClass("items-stretch");
+    expect(landing).not.toHaveClass("overflow-y-auto");
+    expect(surface.parentElement).toHaveClass("pb-[max(16px,env(safe-area-inset-bottom))]");
+    expect(surface).not.toHaveClass("new-session-home-surface");
+    expect(composer).toHaveClass("bg-transparent", "border-0");
+    expect(composer.querySelector(".omni-glass-surface")).not.toBeNull();
+    expect(composer).not.toHaveClass("composer-reference-surface");
+    const ideas = await screen.findByRole("tablist", { name: "Project idea categories" });
+    const scrollArea = ideas.closest(".new-session-home");
+    expect(scrollArea).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+    expect(scrollArea?.contains(composer)).toBe(false);
+    expect(scrollArea?.compareDocumentPosition(surface)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    const draft = "A long draft that must keep Send above the keyboard.\n".repeat(40);
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: draft },
+    });
+    expect(landing).not.toHaveClass("overflow-y-auto");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeInTheDocument();
+  });
+
   it("keeps harness configuration in one menu on narrow screens", () => {
     renderLanding();
     openPicker();

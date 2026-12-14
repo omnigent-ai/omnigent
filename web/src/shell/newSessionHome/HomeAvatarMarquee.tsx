@@ -1,21 +1,26 @@
 import { Component, createRef, useEffect, useRef, useState } from "react";
-import { PixelOmni, PIXEL_SCENES, type PixelOmniProps, type PixelScene } from "@omnitar/pixel";
-import { otto } from "@omnitar/pixel/avatars/otto";
-import { pip } from "@omnitar/pixel/avatars/pip";
-import { rivet } from "@omnitar/pixel/avatars/rivet";
-import { vixie } from "@omnitar/pixel/avatars/vixie";
-import { clover } from "@omnitar/pixel/avatars/clover";
-import { bibi } from "@omnitar/pixel/avatars/bibi";
-import { sol } from "@omnitar/pixel/avatars/sol";
-import { quill } from "@omnitar/pixel/avatars/quill";
-import { axel } from "@omnitar/pixel/avatars/axel";
-import { boo } from "@omnitar/pixel/avatars/boo";
-import { blob } from "@omnitar/pixel/avatars/blob";
-import { gemma } from "@omnitar/pixel/avatars/gemma";
-import { nimbus } from "@omnitar/pixel/avatars/nimbus";
-import { hugo } from "@omnitar/pixel/avatars/hugo";
-import { orbit } from "@omnitar/pixel/avatars/orbit";
-import { tilda } from "@omnitar/pixel/avatars/tilda";
+import {
+  PixelOmni,
+  PIXEL_SCENES,
+  type PixelOmniProps,
+  type PixelScene,
+} from "@/components/pixelAvatars";
+import { otto } from "@/components/pixelAvatars/avatars/otto";
+import { pip } from "@/components/pixelAvatars/avatars/pip";
+import { rivet } from "@/components/pixelAvatars/avatars/rivet";
+import { vixie } from "@/components/pixelAvatars/avatars/vixie";
+import { clover } from "@/components/pixelAvatars/avatars/clover";
+import { bibi } from "@/components/pixelAvatars/avatars/bibi";
+import { sol } from "@/components/pixelAvatars/avatars/sol";
+import { quill } from "@/components/pixelAvatars/avatars/quill";
+import { axel } from "@/components/pixelAvatars/avatars/axel";
+import { boo } from "@/components/pixelAvatars/avatars/boo";
+import { blob } from "@/components/pixelAvatars/avatars/blob";
+import { gemma } from "@/components/pixelAvatars/avatars/gemma";
+import { nimbus } from "@/components/pixelAvatars/avatars/nimbus";
+import { hugo } from "@/components/pixelAvatars/avatars/hugo";
+import { orbit } from "@/components/pixelAvatars/avatars/orbit";
+import { tilda } from "@/components/pixelAvatars/avatars/tilda";
 import { BRAND_HARNESSES, HarnessBrandIcon } from "@/components/onboarding/harnessBrand";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { AVATAR_DISSOLVE_MS } from "./pixelAvatarDissolve";

@@ -1,4 +1,4 @@
-import type { PixelAvatarDefinition } from "@omnitar/pixel";
+import type { PixelAvatarDefinition } from "@/components/pixelAvatars";
 
 export const AVATAR_DISSOLVE_MS = 650;
 export const AVATAR_DISSOLVE_STEPS = 12;

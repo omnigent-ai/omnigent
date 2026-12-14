@@ -7764,14 +7764,30 @@ function NewChatLandingContent({
   // The chord the panel advertises beside Send, in ARIA's spelling.
   const sendKeyShortcuts = submitWithModEnter ? `${ARIA_MOD_KEY}+Enter` : "Enter";
   let composerAppearance: "panel" | "glass" | "default" = "default";
-  const showNewSessionHome = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
+  const isPlainNewSession = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
+  const showNewSessionHome = isPlainNewSession && !isMobileViewport;
   const showFactoryIdeas =
-    showNewSessionHome && info !== "loading" && info.factory_available === true;
+    isPlainNewSession && info !== "loading" && info.factory_available === true;
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
   // The panel's prompt sits under the window's top edge, so suggestions open below it.
   const suggestionPlacement = floating ? "below" : "above";
+
+  const factoryIdeas = showFactoryIdeas && (
+    <NewSessionFactory
+      onChooseIdea={(prompt) => {
+        setMessage(prompt);
+        clearTaggedMentionsRef.current();
+        linkSpaceRef.current = undefined;
+        keptLinkedRef.current = null;
+        forgetKeptLinkedPrompt(siblingSourceId, null);
+        syncsParkedDraftRef.current = true;
+        textareaRef.current?.focus();
+        landingSurface?.scrollTo?.({ top: 0, behavior: "auto" });
+      }}
+    />
+  );
 
   return (
     // The full-page home scrolls as one column; project and floating composers
@@ -7813,6 +7829,14 @@ function NewChatLandingContent({
           <>
             <NewSessionGreeting heading={heading} showGreeting={branding.heading === null} />
             {isMobileViewport && workspaceControls}
+          </>
+        ) : isPlainNewSession ? (
+          <>
+            <div className="new-session-home mb-6 min-h-0 w-full flex-1 overflow-y-auto">
+              <NewSessionGreeting heading={heading} showGreeting={branding.heading === null} />
+              {factoryIdeas}
+            </div>
+            {workspaceControls}
           </>
         ) : (
           /* On phones the heading yields its height first, so a long draft cannot
@@ -8881,27 +8905,7 @@ function NewChatLandingContent({
             </Button>
           </div>
         ) : null}
-        {showFactoryIdeas && (
-          <NewSessionFactory
-            onChooseIdea={(prompt) => {
-              setMessage(prompt);
-              clearTaggedMentionsRef.current();
-              linkSpaceRef.current = undefined;
-              keptLinkedRef.current = null;
-              forgetKeptLinkedPrompt(siblingSourceId, null);
-              syncsParkedDraftRef.current = true;
-              writeLandingDraft(draftState, {
-                ...draftRef.current,
-                message: prompt,
-                mentions: undefined,
-                spaceId: undefined,
-                fromLink: true,
-              });
-              textareaRef.current?.focus();
-              landingSurface?.scrollTo?.({ top: 0, behavior: "auto" });
-            }}
-          />
-        )}
+        {showNewSessionHome && factoryIdeas}
       </div>
 
       {poweredBy ? (

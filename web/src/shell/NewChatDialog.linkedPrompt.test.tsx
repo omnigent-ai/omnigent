@@ -292,6 +292,10 @@ describe("embedded prompt link", () => {
       expect(composer()).toHaveFocus();
       rerender(<Landing visit={2} />);
       expect(composer()).toHaveValue(draft);
+      const editedDraft = `${draft}\n\nFocus on the authentication flow.`;
+      fireEvent.change(composer(), { target: { value: editedDraft } });
+      rerender(<Landing visit={3} />);
+      expect(composer()).toHaveValue(editedDraft);
     },
   );
 

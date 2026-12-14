@@ -1,8 +1,8 @@
 // Guards the avatar swap timer: 3 s cadence, no work while disabled or unmounted, clean cancel.
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { otto } from "@omnitar/pixel/avatars/otto";
-import { quill } from "@omnitar/pixel/avatars/quill";
+import { otto } from "@/components/pixelAvatars/avatars/otto";
+import { quill } from "@/components/pixelAvatars/avatars/quill";
 import { useHomeAvatarSwaps } from "./useHomeAvatarSwaps";
 
 const initialAvatars = [otto, quill];

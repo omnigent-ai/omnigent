@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { PixelAvatarDefinition } from "@omnitar/pixel";
+import type { PixelAvatarDefinition } from "@/components/pixelAvatars";
 import { chooseRandomHomeAvatar } from "./pixelAvatarPool";
 import {
   AVATAR_DISSOLVE_MS,

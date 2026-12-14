@@ -1,7 +1,7 @@
 // Guards the avatar dissolve: blank midpoint, intact endpoints and untouched source artwork.
 import { describe, expect, it } from "vitest";
-import { otto } from "@omnitar/pixel/avatars/otto";
-import { quill } from "@omnitar/pixel/avatars/quill";
+import { otto } from "@/components/pixelAvatars/avatars/otto";
+import { quill } from "@/components/pixelAvatars/avatars/quill";
 import { AVATAR_DISSOLVE_STEPS, createAvatarDissolveFrames } from "./pixelAvatarDissolve";
 import { chooseRandomHomeAvatar } from "./pixelAvatarPool";
 
