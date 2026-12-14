@@ -33,7 +33,7 @@ import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/ses
 import { Sidebar } from "@/shell/Sidebar";
 import { conversation } from "@/test/sidebarMockHelpers";
 import { sessionRowsPage } from "@/lib/sidebarData";
-import type { UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import * as capabilities from "@/lib/capabilities";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -738,6 +738,70 @@ describe("ChatPage warm switch", () => {
       if (!cachedTree) expect(headerSnapshot().railResizeDisabled).toBe("true");
       expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
       expect(readSessionWorkspaceState("conv_b").widthPx).toBe(420);
+    },
+  );
+
+  it.each([
+    ["takes input", {}, true],
+    ["is a Claude Code sub-agent", { "omnigent.wrapper": "claude-code-native-ui-subagent" }, false],
+  ])(
+    "offers no answer to a returning sub-agent's approval until its session loads, then answers if it %s",
+    async (_case, labels, answersOnceLoaded) => {
+      // WHY: a sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+      let qc!: QueryClient;
+      renderHeaderPage(true, [], true, undefined, (client) => {
+        qc = client;
+        client.removeQueries({ queryKey: ["session", "conv_b"], exact: true });
+      });
+      const pending: ElicitationBlock = {
+        type: "elicitation",
+        ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r_b", itemId: null },
+        elicitationId: "elic_b",
+        targetSessionId: null,
+        message: "Allow shell command?",
+        phase: "tool_call",
+        policyName: "ask-before-shell",
+        contentPreview: "{}",
+        requestedSchema: {},
+        url: null,
+        status: "pending",
+        response: null,
+      };
+      const entry = conversationRegistry.peek("conv_b")!;
+      act(() => entry.setState({ blocks: [...entry.getState().blocks, pending] }));
+      await screen.findByText("alpha transcript");
+
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+      fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+      expect(await screen.findByText("Allow shell command?")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
+
+      act(() =>
+        qc.setQueryData(["session", "conv_b"], {
+          id: "conv_b",
+          agentId: "agent_conv_b",
+          agentName: "Example agent",
+          permissionLevel: 4,
+          status: "idle",
+          title: "Beta session",
+          createdAt: 0,
+          labels,
+          items: [],
+          pendingElicitations: [],
+          parentSessionId: "conv_parent",
+          subAgentName: "Worker B",
+        }),
+      );
+      if (answersOnceLoaded) {
+        expect(await screen.findByRole("button", { name: /Approve/ })).toBeInTheDocument();
+      } else {
+        expect(
+          await screen.findByText(
+            "This session is read only, so this request can't be answered here.",
+          ),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
+      }
     },
   );
 

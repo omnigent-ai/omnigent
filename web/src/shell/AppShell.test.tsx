@@ -8741,6 +8741,34 @@ describe("AppShell approve hotkey", () => {
     else expect(approve).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["takes input", "conv_hotkey", true],
+    ["is a Claude Code sub-agent", "conv_claude_child", false],
+  ])(
+    "Ctrl+Enter waits for a session without a sidebar row to load, then answers if it %s",
+    (_case, sessionId, answersOnceLoaded) => {
+      // WHY: a sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+      openChatWithPendingPrompt(sessionId);
+      useSessionMock.mockImplementation(() => ({ session: null, isLoading: true, error: null }));
+      renderShell(`/c/${sessionId}`, undefined, { rerenderable: true });
+
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+      expect(approve).not.toHaveBeenCalled();
+
+      useSessionMock.mockImplementation((id) => ({
+        session: (id && sessions[id]) || null,
+        isLoading: false,
+        error: null,
+      }));
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+      if (answersOnceLoaded)
+        expect(approve).toHaveBeenCalledWith(sessionId, "elic_hotkey", { action: "accept" });
+      else expect(approve).not.toHaveBeenCalled();
+    },
+  );
+
   it("answers nothing on Inbox after leaving a read-only chat with a pending prompt", () => {
     // WHY: the store keeps the left chat's prompt, and Inbox has no session to check it against.
     openChatWithPendingPrompt("conv_claude_child");

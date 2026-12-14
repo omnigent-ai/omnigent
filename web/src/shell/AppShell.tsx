@@ -1162,7 +1162,10 @@ function AppShellImpl() {
     () => ({ ...activeConv?.labels, ...activeSession?.labels }),
     [activeConv?.labels, activeSession?.labels],
   );
-  const structurallyReadOnly = readOnlyReasonForSessionLabels(activeSession, activeConv) !== null;
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly =
+    readOnlyReasonForSessionLabels(activeSession, activeConv) !== null ||
+    (activeSession == null && activeConv == null);
   // The hotkey answers the chat store's session; off the chat that this route checks (Inbox,
   // say), the store still holds the last chat's prompt.
   const chatIsRouteSession = useChatStore((s) => s.conversationId === serverConversationId);
@@ -1171,7 +1174,7 @@ function AppShellImpl() {
   // approval resolution unavailable.
   useApproveHotkey(
     undefined,
-    !chatIsRouteSession || structurallyReadOnly || !isEditorLevel(permissionLevel),
+    !chatIsRouteSession || approvalsReadOnly || !isEditorLevel(permissionLevel),
   );
   const terminalFirst = sessionLabels["omnigent.ui"] === "terminal";
   const {
