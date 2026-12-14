@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import logging
 import threading
+import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any, Literal
 
@@ -190,8 +191,12 @@ def test_schedule_delivery_does_not_count_already_removed_subscriber() -> None:
     subscriber = session_stream._Subscriber(loop, topic)
     try:
         with topic.lock:
-            assert not session_stream._deliver_locked(topic, subscriber, (1, {"type": "event"}))
+            wake: list[Any] = []
+            assert not session_stream._deliver_locked(
+                topic, subscriber, (1, {"type": "event"}), wake
+            )
         assert not subscriber.pending
+        assert not wake
     finally:
         loop.close()
 
@@ -692,6 +697,124 @@ async def test_publishes_wait_only_on_their_own_conversations_lock() -> None:
     finally:
         await busy.aclose()
         await quiet.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_loop_keeps_running_while_a_publisher_wakes_a_consumer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A worker's consumer wakeup never holds the lock the event loop takes.
+
+    A worker-thread publish ends by scheduling its consumer's wakeup on the loop.
+    While that call is held, the loop still joins the same conversation and runs
+    unrelated tasks. The joiner starts after the held event, and both subscribers
+    then receive what follows.
+    """
+    conv_id = "conv_slow_wakeup"
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    in_wakeup, left_wakeup, release = threading.Event(), threading.Event(), threading.Event()
+    call_soon_threadsafe = loop.call_soon_threadsafe
+
+    def held_wakeup(*args: Any, **kwargs: Any) -> asyncio.Handle:
+        if threading.get_ident() != loop_thread and not in_wakeup.is_set():
+            in_wakeup.set()
+            # Bounded, so a regression stalls the loop for a while instead of hanging the test.
+            release.wait(timeout=2.0)
+            left_wakeup.set()
+        return call_soon_threadsafe(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_soon_threadsafe", held_wakeup)
+    old_at, new_at = session_stream.StreamPosition(), session_stream.StreamPosition()
+    old = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=old_at)
+    new = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=new_at)
+    await anext(old)
+    token, start_seq = _token_and_seq(old_at)
+    ticks = 0
+
+    async def tick() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    ticker = asyncio.create_task(tick())
+    worker = threading.Thread(
+        target=session_stream.publish, args=(conv_id, {"type": "test.event", "i": 1})
+    )
+    try:
+        worker.start()
+        assert await asyncio.to_thread(in_wakeup.wait, 2.0)
+        ticks_before = ticks
+        await anext(new)
+        # A fixed window: the worker must still be inside its wakeup when it ends.
+        await asyncio.sleep(0.1)  # custom-lint: disable=sleep-then-assert -- a held window
+        assert not left_wakeup.is_set(), "the loop waited for a worker's wakeup to subscribe"
+        assert ticks > ticks_before, "an unrelated loop task must keep running"
+        release.set()
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        assert _token_and_seq(new_at) == (token, start_seq + 1)
+        assert await asyncio.wait_for(anext(old), timeout=1.0) == {"type": "test.event", "i": 1}
+        session_stream.publish(conv_id, {"type": "test.event", "i": 2})
+        assert await asyncio.wait_for(anext(old), timeout=1.0) == {"type": "test.event", "i": 2}
+        assert await asyncio.wait_for(anext(new), timeout=1.0) == {"type": "test.event", "i": 2}
+    finally:
+        release.set()
+        worker.join(timeout=2.0)
+        ticker.cancel()
+        await old.aclose()
+        await new.aclose()
+
+
+@pytest.mark.asyncio
+async def test_late_wakeups_never_find_an_empty_mailbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Publishers wake a consumer after releasing the lock, so a wakeup can lag its append.
+
+    Threads whose wakeups run late race a consumer that keeps draining its mailbox.
+    It never wakes to an empty mailbox, and receives every event once, in order.
+    """
+    monkeypatch.setattr(session_stream, "_SUBSCRIBER_QUEUE_MAX_EVENTS", 100_000)
+    conv_id = "conv_late_wakeups"
+    loop = asyncio.get_running_loop()
+    call_soon_threadsafe = loop.call_soon_threadsafe
+
+    def late_wakeup(*args: Any, **kwargs: Any) -> asyncio.Handle:
+        # Yields the GIL, so other publishers append and the consumer drains meanwhile.
+        time.sleep(0.0005)
+        return call_soon_threadsafe(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_soon_threadsafe", late_wakeup)
+    threads, per_thread = 4, 500
+    at = session_stream.StreamPosition()
+    sub = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=at)
+    await anext(sub)
+    _, start_seq = _token_and_seq(at)
+
+    def publish_burst(thread_index: int) -> None:
+        for index in range(per_thread):
+            session_stream.publish(conv_id, {"type": "test.event", "t": thread_index, "i": index})
+
+    workers = [threading.Thread(target=publish_burst, args=(t,)) for t in range(threads)]
+    received: list[tuple[int, Any]] = []
+    try:
+        for worker in workers:
+            worker.start()
+        for _ in range(threads * per_thread):
+            event = await asyncio.wait_for(anext(sub), timeout=10.0)
+            received.append((_token_and_seq(at)[1], event))
+    finally:
+        for worker in workers:
+            worker.join(timeout=10.0)
+        await sub.aclose()
+
+    total = threads * per_thread
+    assert [seq for seq, _ in received] == list(range(start_seq + 1, start_seq + total + 1))
+    for thread_index in range(threads):
+        published_order = [e["i"] for _, e in received if e["t"] == thread_index]
+        assert published_order == list(range(per_thread)), "a publisher's events stay in order"
 
 
 # ── Side-channel: pending-elicitations index ─────────────────────────

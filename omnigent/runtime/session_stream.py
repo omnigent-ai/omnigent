@@ -88,7 +88,10 @@ VIEWER_SCOPED_EVENT_TYPES = frozenset({"session.child_session.updated"})
 
 # Guards the conversation → topic map. Each topic has its own lock for its
 # subscribers, its count and their mailboxes, so publishes to one
-# conversation never wait on another's. Take this lock before a topic's.
+# conversation never wait on another's. Neither lock is taken while the
+# other is held, and a topic's lock is held only for list and deque
+# bookkeeping: consumer wakeups are scheduled after it is released, because
+# the event loop takes it to subscribe and to consume.
 _lock = threading.Lock()
 
 # A mailbox item: an event with its sequence number (``None`` for an event
@@ -129,19 +132,38 @@ class _Subscriber:
     notified: bool = False
     overflowed: bool = False
 
-    def enqueue(self, item: _Item) -> None:
-        """Append under ``topic.lock``; retain at most one loop wakeup per backlog."""
+    def enqueue(self, item: _Item) -> bool:
+        """
+        Append under ``topic.lock``; retain at most one loop wakeup per backlog.
+
+        :returns: Whether this append started a backlog, in which case the caller
+            calls :meth:`wake` once it has released ``topic.lock``.
+        """
         if self.overflowed:
-            return
+            return False
         if len(self.pending) >= _SUBSCRIBER_QUEUE_MAX_EVENTS:
             self.pending.clear()
             self.pending.append(_OVERFLOW)
             self.overflowed = True
         else:
             self.pending.append(item)
-        if not self.notified:
-            self.loop.call_soon_threadsafe(self.ready.set)
-            self.notified = True
+        if self.notified:
+            return False
+        self.notified = True
+        return True
+
+    def wake(self) -> None:
+        """
+        Schedule the consumer's wakeup; call it without ``topic.lock`` held.
+
+        Only the producer whose append started the backlog calls this, so
+        ``ready`` is never set over an empty mailbox: the consumer resets
+        ``notified`` only when it drains the mailbox, and it can't start on
+        this backlog before this wakeup runs.
+
+        :raises RuntimeError: If the subscriber's loop has closed.
+        """
+        self.loop.call_soon_threadsafe(self.ready.set)
 
     async def receive(self) -> _Item:
         """Wait for a producer notification and consume the oldest item."""
@@ -157,26 +179,51 @@ class _Subscriber:
 _subscribers: WorkspaceScopedCache[str, _Topic] = WorkspaceScopedCache()
 
 
-def _deliver_locked(topic: _Topic, subscriber: _Subscriber, item: _Item) -> bool:
+def _discard_locked(topic: _Topic, subscriber: _Subscriber) -> None:
+    """Drop a slot; the topic's last one retires it. The caller holds ``topic.lock``."""
+    topic.subscribers.discard(subscriber)
+    if not topic.subscribers:
+        topic.closed = True
+
+
+def _deliver_locked(
+    topic: _Topic, subscriber: _Subscriber, item: _Item, wake: list[_Subscriber]
+) -> bool:
     """
     Enqueue one item, dropping a slot whose loop has closed. The caller holds ``topic.lock``.
 
+    :param wake: Collects the subscribers the caller must wake with
+        :func:`_wake` once it has released ``topic.lock``.
     :returns: Whether the item was enqueued: ``False`` for a slot no longer
         subscribed, or one whose loop has closed.
     """
     # A slot removed after the caller's snapshot must not count as a live recipient.
     if subscriber not in topic.subscribers:
         return False
-    try:
-        if subscriber.loop.is_closed():
-            raise RuntimeError("subscriber loop is closed")
-        subscriber.enqueue(item)
-    except RuntimeError:
-        topic.subscribers.discard(subscriber)
-        if not topic.subscribers:
-            topic.closed = True
+    if subscriber.loop.is_closed():
+        _discard_locked(topic, subscriber)
         return False
+    if subscriber.enqueue(item):
+        wake.append(subscriber)
     return True
+
+
+def _wake(topic: _Topic, wake: list[_Subscriber]) -> int:
+    """
+    Wake consumers after a delivery, without ``topic.lock`` held.
+
+    :returns: How many couldn't be woken because their loop closed since the
+        delivery; those slots are dropped.
+    """
+    failed = 0
+    for subscriber in wake:
+        try:
+            subscriber.wake()
+        except RuntimeError:
+            failed += 1
+            with topic.lock:
+                _discard_locked(topic, subscriber)
+    return failed
 
 
 def _drop_if_closed(conversation_id: str, topic: _Topic) -> None:
@@ -482,6 +529,7 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
     positioned = live_event.get("type") not in VIEWER_SCOPED_EVENT_TYPES
     while (topic := _current_topic(conversation_id)) is not None:
         scheduled = 0
+        wake: list[_Subscriber] = []
         with topic.lock:
             # A topic whose last subscriber left after the lookup takes no
             # events; a new subscriber may have started the next one.
@@ -493,8 +541,9 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
                 else:
                     item = (None, live_event)
                 for subscriber in list(topic.subscribers):
-                    if _deliver_locked(topic, subscriber, item):
+                    if _deliver_locked(topic, subscriber, item, wake):
                         scheduled += 1
+        scheduled -= _wake(topic, wake)
         _drop_if_closed(conversation_id, topic)
         if not retired:
             return scheduled
@@ -537,9 +586,11 @@ def close(conversation_id: str) -> None:
     topic = _current_topic(conversation_id)
     if topic is None:
         return
+    wake: list[_Subscriber] = []
     with topic.lock:
         for subscriber in list(topic.subscribers):
-            _deliver_locked(topic, subscriber, _DONE)
+            _deliver_locked(topic, subscriber, _DONE, wake)
+    _wake(topic, wake)
     _drop_if_closed(conversation_id, topic)
 
 
@@ -561,9 +612,10 @@ def shutdown_all() -> None:
         topics = list(_subscribers.all_values())
     for topic in topics:
         with topic.lock:
-            for subscriber in topic.subscribers:
-                with contextlib.suppress(RuntimeError):
-                    subscriber.enqueue(_DONE)
+            wake = [subscriber for subscriber in topic.subscribers if subscriber.enqueue(_DONE)]
+        for subscriber in wake:
+            with contextlib.suppress(RuntimeError):
+                subscriber.wake()
 
 
 @dataclass
@@ -754,27 +806,23 @@ async def subscribe(
 
 def _join(conversation_id: str, loop: asyncio.AbstractEventLoop) -> tuple[_Subscriber, int]:
     """Register a new mailbox on the conversation's topic; return it and the joining seq."""
-    with _lock:
-        topic = _subscribers.get(conversation_id)
-        while True:
-            if topic is None:
+    while True:
+        with _lock:
+            topic = _subscribers.get(conversation_id)
+            # ``closed`` is only ever set, so a stale ``False`` is caught below.
+            if topic is None or topic.closed:
                 topic = _Topic()
                 _subscribers[conversation_id] = topic
-            with topic.lock:
-                if not topic.closed:
-                    entry = _Subscriber(loop, topic)
-                    topic.subscribers.add(entry)
-                    return entry, topic.seq
-            topic = None
+        with topic.lock:
+            if not topic.closed:
+                entry = _Subscriber(loop, topic)
+                topic.subscribers.add(entry)
+                return entry, topic.seq
 
 
 def _leave(conversation_id: str, entry: _Subscriber) -> None:
     """Unregister a mailbox; the conversation's last one retires its topic."""
     topic = entry.topic
-    with _lock:
-        with topic.lock:
-            topic.subscribers.discard(entry)
-            if not topic.subscribers:
-                topic.closed = True
-        if topic.closed and _subscribers.get(conversation_id) is topic:
-            _subscribers.pop(conversation_id, None)
+    with topic.lock:
+        _discard_locked(topic, entry)
+    _drop_if_closed(conversation_id, topic)
