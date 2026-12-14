@@ -199,8 +199,15 @@ class TunnelPair:
     advertises no capabilities.
     """
 
-    def __init__(self, *, host_name: str = "laptop", legacy_host: bool = False) -> None:
-        self.registry = HostRegistry()
+    def __init__(
+        self,
+        *,
+        host_name: str = "laptop",
+        legacy_host: bool = False,
+        registry: HostRegistry | None = None,
+    ) -> None:
+        # A real app's own registry, so its routes reach this host.
+        self.registry = registry if registry is not None else HostRegistry()
         self.server_ws = _ServerSideWs()
         self.host_ws = _HostSideWs(self.server_ws)
         self.conn = self.registry.register(

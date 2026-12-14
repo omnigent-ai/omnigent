@@ -59,6 +59,7 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.import_host_harness import (
     HOST_ID,
     ImportPatchTestCase,
@@ -523,7 +524,7 @@ class AuditRowTest(ImportPatchTestCase):
         conversation_uri = f"sqlite:///{path / 'conversations.db'}"
         self.hosts = HostStore(metadata_uri)
         agents = SqlAlchemyAgentStore(metadata_uri, conversation_uri)
-        conversations = SqlAlchemyConversationStore(metadata_uri, conversation_uri)
+        conversations = _FolderDenialClassifyingStore(metadata_uri, conversation_uri)
         self.conversations = conversations
         files = SqlAlchemyFileStore(metadata_uri)
         artifacts = LocalArtifactStore(str(path / "artifacts"))
@@ -542,6 +543,7 @@ class AuditRowTest(ImportPatchTestCase):
             artifact_store=artifacts,
             agent_cache=cache,
             host_store=self.hosts,
+            project_store=SqlAlchemyProjectStore(metadata_uri),
             auth_provider=UnifiedAuthProvider("header", local_single_user=False),
         )
         self.addCleanup(clear_engine_cache)
@@ -734,9 +736,123 @@ class AuditRowTest(ImportPatchTestCase):
                     assert error["code"] == code
                     assert "import_code" not in error
 
+    def test_malformed_ids_are_not_found(self) -> None:
+        # A value no id column can hold addresses no row: 404, as on every route.
+        cases = (
+            ("/v1/imports", _cli_body(project_id=_MALFORMED_ID)),
+            ("/v1/imports", _cli_body(host_id=_MALFORMED_ID)),
+            ("/v1/imports/local", _stream_body(host_id=_MALFORMED_ID)),
+            ("/v1/imports/local/stream", _stream_body(host_id=_MALFORMED_ID)),
+        )
+        for path, body in cases:
+            with self.subTest(path=path, body=sorted(body)):
+                response = self.client.post(path, json=body)
+                assert response.status_code == 404, response.text
+                assert response.json()["error"] == {
+                    "code": ErrorCode.NOT_FOUND,
+                    "message": "Not found.",
+                }
+
+    def _host_import(
+        self, path: str, *, failing: str, error: Exception, sessions: int = 2
+    ) -> httpx.Response:
+        """Import from a live host through the real app, failing each ``failing`` statement."""
+        self.hosts.upsert_on_connect(HOST_ID, "laptop", "u@example.com")
+
+        async def scenario() -> httpx.Response:
+            pair = TunnelPair(registry=self.app.state.host_registry)
+            transport = httpx.ASGITransport(app=self.app, raise_app_exceptions=False)
+            async with (
+                pair,
+                httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://test",
+                    headers={"X-Forwarded-Email": "u@example.com"},
+                ) as http,
+            ):
+                return await http.post(path, json=_stream_body())
+
+        with (
+            patch_local_sessions({f"s{i}": local_session(f"s{i}") for i in range(sessions)}),
+            self._failing_statements(failing, error),
+        ):
+            return asyncio.run(scenario())
+
+    def test_an_upstream_cancel_or_denial_in_a_host_session_keeps_its_code(self) -> None:
+        for step, failing in (
+            ("lookup", _EXTERNAL_ID_LOOKUP),
+            ("save", r"INSERT INTO conversations\b"),
+        ):
+            for status_name, status, code, retryable in (
+                ("CANCELLED", 499, ErrorCode.UPSTREAM_CANCELLED, True),
+                ("PERMISSION_DENIED", 403, ErrorCode.UPSTREAM_PERMISSION_DENIED, False),
+            ):
+                with self.subTest(step=step, status=status_name):
+                    # The buffered route answers before its body, as on any route.
+                    buffered = self._host_import(
+                        "/v1/imports/local", failing=failing, error=_make_rpc_error(status_name)
+                    )
+                    assert buffered.status_code == status, buffered.text
+                    error = buffered.json()["error"]
+                    assert error["code"] == code
+                    assert "import_code" not in error
+                    # The stream has sent its 200, so each session says what stopped it.
+                    events = ndjson(
+                        self._host_import(
+                            "/v1/imports/local/stream",
+                            failing=failing,
+                            error=_make_rpc_error(status_name),
+                        )
+                    )
+                    failed = [e for e in events if e["event"] == "failed"]
+                    assert [(e["code"], e["retryable"]) for e in failed] == [(code, retryable)] * 2
+                    assert events[-1]["event"] == "done" and events[-1]["complete"] is True
+                    assert not [e for e in events if e["event"] == "error"]
+
+    def test_the_store_hook_still_classifies_an_upstream_denial_first(self) -> None:
+        denied = _make_rpc_error("PERMISSION_DENIED")
+        denied.session_folder_denied = True  # type: ignore[attr-defined]
+        save = r"INSERT INTO conversations\b"
+        with self._failing_statements(save, denied):
+            cli = self.client.post("/v1/imports", json=_cli_body())
+        assert cli.status_code == 403, cli.text
+        assert cli.json()["error"]["import_code"] == ImportErrorCode.SESSION_SAVE_DENIED
+        buffered = self._host_import("/v1/imports/local", failing=save, error=denied)
+        assert buffered.status_code == 200, buffered.text
+        assert {f["code"] for f in buffered.json()["failures"]} == {
+            ImportErrorCode.SESSION_SAVE_DENIED
+        }
+        events = ndjson(self._host_import("/v1/imports/local/stream", failing=save, error=denied))
+        assert {e["code"] for e in events if e["event"] == "failed"} == {
+            ImportErrorCode.SESSION_SAVE_DENIED
+        }
+
+
+class _FolderDenialClassifyingStore(SqlAlchemyConversationStore):
+    """Classifies a denial it marks as its own, as a backend's hook can."""
+
+    def classify_import_error(self, exc: BaseException) -> LocalImportError | None:
+        if not getattr(exc, "session_folder_denied", False):
+            return None
+        return LocalImportError(
+            "Saving this session was denied.",
+            import_code=ImportErrorCode.SESSION_SAVE_DENIED,
+            code=ErrorCode.FORBIDDEN,
+            http_status=403,
+        )
+
 
 def _reads_of(table: str) -> str:
     return rf"SELECT\b.*\bFROM {table}\b"
+
+
+# Not a 32-hex id, so no ``Uuid16`` column can bind it.
+_MALFORMED_ID = "not-a-uuid"
+
+# A host import's per-session dedupe read.
+_EXTERNAL_ID_LOOKUP = (
+    r"SELECT\b.*\bFROM omnigent_conversation_metadata\b.*\bexternal_session_id = "
+)
 
 
 # Driver text that can name a path, so must never reach a response.

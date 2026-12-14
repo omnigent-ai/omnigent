@@ -23,18 +23,13 @@ from omnigent.db.utils import builtin_agent_id, generate_item_id, now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
-from omnigent.errors import (
-    ErrorCode,
-    OmnigentError,
-    WrongReplicaError,
-    is_cancelled_rpc_error,
-    is_permission_denied_rpc_error,
-)
+from omnigent.errors import ErrorCode, ErrorImpact, OmnigentError, WrongReplicaError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
+from omnigent.server.known_errors import known_exception_error
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
@@ -100,12 +95,26 @@ class _ImportFailureReport:
         }
 
 
-def _record_local_import_failure(exc: BaseException | None = None) -> _ImportFailureReport:
+def _known_error_retryable(error: OmnigentError) -> bool:
+    """Whether a retry can help an error the server maps from its exception type."""
+    return error.impact is ErrorImpact.TRANSIENT
+
+
+def _known_failure_report(error: OmnigentError, error_id: str = "") -> _ImportFailureReport:
+    """Report an error the server maps from its exception type, with its own code."""
+    return _ImportFailureReport(error_id, error.message, error.code, _known_error_retryable(error))
+
+
+def _record_local_import_failure(
+    exc: BaseException | None = None, *, request_path: str = ""
+) -> _ImportFailureReport:
     """Log the active import exception and return what the client may see.
 
     A classified :class:`LocalImportError` already carries a safe, actionable
-    message. Anything else may hold host paths or tracebacks, so the client gets
-    only a generic message plus the error id that correlates to this log line.
+    message, as does an error the server maps from its exception type (a
+    malformed id, an upstream cancel or denial). Anything else may hold host
+    paths or tracebacks, so the client gets only a generic message plus the
+    error id that correlates to this log line.
     """
     error_id = f"err_{secrets.token_hex(16)}"
     if isinstance(exc, LocalImportError):
@@ -122,6 +131,17 @@ def _record_local_import_failure(exc: BaseException | None = None) -> _ImportFai
             if key not in ("import_code", "retryable", "code", "message", "event")
         }
         return _ImportFailureReport(error_id, exc.message, exc.import_code, exc.retryable, details)
+    known = known_exception_error(exc, request_path) if exc is not None else None
+    if known is not None:
+        _logger.warning(
+            "Local session import stopped (%s): %s; error_id=%s",
+            known.code,
+            known.message,
+            error_id,
+            exc_info=exc,
+            extra={"error_id": error_id, "import_code": known.code},
+        )
+        return _known_failure_report(known, error_id)
     _logger.error(
         "Local session import failed; error_id=%s",
         error_id,
@@ -717,19 +737,12 @@ def _internal_session_error(exc: BaseException) -> LocalImportError:
     )
 
 
-def _session_store_error(
-    conversation_store: ConversationStore, exc: BaseException
-) -> LocalImportError:
-    """The classified failure for a non-Omnigent error persisting one session.
+def _store_failure(classified: LocalImportError | None, exc: BaseException) -> LocalImportError:
+    """The store's classification of *exc*, logged with its cause, else ``internal``.
 
     A store-classified error carries its own actionable message; anything else
     is :func:`_internal_session_error`.
     """
-    return _store_failure(_classify_store_error(conversation_store, exc), exc)
-
-
-def _store_failure(classified: LocalImportError | None, exc: BaseException) -> LocalImportError:
-    """The store's classification of *exc*, logged with its cause, else ``internal``."""
     if classified is None:
         return _internal_session_error(exc)
     _logger.warning(
@@ -743,12 +756,16 @@ def _store_failure(classified: LocalImportError | None, exc: BaseException) -> L
 
 
 @contextlib.contextmanager
-def _store_failures_classified(conversation_store: ConversationStore) -> Iterator[None]:
+def _store_failures_classified(
+    conversation_store: ConversationStore, request_path: str
+) -> Iterator[None]:
     """Answer a storage failure with its import code and error id, never a bare 500.
 
     An ``OmnigentError`` or ``HTTPException`` is already a deliberate response
     (an unknown project, the owner check, the host-ownership 403/404) and passes
-    through, as does an upstream cancel or denial the store doesn't classify.
+    through. So does an exception the server's handlers map to their own answer
+    (:func:`known_exception_error`: a malformed id's 404, an upstream cancel or
+    denial), unless the store classifies it.
     """
     try:
         yield
@@ -757,10 +774,8 @@ def _store_failures_classified(conversation_store: ConversationStore) -> Iterato
     except Exception as exc:
         # A storage failure the backend recognizes gets its status and message.
         classified = _classify_store_error(conversation_store, exc)
-        if classified is None and (
-            is_cancelled_rpc_error(exc) or is_permission_denied_rpc_error(exc)
-        ):
-            # Not a storage fault: the server's handler answers these 499 and 403.
+        if classified is None and known_exception_error(exc, request_path) is not None:
+            # Re-raised as it is, so the server answers it exactly as on any route.
             raise
         # Anything else is `internal` with the id of its log line.
         failure = _store_failure(classified, exc)
@@ -1010,7 +1025,7 @@ def create_imports_router(
         """Import one normalized transcript, optionally replacing its prior import."""
         try:
             # The dedupe lookup and owner check read storage before the save does.
-            with _store_failures_classified(conversation_store):
+            with _store_failures_classified(conversation_store, request.url.path):
                 return await _import_session(body, request, response)
         except OmnigentError as exc:
             # An item type, project or session the caller can't use is rejected the
@@ -1128,6 +1143,8 @@ def create_imports_router(
         *,
         host: object | None = None,
         ping_interval_s: float | None = None,
+        request_path: str,
+        streamed: bool,
     ) -> AsyncIterator[ImportedSessionRef]:
         """Import the host's requested sessions, one at a time.
 
@@ -1140,7 +1157,11 @@ def create_imports_router(
         committed (retry is idempotent, and re-import of a success comes back as
         already-imported, never a duplicate); a :class:`LocalImportError` raised
         for the host's liveness carries a message naming the machine and how far
-        the batch got.
+        the batch got. A session's storage failure that the server maps from its
+        exception type (:func:`known_exception_error`) and the store doesn't
+        classify is that session's failure, with the mapped code, when
+        ``streamed``; otherwise it is raised, so the buffered route answers it
+        as any route does.
         """
         assert host_registry is not None  # guaranteed by _resolve_import_target
         # Each session carries its own source (an "all" import mixes harnesses),
@@ -1156,6 +1177,7 @@ def create_imports_router(
             reason: str,
             code: str = ImportErrorCode.SESSION_UNREADABLE,
             error_id: str | None = None,
+            retryable: bool | None = None,
         ) -> None:
             counts["failed"] += 1
             failures.append(
@@ -1166,7 +1188,7 @@ def create_imports_router(
                     source=source if isinstance(source, str) else None,
                     reason=reason,
                     code=code,
-                    retryable=import_code_is_retryable(code),
+                    retryable=import_code_is_retryable(code) if retryable is None else retryable,
                     error_id=error_id,
                 )
             )
@@ -1293,11 +1315,32 @@ def create_imports_router(
                     ImportErrorCode.INVALID_REQUEST,
                 )
                 continue
-            except Exception as exc:  # noqa: BLE001 - one session's failure must not end the batch
+            except Exception as exc:
                 # Storage errors (gRPC, DB driver, encryption) are not
                 # OmnigentErrors. One that escapes ends the stream mid-body,
                 # which the browser reports as a bare "network error".
-                failure = _session_store_error(conversation_store, exc)
+                classified = _classify_store_error(conversation_store, exc)
+                known = known_exception_error(exc, request_path) if classified is None else None
+                if known is not None and not streamed:
+                    # Before the body is sent: answered with its status, as on any route.
+                    raise
+                if known is not None:
+                    _logger.warning(
+                        "Imported session failed (%s): %s",
+                        known.code,
+                        known.message,
+                        exc_info=exc,
+                        extra={"import_code": known.code},
+                    )
+                    _fail(
+                        external_session_id,
+                        source,
+                        known.message,
+                        known.code,
+                        retryable=_known_error_retryable(known),
+                    )
+                    continue
+                failure = _store_failure(classified, exc)
                 error_id = failure.details.get("error_id")
                 _fail(
                     external_session_id,
@@ -1348,7 +1391,7 @@ def create_imports_router(
         committed; a retry is idempotent (they come back as already-imported).
         """
         # The project and host-owner reads come before the import's own boundary.
-        with _store_failures_classified(conversation_store):
+        with _store_failures_classified(conversation_store, request.url.path):
             project_id = None
             if agent_scope_enabled(request):
                 project_id = await asyncio.to_thread(
@@ -1375,7 +1418,7 @@ def create_imports_router(
             )
             add_audit_attrs(
                 import_code=error.import_code if error is not None else None,
-                error_id=error.error_id if error is not None else None,
+                error_id=(error.error_id or None) if error is not None else None,
                 imported=counts.get("imported", 0),
                 already_imported=counts.get("already_imported", 0),
                 failed=counts.get("failed", 0),
@@ -1392,6 +1435,8 @@ def create_imports_router(
                 project_id,
                 host=host,
                 ping_interval_s=_ping_interval_s(request),
+                request_path=request.url.path,
+                streamed=False,
             ):
                 sessions.append(ref)
         except OmnigentError as exc:
@@ -1401,7 +1446,12 @@ def create_imports_router(
                 status_code=exc.http_status,
                 content={"error": {**exc.details, **report.body(), "code": exc.code}},
             )
-        except Exception as exc:  # noqa: BLE001 - classified body instead of a bare 500
+        except Exception as exc:
+            known = known_exception_error(exc, request.url.path)
+            if known is not None:
+                # The server's handlers answer it, status and all, as on any route.
+                _finish(_known_failure_report(known))
+                raise
             report = _record_local_import_failure(exc)
             _finish(report)
             return JSONResponse(
@@ -1444,7 +1494,7 @@ def create_imports_router(
         error.
         """
         # The project and host-owner reads come before the import's own boundary.
-        with _store_failures_classified(conversation_store):
+        with _store_failures_classified(conversation_store, request.url.path):
             project_id = None
             if agent_scope_enabled(request):
                 project_id = await asyncio.to_thread(
@@ -1473,6 +1523,8 @@ def create_imports_router(
                     project_id,
                     host=host,
                     ping_interval_s=ping_interval_s,
+                    request_path=request.url.path,
+                    streamed=True,
                 ):
                     yield _import_event_line(
                         {"event": "session", "session_id": ref.session_id, "title": ref.title}
@@ -1481,7 +1533,7 @@ def create_imports_router(
                 # The 200 + partial body is already sent, so report the failure inline;
                 # a body that just stops reads as a network error and loses the tally.
                 # Cancellation (client gone) is a BaseException and still propagates.
-                error = _record_local_import_failure(exc)
+                error = _record_local_import_failure(exc, request_path=request.url.path)
             except BaseException:
                 # Client gone or server shutting down: nothing more can be sent,
                 # but the outcome is still worth a record.
