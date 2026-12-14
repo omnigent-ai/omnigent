@@ -770,11 +770,11 @@ def test_read_tmux_info_rejects_missing_fields(tmp_path: Path) -> None:
 
 def test_clear_bridge_state_removes_tmux_json(tmp_path: Path) -> None:
     """
-    Clearing runtime state also drops the advertised tmux pane.
+    Clearing runtime state also drops the advertised tmux pane and any noted trust menu.
 
     A relaunch opens a new pane (and, after a host restart, a new socket), so a
     surviving ``tmux.json`` would let the executor bootstrap the first turn
-    against the prior run's pane.
+    against the prior run's pane, and the prior run's menu is not the new run's.
     """
     bridge_dir = prepare_bridge_dir("bridge_clear")
     write_bridge_state(
@@ -782,10 +782,12 @@ def test_clear_bridge_state_removes_tmux_json(tmp_path: Path) -> None:
         AntigravityNativeBridgeState(session_id="conv_1", conversation_id="cid-1"),
     )
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/a/tmux.sock"), tmux_target="main")
+    (bridge_dir / "trust_pending.json").write_text("{}", encoding="utf-8")
     assert read_tmux_info(bridge_dir) is not None
     clear_bridge_state(bridge_dir)
     assert read_bridge_state(bridge_dir) is None
     assert read_tmux_info(bridge_dir) is None
+    assert not (bridge_dir / "trust_pending.json").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1296,6 +1298,10 @@ _AGY_TRUST_MENU_PANE = (
 # The menu framed by agy's rules, which gives it the shape of a prompt box.
 _AGY_BOXED_TRUST_MENU_PANE = f"{'─' * 60}\n{_AGY_TRUST_MENU_PANE}{'─' * 60}\n"
 _AGY_IDLE_COMPOSER_PANE = f"{'─' * 60}\n>\n{'─' * 60}\n? for shortcuts"
+_AGY_DRAFT_PANE = f"{'─' * 60}\n> hi\n{'─' * 60}\n? for shortcuts"
+_AGY_RUNNING_PANE = f"{'─' * 60}\n>\n{'─' * 60}\nesc to cancel"
+# agy asking to approve a tool call, the menu an approval's keys answer.
+_AGY_TOOL_APPROVAL_PANE = "Run `npm test`?\n> 1. Yes\n  2. Yes, and don't ask again\n  4. No\n"
 _AGY_SOCKET = "/tmp/ex/tmux.sock"
 
 
@@ -1306,12 +1312,24 @@ class _FakeAgyPane:
     :param screen: Text ``capture-pane`` returns.
     :param workspace: ``pane_current_path`` tmux reports.
     :param pane_pid: ``pane_pid`` tmux reports; a relaunched agy gets a new one.
+    :param reactions: Screen agy shows after a typed command containing the key, e.g.
+        ``{"paste-buffer": _AGY_DRAFT_PANE}``.
     """
 
-    def __init__(self, screen: str, *, workspace: str, pane_pid: str = "4242") -> None:
+    def __init__(
+        self,
+        screen: str,
+        *,
+        workspace: str,
+        pane_pid: str = "4242",
+        reactions: dict[str, str] | None = None,
+    ) -> None:
         self.screen = screen
         self.workspace = workspace
         self.pane_pid = pane_pid
+        self.reactions = reactions or {}
+        # How ``capture-pane`` fails, if it does: ``"exit_status"`` or ``"timeout"``.
+        self.capture_fault: str | None = None
         self.typed: list[list[str]] = []
 
     def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
@@ -1319,11 +1337,18 @@ class _FakeAgyPane:
         del kwargs
         stdout = ""
         if "capture-pane" in cmd:
+            if self.capture_fault == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 10.0)
+            if self.capture_fault == "exit_status":
+                return SimpleNamespace(returncode=1, stdout="", stderr="no server running")
             stdout = self.screen
         elif "display-message" in cmd:
             stdout = f"{self.pane_pid}\t{self.workspace}\n"
         elif "has-session" not in cmd:
             self.typed.append(cmd)
+            for key, screen in self.reactions.items():
+                if key in cmd:
+                    self.screen = screen
         return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
 
@@ -1384,10 +1409,86 @@ def test_inject_user_message_via_tui_stops_at_workspace_trust_menu(
     assert time.monotonic() - started < 2.0
     assert "Yes, I trust this folder" in str(raised.value)
     assert agy_pane.typed == []
+    launch_id = json.loads((bridge_dir / "tmux.json").read_text(encoding="utf-8"))["launch_id"]
     assert json.loads((bridge_dir / "trust_pending.json").read_text(encoding="utf-8")) == {
+        "launch_id": launch_id,
         "pane_pid": "4242",
+        "trusted_before": [],
         "workspace": "/work/repo",
     }
+
+
+@pytest.mark.parametrize("fault", ["exit_status", "timeout"])
+@pytest.mark.parametrize("delivery", ["message", "approval"])
+def test_agy_pane_that_cannot_be_read_is_never_typed_into(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, fault: str, delivery: str
+) -> None:
+    """A failed capture could hide agy's trust menu, so Omnigent types nothing at all."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TRUST_MENU_PANE
+    agy_pane.capture_fault = fault
+
+    with pytest.raises(RuntimeError, match="could not read the agy terminal"):
+        if delivery == "message":
+            inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
+        else:
+            send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
+
+    assert agy_pane.typed == []
+
+
+def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+) -> None:
+    """Once readiness gives up, a screen that is not agy's input box gets no paste."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
+
+    with pytest.raises(RuntimeError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
+
+    assert agy_pane.typed == []
+
+
+def test_trust_note_written_while_omnigent_types_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A menu noted while Omnigent's keys are in flight may be answered by those keys."""
+    note = tmp_path / "trust_pending.json"
+    monkeypatch.setattr(_mod, "_run_tmux", lambda *_args: note.write_text("{}"))
+
+    _mod._type_into_agy(tmp_path, _AGY_SOCKET, "send-keys", "-t", "main", "Enter")
+
+    assert not note.exists()
+
+
+def test_trust_note_that_cannot_be_dropped_stops_typing(
+    tmp_path: Path, agy_pane: _FakeAgyPane
+) -> None:
+    """If the note cannot be dropped, nothing is typed, so no keystroke can count as an answer."""
+    (tmp_path / "trust_pending.json").mkdir()
+
+    with pytest.raises(RuntimeError, match="trust-menu note"):
+        _mod._type_into_agy(tmp_path, _AGY_SOCKET, "send-keys", "-t", "main", "Enter")
+
+    assert agy_pane.typed == []
+
+
+def test_submit_stops_at_trust_menu_shown_after_the_paste(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+) -> None:
+    """A submit key on agy's trust menu would answer its highlighted "Yes"."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TRUST_MENU_PANE
+
+    with pytest.raises(RuntimeError, match="agy is asking whether to trust /work/repo"):
+        _mod._submit_and_verify(bridge_dir, _AGY_SOCKET, "main", draft_seen=True)
+
+    assert agy_pane.typed == []
+    assert (bridge_dir / "trust_pending.json").exists()
 
 
 def test_inject_user_message_via_tui_rejects_empty_content(tmp_path: Path) -> None:
@@ -1772,13 +1873,45 @@ def test_agy_turn_running_ignores_stale_activity_rows(
 
 @pytest.mark.parametrize(
     "activity_row",
-    ["⣽ Running command... 3s", "Generating...", "  ⎿  Sending to agent..."],
+    [
+        "⣽ Running command... 3s",
+        "Generating...",
+        "  ⎿  Sending to agent...",
+        "✻ Generating...",
+        "◐ Running command... 3s",
+    ],
 )
 def test_agy_turn_running_reads_agy_activity_rows_above_the_composer(activity_row: str) -> None:
     """agy's activity row right above the composer shows a turn whose footer is hidden."""
     sep = "─" * 60
     pane = f"> fix the tests\n{activity_row}\n{sep}\n>\n{sep}\n  Hindsight"
     assert _mod._agy_turn_running(pane)
+
+
+def test_agy_turn_running_reads_agy_activity_row_below_the_composer() -> None:
+    """Rows under the composer are never transcript, so an activity row there counts."""
+    sep = "─" * 60
+    pane = f"> fix the tests\n{sep}\n>\n{sep}\n⣽ Running command... 3s\n  Hindsight"
+    assert _mod._agy_turn_running(pane)
+
+
+@pytest.mark.parametrize(
+    ("transcript", "composer", "footer", "running"),
+    [
+        ('_AGY_IDLE_MARKER = "? for shortcuts"', ">", "esc to cancel", True),
+        ('_AGY_IDLE_MARKER = "? for shortcuts"', ">", "Press up to edit queued messages", True),
+        ('_AGY_ACTIVE_MARKER = "esc to cancel"', ">", "? for shortcuts", False),
+        ("> fix the tests", "> say esc to cancel stops it", "? for shortcuts", False),
+    ],
+    ids=["idle-text-running-footer", "idle-text-queued-footer", "running-text", "running-draft"],
+)
+def test_agy_turn_running_reads_only_the_footer_under_the_composer(
+    transcript: str, composer: str, footer: str, running: bool
+) -> None:
+    """Footer words in the transcript (agy reading this bridge) or a draft never decide."""
+    sep = "─" * 60
+    pane = f"{transcript}\n{sep}\n{composer}\n{sep}\n{footer}"
+    assert _mod._agy_turn_running(pane) is running
 
 
 def test_draft_in_input_region_keeps_prompt_text_with_status_words() -> None:
@@ -2375,8 +2508,10 @@ def _show_agy_trust_menu(bridge_dir: Path, agy_pane: _FakeAgyPane, workspace: Pa
 
     :param bridge_dir: Session whose pane shows the menu.
     :param agy_pane: Fake pane installed as ``subprocess.run``.
-    :param workspace: Folder the pane runs in.
+    :param workspace: Folder the pane runs in, as tmux reports it.
     """
+    # agy shows the menu as it starts, right after the runner advertises the launch.
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.workspace = str(workspace)
     agy_pane.screen = _AGY_TRUST_MENU_PANE
     with pytest.raises(RuntimeError, match="asking whether to trust"):
@@ -2427,7 +2562,14 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
 
 
 @pytest.mark.parametrize(
-    "fault", ["no_menu_seen", "menu_seen_in_an_earlier_agy", "note_writable_by_others"]
+    "fault",
+    [
+        "no_menu_seen",
+        "menu_seen_in_an_earlier_agy",
+        "menu_seen_before_a_relaunch",
+        "note_writable_by_others",
+        "another_folder_written",
+    ],
 )
 def test_trust_written_without_an_observed_answer_is_never_recorded(
     agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane, fault: str
@@ -2435,11 +2577,14 @@ def test_trust_written_without_an_observed_answer_is_never_recorded(
     """
     Trust reaching agy's settings any other way never becomes a host-wide decision.
 
-    For example an older Omnigent pre-trusting the launch directory, or a relaunched
-    agy (a new pane process) whose menu the bridge never saw.
+    For example an older Omnigent pre-trusting the launch directory, a relaunched agy
+    whose menu the bridge never saw (a new pane process, or a restarted container
+    reusing the pid), or a folder other than the one the menu asked about.
     """
     repo = tmp_path / "repo"
     repo.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
     session = prepare_bridge_dir("bridge_session")
     seed_isolated_agy_home(session)
     agy_pane.workspace = str(repo)
@@ -2447,10 +2592,12 @@ def test_trust_written_without_an_observed_answer_is_never_recorded(
         _show_agy_trust_menu(session, agy_pane, repo)
     if fault == "menu_seen_in_an_earlier_agy":
         agy_pane.pane_pid = "5151"
+    elif fault == "menu_seen_before_a_relaunch":
+        write_tmux_target(session, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     elif fault == "note_writable_by_others":
         os.chmod(session / "trust_pending.json", 0o666)
 
-    _record_agy_trust(session, repo)
+    _record_agy_trust(session, other if fault == "another_folder_written" else repo)
     _check_agy_ready(session, agy_pane)
     later = prepare_bridge_dir("bridge_later")
     seed_isolated_agy_home(later)
@@ -2460,10 +2607,44 @@ def test_trust_written_without_an_observed_answer_is_never_recorded(
     assert not (session / "trust_pending.json").exists()
 
 
+@pytest.mark.parametrize("delivery", ["message", "approval"])
+def test_trust_written_after_omnigent_typed_into_agy_is_never_recorded(
+    agy_trust_root: Path,
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    delivery: str,
+) -> None:
+    """Once Omnigent's own keys reach the pane, a later trust entry may be their answer."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    session = prepare_bridge_dir("bridge_session")
+    seed_isolated_agy_home(session)
+    _show_agy_trust_menu(session, agy_pane, repo)
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
+
+    if delivery == "message":
+        # A spent readiness budget skips the check that would settle the note first.
+        agy_pane.screen = _AGY_IDLE_COMPOSER_PANE
+        inject_user_message_via_tui(session, content="hi", timeout_s=0.0)
+    else:
+        agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
+        send_interaction_keys_via_tui(session, "1", "Enter")
+    assert agy_pane.typed
+    _record_agy_trust(session, repo)
+    _check_agy_ready(session, agy_pane)
+
+    assert not _mod.host_trust_record_path().exists()
+
+
 def test_recorded_trust_keeps_the_path_agy_wrote(
     agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane
 ) -> None:
-    """A symlinked workspace stays the link: resolving it would move trust with the link."""
+    """
+    A symlinked workspace stays the link agy wrote, though tmux reports the real folder.
+
+    agy writes its ``$PWD``; resolving it would record a path agy never matches.
+    """
     repo = tmp_path / "repo"
     repo.mkdir()
     link = tmp_path / "repo-link"
@@ -2471,7 +2652,9 @@ def test_recorded_trust_keeps_the_path_agy_wrote(
     session = prepare_bridge_dir("bridge_session")
     seed_isolated_agy_home(session)
 
-    _answer_agy_trust_menu(session, agy_pane, link)
+    _show_agy_trust_menu(session, agy_pane, repo.resolve())
+    _record_agy_trust(session, link)
+    _check_agy_ready(session, agy_pane)
     later = prepare_bridge_dir("bridge_later")
     seed_isolated_agy_home(later)
 
@@ -3454,51 +3637,29 @@ def test_seeding_and_mcp_config_never_mutate_real_gemini_dir(
 
 
 def test_send_interaction_keys_via_tui_sends_one_send_keys_invocation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, agy_pane: _FakeAgyPane
 ) -> None:
     """The verdict keys go out as ONE ``send-keys`` so digit + Enter stay together."""
     bridge_dir = tmp_path / "bridge"
-    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
-    captured: list[list[str]] = []
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
 
-    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        del kwargs
-        if "has-session" in cmd or "capture-pane" in cmd:
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-        captured.append(cmd)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr("subprocess.run", _fake_run)
     send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
 
-    assert captured == [
-        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "1", "Enter"]
-    ]
+    assert agy_pane.typed == [["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "1", "Enter"]]
 
 
 def test_send_interaction_keys_via_tui_reject_sequence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, agy_pane: _FakeAgyPane
 ) -> None:
     """A reject verdict's ``4`` + Enter sequence is forwarded verbatim."""
     bridge_dir = tmp_path / "bridge"
-    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
-    captured: list[list[str]] = []
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
 
-    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        del kwargs
-        if "has-session" in cmd or "capture-pane" in cmd:
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-        captured.append(cmd)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr("subprocess.run", _fake_run)
     send_interaction_keys_via_tui(bridge_dir, "4", "Enter")
 
-    assert captured == [
-        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "4", "Enter"]
-    ]
+    assert agy_pane.typed == [["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "4", "Enter"]]
 
 
 @pytest.mark.parametrize("menu_pane", [_AGY_TRUST_MENU_PANE, _AGY_BOXED_TRUST_MENU_PANE])

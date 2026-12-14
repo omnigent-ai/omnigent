@@ -1251,12 +1251,23 @@ def register_native_commands(cli: click.Group) -> None:
         help="Deprecated alias for ``--resume <id>``; kept for one release.",
     )
     @click.option("--model", default=None, help="Antigravity (agy) model to use for the session.")
+    @click.option(
+        "--forget-trusted-folders",
+        is_flag=True,
+        default=False,
+        help=(
+            "Forget the folders you trusted at agy's trust prompt in Omnigent sessions on "
+            "this machine, so new sessions ask again, then exit. agy's own settings are "
+            "not changed."
+        ),
+    )
     @click.argument("antigravity_args", nargs=-1, type=click.UNPROCESSED)
     def antigravity(
         server: str | None,
         resume: str | None,
         session_id: str | None,
         model: str | None,
+        forget_trusted_folders: bool,
         antigravity_args: tuple[str, ...],
     ) -> None:
         """Launch Antigravity (agy) with Omnigent.
@@ -1267,7 +1278,20 @@ def register_native_commands(cli: click.Group) -> None:
           omni agy --resume conv_abc123
           omni agy --resume                  # interactive picker
           omni agy --server https://<app>.databricksapps.com
+          omni agy --forget-trusted-folders
         """
+        if forget_trusted_folders:
+            from omnigent.harnesses.antigravity_native.bridge import (
+                clear_recorded_agy_workspace_trust,
+                host_trust_record_path,
+            )
+
+            try:
+                clear_recorded_agy_workspace_trust()
+            except OSError as exc:
+                raise click.ClickException(f"Could not forget trusted folders: {exc}") from exc
+            click.echo(f"Forgot the agy folders recorded in {host_trust_record_path()}.")
+            return
         # Validate option combinations BEFORE any side effects (daemon spawn,
         # server discovery) -- see the same comment in the claude command.
         choice = _split_resume_value(resume)

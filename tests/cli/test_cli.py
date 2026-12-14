@@ -985,6 +985,30 @@ def test_antigravity_command_empty_resolved_falls_back_to_none(
     assert captured["command"] is None
 
 
+def test_agy_forget_trusted_folders_clears_the_record_without_launching(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``omni agy --forget-trusted-folders`` drops the recorded trust answers, then exits."""
+    import omnigent.harnesses.antigravity_native.bridge as agy_bridge
+
+    monkeypatch.setattr(agy_bridge, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    record = agy_bridge.host_trust_record_path()
+    record.parent.mkdir(parents=True)
+    record.write_text('{"trustedWorkspaces": ["/work/repo"]}', encoding="utf-8")
+    launches: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.main.run_antigravity_native",
+        lambda **kwargs: launches.append(kwargs),
+    )
+
+    result = CliRunner().invoke(cli, ["agy", "--forget-trusted-folders"])
+
+    assert result.exit_code == 0, result.output
+    assert str(record) in result.output
+    assert not record.exists()
+    assert launches == []
+
+
 # ---------------------------------------------------------------------------
 # Native harness config args → terminal_launch_args (CLI args appended after)
 # ---------------------------------------------------------------------------

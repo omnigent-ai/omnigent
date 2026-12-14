@@ -860,9 +860,10 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
 
 
 # Workspace-trust answers the user gave at agy's trust menu, kept at the bridge root so
-# they outlive the session. Clear them with clear_recorded_agy_workspace_trust().
+# they outlive the session. ``omni agy --forget-trusted-folders`` clears them.
 _HOST_TRUST_FILE = "trusted_workspaces.json"
-# Per-bridge note that agy's trust menu was seen for a workspace in a given tmux pane.
+# Per-bridge note that agy's trust menu was seen in one launch's pane, and what agy
+# trusted then. Dropped whenever Omnigent types into the pane.
 _TRUST_PENDING_FILE = "trust_pending.json"
 _TRUSTED_WORKSPACES_KEY = "trustedWorkspaces"
 # Bound on waiting for another process's host-record update.
@@ -1073,24 +1074,43 @@ def _add_to_host_trust_record(workspace: str) -> None:
                 return
             record[_TRUSTED_WORKSPACES_KEY] = [*entries, workspace]
             _write_private_json(record_path, record)
+        _logger.info(
+            "Recorded agy workspace trust for %s in %s (`omni agy --forget-trusted-folders` "
+            "clears it)",
+            workspace,
+            record_path,
+        )
     except OSError:
         _logger.warning("Could not record agy trust for %s", workspace, exc_info=True)
 
 
 def _note_agy_trust_prompt(bridge_dir: Path, *, workspace: str, pane_pid: str) -> None:
     """
-    Note that agy's trust menu is up for *workspace* in the pane running *pane_pid*.
+    Note that agy's trust menu is up for *workspace* in this launch's pane.
 
-    Best-effort: the note only lets a later readiness check record the user's answer.
+    The note keeps the launch id, the pane pid, and the isolated ``trustedWorkspaces``
+    as they are now, so a later readiness check can tell the user's answer apart.
+    Best-effort: without a launch id or a readable list, no note is written.
 
     :param bridge_dir: Native Antigravity bridge directory.
-    :param workspace: The pane's directory, e.g. ``"/Users/me/repo"``.
+    :param workspace: The pane's directory as tmux reports it, e.g. ``"/Users/me/repo"``.
     :param pane_pid: tmux ``pane_pid`` of the agy pane, e.g. ``"4242"``.
     """
-    try:
-        _write_private_json(
-            bridge_dir / _TRUST_PENDING_FILE, {"workspace": workspace, "pane_pid": pane_pid}
+    launch_id = _agy_launch_id(bridge_dir)
+    trusted_before = _isolated_trusted_workspaces(bridge_dir)
+    if launch_id is None or trusted_before is None:
+        _logger.info(
+            "Not noting agy's trust menu in %s: its launch or trust list is unknown", bridge_dir
         )
+        return
+    note: dict[str, object] = {
+        "launch_id": launch_id,
+        "pane_pid": pane_pid,
+        "trusted_before": trusted_before,
+        "workspace": workspace,
+    }
+    try:
+        _write_private_json(bridge_dir / _TRUST_PENDING_FILE, note)
     except OSError:
         _logger.warning("Could not note agy's trust menu in %s", bridge_dir, exc_info=True)
 
@@ -1101,47 +1121,89 @@ def _record_observed_agy_trust_decision(
     """
     Record the user's answer to a trust menu this bridge saw, once the menu is gone.
 
-    Called when a readiness check finds agy's composer. The noted workspace is recorded
-    only if the same pane now lists it verbatim in the isolated ``trustedWorkspaces``,
-    so trust written any other way (seeding, an older Omnigent pre-trusting the launch
-    directory) never becomes a decision. The note is then dropped.
+    Called when a readiness check finds agy's composer. See
+    :func:`_observed_agy_trust_answers` for what counts as the answer, so trust written
+    any other way (seeding, an older Omnigent pre-trusting the launch directory) never
+    becomes a decision. The note is then dropped.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     """
-    marker_path = bridge_dir / _TRUST_PENDING_FILE
+    note_path = bridge_dir / _TRUST_PENDING_FILE
     try:
-        marker = _read_owned_json_object(marker_path)
+        note = _read_owned_json_object(note_path)
     except FileNotFoundError:
         return
     pane = _pane_identity(socket_path, tmux_target)
     if pane is None:
         return
-    workspace = None if marker is None else marker.get("workspace")
-    if (
-        marker is not None
-        and marker.get("pane_pid") == pane[0]
-        and isinstance(workspace, str)
-        and workspace in _isolated_trusted_workspaces(bridge_dir)
-        and _trust_entry_allowed(workspace, Path.home())
-    ):
-        _add_to_host_trust_record(workspace)
+    if note is not None:
+        for entry in _observed_agy_trust_answers(bridge_dir, note, pane_pid=pane[0]):
+            _add_to_host_trust_record(entry)
     with contextlib.suppress(OSError):
-        marker_path.unlink()
+        note_path.unlink()
 
 
-def _isolated_trusted_workspaces(bridge_dir: Path) -> list[object]:
+def _observed_agy_trust_answers(
+    bridge_dir: Path, note: dict[str, object], *, pane_pid: str
+) -> list[str]:
+    """
+    Return the trust entries agy added in answer to the noted menu.
+
+    The note must come from this launch's pane. An answer is an entry agy added since
+    the note that names the noted folder, kept as agy wrote it: agy writes its
+    ``$PWD``, which can be a symlink to the real folder tmux reports.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param note: The parsed note written by :func:`_note_agy_trust_prompt`.
+    :param pane_pid: The agy pane's current ``pane_pid``.
+    :returns: Entries to record, e.g. ``["/tmp/repo"]`` for a menu noted at
+        ``/private/tmp/repo``; ``[]`` when the note does not match.
+    """
+    workspace = note.get("workspace")
+    trusted_before = note.get("trusted_before")
+    launch_id = note.get("launch_id")
+    if (
+        not isinstance(workspace, str)
+        or not isinstance(trusted_before, list)
+        or note.get("pane_pid") != pane_pid
+        or launch_id is None
+        or launch_id != _agy_launch_id(bridge_dir)
+    ):
+        return []
+    answers = []
+    for entry in dict.fromkeys(_isolated_trusted_workspaces(bridge_dir) or []):
+        if (
+            isinstance(entry, str)
+            and entry not in trusted_before
+            and _trust_entry_allowed(entry, Path.home())
+            and _same_directory(entry, workspace)
+        ):
+            answers.append(entry)
+    return answers
+
+
+def _same_directory(first: str, second: str) -> bool:
+    """Return whether two paths name the same existing directory (``False`` on errors)."""
+    try:
+        return os.path.isdir(first) and os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _isolated_trusted_workspaces(bridge_dir: Path) -> list[object] | None:
     """
     Return the ``trustedWorkspaces`` agy reads for this session.
 
     :param bridge_dir: Native Antigravity bridge directory.
-    :returns: The list, or ``[]`` when unset, unusable, or outside the bridge dir.
+    :returns: The list (``[]`` when unset), or ``None`` when unusable or outside the
+        bridge dir.
     """
     loaded = _load_isolated_agy_settings(bridge_dir)
     if loaded is None:
-        return []
-    return _trusted_workspaces_of(loaded[1], loaded[0]) or []
+        return None
+    return _trusted_workspaces_of(loaded[1], loaded[0])
 
 
 def _seed_isolated_agy_trusted_workspaces(bridge_dir: Path, real_home: Path) -> None:
@@ -1496,13 +1558,13 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     reason: a new launch opens a new pane (and, after a host restart, a new
     socket), so the executor must not bootstrap the first turn against the prior
     run's pane. The new launch re-advertises its pane via
-    :func:`write_tmux_target`.
+    :func:`write_tmux_target`. A trust menu noted in the prior run is dropped too.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :returns: None.
     """
     with _STATE_UPDATE_LOCK:
-        for runtime_file in (_STATE_FILE, _TMUX_FILE):
+        for runtime_file in (_STATE_FILE, _TMUX_FILE, _TRUST_PENDING_FILE):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / runtime_file).unlink()
 
@@ -1673,17 +1735,20 @@ _AGY_ACTIVE_MARKER = "esc to cancel"
 # active marker) and right after Alt+M sends it.
 _AGY_QUEUED_MARKER = "Press up to edit queued messages"
 _AGY_RUNNING_FOOTER_MARKERS = (_AGY_ACTIVE_MARKER, _AGY_QUEUED_MARKER)
-# Activity rows agy draws just above the composer while a turn runs: a braille spinner
-# label (``⣽ Running command... 3s``), a sub-agent row, or a follow-up queued behind it.
+# Activity rows agy draws beside the composer while a turn runs: a spinner label
+# (``⣽ Running command... 3s``), a sub-agent row (``⎿ Sending to agent...``), or a
+# follow-up queued behind it. A spinner is any glyph but a letter, a ``>`` prompt, or
+# the bullets and gutter rules agy's transcript rows start with.
 _AGY_ACTIVITY_ROW_RE = re.compile(
-    r"^[\u2801-\u28ff]\s+(?:Generating|Running command|Sending to agent)\.\.\."
-    r"|^⎿\s+Sending to agent\.\.\."
+    r"^[^\w\s>•●\u2500-\u257f]\s*(?:Generating|Running command|Sending to agent)\.\.\."
     r"|^▸\s.*\(alt\+m to send immediately"
 )
 # agy's bare generating label, which counts only on the row right above the composer.
 _AGY_GENERATING_ROW_RE = re.compile(r"^Generating\.\.\.(?:\s|$)")
 # Rows above the composer's top rule that can hold agy's activity rows.
 _AGY_ACTIVITY_WINDOW_ROWS = 3
+# Bottom rows that can hold agy's footer when no prompt box is visible.
+_AGY_FOOTER_ROWS = 2
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
@@ -1754,7 +1819,8 @@ def write_tmux_target(
     The runner calls this after launching the agy terminal so the executor can
     shell out to ``tmux send-keys`` against the same private socket to bootstrap
     the first web turn (see :func:`inject_user_message_via_tui`). Written
-    atomically next to ``state.json``.
+    atomically next to ``state.json``, with a fresh ``launch_id`` that ties a noted
+    trust menu to this launch (pids repeat across container restarts).
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: Absolute path to the terminal's private tmux socket.
@@ -1767,6 +1833,7 @@ def write_tmux_target(
         "socket_path": str(socket_path),
         "tmux_target": tmux_target,
         "updated_at": time.time(),
+        "launch_id": secrets.token_hex(16),
     }
     if pid is not None:
         payload["pid"] = pid
@@ -1791,15 +1858,8 @@ def read_tmux_info(bridge_dir: Path) -> dict[str, str] | None:
         values, or ``None`` when ``tmux.json`` is missing, unreadable, malformed,
         or has invalid field types.
     """
-    try:
-        raw = (bridge_dir / _TMUX_FILE).read_text(encoding="utf-8")
-    except OSError:
-        return None
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(data, dict):
+    data = _read_tmux_file(bridge_dir)
+    if data is None:
         return None
     socket_path = data.get("socket_path")
     tmux_target = data.get("tmux_target")
@@ -1811,6 +1871,28 @@ def read_tmux_info(bridge_dir: Path) -> dict[str, str] | None:
     ):
         return {"socket_path": socket_path, "tmux_target": tmux_target}
     return None
+
+
+def _read_tmux_file(bridge_dir: Path) -> dict[str, object] | None:
+    """Return the parsed ``tmux.json`` object, or ``None`` when missing or unusable."""
+    try:
+        data = json.loads((bridge_dir / _TMUX_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _agy_launch_id(bridge_dir: Path) -> str | None:
+    """
+    Return the ``launch_id`` :func:`write_tmux_target` gave the running agy launch.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :returns: The id, or ``None`` when ``tmux.json`` is missing, unusable, or written
+        by a build that did not add one.
+    """
+    data = _read_tmux_file(bridge_dir)
+    launch_id = None if data is None else data.get("launch_id")
+    return launch_id if isinstance(launch_id, str) and launch_id else None
 
 
 def _wait_for_tmux_info(bridge_dir: Path, *, timeout_s: float) -> dict[str, str]:
@@ -1862,13 +1944,14 @@ def _run_tmux(socket_path: str, *args: str) -> None:
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
 
 
-def _capture_pane(socket_path: str, tmux_target: str) -> str:
+def _capture_pane(socket_path: str, tmux_target: str) -> str | None:
     """
-    Capture the visible pane contents; ``""`` on any failure (treat as not-ready).
+    Capture the visible pane contents.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :returns: The pane text, or ``""`` when the capture fails.
+    :returns: The pane text, or ``None`` when the capture fails or times out; the
+        screen is then unknown and could be agy's trust menu.
     """
     try:
         proc = subprocess.run(
@@ -1879,8 +1962,63 @@ def _capture_pane(socket_path: str, tmux_target: str) -> str:
             timeout=_TMUX_SEND_TIMEOUT_S,
         )
     except (subprocess.TimeoutExpired, OSError):
-        return ""
-    return proc.stdout if proc.returncode == 0 else ""
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _pane_before_typing(bridge_dir: Path, socket_path: str, tmux_target: str) -> str:
+    """
+    Capture agy's pane for a decision to type into it.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: The pane text, which does not show agy's trust menu.
+    :raises RuntimeError: When the capture fails, since keys sent blind could answer the
+        trust menu, or when the menu is up.
+    """
+    pane = _capture_pane(socket_path, tmux_target)
+    if pane is None:
+        raise RuntimeError(
+            "could not read the agy terminal, so Omnigent typed nothing into it; try again"
+        )
+    _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
+    return pane
+
+
+def _drop_agy_trust_note(bridge_dir: Path) -> None:
+    """
+    Drop a noted trust menu, so a later trust entry is never taken for the user's answer.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :raises RuntimeError: When the note exists but cannot be removed.
+    """
+    try:
+        (bridge_dir / _TRUST_PENDING_FILE).unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(f"could not clear the agy trust-menu note in {bridge_dir}") from exc
+
+
+def _type_into_agy(bridge_dir: Path, socket_path: str, *args: str) -> None:
+    """
+    Run a tmux command that types into agy's pane, dropping any noted trust menu around it.
+
+    Omnigent's keys could answer that menu, so its answer counts only if none reached
+    the pane after the menu was noted.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param args: tmux subcommand and arguments, e.g. ``("send-keys", "-t", "main", "Enter")``.
+    :raises RuntimeError: When the note cannot be dropped (nothing is typed), or tmux fails.
+    """
+    _drop_agy_trust_note(bridge_dir)
+    try:
+        _run_tmux(socket_path, *args)
+    finally:
+        # A note written while these keys were in flight must not count them either.
+        _drop_agy_trust_note(bridge_dir)
 
 
 def _session_alive(socket_path: str, tmux_target: str) -> bool:
@@ -2033,27 +2171,38 @@ def _agy_prompt_box(pane: str) -> str | None:
     return None if bounds is None else "\n".join(lines[bounds[0] + 1 : bounds[1]])
 
 
+def _agy_footer_rows(lines: list[str], box: tuple[int, int] | None) -> list[str]:
+    """Return the stripped rows that can hold agy's footer.
+
+    These are the rows under the prompt box, or the last few rows when no box is
+    visible, so footer words in the transcript or a draft are never among them.
+    """
+    rows = [line.strip() for line in (lines if box is None else lines[box[1] + 1 :])]
+    rows = [row for row in rows if row]
+    return rows[-_AGY_FOOTER_ROWS:] if box is None else rows
+
+
 def _agy_turn_running(pane: str) -> bool:
     """Return whether *pane* shows agy running a turn.
 
-    The idle footer means it is not. Otherwise the running footer (``esc to cancel``
-    or the queued-message hint) is the primary signal, and an activity row just above
-    the prompt box covers a footer that a narrow pane hides. Text elsewhere in the
-    transcript never counts.
+    The running footer (``esc to cancel`` or the queued-message hint) is the primary
+    signal. Without it, an activity row beside the prompt box covers a footer that a
+    narrow pane or status line hides, unless the idle footer shows. Both footers count
+    only in agy's footer rows, so the transcript (e.g. agy reading this file) never does.
+    Reading a turn as running is the cheap mistake: an idle Alt+M submits like Enter.
     """
-    if _AGY_IDLE_MARKER in pane:
-        return False
-    if any(marker in pane for marker in _AGY_RUNNING_FOOTER_MARKERS):
-        return True
     lines = pane.splitlines()
-    bounds = _agy_prompt_box_bounds(lines)
-    if bounds is None:
-        return False
-    rows = [line.strip() for line in lines[: bounds[0]] if line.strip()]
-    rows = rows[-_AGY_ACTIVITY_WINDOW_ROWS:]
-    if rows and _AGY_GENERATING_ROW_RE.match(rows[-1]):
+    box = _agy_prompt_box_bounds(lines)
+    footer = _agy_footer_rows(lines, box)
+    if any(marker in row for row in footer for marker in _AGY_RUNNING_FOOTER_MARKERS):
         return True
-    return any(_AGY_ACTIVITY_ROW_RE.match(row) for row in rows)
+    if box is None or any(_AGY_IDLE_MARKER in row for row in footer):
+        return False
+    above = [line.strip() for line in lines[: box[0]] if line.strip()]
+    above = above[-_AGY_ACTIVITY_WINDOW_ROWS:]
+    if above and _AGY_GENERATING_ROW_RE.match(above[-1]):
+        return True
+    return any(_AGY_ACTIVITY_ROW_RE.match(row) for row in [*above, *footer])
 
 
 def _agy_composer_ready(pane: str) -> bool:
@@ -2250,10 +2399,10 @@ def _wait_for_agy_prompt_ready(
     input box can take a paste — agy accepts a mid-turn paste and the submit step
     sends it into the running turn — so neither a steer nor a footer replaced by a
     status line waits out the whole budget. Falls through after *timeout_s* rather
-    than raising: the submit step is the real guard, and a changed footer string in
-    a future agy build must not hard-block delivery. The one exception is agy's
-    workspace trust menu, which draws no footer; it is raised at once, not after the
-    budget. A ready composer also settles a trust menu this bridge saw earlier.
+    than raising; the paste then re-reads the pane and refuses to type unless it
+    shows agy's composer. The one exception is agy's workspace trust menu, which
+    draws no footer; it is raised at once, not after the budget. A ready composer
+    also settles a trust menu this bridge saw earlier. A failed capture is not ready.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
@@ -2265,6 +2414,9 @@ def _wait_for_agy_prompt_ready(
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
+        if pane is None:
+            time.sleep(_TMUX_POLL_INTERVAL_S)
+            continue
         _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
         if _agy_composer_ready(pane):
             _record_observed_agy_trust_decision(bridge_dir, socket_path, tmux_target)
@@ -2328,20 +2480,19 @@ def _submit_and_verify(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :returns: None.
-    :raises RuntimeError: When agy's trust menu is up, the agy TUI exits mid-submit,
-        or the visible draft remains in the composer after
-        :data:`_MAX_SUBMIT_ATTEMPTS` attempts.
+    :raises RuntimeError: When agy's trust menu is up or the pane cannot be read before
+        a key, the agy TUI exits mid-submit, or the visible draft remains in the
+        composer after :data:`_MAX_SUBMIT_ATTEMPTS` attempts.
     """
     if not _session_alive(socket_path, tmux_target):
         raise RuntimeError(
             "the agy terminal exited before the message could be submitted; restart the session"
         )
-    pane = _capture_pane(socket_path, tmux_target)
     # A submit key on agy's trust menu would answer its highlighted "Yes".
-    _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
+    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if _agy_turn_running(pane):
-        _run_tmux(socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
+        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
         if draft_seen and not _draft_left_composer(
             socket_path,
             tmux_target,
@@ -2351,15 +2502,16 @@ def _submit_and_verify(
             timeout_s=_STEER_VERIFY_TIMEOUT_S,
         ):
             # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
-            _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+            _pane_before_typing(bridge_dir, socket_path, tmux_target)
+            _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
     if not draft_seen:
-        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
-    last_pane = _capture_pane(socket_path, tmux_target)
-    for _ in range(_MAX_SUBMIT_ATTEMPTS):
+    last_pane = pane
+    for attempt in range(_MAX_SUBMIT_ATTEMPTS):
         # Re-check liveness each attempt: if the TUI exited between the paste and
-        # now, every capture returns "" and the draft never clears — so fail
+        # now, every capture fails and the draft never clears — so fail
         # fast with the real cause instead of spinning the full budget and then
         # blaming paste-coalescing.
         if not _session_alive(socket_path, tmux_target):
@@ -2367,7 +2519,9 @@ def _submit_and_verify(
                 "the agy terminal exited before the message could be submitted; "
                 "restart the session"
             )
-        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+        if attempt:
+            last_pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
             if not _session_alive(socket_path, tmux_target):
@@ -2433,8 +2587,8 @@ def _paste_and_submit(
 
     One delivery attempt, factored out of :func:`inject_user_message_via_tui` so
     a turn agy rejected while verifying the account can be re-delivered verbatim.
-    Assumes the readiness gates already passed, but re-checks for the workspace
-    trust menu, which can appear after them.
+    Re-reads the pane before typing, since the readiness wait may have given up or
+    agy's trust menu may have appeared after it, and types only into agy's composer.
 
     :param bridge_dir: Native Antigravity bridge directory (holds the temp paste
         file).
@@ -2442,17 +2596,20 @@ def _paste_and_submit(
     :param tmux_target: tmux pane target.
     :param content: User text to deliver. Must be non-empty.
     :returns: None.
-    :raises RuntimeError: When agy is waiting on its workspace-trust menu, the TUI
-        has exited, a tmux command fails, the pasted draft never renders, or the
-        submit never starts a turn.
+    :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
+        menu or no composer, the TUI has exited, a tmux command fails, the pasted
+        draft never renders, or the submit never starts a turn.
     """
-    _raise_if_agy_trust_prompt(
-        bridge_dir, socket_path, tmux_target, _capture_pane(socket_path, tmux_target)
-    )
+    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    if not _agy_composer_ready(pane):
+        raise RuntimeError(
+            "agy's input box is not showing, so the message was not typed; "
+            f"pane_tail:\n{_format_pane_debug_tail(pane)}"
+        )
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
-    baseline_region = _agy_input_region(_capture_pane(socket_path, tmux_target))
+    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-a")
+    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-k")
+    baseline_region = _agy_input_region(_pane_before_typing(bridge_dir, socket_path, tmux_target))
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
     paste_path: str | None = None
@@ -2464,7 +2621,8 @@ def _paste_and_submit(
             # Trailing newline absorbs any trailing backslash so it can't escape Enter.
             paste_file.write(_paste_payload_bytes(content + "\n"))
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
-        _run_tmux(
+        _type_into_agy(
+            bridge_dir,
             socket_path,
             "paste-buffer",
             "-p",  # bracketed-paste markers — the TUI keeps newlines as data
@@ -2492,14 +2650,16 @@ def _paste_and_submit(
     # The render hard-fail below is for the idle/sequential case, where a paste
     # that never lands in the composer (e.g. eaten by an unhooked modal such as
     # the first-run trust gate) must fail loudly instead of vanishing.
-    mid_turn = _agy_turn_running(_capture_pane(socket_path, tmux_target))
+    mid_turn = _agy_turn_running(_capture_pane(socket_path, tmux_target) or "")
     draft_seen = False
     last_commit_pane = ""
     commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < commit_deadline:
-        pane = _capture_pane(socket_path, tmux_target)
-        last_commit_pane = pane or last_commit_pane
-        if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
+        commit_pane = _capture_pane(socket_path, tmux_target)
+        last_commit_pane = commit_pane or last_commit_pane
+        if commit_pane is not None and _draft_in_input_region(
+            commit_pane, needle, baseline_region, extra_needles=extra_needles
+        ):
             draft_seen = True
             break
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -2556,10 +2716,10 @@ def inject_user_message_via_tui(
         is one ``timeout_s``, not two stacked. Does NOT cover the
         account-verification re-delivery budget.
     :returns: None.
-    :raises RuntimeError: When the tmux target is never advertised, agy is waiting on
-        its workspace-trust menu, the agy TUI has exited, a tmux command fails, the
-        submit never starts a turn, or agy keeps rejecting the message while verifying
-        the account.
+    :raises RuntimeError: When the tmux target is never advertised, the pane cannot be
+        read or shows no composer, agy is waiting on its workspace-trust menu, the agy
+        TUI has exited, a tmux command fails, the submit never starts a turn, or agy
+        keeps rejecting the message while verifying the account.
     """
     if not content:
         raise RuntimeError("antigravity-native TUI injection requires non-empty content")
@@ -2622,15 +2782,16 @@ def send_interaction_keys_via_tui(
     reordered or split across the pane's input handling. Keys are interpreted by
     tmux (no ``-l``), so named keys like ``Enter`` / ``Escape`` work.
 
-    Refuses while agy's workspace-trust menu is up: ``("1", "Enter")`` would
-    answer it "Yes, I trust this folder" on the user's behalf.
+    Refuses while agy's workspace-trust menu is up, or when the pane cannot be read
+    to rule it out: ``("1", "Enter")`` would answer it "Yes, I trust this folder" on
+    the user's behalf.
 
     :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
     :param keys: Ordered tmux key arguments, e.g. ``("1", "Enter")`` to approve.
     :returns: None.
     :raises RuntimeError: When the tmux target is not advertised, the agy TUI has
-        exited, agy is waiting on its workspace-trust menu, or the ``send-keys``
-        invocation fails.
+        exited, the pane cannot be read, agy is waiting on its workspace-trust menu,
+        or the ``send-keys`` invocation fails.
     """
     if not keys:
         raise RuntimeError("antigravity-native TUI selection requires at least one key")
@@ -2645,10 +2806,8 @@ def send_interaction_keys_via_tui(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
-    _raise_if_agy_trust_prompt(
-        bridge_dir, socket_path, tmux_target, _capture_pane(socket_path, tmux_target)
-    )
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, *keys)
+    _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, *keys)
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
