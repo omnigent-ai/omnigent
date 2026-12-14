@@ -370,7 +370,7 @@ async def test_mixed_200_403_404_in_one_request(
             {"session_id": owned, "project_id": ""},
             {"session_id": shared, "archived": True},
             {"session_id": hidden, "archived": True},
-            {"session_id": "conv_does_not_exist", "archived": True},
+            {"session_id": "conv_00000000000000000000000000000000", "archived": True},
         ],
         user="user-b",
     )
