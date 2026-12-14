@@ -102,10 +102,11 @@ class AcpExtension:
         client answers without asking. ``None`` (the default) keeps the protocol-only
         behavior: approval cards unless ``bypassPermissions``.
     :param history_handoff: Given a fresh session's earlier messages (tool calls and
-        results included) and the Omnigent tool names the turn exposes, returns them as
-        one Markdown document. It is sent as an embedded resource when the agent accepts
-        ``embeddedContext``, else as prompt text. ``None`` (the default) replays a plain
-        transcript without tool history.
+        results included), the Omnigent tool names the turn exposes and the Omnigent
+        session id (or ``None``), returns them as one Markdown document. It is sent as an
+        embedded resource when the agent accepts ``embeddedContext``, else as a text block
+        before the new message. ``None`` (the default) replays a plain transcript without
+        tool history.
     """
 
     name: str
@@ -119,7 +120,7 @@ class AcpExtension:
     strict_model_selection: bool = False
     steers_with_prompt: Callable[[Mapping[str, object]], bool] | None = None
     permission_stance: AcpPermissionStance | None = None
-    history_handoff: Callable[[Sequence[Message], frozenset[str]], str] | None = None
+    history_handoff: Callable[[Sequence[Message], frozenset[str], str | None], str] | None = None
 
     @property
     def surfaces_subagents(self) -> bool:

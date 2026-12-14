@@ -96,7 +96,6 @@ from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.policies.builtins._shell import SHELL_TOOLS
 from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS, apply_patch_targets
 from omnigent.process_logging import current_process_log_path, display_log_path
-from omnigent.runtime.telemetry import current_session_id
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -1068,6 +1067,19 @@ def _inside_workspace(path: object, workspace: Path) -> bool:
     if not target.is_relative_to(workspace):
         return False
     return all(part.casefold() != ".git" for part in target.relative_to(workspace).parts)
+
+
+def _handoff_resource(document: str, omnigent_session_id: str | None) -> _AcpJsonObject:
+    """An embedded Markdown resource carrying *document*, named for the Omnigent session."""
+    session_part = f"session/{quote(omnigent_session_id, safe='')}/" if omnigent_session_id else ""
+    return {
+        "type": "resource",
+        "resource": {
+            "uri": f"omnigent://{session_part}handoff.md",
+            "mimeType": "text/markdown",
+            "text": document,
+        },
+    }
 
 
 class AcpExecutor(Executor):
@@ -2416,7 +2428,7 @@ class AcpExecutor(Executor):
         return "\n".join(lines)
 
     def _replayed_history(
-        self, prior: Sequence[Message], user_text: str
+        self, prior: Sequence[Message], user_text: str, omnigent_session_id: str | None
     ) -> tuple[list[_AcpJsonObject], str]:
         """Give a fresh session the earlier turns: blocks sent before the prompt, and its text.
 
@@ -2428,23 +2440,10 @@ class AcpExecutor(Executor):
             history = self._history_prefix(prior)
         else:
             tool_names = frozenset(str(tool.get("name")) for tool in self._omnigent_tools)
-            history = render(prior, tool_names)
+            history = render(prior, tool_names, omnigent_session_id)
             if self._embedded_context_supported:
-                return [self._handoff_resource(history)], user_text
+                return [_handoff_resource(history, omnigent_session_id)], user_text
         return [], f"{history}\n\nuser: {user_text}" if user_text else history
-
-    def _handoff_resource(self, document: str) -> _AcpJsonObject:
-        """An embedded Markdown resource carrying *document*, named for the Omnigent session."""
-        # The Omnigent id is bound only while telemetry is on; else the agent's id is closest.
-        session_id = current_session_id() or self._session_id or "unknown"
-        return {
-            "type": "resource",
-            "resource": {
-                "uri": f"omnigent://session/{quote(session_id, safe='')}/handoff.md",
-                "mimeType": "text/markdown",
-                "text": document,
-            },
-        }
 
     # ------------------------------------------------------------------
     # Executor interface
@@ -3127,7 +3126,9 @@ class AcpExecutor(Executor):
         context_blocks: list[_AcpJsonObject] = []
         if fresh_session and latest_user_idx is not None and latest_user_idx > 0:
             context_blocks, user_text = self._replayed_history(
-                messages[:latest_user_idx], user_text
+                messages[:latest_user_idx],
+                user_text,
+                config.session_id if config is not None else None,
             )
 
         # ACP has no system-prompt field. When inject_system_prompt is enabled
