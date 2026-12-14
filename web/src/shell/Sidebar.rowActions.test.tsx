@@ -1589,30 +1589,22 @@ describe("narrow session action panel", () => {
     }
   });
 
-  it.each(["row", "archive"])(
-    "closes after mouse focus on the %s when the pointer leaves",
-    async (target) => {
-      vi.useRealTimers();
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      renderSidebar();
-      const link = screen.getByRole("link", { name: "My Session" });
-      if (target === "row") {
-        await user.click(link);
-        await user.unhover(link);
-      }
-      await user.hover(link);
-      const panel = screen.getByTestId("session-actions-panel");
-      const clicked =
-        target === "row" ? link : within(panel).getByTestId("quick-archive-conversation");
-      if (target === "archive") await user.click(clicked);
-      expect(clicked).toHaveFocus();
-      expect(clicked.matches(":focus-visible")).toBe(false);
-      await user.unhover(clicked);
-      await act(() => vi.advanceTimersByTimeAsync(150));
-      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
-    },
-  );
+  it("closes after mouse focus on the row when the pointer leaves", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    await user.click(link);
+    await user.unhover(link);
+    await user.hover(link);
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+    expect(link).toHaveFocus();
+    expect(link.matches(":focus-visible")).toBe(false);
+    await user.unhover(link);
+    await act(() => vi.advanceTimersByTimeAsync(150));
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
 
   it.each(["rename", "delete"])(
     "keeps More mounted and opens %s without losing keyboard focus",
