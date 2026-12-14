@@ -1219,3 +1219,66 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
         assert "Please investigate." not in json.dumps([transcript, sent], default=str)
     finally:
         await runner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_reports", [None, "dead", "alive", "sign_in_pending"])
+async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it_is_up(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, host_reports: str | None
+) -> None:
+    """A forward to a Lead whose runner isn't connected starts it the way a person's message
+    would, in the background, once across polls, and is delivered once it's up. A runner its
+    host reports alive or signing in is left to come up on its own."""
+    from omnigent.server.routes.sessions import routes_events
+
+    env, sent, starts = manager, [], []
+    ready = {"session_init_protocol_version": 2, "terminal_ready": True}
+    runner = _fake_runner(monkeypatch, sent, {"/v1/sessions": httpx.Response(201, json=ready)})
+    env.conversations.update_conversation(env.router, harness_override="claude-native")
+    env.conversations.set_runner_id(env.router, "lead-runner")
+    started, up = asyncio.Event(), asyncio.Event()
+
+    async def runner_client(*_: Any, **__: Any) -> httpx.AsyncClient | None:
+        return runner if up.is_set() else None
+
+    async def host_status(*_: Any) -> str | None:
+        return host_reports
+
+    async def person_path_start(**kwargs: Any) -> tuple[None, Any]:
+        # The person-message recovery ladder has its own tests; here it brings the runner up.
+        starts.append(kwargs["unattended"])
+        started.set()
+        await up.wait()
+        return None, kwargs["conv"]
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", runner_client)
+    monkeypatch.setattr(routes_events, "_query_host_runner_status", host_status)
+    monkeypatch.setattr(routes_events, "ensure_runner_connected", person_path_start)
+    event = {"type": "session_message", "data": {"message": "Please investigate."}}
+
+    async def poll() -> httpx.Response:
+        return await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
+
+    try:
+        async with asyncio.timeout(10):
+            for _ in range(2):  # The watcher polls again while the Lead is still starting.
+                response = await poll()
+                assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+                await asyncio.sleep(0)
+            if host_reports in ("alive", "sign_in_pending"):
+                while routes_events._forward_starts.get(env.router) is not None:
+                    await asyncio.sleep(0.01)
+                assert not starts, "a runner that's coming is never replaced"
+                return
+            await started.wait()
+            assert starts == [True], "one unattended start, joined by the later poll"
+            assert not env.conversations.list_pending_inputs(env.router) and not sent
+            up.set()
+            while routes_events._forward_starts.get(env.router) is not None:
+                await asyncio.sleep(0.01)
+            response = await poll()
+        assert response.is_success and "rejected" not in response.json(), response.text
+        assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
+    finally:
+        up.set()
+        await runner.aclose()

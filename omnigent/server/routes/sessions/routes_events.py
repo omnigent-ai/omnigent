@@ -402,6 +402,8 @@ _RetryFlight = tuple[str, str | None]
 _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str, bool | str]]] = (
     WorkspaceScopedCache()
 )
+# One background start per Lead that a Slack forward found without a connected runner.
+_forward_starts: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
 
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
@@ -596,6 +598,55 @@ def _evict_retry_recovery_task(
         _retry_recovery_tasks.pop(flight, None)
     if not completed_task.cancelled():
         completed_task.exception()
+
+
+def _start_lead_for_forward(
+    conv: Conversation,
+    app_state: Any,
+    conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
+) -> None:
+    """Start a Lead without a connected runner the way a person's message would, in the
+    background, or leave a start already running. The forward is refused meanwhile, so
+    the watcher's next poll delivers it once the Lead is up."""
+    running = _forward_starts.get(conv.id)
+    if running is not None and not running.done():
+        return
+
+    async def start() -> None:
+        try:
+            host_registry = getattr(app_state, "host_registry", None)
+            host_conn = (
+                host_registry.get(conv.host_id)
+                if host_registry is not None and conv.host_id is not None
+                else None
+            )
+            if host_registry is not None and host_conn is not None and conv.runner_id is not None:
+                # A runner its host reports alive or signing in is coming: never replace it.
+                status = await _query_host_runner_status(host_conn, host_registry, conv.runner_id)
+                if status in ("alive", "sign_in_pending"):
+                    return
+            await ensure_runner_connected(
+                session_id=conv.id,
+                conv=conv,
+                app_state=app_state,
+                conversation_store=conversation_store,
+                runner_router=runner_router,
+                unattended=True,
+            )
+        except Exception:
+            _logger.info(
+                "Could not start Lead session %s for a Slack request", conv.id, exc_info=True
+            )
+
+    task = asyncio.create_task(start(), name=f"forward-start-{conv.id}")
+    _forward_starts[conv.id] = task
+
+    def forget(done: asyncio.Task[None]) -> None:
+        if _forward_starts.get(conv.id) is done:
+            _forward_starts.pop(conv.id, None)
+
+    task.add_done_callback(forget)
 
 
 async def _raise_if_runner_on_another_replica(
@@ -3973,6 +4024,7 @@ def register_events_routes(
                 await _raise_if_runner_on_another_replica(
                     conv, request.app.state, conversation_store
                 )
+                _start_lead_for_forward(conv, request.app.state, conversation_store, runner_router)
                 await refuse_forwarding_unavailable()
             # A connected Lead this server hasn't set up since restarting is set up below.
         start_fire_stage("runner_start", session_id=session_id)
