@@ -968,16 +968,120 @@ async def test_missing_sandbox_uses_bound_reference_with_large_host_history(env,
     assert len(env.recording.allocations) == 2
 
 
-@pytest.mark.parametrize("transport", ["json", "multipart"])
+@pytest.mark.parametrize(
+    ("factory_restricted", "transport"),
+    [
+        (False, "json"),
+        (False, "multipart"),
+        (True, "json"),
+        (True, "multipart"),
+        ("fresh", "json"),
+    ],
+    ids=["unset-json", "unset-multipart", "tightened-json", "tightened-multipart", "fresh-json"],
+)
 async def test_explicit_managed_child_inherits_profile_and_parent_binding(
-    env, monkeypatch, transport
+    env, db_uri, monkeypatch, transport, factory_restricted
 ):
-    parent_id = await env.settled(await env.create("json", sandbox_profile_id="build"))
+    project_fields = {}
+    if factory_restricted:
+        # Guards shared-runner children; missed because provider policy stayed unchanged.
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.server.feature_flags import Feature, FeatureFlags
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Child project", _OWNER)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=_OWNER, changes={"enabled": True}
+        )
+        env.app.state.feature_flags = FeatureFlags(
+            frozenset({Feature.FACTORY, Feature.SANDBOX_PROFILES})
+        )
+        env.app.state.sandbox_config = dataclasses.replace(
+            env.app.state.sandbox_config, factory_allowed_providers=(env.provider,)
+        )
+        project_fields = {"project_id": project_id}
+    if factory_restricted == "fresh":
+        # Guards fresh-child admission; missed because implicit parenting also skipped selection.
+        base = env.app.state.sandbox_config.default
+
+        def launcher(provider):
+            instance = base.launcher_factory()
+            instance.provider = provider
+            return instance
+
+        deployment = dataclasses.replace(
+            env.app.state.sandbox_config,
+            configs=tuple(
+                dataclasses.replace(
+                    base,
+                    provider=provider,
+                    default_profile_id="build",
+                    launcher_factory=lambda provider=provider: launcher(provider),
+                )
+                for provider in ("provider-b", "provider-a")
+            ),
+            factory_allowed_providers=("provider-a",),
+        )
+        env.app.state.sandbox_config = deployment
+        env.app.state.sandbox_profiles = SandboxProfileCatalog(
+            env.conversations, deployment, env.hosts
+        )
+        parent = await env.client.post(
+            "/v1/sessions", json={"agent_id": env.agent_id, **project_fields}
+        )
+        assert parent.status_code == 201, parent.text
+        parent_id = parent.json()["id"]
+        assert env.conversations.get_conversation(parent_id).runner_id is None
+        assert env.catalog.get_session_snapshot(parent_id) is None
+        response = await env.client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": env.agent_id,
+                "parent_session_id": parent_id,
+                "host_type": "managed",
+                **project_fields,
+            },
+        )
+        child_id = await env.settled(response)
+        child = env.conversations.get_conversation(child_id)
+        assert env.hosts.get_host(child.host_id).sandbox_provider == "provider-a"
+        assert env.catalog.get_session_snapshot(child_id)["provider"] == "provider-a"
+        assert env.recording.allocations == [_PROVIDER_CONFIG]
+        return
+    parent_id = await env.settled(
+        await env.create("json", sandbox_profile_id="build", **project_fields)
+    )
     env.app.state.tunnel_registry = env.app.state.profile_test_tunnels
     register_test_runner(env.app, "parent-runner", harnesses=["codex"], owner=_OWNER)
     env.conversations.replace_runner_id(parent_id, "parent-runner")
     monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=None))
-    response = await env.create(transport, parent_session_id=parent_id, host_type="managed")
+    if factory_restricted:
+        env.app.state.sandbox_config = dataclasses.replace(
+            env.app.state.sandbox_config, factory_allowed_providers=()
+        )
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    metadata = {
+        "agent_id": env.agent_id,
+        "parent_session_id": parent_id,
+        "host_type": "managed",
+        **project_fields,
+    }
+    if transport == "json":
+        response = await env.client.post("/v1/sessions", json=metadata)
+    else:
+        response = await post_session_bundle(
+            env.client.post,
+            "/v1/sessions",
+            build_agent_bundle(
+                "profile-agent",
+                executor={"type": "omnigent", "config": {"harness": "codex"}},
+                include_llm=False,
+            ),
+            metadata={key: value for key, value in metadata.items() if key != "agent_id"},
+        )
     assert response.status_code == 201, response.text
     child = env.conversations.get_conversation(
         response.json().get("id", response.json().get("session_id"))
@@ -990,6 +1094,16 @@ async def test_explicit_managed_child_inherits_profile_and_parent_binding(
     assert routing_host_id(child, env.conversations) == parent.host_id
     assert env.catalog.get_session_snapshot(child.id) == env.profile
     assert len(env.recording.allocations) == 1
+
+    if factory_restricted:
+        before = env.conversations.get_conversation(child.id)
+        response = await env.client.post(
+            "/v1/sessions", json={**metadata, "sandbox_provider": env.provider}
+        )
+        assert response.status_code == 400, response.text
+        assert "isn't allowed for Factory projects" in response.text
+        assert env.conversations.get_conversation(child.id) == before
+        assert len(env.recording.allocations) == 1
 
 
 @pytest.mark.parametrize("transport", ["json", "multipart"])

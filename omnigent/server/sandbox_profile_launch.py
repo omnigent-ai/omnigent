@@ -25,6 +25,7 @@ async def prepare_profile(
     *,
     user_id: str | None = None,
     inherited_session_id: str | None = None,
+    inherits_runner: bool = False,
     project: Project | None = None,
     factory_active: bool | None = None,
     workspaces: list[str] | None = None,
@@ -49,6 +50,12 @@ async def prepare_profile(
     deployment = getattr(request.app.state, "sandbox_config", None)
     if (
         body.host_type == "managed"
+        and not (
+            inherits_runner
+            and provider is None
+            and body.sandbox_profile_id is None
+            and getattr(body, "host_id", None) is None
+        )
         and deployment is not None
         and getattr(deployment, "factory_allowed_providers", None) is not None
     ):

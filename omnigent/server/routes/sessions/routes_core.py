@@ -2766,6 +2766,7 @@ def register_core_routes(
             parsed_metadata,
             user_id=user_id,
             inherited_session_id=parsed_metadata.parent_session_id,
+            inherits_runner=inherited_runner_id is not None,
             project=project_resolution.project,
         )
         if sandbox_profile is not None and parsed_metadata.host_type == "managed":
