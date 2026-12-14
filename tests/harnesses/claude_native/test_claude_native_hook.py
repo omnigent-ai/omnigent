@@ -4275,3 +4275,36 @@ def test_route_turn_follows_a_clear_rotation_onto_the_new_session(
     assert _run_route_turn(bridge_dir, {"prompt": "hello"}, monkeypatch) == 0
     assert urls == ["http://127.0.0.1:54321/v1/sessions/conv_replacement/route-turn"]
     assert turn_routing_marker_session(bridge_dir) == "conv_replacement"
+
+
+def test_mcp_elicitation_hook_forwards_form_and_returns_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bridge = prepare_bridge_dir("conv_mcp", workspace=tmp_path)
+    write_active_session_id(bridge, "conv_mcp")
+    settings = build_hook_settings(bridge, ap_server_url="http://127.0.0.1:8787")
+    command = settings["hooks"]["Elicitation"][0]["hooks"][0]["command"]
+    assert "elicitation" in shlex.split(command)
+    payload = {"mode": "form", "message": "Choose", "requested_schema": {"type": "object"}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    seen: list[tuple[str, dict[str, object]]] = []
+    expected = {
+        "hookSpecificOutput": {
+            "hookEventName": "Elicitation",
+            "action": "accept",
+            "content": {"answer": "prod"},
+        }
+    }
+
+    def post(
+        url: str, headers: dict[str, str], body: dict[str, object], label: str, **kwargs: object
+    ) -> httpx.Response:
+        seen.append((url, body))
+        return httpx.Response(200, json=expected)
+
+    monkeypatch.setattr(claude_native_hook, "_post_hook_with_reattach", post)
+    assert claude_native_hook.main(["elicitation", "--bridge-dir", str(bridge)]) == 0
+    assert seen == [
+        ("http://127.0.0.1:8787/v1/sessions/conv_mcp/hooks/claude-elicitation", payload)
+    ]
+    assert json.loads(capsys.readouterr().out) == expected

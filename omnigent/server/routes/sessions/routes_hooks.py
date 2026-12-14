@@ -737,6 +737,60 @@ def register_hooks_routes(
             media_type="application/json",
         )
 
+    @router.post(
+        "/sessions/{session_id}/hooks/claude-elicitation",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def claude_mcp_elicitation_hook(request: Request, session_id: str) -> Response:
+        """Surface a Claude-owned MCP form and return its answer to the hook."""
+        from omnigent.server.routes import sessions as _sf
+
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError as exc:
+            raise OmnigentError(
+                "Invalid JSON in Claude elicitation hook body", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        if not isinstance(payload, dict):
+            raise OmnigentError(
+                "Claude elicitation hook body must be an object", code=ErrorCode.INVALID_INPUT
+            )
+        schema = payload.get("requested_schema")
+        if payload.get("mode") == "url" or not isinstance(schema, dict):
+            return Response(status_code=status.HTTP_200_OK)
+        message = payload.get("message")
+        if not isinstance(message, str):
+            message = "An MCP server needs input"
+        params = ElicitationRequestParams(
+            mode="form",
+            message=message,
+            requestedSchema=schema,
+            phase="mcp_elicitation",
+            policy_name="claude_native_mcp_elicitation",
+        )
+        result = await _publish_and_wait_for_harness_elicitation(
+            request,
+            session_id=session_id,
+            params=params,
+            timeout_s=_sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S,
+            conversation_store=conversation_store,
+            elicitation_id=_client_supplied_hook_elicitation_id(payload, session_id),
+        )
+        if result is None:
+            return Response(status_code=status.HTTP_200_OK)
+        output: dict[str, Any] = {"hookEventName": "Elicitation", "action": result.action}
+        if result.action == "accept" and isinstance(result.content, dict):
+            output["content"] = result.content
+        return Response(
+            content=json.dumps({"hookSpecificOutput": output}), media_type="application/json"
+        )
+
     # ── Proto event-type → validation schema, as ONE total mapping ────
     #
     # This used to be three independent structures: which wire types are
