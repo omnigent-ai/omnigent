@@ -12,8 +12,6 @@ keeps it.
 
 from __future__ import annotations
 
-import fnmatch
-import re
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
@@ -32,6 +30,7 @@ from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
     BatchResult,
+    NotFound,
     Space,
     SpaceFiles,
     SpaceStore,
@@ -46,9 +45,6 @@ from tests.stores.fake_databricks_files import (
     FakeWorkspaceClient,
     InProcessLocks,
 )
-
-_POINTER_SEG = ".p"
-_POINTER_LEAF = ".ptr"
 
 READ = SpacePermissions(read=True)
 DATA_EDIT = SpacePermissions(read=True, write_data=True)
@@ -250,9 +246,6 @@ class StoredFile:
         self._fake.write_raw(self._volume_path, data)
 
 
-_GEN = re.compile(r"\.(g[0-9]+)$")
-
-
 class StoreLayout:
     """Where one kind of store keeps its files, behind neutral helpers."""
 
@@ -267,10 +260,12 @@ class StoreLayout:
         self.locks = locks
 
     def snapshot(self) -> dict[str, bytes]:
-        """Every stored file, keyed by its store-relative path.
+        """Every stored file, keyed by its raw store-relative path.
 
-        The volume's keys are the live logical paths: pointer files and
-        doomed trees are the store's internals, not the space's content.
+        The keys are the physical paths — the volume's pointer mirrors,
+        doomed generations and trash notes included — so a comparison
+        shows every byte that changed, and an absence filter shows
+        nothing of a prefix remains, live or retired.
         """
         if self.root is not None:
             return {
@@ -279,17 +274,11 @@ class StoreLayout:
                 if path.is_file()
             }
         assert self.fake is not None
-        tree = self.fake.tree()
-        pointers = self._pointers(tree)
-        snapshot: dict[str, bytes] = {}
-        for path, entry in sorted(tree.items()):
-            if entry.is_directory:
-                continue
-            logical = self._logical(path, pointers)
-            if logical is None:
-                continue
-            snapshot[logical] = entry.content
-        return snapshot
+        return {
+            path[len(VOLUME_ROOT) + 1 :]: entry.content
+            for path, entry in sorted(self.fake.tree().items())
+            if not entry.is_directory
+        }
 
     def file(self, relative: str) -> StoredFile:
         """One stored file by its store-relative path."""
@@ -298,132 +287,6 @@ class StoreLayout:
         assert self.fake is not None
         return StoredFile(None, self.fake, f"{VOLUME_ROOT}/{relative}")
 
-    def glob(self, directory: str, pattern: str) -> list[StoredFile]:
-        """Files under one directory matching a ``rglob`` pattern, any depth."""
-        if self.root is not None:
-            return [
-                StoredFile(path, None, None)
-                for path in sorted((self.root / directory).rglob(pattern))
-                if path.is_file()
-            ]
-        assert self.fake is not None
-        tree = self.fake.tree()
-        pointers = self._pointers(tree)
-        prefix = directory.strip("/")
-        shown: set[str] = set()
-        for path, entry in sorted(tree.items()):
-            if entry.is_directory:
-                continue
-            logical = self._logical(path, pointers)
-            if logical is None or not self._under(logical, prefix):
-                continue
-            if self.__class__._matches(logical[len(prefix) + 1 :] if prefix else logical, pattern):
-                shown.add(logical)
-        return [
-            StoredFile(None, self.fake, self._physical_of(logical, pointers))
-            for logical in sorted(shown)
-        ]
-
-    @staticmethod
-    def _under(path: str, prefix: str) -> bool:
-        return path.startswith(f"{prefix}/") if prefix else not path.startswith(".")
-
-    def _pointers(self, tree: dict) -> dict[str, int]:
-        """The store's generation pointers, keyed by the logical path they detach.
-
-        A pointer file lives at ``<scope>/.p/<logical path>/@ptr`` — for a
-        space the scope is ``spaces/<id>`` and content keys carry ``files/``;
-        for a user scope the pointer tree hangs at ``users/.p/<key>`` and the
-        root pointer is the key itself.
-        """
-        pointers: dict[str, int] = {}
-        for path, entry in tree.items():
-            if entry.is_directory:
-                continue
-            parts = path[len(VOLUME_ROOT) + 1 :].split("/")
-            if _POINTER_SEG not in parts or parts[-1] != _POINTER_LEAF:
-                continue
-            cut = parts.index(_POINTER_SEG)
-            scope_root = parts[:cut]
-            mirror = parts[cut + 1 : -1]
-            match = _GEN.search(scope_root[-1])
-            if match is not None:
-                scope_root[-1] = scope_root[-1][: match.start()]
-            if scope_root[0] == "spaces":
-                key = [*scope_root, "files", *mirror]
-            else:
-                key = [*scope_root, *mirror]
-            try:
-                pointers["/".join(key)] = int(entry.content)
-            except ValueError:
-                continue
-        return pointers
-
-    def _logical(self, path: str, pointers: dict[str, int]) -> str | None:
-        """A file's live logical path, or ``None`` when it is internal or doomed.
-
-        A detached directory is live only at its pointer's generation: the
-        plain directory and stale generations are doomed trees, and the
-        pointer mirror itself is internal.
-        """
-        parts = path[len(VOLUME_ROOT) + 1 :].split("/")
-        if _POINTER_SEG in parts or parts[0] == ".trash":
-            return None
-        logical: list[str] = []
-        for part in parts:
-            prefix = "/".join(logical)
-            match = _GEN.search(part)
-            plain = part[: match.start()] if match is not None else part
-            pointer = pointers.get(f"{prefix}/{plain}" if prefix else plain)
-            if pointer is not None:
-                if match is None or part[match.start() + 2 :] != str(pointer):
-                    return None  # The plain directory, or a stale generation.
-                logical.append(plain)
-                continue
-            if match is not None:
-                return None  # A generation with no pointer for it: stale.
-            logical.append(part)
-        return "/".join(logical)
-
-    def _physical_of(self, logical: str, pointers: dict[str, int]) -> str:
-        """The live physical path a logical path resolves to."""
-        parts = logical.split("/")
-        physical: list[str] = []
-        for index, part in enumerate(parts):
-            prefix = "/".join(parts[:index])
-            pointer = pointers.get(f"{prefix}/{part}" if prefix else part)
-            physical.append(f"{part}.g{pointer}" if pointer is not None else part)
-        return f"{VOLUME_ROOT}/{'/'.join(physical)}"
-
-    @staticmethod
-    def _matches(path: str, pattern: str) -> bool:
-        if "/" not in pattern:
-            # ``rglob`` matches a bare name at any depth.
-            return fnmatch.fnmatch(path.rsplit("/", 1)[-1], pattern)
-        parts = path.split("/")
-        wanted = pattern.split("/")
-        if len(parts) < len(wanted):
-            return False
-
-        def accept(part_index: int, wanted_index: int) -> bool:
-            while wanted_index < len(wanted):
-                if wanted[wanted_index] == "**":
-                    # It crosses directories: try it ending anywhere ahead.
-                    for ahead in range(part_index, len(parts) + 1):
-                        if accept(ahead, wanted_index + 1):
-                            return True
-                    return False
-                if part_index >= len(parts) or not fnmatch.fnmatch(
-                    parts[part_index], wanted[wanted_index]
-                ):
-                    return False
-                part_index += 1
-                wanted_index += 1
-            return part_index == len(parts)
-
-        # ``rglob`` anchors the pattern anywhere below the directory.
-        return any(accept(start, 0) for start in range(len(parts)))
-
     def write_bytes(self, relative: str, data: bytes) -> None:
         """Place raw bytes under a path, as a stopped writer or corruption."""
         target = self.file(relative)
@@ -431,6 +294,35 @@ class StoreLayout:
             assert target._path is not None
             target._path.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+
+
+def _children(handle: SpaceFiles, path: str) -> list[str] | None:
+    """A directory's child names, or ``None`` when the path is not one."""
+    try:
+        return handle.list_paths(path)
+    except NotFound:
+        return None
+
+
+def _public_tree(handle: SpaceFiles, path: str) -> dict[str, dict]:
+    """Every JSON file under one known path, through public reads alone.
+
+    A name the handle lists again is a directory: its children are the
+    next level. A file is read. A deleted directory answers nothing, so
+    the walk shows the live logical tree however many generations the
+    store retired underneath it.
+    """
+    names = _children(handle, path)
+    if names is None:
+        return {}
+    tree: dict[str, dict] = {}
+    for name in names:
+        child = f"{path}/{name}"
+        if _children(handle, child) is None:
+            tree[child] = handle.read_json(child)
+        else:
+            tree.update(_public_tree(handle, child))
+    return tree
 
 
 class Fixture:
@@ -452,10 +344,6 @@ class Fixture:
         """One stored file by its store-relative path."""
         return self.layout.file(relative)
 
-    def glob(self, directory: str, pattern: str) -> list[StoredFile]:
-        """Files under one directory tree matching an ``rglob`` pattern."""
-        return self.layout.glob(directory, pattern)
-
     def write_bytes(self, relative: str, data: bytes) -> None:
         """Place raw bytes under a path, as a stopped writer or corruption."""
         self.layout.write_bytes(relative, data)
@@ -464,13 +352,16 @@ class Fixture:
         """A published revision's stored file, in the space's ``code/``."""
         return self.layout.file(f"spaces/{app['id']}/files/code/revisions/{revision_id}.json")
 
-    def user_tree(self, user: str) -> list[StoredFile]:
-        """Every file in one user's own scope."""
-        return self.layout.glob(f"users/{_user_key(user, None)}", "*")
+    def user_tree(self, user: str) -> list[str]:
+        """Every raw path under one user's own scope, retired generations
+        and internals included — for asserting nothing of it remains."""
+        prefix = f"users/{_user_key(user, None)}"
+        return [path for path in self.layout.snapshot() if path.startswith(prefix)]
 
-    def user_folder(self, user: str, app: dict) -> list[StoredFile]:
-        """Every file a user keeps for one space, in their own scope."""
-        return self.layout.glob(f"users/{_user_key(user, None)}/spaces/{app['id']}", "*")
+    def user_folder(self, user: str, app: dict) -> list[str]:
+        """Every file a user keeps for one space, read through the user's
+        own public handle: the live logical paths, nothing resolved here."""
+        return sorted(_public_tree(self.store.user_files(user), f"spaces/{app['id']}"))
 
     def second_store(self) -> SpaceStore:
         """Another store over the same storage and locks, as another replica."""

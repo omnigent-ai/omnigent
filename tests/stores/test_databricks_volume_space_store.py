@@ -505,14 +505,26 @@ def test_drain_notes_are_held_one_instance_at_a_time(db_uri: str) -> None:
         thread = threading.Thread(target=holder)
         thread.start()
         assert held.wait(10)
-        # The other store's step leaves the held note's files entirely alone.
+        # The other store's step leaves the held note's files entirely alone:
+        # the note stands and so does every byte of the content it covers.
         left = list(store._list_directory(store._join(".trash")))
+        before_tree = dict(_files.tree())
         other._drain_step()
         assert sorted(
             name for name, _, _ in store._list_directory(store._join(".trash"))
         ) == sorted(name for name, _, _ in left)
+        assert _files.tree() == before_tree, "the held note's content is untouched"
+        # Released, the note drains: the retired content and the note go.
         release.set()
         thread.join(10)
+        while store._drain_step():
+            pass
+        assert not [name for name, _, _ in store._list_directory(store._join(".trash"))]
+        assert not [
+            path
+            for path in _files.tree()
+            if f"/spaces/{space_id}/" in path and "/.trash/" not in path
+        ]
     finally:
         engine.dispose()
 
@@ -581,6 +593,24 @@ def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> Non
     assert handle.read_json("shelf/pins/other.json") == {"items": [1]}
     assert doomed not in files.tree()
     assert not [path for path in files.tree() if path.startswith(f"{doomed}/")]
+
+    # A second deletion of the resurrected scope: its note names the
+    # generation-one root, and it commits and drains the same way.
+    store.delete_user_files(ALICE)
+    with pytest.raises(NotFound):
+        handle.list_paths("shelf")
+    handle.mkdirs("shelf")
+    handle.create_json("shelf/after.json", {"items": ["third"]})
+    assert handle.read_json("shelf/after.json") == {"items": ["third"]}
+    while store._drain_step():
+        pass
+    assert not [
+        path for path, entry in files.tree().items()
+        if "/.trash/" in path and not entry.is_directory
+    ], "every note drained"
+    retired = f"{doomed}.g1"
+    assert not [path for path in files.tree() if path == retired or path.startswith(f"{retired}/")]
+    assert handle.read_json("shelf/after.json") == {"items": ["third"]}
 
 
 # ── exclusive() and busy writers ───────────────────────────
@@ -1402,10 +1432,37 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
     assert handle.read_json("docs/x/a.json") == {"n": 4}
     assert handle.list_paths("docs") == ["x"]
     assert handle.list_paths("docs/x") == ["a.json"]
-    # The doomed trees drain away; the re-created generation survives.
+
+    # A child deleted again after the ancestor's re-creation: its note names
+    # content inside the ancestor's own generation, whose ancestors carry
+    # generation suffixes of their own. It still commits and still drains.
+    handle.delete_tree("docs/x")
+    with pytest.raises(NotFound):
+        handle.list_paths("docs/x")
+    assert handle.list_paths("docs") == []
+    handle.mkdirs("docs/x")
+    handle.create_json("docs/x/a.json", {"n": 5})
+    assert handle.read_json("docs/x/a.json") == {"n": 5}
+
+    # The doomed trees drain away — the ancestor's, both children's, however
+    # many generations their paths carry — and the re-created generation
+    # survives.
     while store._drain_step():
         pass
-    assert handle.read_json("docs/x/a.json") == {"n": 4}
+    assert handle.read_json("docs/x/a.json") == {"n": 5}
+    assert not [
+        path for path, entry in files.tree().items()
+        if "/.trash/" in path and not entry.is_directory
+    ], "every note drained"
+    live_root = f"{VOLUME_ROOT}/spaces/{space.id}/files/docs"
+    surviving = sorted(
+        path for path in files.tree() if path.startswith(live_root) and "/.p/" not in path
+    )
+    assert surviving == [
+        f"{live_root}.g1",
+        f"{live_root}.g1/x.g2",
+        f"{live_root}.g1/x.g2/a.json",
+    ], surviving
 
 
 def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
@@ -1710,6 +1767,83 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped() -> None:
     assert victim_files.read_json("cards/x.json") == {"n": 1}, "the named content stands"
     # The doomed tree itself stands too: nothing was removed.
     assert [p for p in files.tree() if f"/spaces/{doomed.id}/files/docs" in p]
+
+    # Retained notes cannot starve the cleanup: a second rejected note ahead
+    # of real work would spend every piggyback step's note allowance, and the
+    # listing window would re-read the same rejected prefix forever. The
+    # cursor remembers the rejected notes, so piggyback-sized steps still
+    # reach unrelated valid deletions behind them.
+    handle.mkdirs("docs/second")
+    handle.create_json("docs/second/b.json", {"n": 2})
+    handle.delete_tree("docs/second")
+    planted = {note.rsplit("/", 1)[-1]}
+    second_note = next(
+        path
+        for path, entry in files.tree().items()
+        if "/.trash/" in path and not entry.is_directory and path.rsplit("/", 1)[-1] not in planted
+    )
+    plan = json.loads(store._download(second_note))
+    assert plan["parts"] == ["docs", "second"], "the second planted note is this space's"
+    plan["doomed"] = other_root
+    store._upload(second_note, json.dumps(plan).encode("utf-8"), overwrite=True)
+    unrelated = store.create("carol@example.com", "Unrelated")
+    unrelated_files = store.space_files(unrelated.id)
+    unrelated_files.mkdirs("notes")
+    unrelated_files.create_json("notes/a.json", {"n": 1})
+    unrelated_files.delete_tree("notes")
+
+    for _ in range(40):
+        if not [path for path in files.tree() if f"/spaces/{unrelated.id}/files/notes" in path]:
+            break
+        store._drain_step(
+            budget=volume_module._DRAIN_PIGGYBACK_REMOVALS,
+            reads=volume_module._DRAIN_PIGGYBACK_READS,
+            notes=volume_module._DRAIN_PIGGYBACK_NOTES,
+        )
+    # The unrelated retired tree drained through piggyback-sized steps.
+    assert not [path for path in files.tree() if f"/spaces/{unrelated.id}/files/notes" in path]
+    # Both rejected notes stay, and the protected content is untouched.
+    assert victim_files.read_json("cards/x.json") == {"n": 1}
+    assert len([
+        path
+        for path, entry in files.tree().items()
+        if "/.trash/" in path and not entry.is_directory
+    ]) == 2
+
+    # A rejected prefix larger than the candidate window cannot fence a
+    # valid note out of the listing either: the window widens past the
+    # remembered prefix, one scan at a time, under explicit maintenance.
+    def trash_notes() -> set[str]:
+        return {
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        }
+
+    for number in range(volume_module._DRAIN_NOTE_CANDIDATES + 8):
+        filler = store.create(f"drew{number}@example.com", "Filler")
+        filler_files = store.space_files(filler.id)
+        filler_files.mkdirs("cards")
+        filler_files.create_json("cards/x.json", {"n": number})
+        before = trash_notes()
+        filler_files.delete_tree("cards")
+        (note_path,) = trash_notes() - before
+        plan = json.loads(store._download(note_path))
+        plan["doomed"] = other_root
+        store._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
+    final = store.create("erin@example.com", "Final")
+    final_files = store.space_files(final.id)
+    final_files.mkdirs("cards")
+    final_files.create_json("cards/x.json", {"n": 9})
+    final_files.delete_tree("cards")
+    for _ in range(30):
+        if not [path for path in files.tree() if f"/spaces/{final.id}/files/cards" in path]:
+            break
+        store._drain_step()
+    assert not [
+        path for path in files.tree() if f"/spaces/{final.id}/files/cards" in path
+    ], "the valid note behind the large rejected prefix drained"
+    assert victim_files.read_json("cards/x.json") == {"n": 1}
 
 
 def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:
@@ -2028,10 +2162,7 @@ def test_cleanup_runs_once_per_request_after_its_outermost_write(
 
 
 def test_a_backlog_of_notes_never_stalls_the_piggyback() -> None:
-    # Sixteen-plus pending notes once spent the whole small step enumerating
-    # themselves; every committed write then removed nothing, forever. The
-    # candidate listing no longer consumes the step's read budget, so public
-    # writes alone — the production piggyback budgets — drain the backlog.
+    # A backlog larger than one step's note cap drains through ordinary writes.
     store, files, _ = make_volume_space_store(maintain=True)
     handles = []
     for number in range(17):

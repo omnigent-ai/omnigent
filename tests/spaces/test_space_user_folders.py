@@ -13,7 +13,7 @@ from omnigent.spaces.access import PermissionStoreSpaceAccess
 from omnigent.spaces.service import SpaceService
 from omnigent.stores.space_store import Conflict, NotFound
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.spaces.conftest import EDIT, READ, Fixture, StoredFile, person
+from tests.spaces.conftest import EDIT, READ, Fixture, person
 from tests.spaces.grant_store import SpaceGrantStore
 
 CARDS = {"cards": {"type": "object"}, "progress": {"type": "object"}}
@@ -39,7 +39,7 @@ def published(spaces: Fixture) -> dict:
     return owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
 
 
-def user_folder(spaces: Fixture, user: int, app: dict) -> list[StoredFile]:
+def user_folder(spaces: Fixture, user: int, app: dict) -> list[str]:
     """Every file *user* keeps for *app*, in their own files."""
     return spaces.user_folder(person(user), app)
 
@@ -103,13 +103,15 @@ def test_a_viewer_reaches_no_ones_drafts_or_space_session(spaces: Fixture) -> No
     assert viewer.get_space_session(app["id"])["session_id"] is None
     assert owner.get_space_session(app["id"])["session_id"] == "s_owner"
     # Neither is in the space's files, which is all a store backed by folder permissions
-    # gives a Can view grant: they're in the owner's own files.
-    space_files = spaces.glob(f"spaces/{app['id']}", "*")
-    assert not [path for path in space_files if pending["id"] in path.name]
-    assert not [path for path in space_files if "s_owner" in path.read_text(errors="ignore")]
+    # gives a Can view grant: they're in the owner's own files. The check is
+    # the raw snapshot: no file of the space, live or retired, holds them.
+    raw = spaces.snapshot()
+    space_files = [path for path in raw if path.startswith(f"spaces/{app['id']}/files")]
+    assert not [path for path in space_files if pending["id"] in path.rsplit("/", 1)[-1]]
+    assert not [path for path in space_files if b"s_owner" in raw[path]]
     mine = user_folder(spaces, 1, app)
-    assert [path for path in mine if f"/drafts/{pending['id']}.json" in str(path)]
-    assert [path for path in mine if "/session/" in str(path)]
+    assert [path for path in mine if f"/drafts/{pending['id']}.json" in path]
+    assert [path for path in mine if "/session/" in path]
 
 
 def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixture) -> None:
@@ -119,7 +121,7 @@ def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixtur
     other = spaces.service(1).content(app["id"])
 
     assert first["viewer"]["id"] == again["viewer"]["id"] != other["viewer"]["id"]
-    assert spaces.glob(f"spaces/{app['id']}/files/data/_sessions/meta", "*.json")
+    assert spaces.store.space_files(app["id"]).list_paths("data/_sessions/meta")
 
 
 def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(

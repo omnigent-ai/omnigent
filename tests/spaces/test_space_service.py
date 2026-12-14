@@ -4876,7 +4876,7 @@ def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
     with pytest.raises(RuntimeError):
         service.create("Reading list", "Lost before it was written")
     assert service.list_owned() == {"items": [], "next_cursor": None}
-    left_behind = [str(stored) for stored in spaces.user_tree(person(1))]
+    left_behind = spaces.user_tree(person(1))
     assert not left_behind, left_behind
 
 

@@ -441,18 +441,26 @@ def test_drafts_stay_in_the_uploaders_own_folder_until_published(spaces: Fixture
     created = revision(owner, app)
     mine = [
         path
-        for path in spaces.glob("users", f"{created['id']}.json")
-        if f"spaces/{app['id']}/drafts/" in str(path)
+        for path in spaces.user_folder(person(1), app)
+        if f"/drafts/{created['id']}.json" in path
     ]
     assert len(mine) == 1
-    assert not spaces.glob(f"spaces/{app['id']}/files", f"{created['id']}.json")
+    assert not [
+        path
+        for path in spaces.snapshot()
+        if path.startswith(f"spaces/{app['id']}/") and path.endswith(f"/{created['id']}.json")
+    ]
 
     owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
 
-    published = spaces.file(f"spaces/{app['id']}/files/code/revisions/{created['id']}.json")
-    assert published.exists()
+    handle = spaces.store.space_files(app["id"])
+    assert handle.read_json(f"code/revisions/{created['id']}.json")
     draft = revision(owner, app, html="<main>v2</main>")
-    assert not spaces.glob(f"spaces/{app['id']}/files", f"{draft['id']}.json")
+    assert not [
+        path
+        for path in spaces.snapshot()
+        if path.startswith(f"spaces/{app['id']}/") and path.endswith(f"/{draft['id']}.json")
+    ]
 
 
 def test_the_name_lives_in_the_settings_from_create(spaces: Fixture) -> None:

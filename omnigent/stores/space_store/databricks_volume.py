@@ -165,6 +165,7 @@ _LOG = logging.getLogger(__name__)
 # Any store's ID form is read; this store creates 32 hex digits.
 _SPACE_ID = SPACE_ID_PATTERN
 _OWNER_CURSOR = re.compile(rf"(s[0-9]{{8}})/((?:{SPACE_ID_PATTERN.pattern})?)")
+_GENERATION_SUFFIX = re.compile(r"\.g(\d+)$")
 # How long any lock waits; past it a writer answers busy and exclusive() yields False.
 _LOCK_WAIT_S = 5
 # SQLSTATE of a lock_timeout expiry on an advisory lock request.
@@ -186,6 +187,10 @@ _DRAIN_REMOVALS_PER_STEP = 64
 _DRAIN_NOTES_PER_STEP = 8
 # Notes one step may consider, past the busy ones other instances hold.
 _DRAIN_NOTE_CANDIDATES = 32
+# How many retained notes one instance remembers scanning past: the listing
+# window widens by that count, so a retained prefix cannot occupy it. Beyond
+# the cap the cursor resets and the scan starts over.
+_DRAIN_CURSOR_MAX = 1024
 # Drains one instance may hold a note's session at once: each also opens a
 # second short session to validate the note, so this many keep at most
 # 2 x this many pool connections tied up in cleanup, never the whole pool.
@@ -441,6 +446,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         # Nonblocking admission for drains, so cleanup never holds every
         # pool connection waiting for one more of its own.
         self._drain_admission = threading.Semaphore(_DRAIN_CONCURRENCY)
+        # Notes this instance scanned and retained without progress: the next
+        # step's candidate window starts past them instead of re-reading them.
+        self._drain_examined: set[str] = set()
         # This thread's open lease and the lock keys it holds, with how deeply.
         self._held = threading.local()
         # This thread's nesting of record-lock scopes: the piggybacked
@@ -1346,14 +1354,25 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         self._drain_budget.state = _CallBudget(limit)
         removed = drained = 0
         try:
+            examined = self._drain_examined
+            if len(examined) >= _DRAIN_CURSOR_MAX:
+                examined.clear()  # A pathological prefix: scan from the top again.
             try:
                 candidates = self._list_directory(
-                    self._join(_TRASH_DIR), bound=_DRAIN_NOTE_CANDIDATES
+                    self._join(_TRASH_DIR), bound=_DRAIN_NOTE_CANDIDATES + len(examined)
                 )
             except (_BudgetSpent, NotFound):
                 return 0
-            pending = sum(1 for _, is_dir, _ in candidates if not is_dir)
+            # A retained note occupies its listing slot forever, so the window
+            # widens past the ones this instance already scanned and kept, and
+            # a retained note spends no part of the step's note allowance.
+            pending = sum(
+                1 for name, is_dir, _ in candidates if not is_dir and name not in examined
+            )
+            progressed = False
             for note, is_dir, _ in candidates:
+                if note in examined:
+                    continue  # Retained earlier: skipped without a call.
                 if remaining <= 0 or self._budget_left() <= 0 or drained >= note_cap:
                     break
                 if is_dir:
@@ -1371,20 +1390,31 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                             continue  # Another instance is draining this note.
                         share = max(1, remaining // max(1, pending - drained))
                         try:
-                            step, _ = self._drain_note(note, share)
+                            step, complete, rejected = self._drain_note(note, share)
                         except _BudgetSpent:
                             break  # The note keeps whatever progress it saved.
+                        if rejected:
+                            examined.add(note)
+                            continue  # No note slot spent on a retained note.
                         drained += 1
                         removed += step
                         remaining -= step
+                        if step > 0 or complete:
+                            progressed = True
                 finally:
                     self._drain_admission.release()
+            if progressed:
+                examined.clear()  # The trash changed: rescan from the top.
             return removed
         finally:
             self._drain_budget.state = None
 
-    def _drain_note(self, note: str, budget: int) -> tuple[int, bool]:
-        """Drain one note's doomed directory within *budget*; (removed, complete).
+    def _drain_note(self, note: str, budget: int) -> tuple[int, bool, bool]:
+        """Drain one note's doomed directory within *budget*.
+
+        Returns how many entries it removed, whether the note is finished,
+        and whether it was rejected — kept untouched because its plan names
+        content its own scope cannot prove, which no later step can change.
 
         The plan is validated before anything is removed: the drain takes the
         deletion's own lock — in a short session of its own, without waiting —
@@ -1403,25 +1433,25 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         try:
             plan = _decode_stored_json(self._download(note_path))
         except NotFound:
-            return 0, True
+            return 0, True, False
         except CorruptData:
             self._delete_file(note_path)
-            return 0, True
+            return 0, True, False
         try:
             committed = self._note_committed(plan)
         except _BudgetSpent:
-            return 0, False  # Unvalidated: the note stays for the next step.
+            return 0, False, False  # Unvalidated: the note stays for the next step.
         if committed is None:
-            return 0, False  # The deletion is in flight; the note stays.
+            return 0, False, False  # The deletion is in flight; the note stays.
         if not committed:
             self._delete_file(note_path)
-            return 0, True
+            return 0, True, False
         if not self._note_paths_bound(plan):
             _LOG.warning(
                 "A cleanup note names content outside its own scope; it stays",
                 extra={"note": note},
             )
-            return 0, False  # Unproven content: the note stays, untouched.
+            return 0, False, True  # Unproven content: the note stays, untouched.
         doomed = plan.get("doomed")
         frontier = plan.get("frontier")
         stack: list[str] = (
@@ -1436,7 +1466,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         try:
             self._spend_calls()
         except _BudgetSpent:
-            return 0, False  # Nothing left to walk or save: the note stays.
+            return 0, False, False  # Nothing left to walk or save: the note stays.
         removed, complete, remaining = self._drain_subtree(stack, budget)
         active = getattr(self._drain_budget, "state", None)
         if active is not None:
@@ -1448,57 +1478,80 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             plan["frontier"] = remaining
             with contextlib.suppress(Exception):  # the next step retries
                 self._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
-        return removed, complete
+        return removed, complete, False
 
-    def _note_root(self, plan: dict) -> list[str] | None:
-        """The physical roots the plan's validated fields can name.
+    def _note_scope_root(self, plan: dict) -> tuple[str | None, list[str] | None]:
+        """The plan's own validated scope root and its logical parts.
 
-        A generation of zero is ambiguous between a plain root and a
-        ``.g0`` one, so both candidates are returned; anything else the
-        plan names is another scope's content, never acted on.
+        A space names its id, a user scope its key, and a directory deletion
+        the files scope it ran in — the identity the note's commit record was
+        validated against, not a path the note itself chose.
         """
         kind = plan.get("kind")
+        parts = plan.get("parts") or []
+        if not isinstance(parts, list):
+            return None, None
+        if not all(isinstance(part, str) and part for part in parts):
+            return None, None
         if kind == "space":
             space_id = plan.get("space_id")
-            if not isinstance(space_id, str) or not space_id:
-                return None
-            return [self._join(_SPACES_DIR, space_id)]
+            if not isinstance(space_id, str) or not space_id or parts:
+                return None, None
+            return self._join(_SPACES_DIR, space_id), []
         if kind == "user":
             key = plan.get("key")
-            if not isinstance(key, str) or not key:
-                return None
-            scope = f"{_USERS_DIR}/{key}"
-            return [self._join(scope), self._join(f"{scope}.g0")]
+            if not isinstance(key, str) or not key or parts:
+                return None, None
+            return self._join(_USERS_DIR, key), []
         if kind == "dir":
             scope = plan.get("scope")
-            parts = plan.get("parts")
-            generation = plan.get("generation")
-            if not isinstance(scope, str) or not isinstance(parts, list) or not parts:
-                return None
-            if not all(isinstance(part, str) and part for part in parts):
-                return None
-            base = self._join(scope, *parts)
-            if not isinstance(generation, int) or generation < 0:
-                return None
-            return [base] if generation == 0 else [f"{base}.g{generation}"]
-        return None
+            if not isinstance(scope, str) or not scope or not parts:
+                return None, None
+            return self._join(scope), parts
+        return None, None
+
+    def _resolved_under_scope(
+        self, physical: object, scope_root: str, parts: Sequence[str]
+    ) -> bool:
+        """*physical* is the scope root — plain, or with its own generation —
+        followed by each logical part, plain or with a generation suffix: the
+        one shape a resolution of those parts can name."""
+        if not isinstance(physical, str) or not physical.startswith(scope_root):
+            return False
+        rest = physical[len(scope_root) :]
+        if rest == "":
+            return not parts
+        root_suffix = _GENERATION_SUFFIX.fullmatch(rest)
+        if root_suffix is not None:
+            return not parts
+        if _GENERATION_SUFFIX.fullmatch(rest.split("/", 1)[0]) is not None:
+            rest = rest.split("/", 1)[1] if "/" in rest else ""
+        elif rest.startswith("/"):
+            rest = rest[1:]
+        else:
+            return False
+        segments = rest.split("/") if rest else []
+        if len(segments) != len(parts):
+            return False
+        return all(
+            _GENERATION_SUFFIX.fullmatch(segment[len(part) :]) is not None
+            or segment == part
+            for segment, part in zip(segments, parts, strict=True)
+        )
 
     def _note_paths_bound(self, plan: dict) -> bool:
         """The doomed root and every frontier path stay inside the note's own
-        validated scope — a shared volume prefix is not enough."""
-        roots = self._note_root(plan)
-        if roots is None:
+        validated scope, matching its logical parts one-to-one — a shared
+        volume prefix is not enough."""
+        scope_root, parts = self._note_scope_root(plan)
+        if scope_root is None or parts is None:
             return False
-
-        candidates: list[str] = roots
-
-        def inside(path: object) -> bool:
-            return isinstance(path, str) and any(
-                path == root or path.startswith(f"{root}/") for root in candidates
-            )
-
-        return inside(plan.get("doomed")) and all(
-            inside(step) for step in plan.get("frontier") or []
+        doomed = plan.get("doomed")
+        if not self._resolved_under_scope(doomed, scope_root, parts):
+            return False
+        return all(
+            isinstance(step, str) and (step == doomed or step.startswith(f"{doomed}/"))
+            for step in plan.get("frontier") or []
         )
 
     def _note_committed(self, plan: dict) -> bool | None:

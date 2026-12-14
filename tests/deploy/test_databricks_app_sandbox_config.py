@@ -333,46 +333,75 @@ def test_databricks_boot_fails_loud_on_invalid_memory_config(
     sys.modules.pop(_APP_MODULE, None)
 
 
-def test_the_serving_apps_predicate_reads_spaces_presence(
-    request: pytest.FixtureRequest, tmp_path: Path
+def test_the_deploy_boot_serves_spaces_through_the_volume_store(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The real serving app's own ``spaces_available`` predicate reads the
-    space store's presence against the feature flag, with its external I/O
-    faked: sqlite stores and the fake Files API behind a real volume store."""
-    import omnigent.server.app as server_app
-    import omnigent.stores.space_store.databricks_volume as volume_module
-    from omnigent.server.auth import UnifiedAuthProvider
+    """The deployment entrypoint's own boot builds the volume store and hands
+    it to the real serving app, whose live Spaces predicate drives the store's
+    maintenance; with the feature off, the boot and its cleanup touch no Files
+    API path and hold no connection."""
+    from types import SimpleNamespace
+
+    import sqlalchemy
+    from fastapi import FastAPI
+
     from omnigent.server.feature_flags import resolve_feature_flags
-    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-    from omnigent.stores.artifact_store.local import LocalArtifactStore
-    from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-    from tests.stores.fake_databricks_files import (
-        FakeDatabricksFiles,
-        FakeWorkspaceClient,
-        InProcessLocks,
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    from tests.stores.fake_databricks_files import FakeDatabricksFiles, FakeWorkspaceClient
+
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+
+    # External services, faked at the SDK seam the boot itself uses: the Files
+    # API behind the workspace client the boot builds its store with, and a
+    # SQLite database for every store the boot constructs.
+    files = FakeDatabricksFiles()
+    client = FakeWorkspaceClient(files)
+    client.postgres = SimpleNamespace(
+        generate_database_credential=lambda: SimpleNamespace(token="fake-lakebase-token")
+    )
+    sdk_stub = SimpleNamespace(WorkspaceClient=lambda: client)
+    monkeypatch.setitem(sys.modules, "databricks", MagicMock(sdk=sdk_stub))
+    monkeypatch.setitem(sys.modules, "databricks.sdk", sdk_stub)
+
+    import omnigent.db.utils as db_utils
+
+    real_create_engine = sqlalchemy.create_engine
+    monkeypatch.setattr(
+        db_utils,
+        "_create_engine",
+        lambda *_args, **kw: real_create_engine(f"sqlite:///{tmp_path / 'boot.db'}", **kw),
     )
 
-    boot_db_uri = request.getfixturevalue("db_uri")
-    sqlite = f"sqlite:///{tmp_path / 'app-store.db'}"
-    volume_store = volume_module.DatabricksVolumeSpaceStore(
-        "dbfs:/Volumes/test/catalog/vol/spaces",
-        lock_coordinator=InProcessLocks(),
-        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
-    )
-    for features, expected in (("", False), ("spaces", True)):
-        real_app = server_app.create_app(
-            agent_store=SqlAlchemyAgentStore(sqlite),
-            file_store=SqlAlchemyFileStore(sqlite),
-            conversation_store=SqlAlchemyConversationStore(sqlite),
-            artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
-            agent_cache=None,
-            comment_store=SqlAlchemyCommentStore(sqlite),
-            permission_store=SqlAlchemyPermissionStore(boot_db_uri),
-            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
-            space_store=volume_store,
-        )
-        assert real_app.state.spaces_available() is expected
+    _patch_migrations(monkeypatch, lambda _attempt: None)
+    import omnigent.runtime as runtime
+    import omnigent.runtime.telemetry as telemetry
+
+    monkeypatch.setattr(runtime, "init", MagicMock())
+    monkeypatch.setattr(telemetry, "init", MagicMock())
+
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    importlib.import_module(_APP_MODULE)
+    boot = sys.modules[_APP_MODULE]
+
+    assert exit_codes == []
+    assert isinstance(boot.space_store, DatabricksVolumeSpaceStore)
+    assert isinstance(boot.app, FastAPI)
+    # The real create_app received the boot's store: the app's space access
+    # resolves spaces through that very object.
+    assert boot.app.state.space_access._store is boot.space_store
+
+    # Spaces off: the boot made no Files API call, the store's cleanup makes
+    # none, and its lazy lock engine was never built.
+    assert boot.app.state.spaces_available() is False
+    assert files.calls == []
+    boot.space_store._drain_piggyback()
+    assert files.calls == []
+    assert boot.space_store._engine is None and boot.space_store._coordinator is None
+
+    # The maintenance flag follows the serving app's live flag view, the
+    # predicate the boot bound: false, then true, then false again.
+    assert boot.space_store._maintain_flag() is False
+    boot.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+    assert boot.space_store._maintain_flag() is True
+    boot.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-spaces"})
+    assert boot.space_store._maintain_flag() is False
