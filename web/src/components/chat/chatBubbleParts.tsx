@@ -1405,7 +1405,8 @@ function UserBubble({
       )}
       {visibilityToggle}
       <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
-        {awaitingAgent && (
+        {/* A waiting message shows only its delivery note. */}
+        {awaitingAgent && bubble.waiting !== true && (
           <span
             tabIndex={!text && !isMobile ? 0 : undefined}
             className={cn(
