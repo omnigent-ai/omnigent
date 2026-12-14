@@ -641,9 +641,9 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "identity_update",
-        "Rename an identity an agent created, or change its project-specific instructions "
-        "or overrides (Manager). The Lead, the router and the reviewers are the owner's to "
-        "edit, in person. Running sessions keep the old instructions until they're "
+        "Rename an identity, or change its project-specific instructions or overrides "
+        "(Manager). The Lead, the router and the reviewers are the owner's to edit, in "
+        "person. Running sessions keep the old instructions until they're "
         "updated." + _SCOPE,
         _IdentityUpdate,
         _in_thread(identities.update_identity, "identity_id"),

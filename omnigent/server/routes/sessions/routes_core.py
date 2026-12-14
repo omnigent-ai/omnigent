@@ -31,6 +31,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
+from starlette.websockets import WebSocketState
 
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
@@ -246,6 +247,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_cost_control_mode_override,
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
+    tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
     HOST_OFFLINE_HOLD_S,
@@ -542,6 +544,12 @@ async def _refuse_role_project_move(
         await _require_access(
             user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
         )
+    # Deleting a project archives and unfiles each family: a role session archived by this
+    # request may leave, but unfiling moves the whole family, so no other live role may.
+    if body.archived is True and not body.project_id:
+        others = [member for member in members if member.id != session_id and not member.archived]
+        await _require_role_sessions_stay(factory, project_store, others, None)
+        return members
     await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
     return members
 
@@ -863,6 +871,16 @@ class _SessionPageReads:
     family_info: dict[str, SessionFamily] = dataclasses.field(default_factory=dict)
     user_is_admin: bool = False
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True)
+class _WatchedRowReads:
+    """Per-row enrichment reads behind one ``WS /sessions/updates`` pull."""
+
+    agents_by_id: dict[str, Agent]
+    child_ids_by_parent: dict[str, list[str]]
+    comments_fingerprints: dict[str, CommentsFingerprint]
+    pull_request_summaries: dict[str, SessionSummary]
 
 
 # Request work running on after its request was cancelled.
@@ -2403,13 +2421,14 @@ def register_core_routes(
                     initializer = getattr(request.app.state, "runner_session_initializer", None)
                     try:
                         send = _rc.post("/v1/sessions", json=init_body, timeout=10.0)
-                        if initializer is None or not enveloped:
-                            # An id-only fallback isn't a full setup, so it isn't recorded.
-                            await send
-                        else:
+                        # An id-only fallback isn't a full setup, so it isn't recorded.
+                        if initializer is not None and enveloped:
                             # Recorded for the runner's tunnel, so recovering the parent's tree
                             # joins this setup instead of resuming the session's first turn again.
-                            await initializer.record(conv, _rc, send)
+                            send = initializer.record(conv, _rc, send)
+                        # A tunnel-backed runner client ignores httpx timeouts, so the
+                        # deadline is enforced here. A slow init goes on in the runner.
+                        await asyncio.wait_for(send, 10.0)
                     except Exception:  # The notify is best effort: it never fails the create.
                         _logger.warning(
                             "Failed to notify runner about session %s",
@@ -3687,7 +3706,9 @@ def register_core_routes(
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
                 conv_ids
             )
-            pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
+            pull_requests = _pull_requests_from_summaries(
+                batch.pull_request_summaries, batch.conversations
+            )
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
             await _settle_orphaned_running_rows(
@@ -3780,12 +3801,6 @@ def register_core_routes(
             return {}
         return comment_store.get_comments_fingerprints(conv_ids)
 
-    async def _comments_fingerprints_for(
-        conv_ids: list[str],
-    ) -> dict[str, CommentsFingerprint]:
-        """Threaded :func:`_comments_fingerprints_sync` for the updates stream."""
-        return await asyncio.to_thread(_comments_fingerprints_sync, conv_ids)
-
     pull_request_store = server_prs.open_store(conversation_store)
 
     def _pull_request_summaries_sync(conv_ids: list[str]) -> dict[str, SessionSummary]:
@@ -3807,39 +3822,31 @@ def register_core_routes(
             _logger.warning("Could not load session pull requests", exc_info=True)
             return {}
 
-    async def _pull_requests_for(
-        conv_ids: list[str],
-    ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
-        """
-        Batch-fetch each session's first linked pull request in one query.
-
-        Shared by the ``GET /v1/sessions`` page builder and
-        ``WS /v1/sessions/updates``, so a PR the host reports reaches the
-        sidebar and canvas through the stream's diff. Listed sessions the
-        server hasn't imported, or whose first open PR is stale, are
-        refreshed from their runner or host in the background.
-
-        :param conv_ids: Session ids to summarize, e.g. ``["conv_abc123"]``.
-        :returns: Map from session id to its first PR (or ``None``) and whether
-            it is synced; the map is empty without PR storage.
-        """
-        summaries = await asyncio.to_thread(_pull_request_summaries_sync, conv_ids)
-        return _pull_requests_from_summaries(summaries)
-
     def _pull_requests_from_summaries(
         summaries: dict[str, SessionSummary],
+        conversations: Sequence[Conversation],
     ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
         """Shape store summaries for list items, requesting refreshes of stale ones.
 
+        A refresh only reads from the session's runner or host, so one is
+        requested only when this replica holds that tunnel. Otherwise the
+        refresh would read the session and return, once per listed row.
+
         :param summaries: Output of :func:`_pull_request_summaries_sync`.
+        :param conversations: The sessions the summaries describe.
         :returns: Map from session id to its first PR (or ``None``) and whether
             it is synced.
         """
         now = time.time()
         if pull_request_refresher is not None:
-            for conv_id, summary in summaries.items():
-                if server_prs.needs_refresh(summary, now=now):
-                    pull_request_refresher.request(conv_id)
+            for conv in conversations:
+                summary = summaries.get(conv.id)
+                if (
+                    summary is not None
+                    and server_prs.needs_refresh(summary, now=now)
+                    and tunnel_is_local(conv, host_registry)
+                ):
+                    pull_request_refresher.request(conv.id)
         return {
             conv_id: (
                 SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
@@ -3892,6 +3899,7 @@ def register_core_routes(
             bool,
             dict[str, int],
             dict[str, SessionFamily],
+            _WatchedRowReads | None,
         ]:
             # Keep the serial store reads on one thread and one checkout per engine.
             with shared_read_scope():
@@ -3934,29 +3942,38 @@ def register_core_routes(
                     if convs
                     else ([], {})
                 )
-                return convs, perms_by_conv, user_is_admin, project_levels, family_info
+                if not convs:
+                    return convs, perms_by_conv, user_is_admin, project_levels, family_info, None
+                # Reuse the scoped connections for per-row enrichment.
+                conv_ids = [c.id for c in convs]
+                rows = _WatchedRowReads(
+                    agents_by_id=_session_agents(convs),
+                    child_ids_by_parent=conversation_store.list_child_conversation_ids_by_parent(
+                        conv_ids
+                    ),
+                    comments_fingerprints=_comments_fingerprints_sync(conv_ids),
+                    pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                )
+                return convs, perms_by_conv, user_is_admin, project_levels, family_info, rows
 
-        convs, perms_by_conv, user_is_admin, project_levels, family_info = await asyncio.to_thread(
-            _read_watched
-        )
-        if not convs:
-            return []
-        conv_ids = [c.id for c in convs]
         (
-            agent_metadata,
-            child_ids_by_parent,
-            comments_fingerprints,
-            pull_requests,
-        ) = await asyncio.gather(
-            asyncio.to_thread(_session_agent_metadata, convs),
-            asyncio.to_thread(
-                conversation_store.list_child_conversation_ids_by_parent,
-                conv_ids,
-            ),
-            _comments_fingerprints_for(conv_ids),
-            _pull_requests_for(conv_ids),
+            convs,
+            perms_by_conv,
+            user_is_admin,
+            project_levels,
+            family_info,
+            rows,
+        ) = await asyncio.to_thread(_read_watched)
+        if not convs or rows is None:
+            return []
+        # Harness resolution may load agent bundles, so it runs after the scope closes.
+        agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
+            _session_agent_metadata, convs, rows.agents_by_id
         )
-        agent_names_by_id, harnesses_by_id = agent_metadata
+        child_ids_by_parent = rows.child_ids_by_parent
+        comments_fingerprints = rows.comments_fingerprints
+        pull_requests = _pull_requests_from_summaries(rows.pull_request_summaries, convs)
+        conv_ids = [c.id for c in convs]
         pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
             _build_session_list_item(
@@ -4353,8 +4370,16 @@ def register_core_routes(
                 "session-updates stream disconnected",
                 extra=debug_event("session_updates", phase="disconnected"),
             )
-            with contextlib.suppress(RuntimeError):
-                await websocket.close()
+            # A close to a client that already left has no receiver. When the
+            # client drops before uvicorn's legacy websockets protocol finishes
+            # its handshake, close() raises AttributeError on the missing
+            # transfer_data_task; that is teardown noise, not a failed stream.
+            if (
+                websocket.client_state != WebSocketState.DISCONNECTED
+                and websocket.application_state != WebSocketState.DISCONNECTED
+            ):
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    await websocket.close()
 
     # ── Codex-native goal controls ───────────────────────────────
 

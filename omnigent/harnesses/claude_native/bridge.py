@@ -103,6 +103,7 @@ from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -3023,19 +3024,9 @@ def build_hook_settings(
             "mcp__omnigent__sys_scheduled_task_update",
         )
     )
-    # A workflow run's timer wakes it with no one watching, so its own journal and
-    # timer calls must not wait on a prompt or classifier; Omnigent policies still apply.
-    allow_rules.extend(
-        f"mcp__omnigent__{name}"
-        for name in (
-            "sys_timer_set",
-            "sys_timer_cancel",
-            "sys_journal_read",
-            "sys_journal_write_plan",
-            "sys_journal_write_status",
-            "sys_journal_write_note",
-        )
-    )
+    # Unattended wakes call these; explicit ask/deny rules and Omnigent policies still apply.
+    # Plan mode still asks: its prompt reaches hooks looking just like an explicit ask.
+    allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
     if permissions:
         settings["permissions"] = permissions

@@ -23,17 +23,21 @@ export class ApiError extends Error {
   readonly code: string | null;
   /** The response's `Retry-After`, in milliseconds, when it sent one. */
   readonly retryAfterMs: number | null;
+  /** Optional structured data the server sent as `error.details`. */
+  readonly responseDetails: Record<string, unknown> | null;
   constructor(
     message: string,
     status: number,
     code: string | null,
     retryAfterMs: number | null = null,
+    details: Record<string, unknown> | null = null,
   ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.retryAfterMs = retryAfterMs;
+    this.responseDetails = details;
   }
 }
 
@@ -59,9 +63,10 @@ export { parseRetryAfterMs };
 export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let message = `${res.status} ${res.statusText}`.trim();
   let code: string | null = null;
+  let details: Record<string, unknown> | null = null;
   try {
     const body = (await res.json()) as {
-      error?: { code?: string; message?: string };
+      error?: { code?: string; message?: string; details?: unknown };
       detail?: unknown;
       message?: unknown;
       error_code?: unknown;
@@ -76,6 +81,9 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
     else if ("message" in detail && typeof detail.message === "string" && detail.message)
       message = detail.message;
     else if (typeof body.message === "string" && body.message) message = body.message;
+    const sentDetails = body.error?.details;
+    if (sentDetails !== null && typeof sentDetails === "object" && !Array.isArray(sentDetails))
+      details = sentDetails as Record<string, unknown>;
     if (body.error?.code) code = body.error.code;
     else if (typeof body.error_code === "string" && body.error_code) code = body.error_code;
     else if ("code" in detail && typeof detail.code === "string" && detail.code) code = detail.code;
@@ -84,5 +92,5 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   }
   // `headers` is optional on hand-built Response stand-ins.
   const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, retryAfterMs);
+  return new ApiError(message, res.status, code, retryAfterMs, details);
 }

@@ -4682,6 +4682,55 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
 
 
+# Guards that a sandbox project's role launches its own sandbox; missed because role starts
+# build their create fields apart from the project create that already does this.
+@pytest.mark.parametrize("placement", ["sandbox", "connected-host"])
+async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
+) -> None:
+    from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.server.routes.sessions import routes_core
+
+    client = client_for("factory")
+    app = client._transport.app
+    app.state.sandbox_config = parse_sandbox_config(
+        {
+            "server_url": "https://managed-test.example.com",
+            "providers": [{"provider": "modal"}, {"provider": "daytona"}],
+        }
+    )
+    launches: list[dict[str, Any]] = []
+
+    async def record_launch(**kwargs: Any) -> None:
+        launches.append(kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
+    repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
+    config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
+    if placement == "sandbox":
+        config.update(host_id="__sandbox__", sandbox_provider="daytona")
+    else:
+        config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
+    pid = (
+        await client.post("/v1/projects", json={"name": "P", "config": config}, headers=HEADERS)
+    ).json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    started = await _start(client, pid, "orchestrator")
+    assert started.status_code == 200, started.text
+    if placement == "sandbox":
+        await poll_until_async(lambda: launches, timeout_s=5)
+        (launch,) = launches
+        assert [(repo.url, repo.branch) for repo in launch["repos"]] == [
+            tuple(repository.values())
+        ]
+        assert launch["provider"] == "daytona"
+    else:
+        assert launches == []
+
+
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:
     response = await client.post(
         "/v1/sessions", json={"project_id": project_id, **fields}, headers=HEADERS
@@ -4772,6 +4821,21 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     assert [r.status_code for r in bulk] == [200, 409, 409]
     stored = {s: conversations.get_conversation(s) for s in (plain, solo_role, hidden_role)}
     assert all(row is not None and row.project_id == project_id for row in stored.values())
+
+    # Deleting the project archives and unfiles each family in one request, a role's included.
+    writer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=ALICE, name="Writer", agent_id=IDENTITY_AGENT_ID
+    )
+    leaving_role = await _filed_session(on, project_id, project_identity_id=writer.id)
+    unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
+    deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
+    assert deleting.status_code == 200, deleting.text
+    left = conversations.get_conversation(leaving_role)
+    assert left is not None and left.archived and left.project_id is None
+    # Archiving a representative unfiles its family, so a live role sibling still holds it.
+    holding = await on.patch(f"/v1/sessions/{plain}", json=unfile, headers=HEADERS)
+    assert holding.status_code == 409, holding.text
+    assert {m.project_id for m in conversations.get_session_family(plain)} == {project_id}
 
     # With Factory off, the same moves succeed within the route's statement budget.
     off = client_for(Feature.SIBLING_SESSIONS.value)

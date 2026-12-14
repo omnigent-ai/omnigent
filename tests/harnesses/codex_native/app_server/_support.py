@@ -22,6 +22,13 @@ _PLAIN_TOOL_APPROVALS = {
     "sys_session_rename": {"approval_mode": "approve"},
     "sys_scheduled_task_create": {"approval_mode": "approve"},
     "sys_scheduled_task_update": {"approval_mode": "approve"},
+    "sys_journal_read": {"approval_mode": "approve"},
+    "sys_journal_write_plan": {"approval_mode": "approve"},
+    "sys_journal_write_status": {"approval_mode": "approve"},
+    "sys_journal_write_note": {"approval_mode": "approve"},
+    "sys_timer_set": {"approval_mode": "approve"},
+    "sys_timer_cancel": {"approval_mode": "approve"},
+    "sys_reminder_set": {"approval_mode": "approve"},
 }
 
 

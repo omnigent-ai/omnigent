@@ -1319,12 +1319,13 @@ function FileViewerBody({
     source: boolean | undefined;
     noPreview: boolean;
   }>({ conversationId, path, source: undefined, noPreview: false });
-  // Large Markdown has no rich editor, so its Preview/Edit choice lasts only for
-  // this file visit; persisting it would change how every small file opens.
-  const [largeMarkdownMode, setLargeMarkdownMode] = useState<{
+  // A Markdown file always opens in its default view, so a Preview/Edit/Source
+  // choice lasts only for this file visit; persisting it would change how every
+  // later Markdown file opens.
+  const [markdownMode, setMarkdownMode] = useState<{
     conversationId: string;
     path: string;
-    mode: "preview" | "source";
+    mode: PreviewableViewMode;
   } | null>(null);
   // Choose once per file visit so an autosave crossing the limit cannot
   // replace the editor while it contains newer unsaved edits.
@@ -1350,7 +1351,7 @@ function FileViewerBody({
     });
     // Reset the per-visit Preview/Edit choice when the file changes.
     if (markdownRouting.conversationId !== conversationId || markdownRouting.path !== path) {
-      setLargeMarkdownMode(null);
+      setMarkdownMode(null);
     }
   }
   // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
@@ -1492,9 +1493,9 @@ function FileViewerBody({
   const handleRequestEditMode = useCallback(() => {
     setDeepLinkBiasPath(null);
     if (markdownSourceFallback) {
-      setLargeMarkdownMode({ conversationId, path, mode: "source" });
+      setMarkdownMode({ conversationId, path, mode: "source" });
     } else {
-      setPreviewableViewMode("editor");
+      setMarkdownMode({ conversationId, path, mode: "editor" });
     }
   }, [markdownSourceFallback, conversationId, path]);
 
@@ -1506,20 +1507,19 @@ function FileViewerBody({
     if (projectDocument) return;
     writeFileViewPreferences({ ...readFileViewPreferences(), diffActive, previewableViewMode });
   }, [diffActive, previewableViewMode, projectDocument]);
-  // Markdown supports all three previewable modes (preview / editor / source).
+  // Markdown supports all three previewable modes but takes them per visit only.
   // HTML and notebooks have no rich-text editor, so their "editor" preference
-  // falls back to the rendered preview; "preview" / "source" pass through. The shared
-  // preference still carries across file types — opening markdown in source
-  // then switching to an HTML file keeps you in source, etc.
-  const largeMarkdownVisitMode =
-    largeMarkdownMode?.conversationId === conversationId && largeMarkdownMode.path === path
-      ? largeMarkdownMode.mode
+  // falls back to the rendered preview; "preview" / "source" pass through and
+  // carry across those files.
+  const markdownVisitMode =
+    markdownMode?.conversationId === conversationId && markdownMode.path === path
+      ? markdownMode.mode
       : undefined;
   const fileViewMode = resolveFileViewMode({
     isPreviewable,
     lang,
     largeMarkdown: markdownSourceFallback ?? false,
-    largeMarkdownVisitMode,
+    markdownVisitMode,
     deepLinkedComment: deepLinkBiasPath === path && (!projectDocument || lang !== "markdown"),
     previewHidesComments: previewHidesComments(path),
     preference: previewableViewMode,
@@ -1545,7 +1545,7 @@ function FileViewerBody({
   const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
   useEffect(() => {
     if (citedPreviewSource) {
-      if (markdownSourceFallback) setLargeMarkdownMode({ conversationId, path, mode: "source" });
+      if (markdownSourceFallback) setMarkdownMode({ conversationId, path, mode: "source" });
       else if (isChartFile) setDeepLinkBiasPath(path);
     }
   }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
@@ -1840,11 +1840,13 @@ function FileViewerBody({
         setDeepLinkBiasPath(null);
         dismissFilePosition(position);
         setDismissedPosition(position);
-        if (largeMarkdown) {
-          setLargeMarkdownMode({
+        // Only Markdown takes its mode per visit; other project files (CSV, TSV, ...)
+        // still resolve theirs from the shared preference.
+        if (lang === "markdown") {
+          setMarkdownMode({
             conversationId,
             path,
-            mode: mode === "preview" ? "preview" : "source",
+            mode: largeMarkdown && mode !== "preview" ? "source" : mode,
           });
         } else {
           setPreviewableViewMode(mode);
@@ -2836,8 +2838,7 @@ function FileViewerBody({
               onClickComment={(comment) => {
                 if (unanchoredIds.has(comment.id)) return;
                 if (project && detectLang(path) === "markdown") {
-                  setPreviewableViewMode("source");
-                  setLargeMarkdownMode({ conversationId, path, mode: "source" });
+                  setMarkdownMode({ conversationId, path, mode: "source" });
                 }
                 // A data table or chart can't show comment anchors, so picking a comment
                 // opens Source as a ?comment= link does; the toggle still reaches the preview.

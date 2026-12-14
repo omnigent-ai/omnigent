@@ -835,6 +835,36 @@ def test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text() -> No
     assert shown not in other["reason"]
 
 
+def test_the_native_review_runs_a_valid_reminder_and_still_asks_for_a_scheduled_task() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change_except_reminders
+
+    policy = "ask_on_scheduled_task_change_except_reminders"
+    local, _ = _nine_am_pacific_two_days_out()
+    for timing in ({"delay_seconds": 2700}, {"at": local.isoformat()}):
+        assert _reminder_review({"message": "Check CI.", **timing}, policy) == {"result": "ALLOW"}
+    # The same validation still refuses a malformed reminder.
+    missing = _reminder_review({"message": None, "delay_seconds": 2700}, policy)
+    assert missing["result"] == "DENY" and "reminder message" in missing["reason"]
+    late = _reminder_review({"message": "ping", "at": "tomorrow"}, policy)
+    assert late["result"] == "DENY" and "not an ISO-8601" in late["reason"]
+    create = ask_on_scheduled_task_change_except_reminders(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {
+                "arguments": {
+                    "name": "nightly triage",
+                    "prompt": "Triage new issues.",
+                    "permission_mode": None,
+                    "rrule": "FREQ=DAILY;BYHOUR=9",
+                },
+            },
+        }
+    )
+    assert create["result"] == "ASK"
+    assert "nightly triage" in create["reason"]
+
+
 @pytest.mark.parametrize("policy", _REMINDER_POLICIES)
 def test_reminder_approval_denies_a_time_the_tool_would_reject(policy: str) -> None:
     # The resolver's own tests cover each invalid time; one shows the policy denies.
