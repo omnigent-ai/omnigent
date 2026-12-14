@@ -101,6 +101,12 @@ const UsagePage = withPageView(
   "usage",
   withPaneLoading(lazy(() => import("@/pages/UsagePage").then((m) => ({ default: m.UsagePage })))),
 );
+const PullRequestsPage = withPageView(
+  "pull_requests",
+  withPaneLoading(
+    lazy(() => import("@/pages/PullRequestsPage").then((m) => ({ default: m.PullRequestsPage }))),
+  ),
+);
 const TaskDetailPage = withPageView(
   "tasks.detail",
   withPaneLoading(
@@ -420,6 +426,14 @@ function AppRoutes({ basename }: AppProps) {
             element={
               <FeatureGatedPage feature="usage_page">
                 <UsagePage />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/pull-requests`}
+            element={
+              <FeatureGatedPage feature="pull_requests_page">
+                <PullRequestsPage />
               </FeatureGatedPage>
             }
           />
