@@ -639,7 +639,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             channel_name=channel_name,
             actor=caller.user_id,
             factory=request.app.state.factory,
-            base_path=request.scope.get("root_path", ""),
+            # The configured prefix, which a proxy may already have stripped from the request.
+            base_path=getattr(request.app.state, "base_path", ""),
         )
         try:
             if placement_error is not None:

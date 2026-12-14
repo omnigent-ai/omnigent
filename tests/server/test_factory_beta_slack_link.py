@@ -481,6 +481,8 @@ async def test_slack_link_conflict_identifies_only_accessible_holders(
         target = (await caller.post("/v1/projects", json={"name": "Target"})).json()["id"]
         app.state.factory.settings.update(target, actor_user_id=actor, changes={"enabled": True})
         if relationship == "member":
+            # An unprefixed request, as behind a proxy that strips the configured base path.
+            app.state.base_path = "/proxy/6767"
             entity = app.state.factory.project(holder)
             SqlProjectShareProvider(db_uri).grant(entity, actor, LEVEL_READ, actor=ALICE)
         if relationship == "undecidable":
@@ -504,7 +506,7 @@ async def test_slack_link_conflict_identifies_only_accessible_holders(
         ),
         "member": (
             "That Slack channel is linked to project Board, owned by Alice. "
-            f"Open /projects/Board?projectId={holder} and ask them to unlink it."
+            f"Open /proxy/6767/projects/Board?projectId={holder} and ask them to unlink it."
         ),
         "unrelated": (
             "That Slack channel is linked to another project. A channel belongs to one "
