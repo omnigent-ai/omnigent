@@ -1220,9 +1220,9 @@ type ModelCatalogAvailability = "available" | "unavailable" | "unknown";
 // Harness icon kinds preferred for the picker's inline list, in display order.
 // A deployment that seeds none of these (OMNIGENT_SEEDED_AGENTS) backfills the
 // list from whatever is launchable rather than showing an empty group.
-const PRIMARY_HARNESS_ORDER: readonly string[] = ["claude", "cursor", "codex"];
+const PRIMARY_HARNESS_ORDER: readonly string[] = ["omp", "pi", "claude", "cursor", "codex"];
 // Preferred order within the "Other..." submenu.
-const SECONDARY_HARNESS_ORDER: readonly string[] = ["opencode", "pi"];
+const SECONDARY_HARNESS_ORDER: readonly string[] = ["opencode"];
 // How many rows the backfill promotes — matches the inline list's usual size.
 const INLINE_HARNESS_FALLBACK = PRIMARY_HARNESS_ORDER.length;
 
