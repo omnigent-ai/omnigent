@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
@@ -48,6 +48,8 @@ class McpPolicyContext:
     #: Return this refusal without running the tool or its policies.
     tool_error: str | None = None
     forwarded_cap: bool = False
+    #: Caller whose Edit access was approved by authorize for this request.
+    authorized_caller: str | None = None
 
 
 class McpPolicyAdapter:
@@ -124,9 +126,10 @@ class McpPolicyAdapter:
         if conv is None or conv.archived:
             raise HTTPException(404, "MCP session is unavailable")
         if service_id == FACTORY_MCP_SERVICE:
-            return await self._authorize_factory(
+            context = await self._authorize_factory(
                 request, conv, caller, bound_runner_only=bound_runner_only
             )
+            return replace(context, authorized_caller=caller)
         spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, self.agent_store)
         config = (
             next(
@@ -151,7 +154,12 @@ class McpPolicyAdapter:
         except ConnectionError as exc:
             raise HTTPException(403, str(exc)) from None
         return McpPolicyContext(
-            conv, config, service, user, mcp_policy_actor(request, conv, caller)
+            conv,
+            config,
+            service,
+            user,
+            mcp_policy_actor(request, conv, caller),
+            authorized_caller=caller,
         )
 
     async def _authorize_factory(
@@ -299,14 +307,18 @@ class McpPolicyAdapter:
                 == (turn_id, item_id)
                 and item.created_by
             ):
-                author_allowed = self.permission_store is None or await asyncio.to_thread(
-                    check_session_access,
-                    item.created_by,
-                    context.conversation.id,
-                    LEVEL_EDIT,
-                    self.permission_store,
-                    self.conversation_store,
-                    conversation=context.conversation,
+                author_allowed = (
+                    item.created_by == context.authorized_caller
+                    or self.permission_store is None
+                    or await asyncio.to_thread(
+                        check_session_access,
+                        item.created_by,
+                        context.conversation.id,
+                        LEVEL_EDIT,
+                        self.permission_store,
+                        self.conversation_store,
+                        conversation=context.conversation,
+                    )
                 )
                 if (
                     author_allowed

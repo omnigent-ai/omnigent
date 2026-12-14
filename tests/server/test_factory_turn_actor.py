@@ -90,6 +90,8 @@ async def _deliver_runner_events(
         "opener",
         "non-uuid4-opener",
         "access-check-cost",
+        "different-author-access-check-cost",
+        "forwarded-anonymous",
         "queued-response",
         "revoked-author",
         "unforwarded-item",
@@ -141,9 +143,13 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
         ],
     )
-    opener_author = "editor@example.com" if case == "revoked-author" else ALICE
+    opener_author = (
+        "editor@example.com"
+        if case in {"revoked-author", "different-author-access-check-cost"}
+        else ALICE
+    )
     permissions = SqlAlchemyPermissionStore(db_uri)
-    if case == "revoked-author":
+    if case in {"revoked-author", "different-author-access-check-cost"}:
         permissions.ensure_user(opener_author)
         permissions.grant(opener_author, session_id, LEVEL_EDIT)
     forwarded_item_ids: list[str] = []
@@ -203,18 +209,48 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
         item_id = opening_id
         turn_id = runtime_id
         if case == "revoked-author":
-            failed, before_revoke = await _call(
-                client,
-                {
+            before_response = await client.post(
+                endpoint,
+                headers={
                     **agent,
+                    "X-Omnigent-Session-Id": session_id,
                     "X-Omnigent-Turn-Id": runtime_id,
                     "X-Omnigent-Turn-Item-Id": opening_id,
                 },
-                "ticket_create",
-                title="Before revocation",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ticket_create",
+                        "arguments": {"title": "Before revocation"},
+                    },
+                },
             )
-            assert not failed, before_revoke
+            assert before_response.status_code == 200, before_response.text
+            before_result = before_response.json()["result"]
+            assert not before_result.get("isError"), before_result
+            before_revoke = json.loads(before_result["content"][0]["text"])
+            failed, before_events = await _call(
+                client, agent, "ticket_events", ticket_id=before_revoke["id"]
+            )
+            assert not failed, before_events
+            assert before_events["data"][0]["user_id"] == opener_author
             permissions.revoke(opener_author, session_id)
+        elif case == "forwarded-anonymous":
+            item_id = await _forward_user_input(store, session_id)
+            turn_id = f"resp_{uuid.uuid4().hex}"
+            await _deliver_runner_events(
+                store,
+                session_id,
+                [
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": turn_id},
+                        "persisted_item_id": item_id,
+                    }
+                ],
+            )
         elif case == "unforwarded-item":
             item_id = old_input.id
             turn_id = f"resp_{uuid.uuid4().hex}"
@@ -364,7 +400,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
         elif case == "file-comments-list":
             tool, arguments = "file_comments", {"action": "list", "file_id": "0" * 32}
         baseline_reads: int | None = None
-        if case == "access-check-cost":
+        if case in {"access-check-cost", "different-author-access-check-cost"}:
             failed, warmup = await _call(client, agent, "ticket_create", title="Warmup")
             assert not failed, warmup
             with recorded_statements(db_uri, own_work_only=True) as baseline:
@@ -405,7 +441,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
             assert not failed, events
             assert events["data"][0]["user_id"] == (
-                ALICE
+                opener_author
                 if case
                 in {
                     "opener",
@@ -413,13 +449,15 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                     "repeated-start",
                     "new-response",
                     "access-check-cost",
+                    "different-author-access-check-cost",
                     "queued-response",
                 }
                 else BOB
             )
         if baseline_reads is not None:
             reads = [sql for sql in statements if sql.startswith("SELECT")]
-            assert len(reads) == baseline_reads + 3, (baseline_reads, reads)
+            extra_reads = 1 if case == "access-check-cost" else 3
+            assert len(reads) == baseline_reads + extra_reads, (baseline_reads, reads)
         item_reads = [sql for sql in statements if "FROM conversation_items" in sql]
         expected_reads = int(
             case
