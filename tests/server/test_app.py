@@ -1605,19 +1605,27 @@ def test_ensure_default_native_agents_seeds_qwen_card(seed_stores: _SeedStores) 
     assert seed_stores.artifact_store.get(seeded.bundle_location) is not None
 
 
-def test_ensure_default_native_agents_seeds_every_native_agent(
+def test_ensure_default_native_agents_seeds_every_seedable_native_agent(
     seed_stores: _SeedStores,
 ) -> None:
     """
-    The loop seeds every ``NATIVE_CODING_AGENTS`` entry under its stable id.
+    The loop seeds every ``NATIVE_CODING_AGENTS`` entry that has a real
+    ``materialize_agent_spec`` hook, under its stable id.
 
-    Guards the whole seeded set (not just one card): each native agent must be
-    registered as a session-scope-NULL built-in, keyed by its name-derived
-    :func:`builtin_agent_id`, with a retrievable bundle. A harness dropped from
-    the loop — or seeded under the wrong name/id — is caught here.
+    Guards the whole seeded set (not just one card): each seedable native agent
+    must be registered as a session-scope-NULL built-in, keyed by its
+    name-derived :func:`builtin_agent_id`, with a retrievable bundle. A harness
+    dropped from the loop — or seeded under the wrong name/id — is caught here.
+
+    Agents whose materializer cannot produce a bundle (``omp-native``, which is
+    user-installed via an agent bundle and raises ``NotImplementedError``) are
+    skipped rather than crashing startup, and must stay absent — a skipped
+    agent that reappears as a half-seeded row would be a regression.
     """
     from omnigent.db.utils import builtin_agent_id
+    from omnigent.errors import OmnigentError
     from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+    from omnigent.server.app import native_provider_for_key
 
     server_app._ensure_default_native_agents(
         seed_stores.agent_store,
@@ -1626,7 +1634,20 @@ def test_ensure_default_native_agents_seeds_every_native_agent(
     )
 
     for agent in NATIVE_CODING_AGENTS:
+        provider = native_provider_for_key(agent.key)
+        assert provider is not None, f"{agent.agent_name} lost its provider row"
+        try:
+            server_app._build_native_bundle(provider)
+            seedable = True
+        except (NotImplementedError, OmnigentError):
+            # omp's materializer raises NotImplementedError by design; a missing
+            # hook raises OmnigentError. Neither is seedable.
+            seedable = False
+
         seeded = seed_stores.agent_store.get_by_name(agent.agent_name)
+        if not seedable:
+            assert seeded is None, f"{agent.agent_name} is not seedable but was registered"
+            continue
         assert seeded is not None, f"{agent.agent_name} was not registered"
         assert seeded.id == builtin_agent_id(agent.agent_name)
         assert seeded.session_id is None, "built-ins must be session-scope NULL"
