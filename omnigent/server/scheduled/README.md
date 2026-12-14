@@ -944,7 +944,7 @@ it leaves out use the defaults:
 | `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
 | `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
-| `trigger_poll_settings(task)` | A trigger's poll interval, whether its trigger check is enabled, and its safety-net window. Read on every due trigger poll and each schedule computation. See [Trigger polling settings](#trigger-polling-settings). | The server configuration, then the feature flag |
+| `trigger_poll_settings(task)` | Whether its trigger check is enabled, its safety-net window, and its optional check cadence. Read on every due trigger poll and each schedule computation; not called with the feature flag off. See [Trigger polling settings](#trigger-polling-settings). | The server configuration, then the feature flag |
 
 Replace `on_fire` and `on_expired` together or not at all. `fire_identity` only
 works with the built-in executor; a replacement executor acts as the owner itself.
@@ -956,27 +956,31 @@ same mode.
 
 ### Trigger polling settings
 
-A trigger's poll interval, its trigger check, and the check's safety-net window come from
-three sources, in order: the deployment's `trigger_poll_settings(task)` hook, the server
-configuration, and built-in defaults. The `trigger_mcp_check` feature flag is a prerequisite:
-the check runs only while it is on, and `check_enabled` can only restrict it, so `False` opts a
-trigger out while `True` never enables a check the flag has turned off. A deployment rolls out per
-trigger by turning the feature on and answering `False` for the triggers not yet included. The server configuration keys are
-`automation_trigger_server_poll_seconds` (default 120, clamped to 30 through 3600) and
-`automation_trigger_check_max_skip_seconds` (default 3600, clamped to 300 through 86400, and
-never below the poll interval). Both must be integers; any other value fails at startup. The hook
-returns a `TriggerPollSettings`, whose fields are each optional: `None` leaves a field to the next
-source. Its values are clamped the same way.
+A trigger's check settings come from three sources, in order: the deployment's
+`trigger_poll_settings(task)` hook, the server configuration, and built-in defaults.
+The `trigger_mcp_check` feature flag is a prerequisite: the check runs only while it
+is on, and `check_enabled` can only restrict it, so `False` opts a trigger out while
+`True` never enables a check the flag has turned off. A deployment rolls out per
+trigger by turning the feature on and answering `False` for the triggers not yet
+included. The server configuration key is `automation_trigger_check_max_skip_seconds`
+(default 3600, clamped to 300 through 86400, and never below the trigger's base poll
+interval); it must be an integer, and any other value fails at startup. The trigger's
+base poll interval is whatever the schedule computes without this feature — this
+feature adds no setting for it. The hook returns a `TriggerPollSettings`, whose
+fields are each optional: `None` leaves a field to the next source. Its values are
+clamped the same way, and `check_seconds` (a per-trigger check cadence, 30 through
+600) applies only while the trigger's checks can run.
 
-The hook runs on every due trigger poll and on each schedule computation, so it must be cheap:
-serve it from a cached snapshot. It must not raise. A raising hook, or one that returns anything
-other than `TriggerPollSettings`, is treated as unset for that call and logged once per poll
-pass. Turning a trigger's check off through the hook, or turning the feature off, stops its pending check at the next poll,
-and before its next runner call or label write.
+The hook runs on every due trigger poll and on each schedule computation while the
+feature is on, so it must be cheap: serve it from a cached snapshot. It must not
+raise. A raising hook, or one that returns anything other than `TriggerPollSettings`,
+is treated as unset for that call and logged once per poll pass. Turning a trigger's
+check off through the hook, or turning the feature off, stops its pending check at
+the next poll, and before its next runner call or label write. With the flag off the
+hook is not called and the schedule is exactly what it is without this feature.
 
-A changed poll interval affects triggers whether or not their check is enabled. It does not change
-the busy-check timings. The safety-net window is read when each due poll is decided, so a change
-applies to the next poll.
+The safety-net window is read when each due poll is decided, so a change applies to
+the next poll. It does not change the busy-check timings.
 
 ### Host ownership
 
