@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -802,6 +804,24 @@ def test_record_to_row_shape_and_coercions() -> None:
         "workspace_id",
         "app_name",
     }
+
+
+def test_record_to_row_makes_its_id_without_os_randomness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``os.urandom`` gives up the interpreter lock, which stalls a busy server's event loop."""
+    record = logging.LogRecord("omnigent.server", logging.INFO, __file__, 10, "hello", (), None)
+
+    def refuse(size: int) -> bytes:
+        raise AssertionError(f"record_to_row read {size} bytes of os randomness")
+
+    monkeypatch.setattr(os, "urandom", refuse)
+    first = dl.record_to_row(record, source="server")["log_id"]
+    second = dl.record_to_row(record, source="server")["log_id"]
+
+    assert first != second
+    assert isinstance(first, str)
+    assert uuid.UUID(first).version == 4 and uuid.UUID(first).hex == first
 
 
 @pytest.mark.parametrize("captured_stack", [False, True])

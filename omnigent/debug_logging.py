@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import queue
+import random
 import shlex
 import socket
 import subprocess
@@ -743,7 +744,9 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
         "app_version": VERSION,
         "stack_trace": redact_log_text(stack_trace) if stack_trace is not None else None,
         "attributes": _attributes(record, source),
-        "log_id": uuid.uuid4().hex,
+        # Not uuid4(): its os.urandom call gives up the interpreter lock, so a busy
+        # server's logging thread (often the event loop) waits to get it back.
+        "log_id": uuid.UUID(int=random.getrandbits(128), version=4).hex,
         "user_id": getattr(record, "user_id", None) or current_user_id(),
         "workspace_id": _clean(getattr(record, "workspace_id", None)) or workspace_id,
         "app_name": _clean(getattr(record, "app_name", None)) or app_name,
