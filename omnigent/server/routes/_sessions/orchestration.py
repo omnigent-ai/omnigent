@@ -17271,6 +17271,7 @@ async def _get_session_snapshot(
         Host | None,
         list[dict[str, Any]],
         dict[str, SessionFamily] | None,
+        list[dict[str, Any]],
     ]:
         # Independent reads share one worker-thread hop: each hop waits in the
         # default executor's queue, which dominates latency on a busy replica.
