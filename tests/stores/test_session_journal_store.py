@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 from omnigent.db import current_query_name
 from omnigent.db.compression import EncryptedTextPayload, decode, encode_encrypted
-from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlSessionJournalEntry
+from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlSessionJournalEntry, workspace_scope
 from omnigent.db.utils import get_or_create_engine, shared_read_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.session_journal import (
@@ -38,6 +38,7 @@ from omnigent.stores.session_journal_store import (
     copy_journal_for_fork,
     reserve_fork_journal,
 )
+from tests._helpers.statements import recorded_statements
 
 SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
 OTHER = "5d29bee4350489d66feafecfebd94a97"
@@ -927,6 +928,36 @@ def test_plan_step_statuses_reads_each_steps_newest_status(
         {},
         original_statuses,
     ]
+
+
+@pytest.mark.parametrize("step_count", [1, 10, 100])
+def test_plan_step_statuses_bounds_reads_independently_of_step_count(
+    journal: SessionJournalStore,
+    conversations: SqlAlchemyConversationStore,
+    db_uri: str,
+    step_count: int,
+) -> None:
+    for workspace in (0, 17):
+        with workspace_scope(workspace):
+            if workspace:
+                conversations.create_conversation(conversation_id=SESSION)
+            steps = [f"step{workspace}_{index}" for index in range(step_count)]
+            plan = journal.append(SESSION, "plan", _plan(*steps), idempotency_key="plan").entry
+            for index, status in enumerate(("started", "done")):
+                newest = journal.append(
+                    SESSION,
+                    "status",
+                    {"status": status, "text": "Progress recorded"},
+                    idempotency_key=f"status:{index}",
+                    step=steps[-1],
+                ).entry
+
+            with recorded_statements(db_uri) as statements:
+                statuses = journal.plan_step_statuses([plan])
+
+            assert statuses == [{steps[-1]: newest}]
+            reads = [s for s in statements if "session_journal_entries" in s]
+            assert len(reads) == (3 if step_count == 1 else 4)
 
 
 @pytest.mark.parametrize("continuation_kind", ["plan", "status", "note"])

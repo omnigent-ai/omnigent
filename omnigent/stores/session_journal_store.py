@@ -21,10 +21,11 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from itertools import batched
 from typing import Any, TypeVar
 
-from sqlalchemy import Select, delete, func, select, tuple_, update
+from sqlalchemy import ColumnElement, Select, bindparam, delete, func, select, tuple_, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -100,6 +101,52 @@ def _page_index(*, kind: bool, step: bool) -> str:
     if step:
         return "ix_session_journal_entries_step"
     return "PRIMARY"
+
+
+def _newest_status_statement(
+    workspace_id: int | ColumnElement[int],
+    conversation_id: str | ColumnElement[str],
+    step: str | ColumnElement[str],
+    *,
+    start_position: int | ColumnElement[int] | None = None,
+    end_position: int | ColumnElement[int] | None = None,
+) -> Select[tuple[SqlSessionJournalEntry]]:
+    """The step's newest status, optionally within ``[start_position, end_position)``."""
+    entries = SqlSessionJournalEntry
+    statement = select(entries).where(
+        entries.workspace_id == workspace_id,
+        entries.conversation_id == conversation_id,
+        entries.kind == _STATUS_KIND,
+        entries.step == step,
+    )
+    if start_position is not None:
+        statement = statement.where(entries.position >= start_position)
+    if end_position is not None:
+        statement = statement.where(entries.position < end_position)
+    return _using(
+        statement.order_by(entries.position.desc()).limit(1),
+        "ix_session_journal_entries_kind_step",
+    )
+
+
+@lru_cache(maxsize=32)
+def _status_positions_statement(step_count: int, has_start: bool, has_end: bool) -> Select[Any]:
+    """Reuse query shapes; workspace, session, steps and bounds are execute parameters."""
+    entries = SqlSessionJournalEntry
+    return select(
+        *(
+            _newest_status_statement(
+                bindparam("workspace_id"),
+                bindparam("conversation_id"),
+                bindparam(f"step_{index}"),
+                start_position=bindparam("start_position") if has_start else None,
+                end_position=bindparam("end_position") if has_end else None,
+            )
+            .with_only_columns(entries.position)
+            .scalar_subquery()
+            for index in range(step_count)
+        )
+    )
 
 
 class JournalSessionNotFoundError(Exception):
@@ -382,24 +429,67 @@ class SessionJournalStore:
         start_position: int | None = None,
         end_position: int | None = None,
     ) -> SqlSessionJournalEntry | None:
-        """The step's newest status, optionally within ``[start_position, end_position)``."""
-        entries = SqlSessionJournalEntry
-        statement = select(entries).where(
-            entries.workspace_id == current_workspace_id(),
-            entries.conversation_id == conversation_id,
-            entries.kind == _STATUS_KIND,
-            entries.step == step,
-        )
-        if start_position is not None:
-            statement = statement.where(entries.position >= start_position)
-        if end_position is not None:
-            statement = statement.where(entries.position < end_position)
         return session.execute(
-            _using(
-                statement.order_by(entries.position.desc()).limit(1),
-                "ix_session_journal_entries_kind_step",
+            _newest_status_statement(
+                current_workspace_id(),
+                conversation_id,
+                step,
+                start_position=start_position,
+                end_position=end_position,
             )
         ).scalar_one_or_none()
+
+    def _newest_status_rows(
+        self,
+        session: Session,
+        conversation_id: str,
+        steps: Sequence[str],
+        *,
+        start_position: int | None = None,
+        end_position: int | None = None,
+    ) -> list[SqlSessionJournalEntry]:
+        if not steps:
+            return []
+        if len(steps) == 1:
+            row = self._newest_status_row(
+                session,
+                conversation_id,
+                steps[0],
+                start_position=start_position,
+                end_position=end_position,
+            )
+            return [row] if row is not None else []
+        entries = SqlSessionJournalEntry
+        # Each scalar probe remains a single-row index seek, regardless of history size.
+        positions = session.execute(
+            _status_positions_statement(
+                len(steps), start_position is not None, end_position is not None
+            ),
+            {
+                "workspace_id": current_workspace_id(),
+                "conversation_id": conversation_id,
+                "start_position": start_position,
+                "end_position": end_position,
+                **{f"step_{index}": step for index, step in enumerate(steps)},
+            },
+        ).one()
+        found = [position for position in positions if position is not None]
+        if not found:
+            return []
+        return list(
+            session.scalars(
+                _using(
+                    select(entries)
+                    .where(
+                        entries.workspace_id == current_workspace_id(),
+                        entries.conversation_id == conversation_id,
+                        entries.position.in_(found),
+                    )
+                    .limit(len(found)),
+                    "PRIMARY",
+                )
+            )
+        )
 
     def append(
         self,
@@ -1028,8 +1118,8 @@ class SessionJournalStore:
     def plan_step_statuses(self, plans: Sequence[JournalEntry]) -> list[dict[str, JournalEntry]]:
         """For each plan, its steps' newest statuses before the next run starts.
 
-        Two kind lookups per plan and one kind-and-step lookup per step keep
-        runs with reused step IDs separate while retaining progress through replans.
+        Two kind lookups and at most two batched status reads per plan keep runs
+        with reused step IDs separate while retaining progress through replans.
 
         :param plans: Plan entries, e.g. a page of a workflow's runs.
         :returns: One ``{step: entry}`` per plan, in order, e.g. the ``done``
@@ -1056,16 +1146,21 @@ class SessionJournalStore:
                         "ix_session_journal_entries_kind",
                     )
                 ).scalar_one_or_none()
-                for step in plan.content.get("steps", []):
-                    row = self._newest_status_row(
+                steps = [step["id"] for step in plan.content.get("steps", [])]
+                by_step = {
+                    row.step: row
+                    for row in self._newest_status_rows(
                         session,
                         plan.conversation_id,
-                        step["id"],
+                        steps,
                         start_position=boundary.position if boundary is not None else None,
                         end_position=next_position,
                     )
+                }
+                for step in steps:
+                    row = by_step.get(step)
                     if row is not None:
-                        found.append((index, step["id"], row))
+                        found.append((index, step, row))
             decoded = self._entries([row for _, _, row in found])
         statuses: list[dict[str, JournalEntry]] = [{} for _ in plans]
         for (index, step_id, _), entry in zip(found, decoded, strict=True):
