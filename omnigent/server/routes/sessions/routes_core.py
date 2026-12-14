@@ -7016,6 +7016,13 @@ def register_core_routes(
                 if profile_catalog is not None
                 else None
             )
+            if (
+                body.sandbox_provider is None
+                and saved_profile is not None
+                and sandbox_config is not None
+                and sandbox_config.factory_allowed_providers is not None
+            ):
+                body.sandbox_provider = saved_profile["provider"]
             requested_provider = body.sandbox_provider or (
                 sandbox_config.default.provider if sandbox_config is not None else None
             )

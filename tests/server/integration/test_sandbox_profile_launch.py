@@ -267,12 +267,63 @@ async def test_hostless_session_attaches_a_profile_provider_with_its_default_pro
     assert not is_move_claim(conversation.runner_id)
 
 
-async def test_retried_attach_reuses_the_saved_profile(env):
-    _with_default_profile(env, "build")
-    session_id = await _hostless_session(env)
-    env.recording.selection_error = SandboxProfileAccessDenied("membership revoked")
-    first = await _attach(env, session_id)
-    assert first.status_code == 202, first.text
+@pytest.mark.parametrize(
+    "factory_providers", [False, True], ids=["single-provider", "factory-saved-provider"]
+)
+async def test_retried_attach_reuses_the_saved_profile(
+    env, db_uri, monkeypatch, factory_providers
+):
+    # Guards saved-provider retries; missed because an omitted retry used the deployment default.
+    if factory_providers:
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.server.feature_flags import Feature, FeatureFlags
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        def launcher(provider):
+            instance = _ProviderLauncher(env.recording, env.hosts, owner=_OWNER)
+            instance.provider = provider
+            return instance
+
+        deployment = dataclasses.replace(
+            env.app.state.sandbox_config,
+            factory_allowed_providers=("provider-a",),
+            configs=tuple(
+                dataclasses.replace(
+                    env.app.state.sandbox_config.default,
+                    provider=provider,
+                    default_profile_id="build",
+                    launcher_factory=lambda provider=provider: launcher(provider),
+                )
+                for provider in ("provider-b", "provider-a")
+            ),
+        )
+        env.app.state.sandbox_config = deployment
+        env.app.state.sandbox_profiles = SandboxProfileCatalog(
+            env.conversations, deployment, env.hosts
+        )
+        env.app.state.feature_flags = FeatureFlags(
+            frozenset({Feature.FACTORY, Feature.SANDBOX_PROFILES})
+        )
+        project_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Retry project", _OWNER)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=_OWNER, changes={"enabled": True}
+        )
+        provision = _ProviderLauncher.provision
+
+        def fail_provision(self, name):
+            raise RuntimeError("Sandbox provision failed")
+
+        monkeypatch.setattr(_ProviderLauncher, "provision", fail_provision)
+        first = await env.create("json", project_id=project_id, sandbox_provider=None)
+        assert first.status_code == 201, first.text
+        session_id = first.json()["id"]
+    else:
+        _with_default_profile(env, "build")
+        session_id = await _hostless_session(env)
+        env.recording.selection_error = SandboxProfileAccessDenied("membership revoked")
+        first = await _attach(env, session_id)
+        assert first.status_code == 202, first.text
     launch = env.app.state.managed_launches.get(session_id)
     assert launch is not None
     await asyncio.wait_for(launch.settled.wait(), timeout=10)
@@ -287,7 +338,15 @@ async def test_retried_attach_reuses_the_saved_profile(env):
     assert env.recording.allocations == []
 
     env.recording.selection_error = None
-    retry = await _attach(env, session_id)
+    if factory_providers:
+        assert env.catalog.get_session_snapshot(session_id)["provider"] == "provider-a"
+        conflict = await _attach(env, session_id, sandbox_provider="provider-b")
+        assert conflict.status_code == 400, conflict.text
+        assert "already has a sandbox profile" in conflict.text
+        monkeypatch.setattr(_ProviderLauncher, "provision", provision)
+        retry = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+    else:
+        retry = await _attach(env, session_id)
 
     assert retry.status_code == 202, retry.text
     launch = env.app.state.managed_launches.get(session_id)

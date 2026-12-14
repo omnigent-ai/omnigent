@@ -14239,6 +14239,13 @@ async def _create_session_from_existing_agent(
         require_role_labels(body.labels)
         require_role_launch_flags(body.terminal_launch_args)
 
+    deployment = getattr(request.app.state, "sandbox_config", None)
+    factory_admission = (
+        body.host_type == "managed"
+        and deployment is not None
+        and getattr(deployment, "factory_allowed_providers", None) is not None
+    )
+    factory_active = project_resolution.factory_active
     if continuation is not None and has_level_cap(continuation.labels):
         from omnigent.server.sandbox_profile_launch import saved_profile
 
@@ -14246,13 +14253,19 @@ async def _create_session_from_existing_agent(
             getattr(request.app.state, "sandbox_profiles", None), continuation.id, user_id=user_id
         )
     else:
+        if factory_admission and factory_active is None and launch_project is not None:
+            factory_active = (
+                factory is not None
+                and factory.may_be_enabled()
+                and await asyncio.to_thread(factory.project_active, launch_project)
+            )
         sandbox_profile = await prepare_profile(
             request,
             body,
             user_id=user_id,
             inherited_session_id=body.parent_session_id,
             project=launch_project,
-            factory_active=project_resolution.factory_active,
+            factory_active=factory_active,
         )
     if sandbox_profile is not None and body.host_type == "managed":
         body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
@@ -14785,9 +14798,17 @@ async def _create_session_from_existing_agent(
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
             # A creator's mode is refused to a child only in a Factory project, as roles are.
-            inherits_factory_mode = await asyncio.to_thread(
-                _factory_project_active, factory, created_by.project_id
-            )
+            if (
+                factory_admission
+                and factory_active is not None
+                and launch_project is not None
+                and created_by.project_id == launch_project.id
+            ):
+                inherits_factory_mode = factory_active
+            else:
+                inherits_factory_mode = await asyncio.to_thread(
+                    _factory_project_active, factory, created_by.project_id
+                )
 
     # No Factory role's session, the Lead's included, and no Factory child that inherits
     # its creator's mode runs in a mode that skips approval, even when the owner asks for
