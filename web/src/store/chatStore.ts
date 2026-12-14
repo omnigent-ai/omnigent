@@ -10875,16 +10875,13 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             p.initialDraft ||
             ((p.pendingId !== undefined || p.replayed === true) &&
               !s.failedInputs.some((input) => input.pendingId === (p.pendingId ?? p.tempId)));
-          const survivors =
-            !s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !keepsBubble(p))
-              ? s.pendingUserMessages.filter(keepsBubble)
-              : s.pendingUserMessages;
-          // A posted send still pending past this edge is waiting for the agent.
-          if (survivors !== s.pendingUserMessages || survivors.some((p) => p.posted === true)) {
+          const survivors = s.isNativeTerminalSession
+            ? s.pendingUserMessages
+            : s.pendingUserMessages.filter(keepsBubble);
+          if (survivors.length !== s.pendingUserMessages.length || survivors.some((p) => p.posted))
             patch.pendingUserMessages = survivors.map((p) =>
-              p.posted === true && p.outlivedTurn !== true ? { ...p, outlivedTurn: true } : p,
+              p.posted === true ? { ...p, outlivedTurn: true } : p,
             );
-          }
         }
         // Surface terminal-native failures carried only by session status.
         // Deduplicate repeated status edges for one response, but preserve the
