@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -19,7 +20,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
 from omnigent.server.permissions import project_session_levels, resolved_allows
-from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, runner_seen_is_fresh
 from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ERROR_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
@@ -129,12 +130,16 @@ def _agent(
     sessions: dict[str, Conversation],
     readable: set[str],
     names: dict[str, str],
+    roles: dict[str, str],
     ask: dict[str, Any] | None,
     now: int,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "session_id": session_id,
         "name": None,
+        "identity_id": None,
+        # Hidden from the caller, as distinct from a readable session that has no name.
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
@@ -150,6 +155,8 @@ def _agent(
     return {
         **row,
         "name": names.get(session_id) or session.title,
+        "identity_id": roles.get(session_id),
+        "redacted": False,
         "state": state,
         "last_update": session.updated_at,
         "raised_ask": raised_ask,
@@ -170,6 +177,86 @@ def _candidates(links: dict[str, list[str]]) -> list[str]:
     )[:CARD_CANDIDATES_MAX]
 
 
+@dataclass(frozen=True)
+class _NamedSessions:
+    sessions: dict[str, Conversation] = field(default_factory=dict)
+    readable: set[str] = field(default_factory=set)
+    names: dict[str, str] = field(default_factory=dict)
+    roles: dict[str, str] = field(default_factory=dict)
+
+
+def _named_sessions(
+    factory: FactoryRuntime, caller: FactoryCaller, access: FactoryAccess, session_ids: list[str]
+) -> _NamedSessions:
+    """Read the sessions, which of them the caller can read, and those ones' names."""
+    sessions = access.conversation_store.get_conversations(
+        session_ids, label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+    )
+    eligible = [
+        session
+        for session in sessions.values()
+        if session.parent_conversation_id is None
+        and parse_id(session.project_id) == parse_id(caller.project.id)
+    ]
+    readable = _readable(access, caller.principal_id, eligible)
+    if not readable:
+        return _NamedSessions(sessions, readable)
+    names: dict[str, str] = {}
+    try:
+        role_names = factory.identities.active_session_names(caller.project.id, list(readable))
+        if factory.agent_store is not None:
+            agents = factory.agent_store.get_names(
+                list(
+                    {
+                        session.agent_id
+                        for session in sessions.values()
+                        if session.id in readable and session.agent_id is not None
+                    }
+                )
+            )
+            names = {
+                session.id: agents[session.agent_id]
+                for session in sessions.values()
+                if session.id in readable and session.agent_id in agents
+            }
+    except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
+        # Readable sessions keep their states and fall back to their titles.
+        _logger.warning("Could not read linked session names (%s)", type(exc).__name__)
+        return _NamedSessions(sessions, readable)
+    names.update(role_names)
+    # Only a role's current session carries its name, so only that one carries its id.
+    roles = {
+        session_id: identity_id
+        for session_id in role_names
+        if (identity_id := sessions[session_id].labels.get(PROJECT_IDENTITY_LABEL_KEY))
+    }
+    return _NamedSessions(sessions, readable, names, roles)
+
+
+def name_linked_sessions(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    access: FactoryAccess,
+    page: dict[str, Any],
+) -> dict[str, Any]:
+    """Add the card's name and role id to each link; ones the caller can't read are redacted."""
+    rows = page["data"]
+    named = (
+        _named_sessions(factory, caller, access, [row["session_id"] for row in rows])
+        if rows
+        else _NamedSessions()
+    )
+    for row in rows:
+        session_id = row["session_id"]
+        readable = session_id in named.readable
+        row["name"] = (
+            named.names.get(session_id) or named.sessions[session_id].title if readable else None
+        )
+        row["identity_id"] = named.roles.get(session_id) if readable else None
+        row["redacted"] = not readable
+    return page
+
+
 def enrich_ticket_page(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -187,40 +274,11 @@ def enrich_ticket_page(
     )
     totals = None
     links: dict[str, list[str]] = {}
-    sessions: dict[str, Conversation] = {}
-    readable: set[str] = set()
-    names: dict[str, str] = {}
+    named = _NamedSessions()
     try:
         totals = factory.tickets.card_session_totals(caller.project.id, ticket_ids)
         links = factory.tickets.card_session_ids(caller.project.id, ticket_ids)
-        sessions = access.conversation_store.get_conversations(
-            _candidates(links), label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY,)
-        )
-        eligible = [
-            session
-            for session in sessions.values()
-            if session.parent_conversation_id is None
-            and parse_id(session.project_id) == parse_id(caller.project.id)
-        ]
-        readable = _readable(access, caller.user_id, eligible)
-        if readable:
-            role_names = factory.identities.active_session_names(caller.project.id, list(readable))
-            if factory.agent_store is not None:
-                agents = factory.agent_store.get_names(
-                    list(
-                        {
-                            session.agent_id
-                            for session in sessions.values()
-                            if session.id in readable and session.agent_id is not None
-                        }
-                    )
-                )
-                names = {
-                    session.id: agents[session.agent_id]
-                    for session in sessions.values()
-                    if session.id in readable and session.agent_id in agents
-                }
-            names.update(role_names)
+        named = _named_sessions(factory, caller, access, _candidates(links))
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
     for row in rows:
@@ -235,7 +293,15 @@ def enrich_ticket_page(
             "observed_at": now,
             "wait": _wait(row, row["ask"]),
             "agents": [
-                _agent(session_id, sessions, readable, names, row["ask"], now)
+                _agent(
+                    session_id,
+                    named.sessions,
+                    named.readable,
+                    named.names,
+                    named.roles,
+                    row["ask"],
+                    now,
+                )
                 for session_id in links[row["id"]]
             ]
             if row["id"] in links

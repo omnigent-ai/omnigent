@@ -50,6 +50,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SPAWN_TREE_READ_CAP,
+    SpawnTreeUsage,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -1443,8 +1444,10 @@ def test_build_issues_one_read_and_one_tree_scan(
     preloaded: bool,
 ) -> None:
     """
-    One engine build costs one conversation read plus ONE spawn-tree scan,
-    and nothing at all for the read when the caller supplies the row.
+    One engine build costs one conversation read plus ONE spawn-tree read,
+    and nothing at all for the conversation read when the caller supplies the
+    row. The tree read hydrates full rows only for the conversation and its
+    root.
 
     Counts SQL STATEMENTS, not store-method calls: the redundancy this
     change removes was measured in queries, and a store-call count cannot
@@ -1491,18 +1494,21 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert engine._subtree_usage is not None
     assert engine._subtree_usage["total_cost_usd"] == pytest.approx(0.05)
 
-    # The tree scan is one paged listing; the conversation read is a triplet
-    # (row + metadata + labels) and disappears entirely with a preload.
-    # Shape first, then the total. SQLite's connection PRAGMAs are setup, not
-    # work the builder asked for.
+    # The tree scan is one walk of the tree's ids and parents, then full rows
+    # only for the conversation and its root, and usage for the other members;
+    # the conversation read is a triplet (row + metadata + labels) and
+    # disappears entirely with a preload. Shape first, then the total. SQLite's
+    # connection PRAGMAs are setup, not work the builder asked for.
     executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
     tree_scans = [q for q in executed if "root_conversation_id = " in q]
     point_reads = [q for q in executed if "FROM conversations" in q and "conversations.id = " in q]
     assert len(tree_scans) == 1, executed
     assert len(point_reads) == (0 if preloaded else 1), executed
-    # A conversation read is a triplet (row + metadata + labels), and so is the
-    # tree scan; the preload removes one whole triplet.
-    assert len(executed) == (3 if preloaded else 6), [q[:80] for q in executed]
+    # The tree read is four statements, however big the tree's page: the walk
+    # with each member's usage, and the two full rows as one bulk triplet (a
+    # store split across two databases reads the usage separately, five). The
+    # preload removes the conversation read's triplet.
+    assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
 
 
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
@@ -2051,6 +2057,13 @@ class _MutateOnTreeLoad:
             self._hazard()
         return self._inner.list_conversations(*args, **kwargs)  # type: ignore[attr-defined]
 
+    def list_spawn_tree_for_policy_page(self, *args: object, **kwargs: object) -> object:
+        # The engine's tree scan when the store offers the light read.
+        if not self._fired:
+            self._fired = True
+            self._hazard()
+        return self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[attr-defined]
+
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
 
@@ -2193,12 +2206,14 @@ def test_engine_seeds_the_new_tree_when_a_child_is_recreated_elsewhere(
     )
 
 
+@pytest.mark.parametrize("read", ["light", "full-rows"])
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
 @pytest.mark.parametrize("mutation", ["switch", "delete"])
 def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    read: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -2237,8 +2252,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
             self._pages = 0
             self._fired = False
 
-        def list_conversations(self, *args: object, **kwargs: object):
-            page = self._inner.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+        def _after_page(self, page):
             self._pages += 1
             # Fire once the page holding the evaluated row has been read —
             # which page that is depends on listing order, so keying on "page
@@ -2251,17 +2265,29 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
                     asyncio.run(self._inner.delete_conversation(child.id))
             return page
 
+        def list_conversations(self, *args: object, **kwargs: object):
+            return self._after_page(self._inner.list_conversations(*args, **kwargs))  # type: ignore[arg-type]
+
+        def list_spawn_tree_for_policy_page(self, *args: object, **kwargs: object):
+            if read == "full-rows":
+                return None  # the store declines the light read: full rows are listed
+            return self._after_page(
+                self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[arg-type]
+            )
+
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
     # One row per page, so the tree genuinely pages. A switch survives the
-    # walk and is caught by the paged-tree guard ("moved"). A delete of the
-    # evaluated row invalidates the page cursor, so the walk restarts and the
-    # clean re-read observes the row is genuinely gone ("disappeared") — a
-    # different guard, same fail-closed refusal.
+    # walk and is caught by the paged-tree guard ("moved"). Listing full rows, a
+    # delete of the evaluated row invalidates the page cursor, so the walk
+    # restarts and the clean re-read observes the row is genuinely gone
+    # ("disappeared"). The light read pages by id, so its cursor never goes
+    # stale: the walk finishes and the paged-tree guard's confirming read finds
+    # the row gone ("moved"). Different guards, the same fail-closed refusal.
     expected = (
         "moved while its spawn tree"
-        if mutation == "switch"
+        if mutation == "switch" or read == "light"
         else "disappeared while building its policy engine"
     )
     original_page_size = builder_mod._SUBTREE_USAGE_PAGE_SIZE
@@ -2329,3 +2355,227 @@ def test_direct_specs_cannot_seed_the_session_cap(
             spec=spec, conversation_id=session.id, conversation_store=conversation_store
         )
     assert key not in conversation_store.get_conversation(session.id).labels
+
+
+class _UsagePageStore(SqlAlchemyConversationStore):
+    """
+    Serves the usage roll-up from ``list_spawn_tree_usage``, a page at a time.
+
+    Records each page's cursor and counts full-row tree listings, so a test
+    can tell which read the roll-up used.
+    """
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.cursors: list[str | None] = []
+        self.full_tree_listings = 0
+        # Serve this many pages, then decline every later call.
+        self.decline_after_pages: int | None = None
+        # Fail the next non-first page once, as when its cursor row is deleted.
+        self.stale_cursor_once = False
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        from omnigent.errors import StaleCursorError
+
+        if self.decline_after_pages is not None and len(self.cursors) >= self.decline_after_pages:
+            return None
+        self.cursors.append(after)
+        if after is not None and self.stale_cursor_once:
+            self.stale_cursor_once = False
+            raise StaleCursorError(after)
+        rows = self.list_spawn_tree_usage(root_conversation_id, limit=1000).data
+        return paginate_in_memory(rows, lambda row: row.id, limit=limit, after=after, order="asc")
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
+class _StoreWithoutUsageRead:
+    """A store double written before ``list_spawn_tree_usage_page`` existed."""
+
+    def __init__(self, store: SqlAlchemyConversationStore) -> None:
+        self._store = store
+        self.full_tree_listings = 0
+
+    def get_conversation(self, conversation_id: str) -> Conversation | None:
+        return self._store.get_conversation(conversation_id)
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return self._store.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
+def _seed_usage_page_tree(
+    store: SqlAlchemyConversationStore,
+) -> tuple[Conversation, Conversation, Conversation, Conversation]:
+    """Seed root -> {child -> grandchild, sibling}; every subtree has a distinct total."""
+    root = store.create_conversation()
+    child = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    grandchild = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id, title=_sub_agent_title()
+    )
+    sibling = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    for conv, cost in ((root, 1.0), (child, 2.0), (grandchild, 4.0), (sibling, 8.0)):
+        store.set_session_usage(
+            conv.id,
+            {
+                "total_cost_usd": cost,
+                "policy_cost_usd": cost * 2,
+                "input_tokens": int(cost * 100),
+                "by_model": {"model-a": {"input_tokens": int(cost * 100), "total_cost_usd": cost}},
+            },
+        )
+    return root, child, grandchild, sibling
+
+
+def test_session_usage_pages_the_stores_usage_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A store's usage read replaces the full-row tree listing with the same sums.
+
+    Each page resumes after the previous page's last member. The default
+    store, whose read returns ``None``, and a store without the read keep
+    listing full rows.
+    """
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    members = _seed_usage_page_tree(store)
+    root = members[0]
+    full_rows = SqlAlchemyConversationStore(db_uri)
+    assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None
+
+    for conv in members:
+        store.cursors.clear()
+        assert load_session_usage(
+            conv.id, store, root_conversation_id=root.id
+        ) == load_session_usage(conv.id, full_rows)
+        # Four members at three a page.
+        assert len(store.cursors) == 2
+        assert store.cursors[0] is None
+        assert store.cursors[1] is not None
+    assert store.full_tree_listings == 0
+
+    legacy = _StoreWithoutUsageRead(full_rows)
+    assert load_session_usage(root.id, legacy) == load_session_usage(root.id, full_rows)  # type: ignore[arg-type]
+    assert legacy.full_tree_listings > 0
+
+
+def test_session_usage_lists_full_rows_when_the_store_declines_midway(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A store that stops serving its usage read partway gets the tree listed again in full.
+
+    Adding a full-row listing to the pages already read would count those
+    members twice.
+    """
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    store.decline_after_pages = 1
+    root = _seed_usage_page_tree(store)[0]
+
+    assert load_session_usage(root.id, store) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+    assert store.cursors == [None]
+    assert store.full_tree_listings > 0
+
+
+def test_session_usage_restarts_when_a_usage_page_cursor_goes_stale(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale cursor in the store's usage read restarts the walk instead of truncating it."""
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    store.stale_cursor_once = True
+    root = _seed_usage_page_tree(store)[0]
+
+    assert load_session_usage(root.id, store, root_conversation_id=root.id) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+    # The first page, the stale second page, then the restarted walk's two pages.
+    assert len(store.cursors) == 4
+    assert store.cursors[0] is None
+    assert store.cursors[2] is None
+    assert store.full_tree_listings == 0
+
+
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
+def test_session_usage_reads_through_the_project_planes_guarded_store(
+    db_uri: str, usage_read: bool
+) -> None:
+    """The project plane's read-only conversation store still serves the usage roll-up."""
+    from omnigent.planes.guards import CONVERSATION_READS, guard_store
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    root = _seed_usage_page_tree(store)[0]
+    guarded = guard_store(store, name="conversation", plane="project", reads=CONVERSATION_READS)
+
+    assert load_session_usage(root.id, guarded) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+
+
+def test_session_usage_from_the_usage_read_resolves_a_stale_root(db_uri: str) -> None:
+    """A root hint naming another tree is re-resolved before the usage read is summed."""
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    store = _UsagePageStore(db_uri)
+    child = _seed_usage_page_tree(store)[1]
+    other_root = store.create_conversation()
+    store.set_session_usage(other_root.id, {"total_cost_usd": 100.0})
+
+    assert load_session_usage(
+        child.id, store, root_conversation_id=other_root.id
+    ) == load_session_usage(child.id, SqlAlchemyConversationStore(db_uri))
+    assert store.full_tree_listings == 0
+
+
+def test_usage_tree_rows_sum_each_ancestor_like_full_rows(db_uri: str) -> None:
+    """
+    The usage-only tree yields the same ancestor chain and ancestor sums as full rows.
+
+    Holds both when the store serves the usage read and when the full rows
+    are listed instead.
+    """
+    from omnigent.runtime.policies.builder import (
+        _sum_subtree_usage,
+        ancestor_ids_from_tree,
+        load_session_usage_and_tree,
+        load_session_usage_and_tree_usage,
+    )
+
+    full_rows = SqlAlchemyConversationStore(db_uri)
+    root, child, grandchild, _sibling = _seed_usage_page_tree(full_rows)
+    usage, full_tree = load_session_usage_and_tree(
+        grandchild.id, full_rows, root_conversation_id=root.id
+    )
+    expected = [_sum_subtree_usage(full_tree, node) for node in (child.id, root.id)]
+
+    for store in (full_rows, _UsagePageStore(db_uri)):
+        tree_usage, tree = load_session_usage_and_tree_usage(
+            grandchild.id, store, root_conversation_id=root.id
+        )
+        assert tree_usage == usage
+        assert ancestor_ids_from_tree(tree, grandchild.id) == [child.id, root.id]
+        assert [_sum_subtree_usage(tree, node) for node in (child.id, root.id)] == expected

@@ -572,6 +572,7 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_session_list",
         "sys_session_get_history",
         "sys_session_get_info",
+        "sys_session_compact",
         "sys_session_rename",
         "sys_session_message",
         "sys_project_list",
@@ -1016,6 +1017,7 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
         app = create_runner_app(
             resource_registry=_StubResourceRegistry(tmp_path),
             server_client=_FakeApClient(),  # type: ignore[arg-type]  # duck-typed for test
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
         )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
@@ -1065,6 +1067,62 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
         )
         # The Omnigent response's text content must be parsed back to a dict.
         assert result == {"items": []}, f"Expected parsed Omnigent response dict, got {result!r}."
+
+        # A native request retains its cancellation generation through policy approval.
+        entered, finish_policy = asyncio.Event(), asyncio.Event()
+
+        class PausedPolicyProxy:
+            def __init__(self, *_args: Any, compaction_admission_guard: Any, **_kwargs: Any):
+                self.guard = compaction_admission_guard
+
+            async def call_tool(self, *_args: Any) -> str:
+                entered.set()
+                await finish_policy.wait()
+                return json.dumps({"origin_valid": self.guard()})
+
+        monkeypatch.setattr("omnigent.runner.app.ProxyMcpManager", PausedPolicyProxy)
+        from fastapi.responses import Response
+
+        monkeypatch.setattr(
+            "omnigent.runner.app.NativeInterruptRunner.interrupt",
+            AsyncMock(return_value=Response(status_code=204)),
+        )
+        old_call = asyncio.create_task(executor("sys_session_compact", {}))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+                stopped = await c.post(
+                    f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+                )
+                assert stopped.status_code == 204, stopped.text
+            finish_policy.set()
+            assert await asyncio.wait_for(old_call, timeout=2) == {"origin_valid": False}
+            # Policy replies from the stopped turn stay invalid after new input binds.
+            app.state.interrupted_sessions.add(session_id)
+            assert await executor("sys_session_compact", {}) == {"origin_valid": False}
+            entered.clear()
+            finish_policy.clear()
+            stopping_call = asyncio.create_task(executor("sys_session_compact", {}))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+                    followed = await c.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "content": [{"type": "input_text", "text": "next turn"}],
+                        },
+                    )
+                    assert followed.status_code == 202, followed.text
+                finish_policy.set()
+                assert await asyncio.wait_for(stopping_call, timeout=2) == {"origin_valid": False}
+                assert await executor("sys_session_compact", {}) == {"origin_valid": True}
+            finally:
+                finish_policy.set()
+                await asyncio.gather(stopping_call, return_exceptions=True)
+        finally:
+            finish_policy.set()
+            await asyncio.gather(old_call, return_exceptions=True)
     finally:
         shutil.rmtree(bridge_dir, ignore_errors=True)
 
@@ -1369,6 +1427,7 @@ class _SwitchableServerClient:
         self.agent_id = agent_id
         self.bridge_id = bridge_id
         self.workflows_enabled = False
+        self.chrome_browser_enabled = False
 
     class _Response:
         """Stub 200 response carrying a caller-supplied JSON body."""
@@ -1400,7 +1459,15 @@ class _SwitchableServerClient:
         """
         del kwargs
         if url == "/v1/info":
-            return self._Response({"features": {"workflows": self.workflows_enabled}})
+            return self._Response(
+                {
+                    "features": {
+                        "workflows": self.workflows_enabled,
+                        "chrome_browser": self.chrome_browser_enabled,
+                        "chrome_browser_agent_tools": self.chrome_browser_enabled,
+                    }
+                }
+            )
         if url.endswith("/labels"):
             labels = {BRIDGE_ID_LABEL_KEY: self.bridge_id} if self.bridge_id else {}
             return self._Response({"labels": labels})
@@ -1905,6 +1972,160 @@ async def test_native_relay_updates_workflow_tools_after_server_reconnect(
                 await client.delete(f"/v1/sessions/{session_id}")
     finally:
         shutil.rmtree(bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_native_relay_with_mcp_servers_follows_host_chrome_after_server_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard MCP relay advertisements across host-Chrome routing changes on reconnect."""
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_STATE_FILE", str(tmp_path / "chrome.json"))
+
+    class GatewayClient(_SwitchableServerClient):
+        async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            if kwargs.get("json", {}).get("method") == "tools/list":
+                return self._Response(
+                    {"result": {"tools": [{"name": "status", "inputSchema": {"type": "object"}}]}}
+                )
+            return self._Response({})
+
+    agent_id = "ag_host_chrome"
+    server_client = GatewayClient(agent_id)
+    spec = AgentSpec(
+        spec_version=1,
+        name="agent-host-chrome",
+        mcp_servers=[MCPServerConfig(name="alpha", transport="registry")],
+    )
+    app = _switch_app(tmp_path, server_client, {agent_id: spec})
+    session_id = f"conv_{uuid.uuid4().hex[:12]}"
+    bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
+    relay_file = bridge_dir / _TOOL_RELAY_FILE
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            try:
+                for enabled in (False, True, False):
+                    server_client.chrome_browser_enabled = enabled
+                    await app.state.catch_up_scan()
+                    await _launch_bridged(client, session_id)
+                    names = _relay_tool_names(relay_file)
+                    # Host Chrome performs press_key; the desktop's standard surface doesn't.
+                    assert ("browser_press_key" in names) is enabled
+                    assert "alpha__status" in names
+            finally:
+                await client.delete(f"/v1/sessions/{session_id}")
+    finally:
+        shutil.rmtree(bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_a_host_owning_chrome_asks_the_server_nothing_more_while_the_flags_are_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An off answer keeps until the server says otherwise on a message it sends."""
+
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_STATE_FILE", str(tmp_path / "chrome.json"))
+
+    class CountingClient(_SwitchableServerClient):
+        info_reads = 0
+
+        async def get(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            if url == "/v1/info":
+                self.info_reads += 1
+            return await super().get(url, **kwargs)
+
+    agent_id = "ag_flags_off"
+    server_client = CountingClient(agent_id)
+    spec = _spec_without_terminals()
+    app = _switch_app(
+        tmp_path,
+        server_client,
+        {agent_id: spec},
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
+    )
+    session_id = f"conv_{uuid.uuid4().hex[:12]}"
+    bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
+    relay_file = bridge_dir / _TOOL_RELAY_FILE
+
+    async def launches_ask_nothing(times: int) -> None:
+        reads = server_client.info_reads
+        for _ in range(times):
+            await _launch_bridged(client, session_id)
+            assert "browser_press_key" not in _relay_tool_names(relay_file)
+        assert server_client.info_reads == reads
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            try:
+                # The initial connection reads the flags; both are off.
+                await app.state.catch_up_scan()
+                await _launch_bridged(client, session_id)
+                # An off answer isn't read again, however many launches follow.
+                await launches_ask_nothing(3)
+
+                async def server_says(on: bool) -> None:
+                    # Every message the server sends the runner carries its live answer.
+                    server_client.chrome_browser_enabled = on
+                    sent = await client.post(
+                        "/v1/sessions/conv_elsewhere/events",
+                        json={"type": "btw_dismiss", "chrome_browser_agent_tools": on},
+                    )
+                    assert sent.status_code == 204, sent.text
+
+                # Turned on live: heard from the message, without asking.
+                reads = server_client.info_reads
+                await server_says(True)
+                await _launch_bridged(client, session_id)
+                assert "browser_press_key" in _relay_tool_names(relay_file)
+                assert server_client.info_reads == reads
+                await server_says(False)
+                await launches_ask_nothing(2)
+
+            finally:
+                await client.delete(f"/v1/sessions/{session_id}")
+    finally:
+        shutil.rmtree(bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_to_a_server_with_chrome_browser_off_stops_idle_tab_watches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No turn or tool call is needed: the reconnect itself closes the watches."""
+    from omnigent.runner import chrome_browser_agent_watch
+
+    closed: list[str] = []
+
+    class _Watch:
+        ended = False
+        in_use = False
+
+        def retire(self) -> None:
+            self.ended = True
+
+        async def close(self) -> None:
+            closed.append("page-1")
+            self.ended = True
+
+    monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {"page-1": _Watch()})
+    server_client = _SwitchableServerClient("ag_watch")
+    app = _switch_app(tmp_path, server_client, {"ag_watch": _spec_without_terminals()})
+
+    server_client.chrome_browser_enabled = True
+    await app.state.catch_up_scan()
+    assert closed == []
+    # The server restarted with the feature off; the runner reconnects.
+    server_client.chrome_browser_enabled = False
+    await app.state.catch_up_scan()
+
+    assert closed == ["page-1"]
+    assert not chrome_browser_agent_watch.has_tab_watches()
 
 
 @pytest.mark.asyncio

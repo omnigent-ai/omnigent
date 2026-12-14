@@ -53,8 +53,8 @@ class _RecordingLauncher(SandboxLauncher):
 
     def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
         self.commands.append(command)
-        # start_host probes $HOME first; everything else returns empty.
-        stdout = self._home if command == 'printf %s "$HOME"' else ""
+        # start_host resolves $HOME first; everything else returns empty.
+        stdout = self._home if 'printf %s "$HOME"' in command else ""
         return RemoteCommandResult(returncode=0, stdout=stdout, stderr="")
 
     def run_background(
@@ -598,6 +598,34 @@ def test_start_host_writes_host_config_before_launching_the_host() -> None:
         i for i, cmd in enumerate(launcher.commands) if "omnigent host --server" in cmd
     )
     assert write_index < host_index
+
+
+def test_start_host_resolves_home_and_creates_workspace_in_one_command(tmp_path: Path) -> None:
+    """Each remote command is a provider round trip on the session-start path."""
+    launcher = _RecordingLauncher()
+
+    launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+    )
+
+    [prepare] = [command for command in launcher.commands if "$HOME" in command]
+    home = tmp_path / "home"
+    home.mkdir()
+    ran = subprocess.run(
+        ["sh", "-c", prepare], capture_output=True, text=True, env={"HOME": str(home)}
+    )
+    assert (ran.returncode, ran.stdout) == (0, str(home))
+    assert (home / "workspace").is_dir()
+    # An unusable environment creates nothing and reports an empty home.
+    empty = subprocess.run(
+        ["sh", "-c", prepare], capture_output=True, text=True, env={"HOME": ""}, cwd=tmp_path
+    )
+    assert (empty.returncode, empty.stdout) == (0, "")
+    assert not (tmp_path / "workspace").exists()
 
 
 def test_start_host_without_host_config_writes_nothing() -> None:

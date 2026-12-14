@@ -828,12 +828,7 @@ async def test_get_client_respawns_after_crash(
             assert await manager.get_client("conv_a", _TEST_HARNESS_NAME) is client
             assert manager.has_active_turn("conv_a")
         os.kill(original_pid, signal.SIGKILL)
-        # Wait for the OS to mark the process dead so the next
-        # get_client's ``returncode`` check sees it.
-        for _ in range(40):
-            if not _pid_alive(original_pid):
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(manager._entries["conv_a"].process.wait(), timeout=2.0)
         # Now get_client should detect the corpse and respawn.
         new_client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
         new_pid = (await new_client.get("/pid")).json()["pid"]

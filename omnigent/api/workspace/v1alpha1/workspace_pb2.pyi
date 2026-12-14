@@ -75,6 +75,26 @@ class ComparisonField(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     COMPARISON_FIELD_HEAD: _ClassVar[ComparisonField]
     COMPARISON_FIELD_BOTH: _ClassVar[ComparisonField]
 
+class CapturePhase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    CAPTURE_PHASE_UNSPECIFIED: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_QUEUED: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_READING_HEAD: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_SCANNING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_RECORDING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_PUBLISHING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_DONE: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_FAILED: _ClassVar[CapturePhase]
+
+class CaptureProblem(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    CAPTURE_PROBLEM_UNSPECIFIED: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_UNAVAILABLE: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_TIMED_OUT: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_GIT_FAILED: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_NOT_A_REPOSITORY: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_BUSY: _ClassVar[CaptureProblem]
+
 class ChangeStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     CHANGE_STATUS_UNSPECIFIED: _ClassVar[ChangeStatus]
@@ -165,6 +185,20 @@ COMPARISON_FIELD_UNSPECIFIED: ComparisonField
 COMPARISON_FIELD_BASE: ComparisonField
 COMPARISON_FIELD_HEAD: ComparisonField
 COMPARISON_FIELD_BOTH: ComparisonField
+CAPTURE_PHASE_UNSPECIFIED: CapturePhase
+CAPTURE_PHASE_QUEUED: CapturePhase
+CAPTURE_PHASE_READING_HEAD: CapturePhase
+CAPTURE_PHASE_SCANNING: CapturePhase
+CAPTURE_PHASE_RECORDING: CapturePhase
+CAPTURE_PHASE_PUBLISHING: CapturePhase
+CAPTURE_PHASE_DONE: CapturePhase
+CAPTURE_PHASE_FAILED: CapturePhase
+CAPTURE_PROBLEM_UNSPECIFIED: CaptureProblem
+CAPTURE_PROBLEM_UNAVAILABLE: CaptureProblem
+CAPTURE_PROBLEM_TIMED_OUT: CaptureProblem
+CAPTURE_PROBLEM_GIT_FAILED: CaptureProblem
+CAPTURE_PROBLEM_NOT_A_REPOSITORY: CaptureProblem
+CAPTURE_PROBLEM_BUSY: CaptureProblem
 CHANGE_STATUS_UNSPECIFIED: ChangeStatus
 CHANGE_STATUS_ADDED: ChangeStatus
 CHANGE_STATUS_MODIFIED: ChangeStatus
@@ -464,6 +498,34 @@ class WorkingCopySnapshot(_message.Message):
     skipped_files: int
     def __init__(self, commit: _Optional[str] = ..., captured_at_unix: _Optional[int] = ..., capturing: _Optional[bool] = ..., skipped_files: _Optional[int] = ...) -> None: ...
 
+class CaptureWorkingCopyRequest(_message.Message):
+    __slots__ = ("repository",)
+    REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    repository: str
+    def __init__(self, repository: _Optional[str] = ...) -> None: ...
+
+class CaptureWorkingCopyResponse(_message.Message):
+    __slots__ = ("capture_id", "phase", "joined", "started_at", "snapshot", "problem", "reused", "still_running", "retry_at")
+    CAPTURE_ID_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    JOINED_FIELD_NUMBER: _ClassVar[int]
+    STARTED_AT_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    PROBLEM_FIELD_NUMBER: _ClassVar[int]
+    REUSED_FIELD_NUMBER: _ClassVar[int]
+    STILL_RUNNING_FIELD_NUMBER: _ClassVar[int]
+    RETRY_AT_FIELD_NUMBER: _ClassVar[int]
+    capture_id: str
+    phase: CapturePhase
+    joined: bool
+    started_at: _timestamp_pb2.Timestamp
+    snapshot: WorkingCopySnapshot
+    problem: CaptureProblem
+    reused: bool
+    still_running: bool
+    retry_at: _timestamp_pb2.Timestamp
+    def __init__(self, capture_id: _Optional[str] = ..., phase: _Optional[_Union[CapturePhase, str]] = ..., joined: _Optional[bool] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., snapshot: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ..., problem: _Optional[_Union[CaptureProblem, str]] = ..., reused: _Optional[bool] = ..., still_running: _Optional[bool] = ..., retry_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
 class ResolveWorkingCopyBaseRequest(_message.Message):
     __slots__ = ("comparison", "repository")
     COMPARISON_FIELD_NUMBER: _ClassVar[int]
@@ -571,6 +633,48 @@ class ReadBaseFileResponse(_message.Message):
     metadata: FileMetadata
     data: bytes
     def __init__(self, metadata: _Optional[_Union[FileMetadata, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
+
+class ReadComparisonPatchRequest(_message.Message):
+    __slots__ = ("repository", "base", "head", "paths", "start_after", "ignore_whitespace", "maximum_bytes")
+    REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    BASE_FIELD_NUMBER: _ClassVar[int]
+    HEAD_FIELD_NUMBER: _ClassVar[int]
+    PATHS_FIELD_NUMBER: _ClassVar[int]
+    START_AFTER_FIELD_NUMBER: _ClassVar[int]
+    IGNORE_WHITESPACE_FIELD_NUMBER: _ClassVar[int]
+    MAXIMUM_BYTES_FIELD_NUMBER: _ClassVar[int]
+    repository: str
+    base: str
+    head: str
+    paths: _containers.RepeatedScalarFieldContainer[str]
+    start_after: str
+    ignore_whitespace: bool
+    maximum_bytes: int
+    def __init__(self, repository: _Optional[str] = ..., base: _Optional[str] = ..., head: _Optional[str] = ..., paths: _Optional[_Iterable[str]] = ..., start_after: _Optional[str] = ..., ignore_whitespace: _Optional[bool] = ..., maximum_bytes: _Optional[int] = ...) -> None: ...
+
+class ReadComparisonPatchResponse(_message.Message):
+    __slots__ = ("file", "page")
+    FILE_FIELD_NUMBER: _ClassVar[int]
+    PAGE_FIELD_NUMBER: _ClassVar[int]
+    file: FilePatch
+    page: PatchPage
+    def __init__(self, file: _Optional[_Union[FilePatch, _Mapping]] = ..., page: _Optional[_Union[PatchPage, _Mapping]] = ...) -> None: ...
+
+class FilePatch(_message.Message):
+    __slots__ = ("path", "patch", "too_large")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    PATCH_FIELD_NUMBER: _ClassVar[int]
+    TOO_LARGE_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    patch: bytes
+    too_large: bool
+    def __init__(self, path: _Optional[str] = ..., patch: _Optional[bytes] = ..., too_large: _Optional[bool] = ...) -> None: ...
+
+class PatchPage(_message.Message):
+    __slots__ = ("next_start_after",)
+    NEXT_START_AFTER_FIELD_NUMBER: _ClassVar[int]
+    next_start_after: str
+    def __init__(self, next_start_after: _Optional[str] = ...) -> None: ...
 
 class ReadLinkTextRequest(_message.Message):
     __slots__ = ("path",)

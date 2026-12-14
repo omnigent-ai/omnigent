@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as CapabilitiesModule from "@/lib/CapabilitiesContext";
+import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -84,11 +85,14 @@ const projectServerInfo = {
   sandbox_providers: ["modal", "daytona"],
 };
 
-function projectButton(hostId: string | null, hosts: Host[] = [], inPalette = false) {
+function projectButton(
+  hostId: string | null,
+  hosts: Host[] = [],
+  inPalette = false,
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   return (
-    <QueryClientProvider
-      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-    >
+    <QueryClientProvider client={client}>
       <TooltipProvider>
         <NewProjectButton
           onCreated={mocks.onCreated}
@@ -102,13 +106,18 @@ function projectButton(hostId: string | null, hosts: Host[] = [], inPalette = fa
   );
 }
 
-function renderButton(hosts: Host[] = [], inPalette = false) {
-  const view = render(projectButton("host_1", hosts, inPalette));
+function renderButton(hosts: Host[] = [], inPalette = false, client?: QueryClient) {
+  const view = render(projectButton("host_1", hosts, inPalette, client));
   fireEvent.click(screen.getByRole("button", { name: "New project" }));
   return {
-    rerenderHost: (hostId: string | null) => view.rerender(projectButton(hostId, hosts, inPalette)),
+    rerenderHost: (hostId: string | null) =>
+      view.rerender(projectButton(hostId, hosts, inPalette, client)),
   };
 }
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 beforeEach(() => {
   mocks.createProject.mockReset();
@@ -133,7 +142,7 @@ beforeEach(() => {
         }) => void;
       },
     ) => {
-      options?.onSuccess?.({ id: "new-project", name: input.name, config: input.config ?? {} });
+      options?.onSuccess?.({ id: "new-project", name: input.name, config: {} });
     },
   );
   mocks.createDirectory.mockResolvedValue("/Users/me/Garden");
@@ -841,18 +850,20 @@ describe("Factory during project creation", () => {
     });
   }
 
-  function offerFactory() {
+  function offerFactory(client?: QueryClient) {
     mocks.serverInfo = {
       features: { factory: true },
       factory_project_runtime_validation: true,
     };
-    renderButton();
+    renderButton([], false, client);
     chooseName();
     chooseWorkspace();
   }
 
   function chooseWorkspace() {
-    fireEvent.click(screen.getByRole("button", { name: /Working directory/ }));
+    if (screen.queryByTestId("new-project-workspace") === null) {
+      fireEvent.click(screen.getByRole("button", { name: /Working directory/ }));
+    }
     fireEvent.click(screen.getByRole("button", { name: "Working directory: Not selected" }));
     fireEvent.click(screen.getByRole("button", { name: "Select test folder" }));
   }
@@ -867,6 +878,44 @@ describe("Factory during project creation", () => {
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
     expect(
       screen.getByText(/Factory will be turned on after the project is created/),
+    ).toBeVisible();
+  });
+
+  it("opens a connected-host working directory whenever Factory makes it required", async () => {
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+    };
+    renderButton([laptop]);
+
+    const workingDirectory = screen.getByRole("button", {
+      name: "Working directory (required)",
+    });
+    const factory = screen.getByRole("switch", { name: "Factory" });
+    expect(workingDirectory).toHaveTextContent("Working directory (required)");
+    expect(
+      screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
+    ).toBeVisible();
+
+    fireEvent.click(workingDirectory);
+    expect(
+      screen.queryByRole("checkbox", { name: "Create a folder using the project name" }),
+    ).toBeNull();
+
+    fireEvent.click(factory);
+    expect(workingDirectory).toHaveTextContent("Working directory (optional)");
+
+    fireEvent.click(factory);
+    expect(workingDirectory).toHaveTextContent("Working directory (required)");
+    expect(
+      screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
+    expect(
+      screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
     ).toBeVisible();
   });
 
@@ -885,6 +934,62 @@ describe("Factory during project creation", () => {
     expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
     expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
   });
+
+  it.each([
+    { outcome: "starts", startStatus: 200 },
+    { outcome: "cannot start without a host", startStatus: 400 },
+  ])(
+    "starts the Lead once after Factory turns on, and keeps Factory on when the Lead $outcome",
+    async ({ startStatus }) => {
+      const requests: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(String(input), "http://localhost");
+          const method = init?.method ?? "GET";
+          requests.push(`${method} ${pathname}`);
+          if (
+            method === "POST" &&
+            pathname === "/v1/projects/new-project/identities/orchestrator/session"
+          ) {
+            const reply =
+              startStatus === 200
+                ? { identity_id: "orchestrator", session_id: "conv_lead", created: true }
+                : {
+                    error: {
+                      code: "factory_role_agent_required",
+                      message: "Connect a host to start the Lead",
+                    },
+                  };
+            return new Response(JSON.stringify(reply), { status: startStatus });
+          }
+          return new Response(
+            JSON.stringify({ error: { code: "not_found", message: "Not found." } }),
+            {
+              status: 404,
+            },
+          );
+        }),
+      );
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const identitiesKey = factoryKeys.identities("new-project");
+      queryClient.setQueryData(identitiesKey, { data: [], has_more: false });
+      offerFactory(queryClient);
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+      expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
+      await waitFor(() =>
+        expect(requests).toContain("POST /v1/projects/new-project/identities/orchestrator/session"),
+      );
+      expect(requests.filter((request) => request.startsWith("POST"))).toHaveLength(1);
+      // A started Lead marks the identities list stale so the Team panel refetches it.
+      await waitFor(() =>
+        expect(queryClient.getQueryState(identitiesKey)?.isInvalidated).toBe(startStatus === 200),
+      );
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
+    },
+  );
 
   it("keeps the legacy create body when the server lacks create-time validation", async () => {
     mocks.serverInfo = { features: { factory: true } };
@@ -1000,7 +1105,7 @@ describe("Factory during project creation", () => {
             options.onSuccess({
               id: "new-project",
               name: "Garden",
-              config: { host_id: "host_1", workspace: "/work/repo" },
+              config: {},
             });
         },
       );
@@ -1124,18 +1229,23 @@ describe("Factory during project creation", () => {
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
   });
 
-  it("blocks a host-only Factory project until a working directory is selected", () => {
+  it.each([
+    ["an explicitly selected host", [laptop, desktop], true],
+    ["the visible default host", [laptop], false],
+  ] as const)("blocks a host-only Factory project with %s", (_case, hosts, selectDesktop) => {
     mocks.serverInfo = {
       ...projectServerInfo,
       features: { ...projectServerInfo.features, factory: true },
     };
-    renderButton([laptop, desktop]);
+    renderButton([...hosts]);
     chooseName();
-    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
-      button: 0,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+    if (selectDesktop) {
+      fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
+        button: 0,
+        pointerType: "mouse",
+      });
+      fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+    }
     fireEvent.click(screen.getByTestId("new-project-confirm"));
 
     expect(screen.getByRole("alert")).toHaveTextContent(
@@ -1153,21 +1263,6 @@ describe("Factory during project creation", () => {
       "The project couldn’t be created. Try again.",
     );
     expect(screen.getByRole("alert")).not.toHaveTextContent("/private/service-state");
-  });
-
-  it("asks for a directory when the visible default host was not reselected", () => {
-    mocks.serverInfo = {
-      ...projectServerInfo,
-      features: { ...projectServerInfo.features, factory: true },
-    };
-    renderButton([laptop]);
-    chooseName();
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
-
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Choose a working directory on the selected host.",
-    );
-    expect(mocks.createProject).not.toHaveBeenCalled();
   });
 
   it("accepts a managed Factory project without a physical host path", async () => {

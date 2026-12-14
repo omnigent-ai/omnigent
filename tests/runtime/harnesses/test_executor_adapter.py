@@ -4286,7 +4286,12 @@ async def test_elicitation_choice_handler_declines_without_a_turn() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bridge",
-    ["_elicitation_choice_handler", "_form_elicitation_handler", "_ask_question_handler"],
+    [
+        "_elicitation_choice_handler",
+        "_form_elicitation_handler",
+        "_ask_question_handler",
+        "_tool_retry_notifier",
+    ],
 )
 @pytest.mark.parametrize("supported", [False, True])
 async def test_run_turn_installs_optional_bridges_only_where_supported(
@@ -4683,6 +4688,50 @@ async def test_ask_question_handler_denies_without_an_active_turn() -> None:
         {"questions": [{"question": "Q", "options": ["a", "b"]}]}
     )
     assert out == "AskUserQuestion is unavailable outside an active Omnigent turn."
+
+
+@pytest.mark.asyncio
+async def test_safety_check_retry_reaches_the_turn_as_a_tool_retry_event() -> None:
+    """A real ClaudeSDKExecutor's PermissionDenied hook reports its backoff through the
+    adapter bridge as ``response.retry``, then lets Claude retry the call."""
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.schemas import RetryEvent
+    from omnigent.spec.types import RetryPolicy
+
+    executor = ClaudeSDKExecutor(
+        permission_mode="auto",
+        retry_policy=RetryPolicy(max_retries=3, backoff_base_s=0.001, jitter=False),
+    )
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    assert hasattr(executor, "_tool_retry_notifier")
+    executor._tool_retry_notifier = adapter._stable_tool_retry_notifier
+    ctx = _RecordingTurnContext()
+    adapter._current_ctx = ctx  # type: ignore[assignment]
+    executor._clients["s"] = _ClaudeClientState(client=object(), model=None)  # type: ignore[arg-type]
+    options = sdk.ClaudeAgentOptions()
+    executor._install_safety_check_retry_hook(sdk, options, "s")
+    hook = options.hooks["PermissionDenied"][0].hooks[0]
+
+    output = await hook(
+        {"tool_name": "mcp__omnigent__sys_os_read", "reason": "Classifier unavailable"},
+        "toolu_1",
+        {"signal": None},
+    )
+
+    assert output == {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
+    [event] = ctx.emitted
+    assert isinstance(event, RetryEvent)
+    assert (event.source, event.tool_name, event.attempt, event.max_attempts) == (
+        "tool",
+        "mcp__omnigent__sys_os_read",
+        2,
+        4,
+    )
+    assert event.error.code == "safety_check_unavailable"
+    assert "safety check" in event.error.message
 
 
 @pytest.mark.asyncio

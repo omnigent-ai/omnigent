@@ -10,6 +10,7 @@ import {
 } from "@/lib/factoryApi";
 
 export const ASSIGNEE_LABEL = "assignee";
+export const APPROVED_LABEL = "approved";
 export const NEEDS_HUMAN_LABEL = "needs-human";
 /** Prefix of a requester outside the project, such as an imported pull request's author. */
 const OUTSIDE_REQUESTER_PREFIX = "github:";
@@ -76,6 +77,14 @@ export function isCommitSha(value: string): boolean {
 export function labelText(label: TicketLabel): string {
   if (!label.value) return label.key;
   return `${label.key}: ${isCommitSha(label.value) ? label.value.slice(0, 7) : label.value}`;
+}
+
+/** The approved sign-off in plain words: "Approved at 3b43db9" for the commit it names. */
+export function approvedText(label: TicketLabel): string {
+  if (!label.value) return "Approved";
+  return isCommitSha(label.value)
+    ? `Approved at ${label.value.slice(0, 7)}`
+    : `Approved: ${label.value}`;
 }
 
 /** Chips in reading order: who it needs and who has it first, then the rest as stored. */

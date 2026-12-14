@@ -1,3 +1,9 @@
+import {
+  useProjectFileScope,
+  projectFileContentUrl,
+  decodeProjectText,
+} from "@/projectHome/projectFileViewerScope";
+import { factoryKeys, readProjectFileContent } from "@/lib/factoryApi";
 // TanStack Query wrapper around the resources filesystem file-content endpoint:
 // `GET /v1/sessions/{sessionId}/resources/environments/{environmentId}/filesystem/{path}`.
 //
@@ -15,7 +21,7 @@ import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
-import { apiErrorFromResponse } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import {
   browseLocationBase,
   browseLocationSegment,
@@ -29,6 +35,10 @@ import { useChatStore } from "@/store/chatStore";
 const DEFAULT_ENVIRONMENT_ID = "default";
 
 export interface FileContentResponse {
+  /** Original data-file bytes as base64, separate from Source's UTF-8 coordinates. */
+  tableContent?: string;
+  /** Project previews retain fetched bytes without expanding media into base64. */
+  blob?: Blob;
   object: "session.environment.filesystem.file_content";
   path: string;
   content_type: string | null;
@@ -79,6 +89,7 @@ function workspaceFileUrl(
  * :param path: Workspace-relative or host-absolute file path.
  */
 export function workspaceFileMediaUrl(conversationId: string, path: string): string | null {
+  if (projectFileContentUrl(conversationId)) return null;
   const query: Record<string, string> = { download: "true" };
   const hostId = getSessionHost(conversationId);
   if (isHostRoutingEnabled() && hostId === null) return null;
@@ -96,7 +107,8 @@ export async function fetchWorkspaceVideoBlob(
   signal?: AbortSignal,
 ): Promise<Blob> {
   const res = await authenticatedFetch(
-    workspaceFileUrl(conversationId, path, { download: "true" }),
+    projectFileContentUrl(conversationId) ??
+      workspaceFileUrl(conversationId, path, { download: "true" }),
     { signal },
   );
   if (!res.ok) {
@@ -135,7 +147,7 @@ export async function fetchFileContentViaRest(
   query: { scope?: FileReadScope } = {},
 ): Promise<FileContentResponse> {
   const res = await authenticatedFetch(workspaceFileUrl(conversationId, path, query), { signal });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status, null);
   // Older servers ignore scope; automatic previews must fail closed there.
   if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
     throw new Error("Workspace-constrained file reads are unavailable");
@@ -155,6 +167,7 @@ export async function fetchFileContentViaRest(
  * :returns: A ``Blob`` suitable for a browser download.
  */
 export function fileContentToBlob(data: FileContentResponse): Blob {
+  if (data.blob instanceof Blob) return data.blob;
   if (data.encoding === "base64") {
     const binary = atob(data.content);
     const bytes = new Uint8Array(binary.length);
@@ -399,6 +412,7 @@ export function useFileContent(
   path: string | null,
   options: { retry?: boolean; visible?: boolean; sshTarget?: string | null } = {},
 ) {
+  const project = useProjectFileScope(conversationId);
   const visible = options.visible ?? false;
   // A `temp:*` id (navigate-first new-chat window) has no server session yet,
   // so never request `/v1/sessions/temp:*/resources/*` for it.
@@ -435,12 +449,57 @@ export function useFileContent(
 
   return useQuery({
     ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
-    enabled: !!serverId && !!path && serveable !== false,
-    refetchInterval: visible
-      ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
-      : false,
+    ...(project
+      ? {
+          retry: false,
+          queryKey: [...factoryKeys.file(project.projectId, project.file.id), "content", "viewer"],
+          queryFn: async ({ signal }: { signal: AbortSignal }): Promise<FileContentResponse> => {
+            await fileWritesSettled(conversationId!, path!);
+            const limit = project.file.content_type.startsWith("video/")
+              ? 50 * 1024 * 1024
+              : project.file.content_type.split(";", 1)[0] === "application/pdf"
+                ? 8 * 1024 * 1024
+                : 10 * 1024 * 1024;
+            if (project.file.bytes > limit)
+              throw new Error("File is too large to preview. Download to open it.");
+            const blob = await readProjectFileContent(project.file.url, signal);
+            if (blob.size > limit)
+              throw new Error("File is too large to preview. Download to open it.");
+            const mime = project.file.content_type.split(";", 1)[0];
+            const text =
+              mime.startsWith("text/") || ["application/json", "application/xml"].includes(mime);
+            if (text && blob.size > 2 * 1024 * 1024)
+              throw new Error("File is too large to preview. Download to open it.");
+            const content = text ? await decodeProjectText(blob) : null;
+            let tableContent: string | undefined;
+            if (["text/csv", "text/tab-separated-values"].includes(mime)) {
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              let binary = "";
+              for (let offset = 0; offset < bytes.length; offset += 32768)
+                binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+              tableContent = btoa(binary);
+            }
+            return {
+              object: "session.environment.filesystem.file_content",
+              path: path!,
+              content_type: project.file.content_type,
+              encoding: content === null ? "base64" : "utf-8",
+              content: content ?? "",
+              tableContent,
+              blob: content === null ? blob : undefined,
+              bytes: blob.size,
+            };
+          },
+        }
+      : {}),
+    enabled: !!path && (!!project || (!!serverId && serveable !== false)),
+    refetchInterval:
+      visible && !project
+        ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
+        : false,
     // Catch up as soon as the browser tab returns, even within staleTime.
-    refetchOnWindowFocus: visible ? "always" : false,
+    refetchOnWindowFocus: visible && !project ? "always" : false,
+    ...(project ? { gcTime: 0 } : {}),
     ...(options.retry === undefined ? {} : { retry: options.retry }),
   });
 }

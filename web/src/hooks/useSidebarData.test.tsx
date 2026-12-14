@@ -1,3 +1,4 @@
+// Guards shared sidebar requests, disconnected polling cadence and cached row projections.
 import { type InfiniteData, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -28,7 +29,10 @@ import { useDirectorySessions } from "./useDirectorySessions";
 
 const viewer = vi.hoisted(() => ({ id: null as string | null }));
 vi.mock("./useViewerId", () => ({ useViewerId: () => viewer.id }));
-vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: () => true }));
+const stream = vi.hoisted(() => ({ connected: true }));
+vi.mock("./useSessionUpdatesConnected", () => ({
+  useSessionUpdatesConnected: () => stream.connected,
+}));
 const fetchMock = vi.fn();
 const row = (id: string, permission_level = 4): Conversation =>
   wireListRow(id, {
@@ -39,6 +43,7 @@ const row = (id: string, permission_level = 4): Conversation =>
   });
 let client: QueryClient;
 beforeEach(() => {
+  stream.connected = true;
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   fetchMock.mockReset().mockImplementation((url: string) => {
     const params = new URL(url, "http://localhost").searchParams;
@@ -126,6 +131,7 @@ it("keeps the archived snapshot out of polling and invalidation refetches", asyn
 
 it("refreshes mine every 60 seconds and shared every 180 seconds", async () => {
   vi.useFakeTimers();
+  stream.connected = false;
   const { result } = renderHook(useSidebarData, { wrapper });
   await act(async () => {
     await vi.advanceTimersByTimeAsync(10);

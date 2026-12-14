@@ -91,7 +91,12 @@
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
   --color-warning: var(--warning);
+  /* The warning amber, deep enough for text and outlines on every palette. */
+  --color-warning-strong: var(--search-match-foreground);
+  /* Warning yellow for small marks, deep enough to stand out on light palettes too. */
+  --color-warning-mark: color-mix(in oklab, var(--warning) 55%, var(--search-match-foreground));
   /* Matched text that finders make prominent, readable on popovers and their active row. */
   --color-search-match: var(--search-match-foreground);
   --color-info: var(--info);
@@ -104,7 +109,7 @@
   /* Pink tag surface (translucent) — generates `bg-tag-pink`. */
   --color-tag-pink: var(--tag-pink);
   /* Named status hues — success/warning/info are repointed to the
-     * green/yellow/blue of this set below, so the two stay in lockstep. */
+     * green/yellow/blue of this set below, except light success, which is deeper for text. */
   --color-status-blue: var(--status-blue);
   --color-status-green: var(--status-green);
   --color-status-yellow: var(--status-yellow);
@@ -273,9 +278,10 @@
   --foreground-tertiary: #a1a1aa;
   --destructive: #c8324c;
   --destructive-foreground: #fff;
-  /* success/warning/info repointed onto the named status hues below so
-     * the ~45 existing badges/indicators adopt the brand status palette. */
-  --success: #2ea65c;
+  /* warning/info repointed onto the named status hues below. Success is deeper than
+     * --status-green, near the PR pills' green-700, so it reads on white and its 15% tint. */
+  --success: #147739;
+  --success-foreground: #fff;
   --warning: #d4972a;
   --info: #3b8ff5;
   /* Added and removed lines in diffs: their own role, separate from status text. The line
@@ -315,7 +321,7 @@
   --button-icon-hover-color: #27272a;
   /* Pink tag surface — a translucent wash, so it tints whatever it sits on. */
   --tag-pink: rgba(240, 1, 150, 0.06);
-  /* Named status hues. success/warning/info above mirror green/yellow/blue. */
+  /* Named status hues. warning/info above mirror yellow/blue; success is deeper. */
   --status-blue: #3b8ff5;
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
@@ -366,9 +372,11 @@
   --composer-shadow: 0 6px 20px -8px rgb(0 0 0 / 80%);
   --destructive: #e65b77;
   --destructive-foreground: #fff;
-  /* success/warning/info repointed onto the status hues below, mirroring
-     * light mode so dark mode doesn't carry a second green/yellow/blue. */
+  /* success/warning/info repointed onto the status hues below, so dark mode
+     * doesn't carry a second green/yellow/blue. */
   --success: #2ea65c;
+  /* Text on a success fill, as dark mode already draws it. */
+  --success-foreground: var(--foreground);
   --warning: #d4972a;
   --info: #3b8ff5;
   --diff-addition-color: #2ea65c;
@@ -1330,6 +1338,23 @@ aside[aria-label="Workspace"][data-maximized] {
   /* The extra room a card keeps inside its slot. */
   --pane-cell-gap: 3px;
   --pane-card-border: color-mix(in srgb, var(--border) 60%, transparent);
+  /* The focused card's border: a step above a plain card's, in the theme's own neutral. */
+  --pane-active-border: color-mix(in oklab, var(--foreground) 22%, transparent);
+  /* Over a split's unfocused panes, so the focused one reads as the lit one. */
+  --pane-unfocused-dim: rgb(0 0 0 / 0.1);
+}
+.dark {
+  --pane-unfocused-dim: rgb(0 0 0 / 0.4);
+}
+
+/* A split's unfocused pane, darkened over its toolbar and content alike; clicks pass through. */
+[data-pane-unfocused]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 31;
+  background: var(--pane-unfocused-dim);
+  pointer-events: none;
 }
 
 /* Every floating rule shares one gate: windows 48rem and wider, in a browser or the desktop app. */
@@ -2007,10 +2032,15 @@ html[data-electron-mac] .breadcrumb-folder {
      too. Suppressed inline (`transition: none`) while a drag is live so the
      overlay tracks the finger 1:1. */
   :is([data-ios-native], [data-android-native]) .conversations-sidebar {
-    transition-property: transform, translate;
+    transition-property: transform, translate, margin-right, opacity;
     transition-duration: 360ms;
     transition-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
     will-change: transform, translate;
+  }
+
+  /* Docked motion covers only the fixed sidebar width, so it settles faster. */
+  :is([data-ios-native], [data-android-native]) .conversations-sidebar[data-side-by-side] {
+    transition-duration: 150ms;
   }
 
   /* Leading-edge shadow so the drawer reads as a native layer lifted above the
@@ -3256,11 +3286,15 @@ body {
 }
 /* Raw-HTML passthrough blocks (TipTapHtmlPassthrough.ts). Hidden blocks
    (comments, bare wrapper tags) keep the bytes without visual presence;
-   summary blocks render as a dim disclosure line. */
+   other blocks show their text, with summary lines as a dim disclosure line. */
 .tiptap-md-content .ProseMirror .md-html-passthrough-hidden {
   height: 0;
   overflow: hidden;
   margin: 0;
+}
+.tiptap-md-content .ProseMirror .md-html-passthrough-text {
+  margin: 0.5em 0;
+  line-height: 1.7;
 }
 .tiptap-md-content .ProseMirror .md-html-passthrough-summary {
   color: var(--muted-foreground);

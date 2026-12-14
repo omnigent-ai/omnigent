@@ -78,6 +78,8 @@ export function headerAccountFor({
 }
 
 export const ACCOUNT_UNKNOWN = "Account unknown";
+// True in a sandbox too, whose host offers its one identity, so it names no sign-in step.
+const ONLY_ACCOUNT_OFFERED = "The only GitHub account this session's host offers";
 /** A repository name longer than this is cut in the menu's heading. */
 const REPOSITORY_SHOWN_LENGTH = 80;
 
@@ -149,10 +151,18 @@ export function PullRequestAccountTrigger({
   const switchable = accountSwitchingOffered(info, served) && accounts.length > 1;
   const name = login ? `Changes as @${login}` : `Changes as an account not known yet`;
   if (!switchable) {
+    // Says why there's no menu where the host could switch but lists only the account shown.
+    const onlyAccount =
+      served &&
+      !!info.capabilities.account_switching &&
+      accounts.length === 1 &&
+      accounts[0]?.login === login;
+    const why = onlyAccount ? ONLY_ACCOUNT_OFFERED : undefined;
     return (
       <span
-        title={name}
+        title={why ? `${name}. ${why}` : name}
         aria-label={name}
+        aria-description={why}
         className={cn(ACCOUNT_TRIGGER_CLASS, "text-muted-foreground")}
       >
         <AccountTriggerFace login={login} fit={fit} menu={false} />

@@ -29,7 +29,9 @@ from omnigent.stores.host_store import (
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["ordinary", "subtree", "legacy-store", "cancel-notify"])
+@pytest.mark.parametrize(
+    "scenario", ["ordinary", "subtree", "legacy-store", "cancel-notify", "cancel-delete"]
+)
 async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_uri, scenario):
     # Real deletion pins SQL parity and cancellation after commits across database dialects.
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -66,6 +68,36 @@ async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_
             resume.set()
             await asyncio.gather(task, return_exceptions=True)
         return
+    if scenario == "cancel-delete":
+        # Cancelled while the worker is still deleting: the delete completes and
+        # its hooks run, and the caller gets the delete's result.
+        started, resume = threading.Event(), threading.Event()
+        notified = []
+        store.on_delete(notified.extend)
+        root = store.create_conversation(labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32})
+        delete_journals = store._delete_session_journals
+
+        def blocked_journal_delete(conversation_ids):
+            started.set()
+            assert resume.wait(15)
+            delete_journals(conversation_ids)
+
+        store._delete_session_journals = blocked_journal_delete
+        task = asyncio.create_task(store.delete_conversation(root.id))
+        try:
+            assert await asyncio.to_thread(started.wait, 15)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert notified == []
+            resume.set()
+            assert await task is True
+            assert store.get_conversation(root.id) is None
+            assert [item.id for item in notified] == [root.id]
+        finally:
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+        return
     statements = []
     notified = []
     for hooked in (False, True):
@@ -73,12 +105,9 @@ async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_
         if scenario == "subtree":
             store.create_conversation(parent_conversation_id=root.id)
         unregister = store.on_delete(notified.extend) if hooked else lambda: None
-        scheduled = []
-        asyncio.get_running_loop().call_soon(scheduled.append, "rescheduled")
         try:
             with recorded_statements(engines=[store._engine, store._conv_engine]) as sql:
                 assert await store.delete_conversation(root.id)
-            assert scheduled == [], "ordinary deletion added an awaited thread hop"
         finally:
             unregister()
         statements.append(sql)

@@ -4,7 +4,8 @@
 // follows what it shows.
 
 import { SearchIcon } from "lucide-react";
-import { lazy, Suspense, useCallback, useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { CompactShortcutKeys } from "@/components/ui/kbd";
@@ -21,6 +22,14 @@ import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import {
+  fetchSessionPullRequests,
+  sessionPullRequestsKey,
+  storesSessionPullRequests,
+} from "@/hooks/useSessionPullRequests";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { onlyLinkedPullRequest } from "./pullRequestListBeside";
 import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
@@ -133,6 +142,8 @@ function useRunAction(
 
 /** Remembers, per device, whether the Files tab docks its tree. */
 const FILES_TREE_VISIBLE_STORAGE_KEY = "omnigent:files-tree-visible";
+/** The same for a file tab, opened on one file, which starts without the tree. */
+const FILE_TAB_TREE_VISIBLE_STORAGE_KEY = "omnigent:file-tab-tree-visible";
 
 /** One position object per line range, so the viewer reveals a citation once. */
 function usePosition(line: LineRange | undefined): FilePosition | undefined {
@@ -180,10 +191,20 @@ function PlaceView(props: WorkspacePlaceViewProps) {
  * else the classic one. Neither shows while the route is asked, so nothing flashes.
  */
 function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
-  if (!usePullRequestsV2()) return <ClassicPullRequestPlaceView {...props} />;
+  const pullRequestsV2 = usePullRequestsV2();
+  const holding = useOnlyPullRequestOpens(
+    props.conversationId,
+    props.place,
+    pullRequestsV2,
+    props.active,
+    props.onNavigate,
+  );
   const pending = (
     <div className="flex min-h-0 flex-1" data-testid="workspace-pull-request-place" />
   );
+  // The list waits for the session's PRs, so it never shows before its only PR replaces it.
+  if (holding) return pending;
+  if (!pullRequestsV2) return <ClassicPullRequestPlaceView {...props} />;
   return (
     <Suspense fallback={pending}>
       <RoutedPullRequestPlaceView
@@ -193,6 +214,60 @@ function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequ
       />
     </Suspense>
   );
+}
+
+/**
+ * The list a person didn't ask for moves to the session's only pull request, as the classic
+ * panel opens one PR's details: in place, so Back leaves the app as from any first page. It's
+ * decided once a visit, on the list's first answer, so a list on screen never moves away. A tab
+ * in the background decides once it shows, and keeps what it decided while it's hidden.
+ *
+ * @returns Whether the list waits: for that answer, or for the move to its only PR.
+ */
+function useOnlyPullRequestOpens(
+  conversationId: string,
+  place: PullRequestPlace,
+  enabled: boolean,
+  active: boolean,
+  onNavigate: WorkspacePlaceViewProps["onNavigate"],
+): boolean {
+  // A visit to a list nobody asked for; leaving it, not hiding it, forgets what it decided.
+  const listing = enabled && place.kind === "pulls" && place.chosen !== true;
+  // undefined: not decided yet; null: the list; a URL: its only PR.
+  const decided = useRef<string | null | undefined>(undefined);
+  if (!listing) decided.current = undefined;
+  const deciding = listing && active && decided.current === undefined;
+  const sessionId = isTempConvId(conversationId) ? undefined : conversationId;
+  const serverStores = storesSessionPullRequests(useServerInfo());
+  const reads = deciding && !!sessionId && serverStores;
+  // The server's list, branch-inferred PRs included, under the key the list itself reads.
+  const query = useQuery({
+    queryKey: sessionPullRequestsKey(sessionId),
+    queryFn: () => fetchSessionPullRequests(sessionId!),
+    enabled: reads,
+    staleTime: 30_000,
+  });
+  if (deciding) {
+    if (!reads || query.isError) decided.current = null;
+    // A list the server hasn't imported in full may hold more: it stays the list.
+    else if (query.data) {
+      decided.current = query.data.synced
+        ? onlyLinkedPullRequest(query.data.prs.map((pr) => pr.url))
+        : null;
+    }
+  }
+  const only = listing ? decided.current : undefined;
+  const latestNavigate = useRef(onNavigate);
+  latestNavigate.current = onNavigate;
+  useEffect(() => {
+    if (!only) return;
+    latestNavigate.current(
+      { kind: "pull", url: only, view: "summary", list: true, app: true },
+      { replace: true },
+    );
+  }, [only]);
+  // A hidden tab that hasn't decided shows its list until it shows and decides.
+  return listing && (typeof only === "string" || (active && only === undefined));
 }
 
 function FilesPlaceView({
@@ -214,9 +289,10 @@ function FilesPlaceView({
   const placePosition = usePosition(place.line);
   const shownPosition = position ?? placePosition;
   // With no file open, the tree always shows, and a narrow Files tab is the tree itself.
-  const tree = useWorkspaceSidebar(FILES_TREE_VISIBLE_STORAGE_KEY, {
-    alwaysShown: place.path === undefined,
-  });
+  const tree = useWorkspaceSidebar(
+    filesTab ? FILES_TREE_VISIBLE_STORAGE_KEY : FILE_TAB_TREE_VISIBLE_STORAGE_KEY,
+    { alwaysShown: place.path === undefined, hiddenByDefault: !filesTab },
+  );
   const treeWidth = useWorkspaceSidebarWidth(tree, FILES_TREE_WIDTH);
   useFilesTreeToggleCommand(tree, commandsActive && !tree.alwaysShown);
   const goToFileKeys = shortcutKeys("palette.files");

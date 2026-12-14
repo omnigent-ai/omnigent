@@ -1,6 +1,6 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
-import { authenticatedFetch } from "./identity";
+import { type AuthenticatedRequestInit, authenticatedFetch } from "./identity";
 import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
@@ -75,6 +75,8 @@ export interface FactorySettings {
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
   board_readers?: string[];
+  /** Returned only to the project owner; null or omitted when no Home space is linked. */
+  home_space_id?: string | null;
   /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
@@ -83,10 +85,116 @@ export interface FactorySettings {
    * Older servers omit it.
    */
   ticket_filter_groups?: string[];
+  /**
+   * Most helper sessions a role is asked to run at once, from 1 to 20; 10 until set.
+   * Returned only for a project with Factory on, and omitted by older servers.
+   */
+  max_concurrent_helpers?: number;
 }
 
 /** What the board can split its stage columns into lanes by. */
 export type TicketGroup = "owner" | "kind";
+
+export interface FactorySessionDefaults {
+  host_type: string | null;
+  host_id: string | null;
+  host_name: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  /** The agent's harness, so its model and effort choices show without listing it. */
+  harness?: string | null;
+  model: string | null;
+  effort: string | null;
+  can_edit: ("model" | "effort")[];
+  unavailable: Record<string, string>;
+}
+
+export function getFactorySessionDefaults(projectId: string): Promise<FactorySessionDefaults> {
+  return request(projectPath(projectId, "/factory/session-defaults"));
+}
+
+export type IdentityPlacementChoice =
+  { from: "project" } | { from: "identity"; identity_id: string };
+
+export type IdentityAgentChoice = IdentityPlacementChoice | { from: "server"; agent_id: string };
+
+export interface IdentityPlacementValues {
+  host_id: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_id: string | null;
+}
+
+export interface IdentityPlacementView {
+  host_name: string | null;
+  host_id: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_name: string | null;
+  agent_next_after: string | null;
+  identity_next_after: string | null;
+  expected: IdentityPlacementValues;
+  unavailable: Record<string, string>;
+  can_edit: ("placement" | "agent")[];
+  choices: {
+    placement: {
+      choice: IdentityPlacementChoice;
+      label: string;
+      host_name: string | null;
+      workspace: string | null;
+      online: boolean | null;
+      unavailable?: string;
+    }[];
+    agent: { choice: IdentityAgentChoice; label: string }[];
+  };
+}
+
+export function getIdentityPlacement(
+  projectId: string,
+  identityId: string,
+  agentAfter?: string,
+  identityAfter?: string,
+): Promise<IdentityPlacementView> {
+  const search = new URLSearchParams();
+  if (agentAfter) search.set("agent_after", agentAfter);
+  if (identityAfter) search.set("identity_after", identityAfter);
+  return request(
+    projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`) +
+      (search.size ? `?${search}` : ""),
+  );
+}
+
+export function updateIdentityPlacement(
+  projectId: string,
+  identityId: string,
+  body: {
+    placement?: IdentityPlacementChoice;
+    agent?: IdentityAgentChoice;
+    expected: IdentityPlacementValues;
+  },
+): Promise<IdentityPlacementValues> {
+  return send(
+    projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`),
+    "PUT",
+    body,
+  );
+}
+
+export function updateFactorySessionDefaults(
+  projectId: string,
+  body: {
+    model?: string | null;
+    effort?: string | null;
+    expected: { model: string | null; effort: string | null };
+  },
+): Promise<{ model: string | null; effort: string | null }> {
+  return send(projectPath(projectId, "/factory/session-defaults"), "PATCH", body);
+}
 
 const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "kind"];
 
@@ -294,6 +402,10 @@ export interface TicketCardStatus {
     | {
         session_id: string;
         name: string | null;
+        /** The role the session is the current session of; older servers leave it out. */
+        identity_id?: string | null;
+        /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
+        redacted?: boolean;
         state: string;
         last_update: number | null;
         raised_ask: boolean;
@@ -331,7 +443,7 @@ export interface Ticket {
 
 /** Where the search matched, with server-truncated context for description hits. */
 export interface TicketSearchMatch {
-  field: "title" | "description";
+  field: "title" | "description" | "number";
   snippet: string;
 }
 
@@ -345,6 +457,8 @@ export interface TicketEvent {
   kind: string;
   user_id: string | null;
   session_id: string | null;
+  /** Set only for automatic entries the board writes; their user id is the owner's. */
+  system?: boolean;
   payload: Record<string, unknown>;
   created_at: number;
 }
@@ -352,6 +466,14 @@ export interface TicketEvent {
 export interface TicketSession {
   session_id: string;
   involvement: string | null;
+}
+
+/** A linked session with its card name and role id, both null when the viewer can't read it. */
+export interface NamedTicketSession extends TicketSession {
+  name: string | null;
+  identity_id: string | null;
+  /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
+  redacted?: boolean;
 }
 
 /**
@@ -402,7 +524,23 @@ export interface StageCount extends TicketCount {
 
 export interface TicketActions {
   needs?: "you" | "input";
-  owner?: string;
+  owner?: string | readonly string[];
+  onUnsupportedOwnerFilter?: () => void;
+}
+
+function ownerFiltered<T>(value: T, actions: TicketActions): T {
+  const owners = [...new Set(Array.isArray(actions.owner) ? actions.owner : [])];
+  const applied = (value as { applied_owners?: unknown }).applied_owners;
+  if (
+    owners.length > 1 &&
+    (!Array.isArray(applied) ||
+      applied.length !== owners.length ||
+      owners.some((owner) => !applied.includes(owner)))
+  ) {
+    actions.onUnsupportedOwnerFilter?.();
+    throw new ApiError("This server can filter by one owner at a time.", 409, null);
+  }
+  return value;
 }
 
 function actionParams(actions: TicketActions) {
@@ -475,8 +613,6 @@ export const factoryKeys = {
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
-  ticketSpend: (projectId: string, ticketId: string, days: number) =>
-    ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
   /** A project's values, or one role's when *identityId* names it. */
@@ -493,6 +629,15 @@ export const factoryKeys = {
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
+  ownerFilterCandidates: (projectId: string, viewer: string) =>
+    [
+      "factory",
+      projectId,
+      "owner-filter-candidates",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
   boardView: (projectId: string, viewer: string | null, actions: TicketActions) =>
     [
       "factory",
@@ -539,6 +684,15 @@ export const factoryKeys = {
     ["factory", projectId, "ticket", ticketId, "attachments"] as const,
 };
 
+/** What a sandbox Slack manager's last Repair couldn't carry to its replacement. */
+export interface SlackManagerRecovery {
+  complete: boolean;
+  since: string | null;
+  older: boolean;
+  unknown: string[];
+  failed: string[];
+}
+
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
   manager_task_id?: string;
@@ -546,8 +700,9 @@ export interface SlackLink {
   created_manager_task_id?: string | null;
   desired_state?: "active" | "paused";
   manager_operation_pending?: boolean;
-  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_state?: "active" | "paused" | "starting" | "needs_repair" | "lead_not_started";
   manager_reason?: string;
+  manager_recovery?: SlackManagerRecovery;
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -581,6 +736,8 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
+/** Linked sessions an agent tooltip names; the server's largest ticket page. */
+const TICKET_SESSION_NAMES = 100;
 
 function projectPath(projectId: string, rest = ""): string {
   return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
@@ -607,7 +764,7 @@ export { request as factoryRequest };
 
 async function request<T>(
   path: string,
-  init?: RequestInit,
+  init?: AuthenticatedRequestInit,
   managerSetup = false,
   observer?: ReturnType<typeof observeFactoryRoleResource>,
 ): Promise<T> {
@@ -626,13 +783,20 @@ async function request<T>(
   }
 }
 
-function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
+function send<T>(
+  path: string,
+  method: string,
+  body: unknown,
+  managerSetup = false,
+  retry: Pick<AuthenticatedRequestInit, "retryRateLimited" | "replaces"> = {},
+): Promise<T> {
   return request<T>(
     path,
     {
       method,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      ...retry,
     },
     managerSetup,
   );
@@ -673,35 +837,6 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
-}
-
-/** One ticket's allocated share of a completed snapshot, never linked-session lifetime spend. */
-export interface FactoryTicketSpendSnapshot {
-  generation: string;
-  ticket_id: string;
-  micros: number | null;
-  first_day: number;
-  last_day: number;
-  as_of: number;
-  partial: boolean;
-  skipped: number;
-  page_skipped: number;
-  approximate: true;
-  approximation_reasons: string[];
-  limitations: string;
-}
-
-export function getFactoryTicketSpend(
-  projectId: string,
-  ticketId: string,
-  days: number,
-): Promise<FactoryTicketSpendSnapshot> {
-  return request(
-    projectPath(
-      projectId,
-      `/factory/beta/spend/attribution/tickets/${encodeURIComponent(ticketId)}${query({ days })}`,
-    ),
-  );
 }
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
@@ -862,10 +997,10 @@ export function getTicketSummary(
   q?: string,
   signal?: AbortSignal,
 ): Promise<{ stages: StageCount[] }> {
-  return request(
+  return request<{ stages: StageCount[] }>(
     projectPath(projectId, `/tickets/summary${query({ ...actionParams(actions), q })}`),
     { signal },
-  );
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 /** Replace the project's stages, moving removed stages' tickets (Editor). */
@@ -874,8 +1009,12 @@ export function editStages(projectId: string, edit: StageEdit): Promise<FactoryS
 }
 
 /** Renew live-state freshness only after a successful page read. */
-async function ticketPage(path: string, signal?: AbortSignal): Promise<Page<Ticket>> {
-  const page = await request<Page<Ticket>>(path, { signal });
+async function ticketPage(
+  path: string,
+  signal?: AbortSignal,
+  actions: TicketActions = {},
+): Promise<Page<Ticket>> {
+  const page = ownerFiltered(await request<Page<Ticket>>(path, { signal }), actions);
   const receivedAt = Date.now();
   return {
     ...page,
@@ -901,6 +1040,22 @@ export function listTickets(
       `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
     ),
     signal,
+    actions,
+  );
+}
+
+/** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
+export function listProjectTickets(
+  projectId: string,
+  options: { stageId?: string; after?: string | null; limit: number },
+  signal?: AbortSignal,
+): Promise<Page<Ticket>> {
+  return ticketPage(
+    projectPath(
+      projectId,
+      `/tickets${query({ stage_id: options.stageId, after: options.after, limit: options.limit })}`,
+    ),
+    signal,
   );
 }
 
@@ -919,18 +1074,21 @@ export async function listCellTickets(
   signal?: AbortSignal,
   actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
-  // An Owner lane and Yours intersect only when their exact owner ids match.
-  if (filter.group === "owner" && actions.owner !== undefined && filter.value !== actions.owner) {
+  const owners = typeof actions.owner === "string" ? [actions.owner] : actions.owner;
+  if (filter.group === "owner" && owners?.length && !owners.includes(filter.value)) {
     return { data: [], next_cursor: null };
   }
   const params = {
+    ...actionParams(actions),
     stage_id: stageId,
     [filter.group]: filter.value,
     after,
     limit: CELL_PAGE,
-    ...actionParams(actions),
   };
-  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal, {
+    ...actions,
+    owner: params.owner,
+  });
   if (filter.group === "kind") {
     const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
     if (applied.group !== "kind" || applied.value !== filter.value)
@@ -964,7 +1122,7 @@ export function getTicketCounts(
     projectId,
     `/tickets/counts${query({ group, value: values, ...actionParams(actions) })}`,
   );
-  return request(path, { signal });
+  return request<TicketGroupCounts>(path, { signal }).then((page) => ownerFiltered(page, actions));
 }
 
 /** A capped count as shown: "100+" past the cap. */
@@ -991,14 +1149,24 @@ export function searchTickets(
   signal?: AbortSignal,
   actions: TicketActions = {},
 ): Promise<Page<TicketSearchResult>> {
-  return request(
+  return request<Page<TicketSearchResult>>(
     projectPath(projectId, `/tickets/search${query({ q, after, ...actionParams(actions) })}`),
     { signal },
-  );
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
   return request(ticketPath(projectId, ticketId));
+}
+
+export function getTicketByNumber(
+  projectId: string,
+  ticketRef: string,
+  signal?: AbortSignal,
+): Promise<{ id: string; project_id: string; number: number }> {
+  return request(projectPath(projectId, `/tickets/numbers/${encodeURIComponent(ticketRef)}`), {
+    signal,
+  });
 }
 
 /** One page of activity in the requested direction; after continues that direction. */
@@ -1026,6 +1194,56 @@ export function listTicketSessions(
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
 }
 
+/** The first page of the ticket's linked sessions, named as its card names them. */
+export function listTicketSessionNames(
+  projectId: string,
+  ticketId: string,
+): Promise<Page<NamedTicketSession>> {
+  return request(
+    ticketPath(
+      projectId,
+      ticketId,
+      `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
+    ),
+  );
+}
+
+export interface TicketSignOffs {
+  snapshot: string;
+  last_position: number;
+  pending: {
+    key: string;
+    scope: "ticket" | "commit";
+    eligible: boolean;
+    action: "approve" | null;
+    unavailable_reason: string | null;
+  }[];
+  stored_commits: { key: string; sha: string; freshness: "unverified" }[];
+}
+
+export interface TicketSignOffSubmission {
+  key: "product-ok" | "risk-ok";
+  snapshot: string;
+}
+
+/** Requirements and caller eligibility, independent of whether an ask is open. */
+export function getTicketSignOffs(
+  projectId: string,
+  ticketId: string,
+  signal?: AbortSignal,
+): Promise<TicketSignOffs> {
+  return request(ticketPath(projectId, ticketId, "/sign-offs"), { signal });
+}
+
+/** An explicit human decision against a requirement snapshot; never retried automatically. */
+export function approveTicketSignOff(
+  projectId: string,
+  ticketId: string,
+  submission: TicketSignOffSubmission,
+): Promise<TicketSignOffs> {
+  return send(ticketPath(projectId, ticketId, "/sign-offs"), "POST", submission);
+}
+
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */
 export function listTicketPullRequests(
   projectId: string,
@@ -1049,7 +1267,10 @@ export function createTicket(
   projectId: string,
   ticket: { title: string; description: string },
 ): Promise<Ticket> {
-  return send(projectPath(projectId, "/tickets"), "POST", ticket);
+  // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
+  return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {
+    retryRateLimited: true,
+  });
 }
 
 /** Edit or move a ticket (Editor). */
@@ -1058,7 +1279,17 @@ export function updateTicket(
   ticketId: string,
   edit: TicketEdit,
 ): Promise<Ticket> {
-  return send(ticketPath(projectId, ticketId), "PATCH", edit);
+  // A stage move waits out a rate limit and is sent again. A newer move of the ticket,
+  // from the board or the ticket panel, supersedes one still waiting, whose late retry
+  // would move it back. Other edits are sent once.
+  const stageMove = edit.stage_id !== undefined && Object.keys(edit).length === 1;
+  return send(
+    ticketPath(projectId, ticketId),
+    "PATCH",
+    edit,
+    false,
+    stageMove ? { retryRateLimited: true, replaces: `factory-ticket:${ticketId}:stage` } : {},
+  );
 }
 
 export function commentOnTicket(
@@ -1066,7 +1297,10 @@ export function commentOnTicket(
   ticketId: string,
   text: string,
 ): Promise<{ ticket: Ticket; comment: TicketEvent }> {
-  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text });
+  // A comment only adds, so one the rate limiter refused waits out the limit and is sent again.
+  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text }, false, {
+    retryRateLimited: true,
+  });
 }
 
 /** Record that the caller has read *ticketId* up to *position*. */
@@ -1153,6 +1387,8 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  session_started_by?: string;
+  session_stopped_by?: string;
   /** Set when an agent created the identity. */
   created_by_session_id: string | null;
   /** Whether it receives the project's routed events. */
@@ -1169,6 +1405,8 @@ export interface ProjectIdentity {
 
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
+  /** Manager Lead starts and Lead Stop are available only when explicitly supported. */
+  lead_session_controls?: boolean;
   reviewer_identity_id?: string | null;
   /** Ordered reviewers; older servers expose only `reviewer_identity_id`. */
   reviewer_identity_ids?: string[];
@@ -1197,6 +1435,16 @@ const IDENTITY_PAGE = 100;
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** Set the helper limit each role is asked to keep to (Manager or owner, in person). */
+export function updateMaxConcurrentHelpers(
+  projectId: string,
+  limit: number,
+): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    max_concurrent_helpers: limit,
+  });
 }
 
 /** An agent's suggested replacement for the whole mandate, waiting for a person (beta). */
@@ -1346,6 +1594,14 @@ export function startIdentitySession(
   return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
 }
 
+export function stopIdentitySession(
+  projectId: string,
+  identityId: string,
+): Promise<{ session_id: string | null; stopped: boolean }> {
+  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
+}
+
 /** Route project events to a role; null restores the server's default. */
 export function setFactoryRouter(
   projectId: string,
@@ -1354,7 +1610,7 @@ export function setFactoryRouter(
   return send(projectPath(projectId, "/factory/router"), "PUT", { identity_id: identityId });
 }
 
-/** Only the owner chooses which role may review changes on their behalf. */
+/** A project owner or Manager chooses which role may review changes. */
 export function setFactoryReviewer(
   projectId: string,
   identityId: string | null,
@@ -1365,7 +1621,7 @@ export function setFactoryReviewer(
 /** The server permits at most five reviewers, with review-stage work sent to the first. */
 export const FACTORY_REVIEWERS_MAX = 5;
 
-/** Only the owner, in person, may choose the ordered reviewers; an empty list means owner only. */
+/** An owner or Manager, in person, may choose reviewers; an empty list means owner only. */
 export function setFactoryReviewers(
   projectId: string,
   identityIds: readonly string[],
@@ -1388,6 +1644,11 @@ export function listRelatedTickets(
 /** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
 export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
+}
+
+/** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
+export function setHomeSpace(projectId: string, spaceId: string | null): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", { home_space_id: spaceId });
 }
 
 /** Files and ticket attachments share the project's authorized content endpoint. */

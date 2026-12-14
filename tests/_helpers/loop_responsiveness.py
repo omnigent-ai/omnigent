@@ -1,0 +1,285 @@
+"""Measure how quickly a real server answers while a heavy operation runs.
+
+An event-loop regression test starts the real server (and its runner or host),
+starts a :class:`ResponsivenessProbe`, runs the heavy operation, and asserts
+that every probe call that overlapped the operation finished quickly::
+
+    with rest_probe(base_url, "/health") as call, ResponsivenessProbe(call) as probe:
+        probe.wait_for_samples(5)  # warm, healthy baseline before the load
+        started = probe.mark()
+        run_heavy_operation()
+        window = probe.window(started, probe.mark(), label="heavy operation")
+    assert_responsive(window, max_latency_s=2.0, min_samples=5)
+
+The probe issues one call at a time from its own thread, so a loop stall of S
+seconds shows up as one sample of roughly S seconds. Each call's timeout is far
+above any threshold, so a stalled server yields a slow sample, not a lost one.
+The client never times the server's internals: what it measures is what a user
+waiting on the same request would see.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import math
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import httpx
+from websockets.sync.client import ClientConnection, connect
+
+ProbeCall = Callable[[], None]
+
+
+@dataclass(frozen=True)
+class ProbeSample:
+    """One probe call.
+
+    :param started: ``time.monotonic()`` when the call was sent.
+    :param latency_s: Seconds until the call finished or failed.
+    :param error: ``None`` on success, else the failure, e.g. ``"HTTP 503"``.
+    """
+
+    started: float
+    latency_s: float
+    error: str | None = None
+
+    @property
+    def finished(self) -> float:
+        """``time.monotonic()`` when the call finished."""
+        return self.started + self.latency_s
+
+
+def _quantile(sorted_values: Sequence[float], q: float) -> float:
+    """Nearest-rank quantile of a sorted, non-empty sequence."""
+    index = max(0, math.ceil(q * len(sorted_values)) - 1)
+    return sorted_values[index]
+
+
+@dataclass(frozen=True)
+class ProbeWindow:
+    """Probe samples that overlapped one phase of a scenario.
+
+    :param label: Phase name used in failure messages, e.g. ``"heavy operation"``.
+    :param start: ``time.monotonic()`` when the phase started.
+    :param end: ``time.monotonic()`` when the phase ended.
+    :param samples: Calls that were in flight at any point during the phase.
+    """
+
+    label: str
+    start: float
+    end: float
+    samples: tuple[ProbeSample, ...]
+
+    @property
+    def latencies(self) -> list[float]:
+        """Sorted latencies in seconds."""
+        return sorted(sample.latency_s for sample in self.samples)
+
+    @property
+    def errors(self) -> list[ProbeSample]:
+        """Samples whose call failed."""
+        return [sample for sample in self.samples if sample.error is not None]
+
+    def quantile(self, q: float) -> float:
+        """Latency quantile in seconds, e.g. ``quantile(0.95)``; ``nan`` when empty."""
+        values = self.latencies
+        return _quantile(values, q) if values else math.nan
+
+    @property
+    def max_s(self) -> float:
+        """Slowest call in seconds; ``nan`` when empty."""
+        return self.quantile(1.0)
+
+    def describe(self, *, slowest: int = 5) -> str:
+        """One-paragraph summary for assertion messages and evidence logs."""
+        values = self.latencies
+        head = (
+            f"{self.label}: {len(values)} probe calls over {self.end - self.start:.2f}s"
+            f" (p50 {self.quantile(0.5) * 1000:.0f} ms, p95 {self.quantile(0.95) * 1000:.0f} ms,"
+            f" max {self.max_s * 1000:.0f} ms, {len(self.errors)} errors)"
+        )
+        worst = sorted(self.samples, key=lambda s: s.latency_s, reverse=True)[:slowest]
+        rows = [
+            f"  +{s.started - self.start:.2f}s: {s.latency_s * 1000:.0f} ms"
+            + (f" ({s.error})" if s.error else "")
+            for s in worst
+        ]
+        return "\n".join([head, *rows])
+
+    def as_dict(self) -> dict[str, object]:
+        """JSON-safe summary for before/after tables."""
+        return {
+            "label": self.label,
+            "duration_s": round(self.end - self.start, 3),
+            "count": len(self.samples),
+            "errors": len(self.errors),
+            "p50_ms": round(self.quantile(0.5) * 1000, 1),
+            "p95_ms": round(self.quantile(0.95) * 1000, 1),
+            "max_ms": round(self.max_s * 1000, 1),
+        }
+
+
+class ResponsivenessProbe:
+    """Call ``call`` back to back on a daemon thread and record every latency.
+
+    :param call: Performs one probe request and raises on failure. Build it with
+        :func:`rest_probe` or :func:`session_updates_probe`.
+    :param interval_s: Pause after each call, e.g. ``0.1``. Keep it small so a
+        short stall cannot fall between two calls.
+    :param name: Thread name, for py-spy dumps of the test process.
+    """
+
+    def __init__(self, call: ProbeCall, *, interval_s: float = 0.1, name: str = "probe") -> None:
+        self._call = call
+        self._interval_s = interval_s
+        self._samples: list[ProbeSample] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+
+    def __enter__(self) -> ResponsivenessProbe:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        # An in-flight call ends at its own timeout at the latest.
+        self._thread.join(timeout=120)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            started = time.monotonic()
+            error = None
+            try:
+                self._call()
+            except Exception as exc:  # recorded and asserted on by the test
+                error = f"{type(exc).__name__}: {exc}"[:300]
+            sample = ProbeSample(started, time.monotonic() - started, error)
+            with self._lock:
+                self._samples.append(sample)
+            self._stop.wait(self._interval_s)
+
+    @staticmethod
+    def mark() -> float:
+        """Return a phase boundary on the probe's clock (``time.monotonic()``)."""
+        return time.monotonic()
+
+    def samples(self) -> list[ProbeSample]:
+        """All samples so far, oldest first."""
+        with self._lock:
+            return list(self._samples)
+
+    def wait_for_samples(self, count: int, *, timeout_s: float = 60.0) -> None:
+        """Block until at least ``count`` calls have finished.
+
+        :raises AssertionError: If they don't finish within ``timeout_s``.
+        """
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if len(self.samples()) >= count:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"probe finished {len(self.samples())}/{count} calls in {timeout_s}s")
+
+    def window(self, start: float, end: float, *, label: str) -> ProbeWindow:
+        """Samples in flight at any time in ``[start, end]``, including a call
+        still running at ``end``: a stall must not escape by outlasting the phase.
+
+        Waits for that in-flight call to finish, so call this before leaving the
+        ``with`` block.
+        """
+        deadline = time.monotonic() + 120
+        while self._thread.is_alive() and time.monotonic() < deadline:
+            samples = self.samples()
+            if samples and samples[-1].finished >= end:
+                break
+            time.sleep(0.05)
+        overlapping = tuple(s for s in self.samples() if s.started <= end and s.finished >= start)
+        return ProbeWindow(label, start, end, overlapping)
+
+
+def assert_responsive(window: ProbeWindow, *, max_latency_s: float, min_samples: int) -> None:
+    """Fail unless the probe stayed fast for the whole window.
+
+    :param window: The phase to check, from :meth:`ResponsivenessProbe.window`.
+    :param max_latency_s: The slowest acceptable call. Pick it far from both
+        sides: several times the healthy maximum, and several times below the
+        stall the regression produces.
+    :param min_samples: Calls that must overlap the phase. This is the positive
+        evidence that the probe ran during the heavy operation at all.
+    """
+    assert not window.errors, f"probe calls failed during {window.label!r}\n{window.describe()}"
+    # A stall also starves the call count, so report it as the stall it is.
+    assert window.max_s <= max_latency_s, (
+        f"server stalled for {window.max_s:.2f}s (limit {max_latency_s:.2f}s) during "
+        f"{window.label!r}\n{window.describe()}"
+    )
+    assert len(window.samples) >= min_samples, (
+        f"only {len(window.samples)} probe calls overlapped {window.label!r}; "
+        f"expected at least {min_samples}\n{window.describe()}"
+    )
+
+
+@contextmanager
+def rest_probe(
+    base_url: str,
+    path: str,
+    *,
+    params: Mapping[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
+    timeout_s: float = 60.0,
+) -> Iterator[ProbeCall]:
+    """Yield a call that GETs ``path`` on its own connection and requires 200.
+
+    Use an endpoint that does no blocking work of its own (``/health``) to
+    measure the loop, or the user's real request (``/v1/sessions/{id}``) to
+    measure what they wait for.
+    """
+    with httpx.Client(base_url=base_url, trust_env=False, timeout=timeout_s) as client:
+
+        def call() -> None:
+            response = client.get(path, params=params, headers=headers)
+            if response.status_code != 200:
+                raise AssertionError(f"HTTP {response.status_code}: {response.text[:200]}")
+
+        yield call
+
+
+@contextmanager
+def session_updates_probe(
+    base_url: str,
+    session_ids: Sequence[str],
+    *,
+    timeout_s: float = 60.0,
+) -> Iterator[ProbeCall]:
+    """Yield a call that round-trips one ``watch`` frame on ``/v1/sessions/updates``.
+
+    This is the web sidebar's socket: the client sends ``watch`` and the server
+    answers with a ``snapshot`` of those sessions. Heartbeats and deltas that
+    arrive in between are skipped.
+    """
+    url = base_url.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
+    # Loopback only; never route the probe through an ambient proxy.
+    no_proxy = {"proxy": None} if "proxy" in inspect.signature(connect).parameters else {}
+    socket: ClientConnection = connect(
+        f"{url}/v1/sessions/updates", open_timeout=timeout_s, **no_proxy
+    )
+    frame = json.dumps({"type": "watch", "session_ids": list(session_ids)})
+    try:
+
+        def call() -> None:
+            socket.send(frame)
+            deadline = time.monotonic() + timeout_s
+            while True:
+                message = json.loads(socket.recv(timeout=max(0.0, deadline - time.monotonic())))
+                if message.get("type") == "snapshot":
+                    return
+
+        yield call
+    finally:
+        socket.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import math
 import weakref
@@ -122,6 +123,7 @@ _NATIVE_POLICY_VENDORS: dict[str, str] = {"antigravity": "agy"}
 
 # Serializes same-session policy-engine builds: each build seeds declared label initial
 # values with a read-then-write that can overwrite a value an evaluation already updated.
+# Evaluations' store writes take it too (see _write_policy_state_serialized).
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _policy_engine_build_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
@@ -146,11 +148,11 @@ def _policy_engine_build_lock(session_id: str) -> asyncio.Lock:
     return lock
 
 
-async def _build_policy_engine_serialized(
+async def _build_policy_engine_serialized[T](
     session_id: str,
-    build: Callable[..., PolicyEngine],
+    build: Callable[..., T],
     *args: Any,
-) -> PolicyEngine:
+) -> T:
     """
     Run ``build`` on a worker thread while holding the session's build lock.
 
@@ -161,10 +163,10 @@ async def _build_policy_engine_serialized(
     :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
     :param build: Synchronous engine factory, e.g. the handler's ``_build_engine``.
     :param args: Positional arguments for ``build``.
-    :returns: The built :class:`PolicyEngine`.
+    :returns: ``build``'s result, e.g. the built :class:`PolicyEngine`.
     """
 
-    async def locked_build() -> PolicyEngine:
+    async def locked_build() -> T:
         async with _policy_engine_build_lock(session_id):
             return await asyncio.to_thread(build, *args)
 
@@ -173,6 +175,26 @@ async def _build_policy_engine_serialized(
     # an unretrieved task exception.
     task.add_done_callback(lambda done: done.cancelled() or done.exception())
     return await asyncio.shield(task)
+
+
+async def _write_policy_state_serialized(
+    session_id: str,
+    write: Callable[..., None],
+    *args: Any,
+) -> None:
+    """
+    Run an evaluation's label and session-state writes on a worker thread, under the build lock.
+
+    Off the event loop the writes no longer hold back every other request. Holding the
+    session's build lock keeps the order they had on the loop: a later same-session write
+    or build waits until this one commits, so writes land in the order evaluations made
+    them and a later build reads the committed state.
+
+    :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
+    :param write: Synchronous store write, e.g. one the engine passes to its ``run_writes``.
+    :param args: Positional arguments for ``write``.
+    """
+    await _build_policy_engine_serialized(session_id, write, *args)
 
 
 def _no_policy_allow_body(
@@ -245,6 +267,31 @@ def _create_route_decision_id(
             if isinstance(decision_id, str) and decision_id:
                 return decision_id
     return None
+
+
+# Extras that already carry a Claude prompt's whole ``tool_input`` in a tool-specific shape.
+_CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS = frozenset(
+    {"ask_user_question", "exit_plan_mode", "file_edit"}
+)
+
+
+def _claude_native_whole_tool_input(
+    extras: dict[str, Any],
+    tool_input: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """
+    The ``tool_input`` extra for a gated Claude call no structured extra describes.
+
+    ``content_preview`` stops at 1024 characters, so without it a consumer could only show
+    a long call cut off.
+
+    :param extras: The extras already chosen for this prompt, e.g. ``{"tool_name": "Bash"}``.
+    :param tool_input: The PermissionRequest ``tool_input``, e.g. ``{"command": "ls"}``.
+    :returns: The whole input, or ``None`` when it is empty or a structured extra carries it.
+    """
+    if not tool_input or extras.keys() & _CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS:
+        return None
+    return tool_input
 
 
 def register_hooks_routes(
@@ -486,6 +533,10 @@ def register_hooks_routes(
             and tool_input
         ):
             extras["file_edit"] = {"tool_name": tool_name, "tool_input": tool_input}
+        if is_claude:
+            whole_tool_input = _claude_native_whole_tool_input(extras, tool_input)
+            if whole_tool_input is not None:
+                extras["tool_input"] = whole_tool_input
         asking_name = native_agent.display_name if native_agent is not None else hook_label
         asking_vendor = (
             _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)
@@ -1028,8 +1079,11 @@ def register_hooks_routes(
                 media_type="application/json",
             )
 
+        # A deployment's connection factory may fetch credentials over the network.
         _host_conn = (
-            _caps.policy_llm_connection_factory() if _caps.policy_llm_connection_factory else None
+            await asyncio.to_thread(_caps.policy_llm_connection_factory)
+            if _caps.policy_llm_connection_factory
+            else None
         )
 
         def _build_engine(preloaded_conv: Conversation | None = None) -> PolicyEngine:
@@ -1064,6 +1118,8 @@ def register_hooks_routes(
 
         # The build makes several synchronous store reads.
         engine = await _build_policy_engine_serialized(session_id, _build_engine, conv)
+        # The evaluation's store writes run off the event loop, under the build lock.
+        run_writes = functools.partial(_write_policy_state_serialized, session_id)
         # Use the turn-initiating human's identity (persisted at forward time)
         # so per-user policies gate on the correct actor even when the HTTP
         # caller is the runner's service-account credential.  Falls back to
@@ -1080,7 +1136,7 @@ def register_hooks_routes(
         ctx = _build_evaluation_context(
             phase, data, event, actor=_build_actor(turn_actor or user_id)
         )
-        result = await engine.evaluate(ctx, read_only=is_read_only)
+        result = await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes)
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
         # LLM_REQUEST ASK, hold the gate server-side rather than
@@ -1120,7 +1176,9 @@ def register_hooks_routes(
                     # The build lock is taken after the gate lock and never held
                     # while waiting for it, so the two can't deadlock.
                     engine = await _build_policy_engine_serialized(session_id, _build_engine)
-                    result = await engine.evaluate(ctx, read_only=is_read_only)
+                    result = await engine.evaluate(
+                        ctx, read_only=is_read_only, run_writes=run_writes
+                    )
                     if result.action == PolicyAction.ASK and phase in (
                         Phase.TOOL_CALL,
                         Phase.LLM_REQUEST,
@@ -1189,12 +1247,16 @@ def register_hooks_routes(
                 # below with the rebuilt engine and updated result.
 
         if result.set_labels and not is_read_only:
-            engine.apply_label_writes(result.set_labels)
+            await _write_policy_state_serialized(
+                session_id, engine.apply_label_writes, result.set_labels
+            )
 
         resp_body: dict[str, Any] = {
             "result": _PHASE_TO_PROTO_ACTION.get(result.action, "POLICY_ACTION_UNSPECIFIED"),
         }
-        if result.reason:
+        if result.action == PolicyAction.DENY:
+            resp_body["reason"] = result.denial_reason
+        elif result.reason:
             resp_body["reason"] = result.reason
         if result.data is not None:
             resp_body["data"] = result.data
@@ -1238,7 +1300,7 @@ def register_hooks_routes(
         # (claude/codex already show a clean UserPromptSubmit block). Best-effort.
         if result.action == PolicyAction.DENY and phase == Phase.REQUEST and not is_read_only:
             _spawn_native_blocked_notice_forward(
-                session_id, result.reason or "Blocked by policy.", result.deciding_policy
+                session_id, result.denial_reason, result.deciding_policy
             )
         # A tool-call DENY is decided synchronously here, so nothing else on the
         # stream reflects that the native tool was blocked. Publish a positive
@@ -1246,7 +1308,7 @@ def register_hooks_routes(
         # than infer it from the blocked tool's absence. Observational, so it is
         # not gated on write access.
         if result.action == PolicyAction.DENY and phase == Phase.TOOL_CALL:
-            _publish_policy_denied(session_id, result.reason or "Blocked by policy.", phase.value)
+            _publish_policy_denied(session_id, result.denial_reason, phase.value)
         # An LLM_RESPONSE DENY reaches the harness only after the assistant
         # text already streamed through the runner relay, whose terminal
         # flush would persist it as a normal assistant message. Mark the
@@ -1261,7 +1323,7 @@ def register_hooks_routes(
         if result.action == PolicyAction.DENY and phase == Phase.LLM_RESPONSE and not is_read_only:
             _relay = _runner_relay_tasks.get(session_id)
             if _relay is not None and not _relay.task.done():
-                _llm_response_denied_turns[session_id] = result.reason or "Denied by policy"
+                _llm_response_denied_turns[session_id] = result.denial_reason
         return Response(
             content=json.dumps(resp_body),
             media_type="application/json",

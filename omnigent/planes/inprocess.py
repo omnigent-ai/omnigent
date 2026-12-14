@@ -4,17 +4,22 @@ import asyncio
 import logging
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 from pydantic import ValidationError
 
-from omnigent.db.account_authority import account_authority_scope, current_account_user
+from omnigent.db.account_authority import (
+    account_authority_scope,
+    current_account_user,
+    target_account_scope,
+)
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
@@ -46,6 +51,9 @@ _ROLE_CREATE_FIELDS = frozenset(
         "cost_control_mode_override",
         "subagent_routing_override",
         "mcp_registry_services",
+        "host_type",
+        "sandbox_provider",
+        "workspaces",
     }
 )
 
@@ -293,10 +301,20 @@ class InProcessRoleSessions:
             self._starts.clear()
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
-        if request.authority is not None:
-            with account_authority_scope(request.authority.user_id, request.authority.generation):
-                return await self._join(request)
-        return await self._join(request)
+        with ExitStack() as stack:
+            if request.starter_authority is not None:
+                stack.enter_context(
+                    target_account_scope(
+                        request.starter_authority.user_id, request.starter_authority.generation
+                    )
+                )
+            if request.authority is not None:
+                stack.enter_context(
+                    account_authority_scope(
+                        request.authority.user_id, request.authority.generation
+                    )
+                )
+            return await self._join(request)
 
     async def discard(self, session_id: str) -> None:
         """Archive a private candidate, retaining and counting it if archival fails."""
@@ -364,7 +382,7 @@ class InProcessRoleSessions:
             if projects is not None
             else None
         )
-        if project is None or factory_settings(project.config).get("enabled") is not True:
+        if project is None or not factory_enabled(project.config):
             raise OmnigentError(
                 "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
             )

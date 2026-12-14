@@ -1,11 +1,15 @@
 """Personal project ordering through the sidebar and persisted API."""
 
-import re
 import uuid
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
+
+from tests.e2e_ui.sessions._sidebar_helpers import (
+    wait_for_sidebar_collapse,
+    wait_for_sidebar_peek,
+)
 
 
 def test_drag_project_order_persists_and_resets(
@@ -64,6 +68,11 @@ def test_drag_project_order_persists_and_resets(
         keyboard_header.focus()
         keyboard_header.press("Space")
         expect(keyboard_header).to_have_attribute("aria-pressed", "true")
+        # dnd-kit's KeyboardSensor attaches its keydown listener inside setTimeout(0)
+        # after setting aria-pressed; yield a macrotask and frame before ArrowDown.
+        page.evaluate(
+            "() => new Promise((r) => setTimeout(() => requestAnimationFrame(() => r(null)), 0))"
+        )
         keyboard_header.press("ArrowDown")
         expect(page.get_by_test_id("project-order-insertion")).to_be_visible()
         with page.expect_response(
@@ -176,10 +185,9 @@ def test_project_drag_preview_keeps_grab_offset(
             ).to_be_visible()
         if peek:
             page.get_by_role("button", name="Close sidebar", exact=True).click()
+            wait_for_sidebar_collapse(page)
             page.get_by_role("button", name="Open sidebar", exact=True).hover()
-            expect(page.locator("aside.conversations-sidebar")).to_have_class(
-                re.compile("is-peek")
-            )
+            wait_for_sidebar_peek(page)
         source = page.get_by_role("button", name=names[-1], exact=True)
         source.click(trial=True)
         box = source.bounding_box()
@@ -271,10 +279,9 @@ def test_filed_session_drag_preview_keeps_grab_offset(
         expect(source).to_be_visible()
         if peek:
             page.get_by_role("button", name="Close sidebar", exact=True).click()
+            wait_for_sidebar_collapse(page)
             page.get_by_role("button", name="Open sidebar", exact=True).hover()
-            aside = page.locator("aside.conversations-sidebar")
-            expect(aside).to_have_class(re.compile("is-peek"))
-            expect(aside).to_have_css("pointer-events", "auto")
+            wait_for_sidebar_peek(page)
         box = source.locator("xpath=ancestor::li[1]").bounding_box()
         assert box is not None
         grab_x = box["x"] + box["width"] - 80

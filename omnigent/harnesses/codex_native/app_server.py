@@ -12,7 +12,6 @@ import os
 import re
 import shlex
 import socket
-import sqlite3
 import sys
 import tempfile
 import uuid
@@ -114,6 +113,7 @@ from omnigent.inner.codex_executor import (
     materialize_codex_provider_config,
     read_codex_model_catalog,
     write_codex_hooks_file,
+    write_launch_model_catalog,
 )
 from omnigent.inner.databricks_executor import (
     _databricks_gateway_host,
@@ -330,11 +330,10 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Omnigent tools the framework calls on every session's behalf, pre-approved
-#: so codex never raises an interactive prompt for them. The rename keeps a
-#: session's title current, which the framework does unprompted on any session.
+#: Pre-approve session self-management so it can run without an interactive prompt.
 # Automation mutations still require Omnigent's server-side human approval.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
+    "sys_session_compact",
     "sys_session_rename",
     "sys_scheduled_task_create",
     "sys_scheduled_task_update",
@@ -2427,6 +2426,12 @@ def _backfill_lease_is_running(db_path: Path) -> bool:
         proceeds unchanged.
     """
     try:
+        # Lazy import: some Python builds lack ``_sqlite3``, and the host still
+        # imports this module; without it the lease check is skipped.
+        import sqlite3
+    except ImportError:
+        return False
+    try:
         with contextlib.closing(sqlite3.connect(db_path, timeout=1.0)) as conn:
             row = conn.execute(
                 "select count(*) from backfill_state where status = 'running'"
@@ -2471,6 +2476,8 @@ def _recover_orphaned_codex_backfill_lease(codex_home: Path, state_dir: Path) ->
         return False
     if not leased:
         return False
+    import sqlite3  # Importable: the lease check above needed it.
+
     if codex_native_process_alive_for_state_dir(state_dir):
         _logger.info(
             "Codex state-db backfill lease in %s is held by a live app-server; leaving it",
@@ -2880,6 +2887,22 @@ class CodexNativeAppServer:
             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
             app_server_command=self.app_server_command,
         )
+        if effective_model:
+            launch_catalog = await asyncio.to_thread(
+                write_launch_model_catalog,
+                self.codex_home,
+                effective_model,
+                command=[
+                    *(self.app_server_command or (self.codex_path,)),
+                    *(arg for override in self.config_overrides for arg in ("-c", override)),
+                ],
+                env=self.env,
+                cwd=self.cwd,
+            )
+            if launch_catalog is not None:
+                self.config_overrides.append(
+                    f"model_catalog_json={json.dumps(str(launch_catalog))}"
+                )
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
                 f"Codex CLI {_format_codex_version(codex_version)} is older than "
