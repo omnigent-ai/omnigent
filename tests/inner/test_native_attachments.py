@@ -557,6 +557,14 @@ def test_workspace_attachment_refuses_symlinked_omnigent_dir(tmp_path: Path) -> 
     assert list(elsewhere.iterdir()) == []
 
 
+def test_workspace_attachment_does_not_recreate_a_removed_workspace(tmp_path: Path) -> None:
+    """A session whose workspace was deleted keeps its upload inline."""
+    workspace = tmp_path / "removed-worktree"
+
+    assert materialize_workspace_attachment("export.csv", b"data", workspace) is None
+    assert not workspace.exists()
+
+
 @pytest.mark.skipif(os.name == "nt" or not hasattr(os, "link"), reason="POSIX hardlinks")
 @pytest.mark.parametrize("mode", [0o755, 0o644])
 @pytest.mark.parametrize(

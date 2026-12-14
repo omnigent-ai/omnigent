@@ -357,6 +357,9 @@ def materialize_workspace_attachment(
     :returns: Path to the written file under :data:`WORKSPACE_ATTACHMENT_DIR`,
         or ``None`` when it could not be written.
     """
+    if not workspace.is_dir():
+        # Creating the uploads folder would bring back a workspace that was removed.
+        return None
     # Named by content when unnamed, so replaying history reuses the same file.
     default = f"attachment_{hashlib.sha256(raw_bytes).hexdigest()[:12]}.txt"
     # A dot-named upload would be masked by sandboxes that hide nested dotfiles.
