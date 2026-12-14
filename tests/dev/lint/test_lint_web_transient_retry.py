@@ -92,6 +92,14 @@ def test_a_failed_analysis_is_reported_alone(
     assert message.startswith("web_transient_retry.mjs:1: " + reason)
 
 
+def test_an_unreadable_source_is_reported_alone(tmp_path: Path) -> None:
+    source = tmp_path / "web/src/feature/example.ts"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"\xff\xfe not utf-8")
+    [message] = lint._check_typescript([str(source)])
+    assert message.startswith(f"web_transient_retry.mjs:1: cannot read {source}")
+
+
 def test_rule_is_registered_and_its_tests_run_in_the_precommit_hook() -> None:
     assert any(rule.name == lint.RULE_NAME for rule in custom_lint.RULES)
     config = yaml.safe_load(Path(".pre-commit-config.yaml").read_text())

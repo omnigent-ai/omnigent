@@ -91,8 +91,10 @@ def find(names: list[str]) -> dict[str, list[tuple[int, str]]]:
     for name in names:
         try:
             source = Path(name).read_text()
-        except (OSError, UnicodeDecodeError):
-            continue
+        except FileNotFoundError:
+            continue  # tracked but deleted in the working tree
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ScanError(f"cannot read {name}: {exc}") from exc
         if any(marker in source for marker in _MARKERS):
             candidates.append(name)
     found: dict[str, list[tuple[int, str]]] = {}

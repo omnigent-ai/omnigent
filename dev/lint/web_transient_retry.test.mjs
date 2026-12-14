@@ -103,6 +103,11 @@ for (const [name, source, expected] of [
     ],
   ],
   [
+    "a client typed through a type-only import",
+    `import type { QueryClient } from "@tanstack/react-query";\nexport function load(client: QueryClient) {\n  return client.fetchQuery({ queryKey, queryFn, retry: false });\n}`,
+    [{ kind: "query", line: 3 }],
+  ],
+  [
     "a mutation that re-sends a write",
     `${QUERY}useMutation({ mutationFn, retry: 3 });\nmutationOptions({ mutationFn, retry: 2 });`,
     [

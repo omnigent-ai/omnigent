@@ -123,5 +123,7 @@
   "web/src/spaces/ui/SpaceTemplatePage.tsx": 1,
   "web/src/spaces/ui/TemplateDraftBanner.tsx": 1,
   "web/src/spaces/ui/spaceQueries.ts": 1,
+  "web/src/store/chatStore.ts": 4,
+  "web/src/store/conversationSnapshot.ts": 1,
   "web/src/storybook/StoryProviders.tsx": 1
 }

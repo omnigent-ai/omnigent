@@ -221,14 +221,17 @@ export function analyzeSource(filename, source) {
   const modules = new Set();
   const imported = new Map();
   const namespaces = new Map();
+  // Any import of TanStack, type-only included: a client typed as QueryClient still calls it.
+  let usesTanstack = false;
   for (const statement of file.statements) {
     if (
       !ts.isImportDeclaration(statement) ||
-      !ts.isStringLiteral(statement.moduleSpecifier) ||
-      statement.importClause?.isTypeOnly
+      !ts.isStringLiteral(statement.moduleSpecifier)
     )
       continue;
     const module = moduleOf(filename, statement.moduleSpecifier.text);
+    if (module === TANSTACK) usesTanstack = true;
+    if (statement.importClause?.isTypeOnly) continue;
     modules.add(module);
     const bindings = statement.importClause?.namedBindings;
     if (bindings && ts.isNamedImports(bindings)) {
@@ -370,7 +373,6 @@ export function analyzeSource(filename, source) {
   }
 
   // TanStack Query options that override retry or retryDelay.
-  const usesTanstack = modules.has(TANSTACK);
   const valueOf = (property) =>
     ts.isPropertyAssignment(property) ? property.initializer : property;
   // retry: false or 0 is a mutation's default: it sends once, so there's nothing to flag.
