@@ -39,7 +39,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from itertools import chain, groupby
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from opentelemetry import metrics as otel_metrics
 from sqlalchemy.exc import SQLAlchemyError
@@ -55,7 +55,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
-from omnigent.factory.board_scan import BoardScan
+from omnigent.factory.board_scan import SYSTEM_ACTOR, BoardScan
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -134,7 +134,7 @@ OUTBOX_LEASE = "factory-notifications"
 LEGACY_DIGEST_CUTOFF = 1796368500
 NO_ROUTER_MAX_AGE_SECONDS = 24 * 3600
 PERSON_UPDATE_SECONDS = 15
-BACKGROUND_DIGEST_SECONDS = 180
+BACKGROUND_DIGEST_SECONDS = 600
 DIGEST_STATES = (
     NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_BATCH_PENDING,
@@ -269,6 +269,46 @@ class _Plan:
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     """The agent sessions that wrote *comments*, in their order."""
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
+
+
+def _agent_authored(event: TicketEvent) -> bool:
+    """Whether an agent session, not a person or the board scanner, wrote *event*."""
+    return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
+
+
+def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
+    """Whether a move to *stage_id* lands before the review stage and not on an end stage."""
+    stages = project_stages(settings)
+    review = review_stage(settings, stages)
+    stage = stages.get(stage_id) if isinstance(stage_id, str) else None
+    if review is None or stage is None or stage.is_complete:
+        return False
+    order = [each.id for each in stages.stages]
+    return order.index(stage.id) <= order.index(review.id)
+
+
+def _routine_agent_event(settings: Mapping[str, Any], ticket: Ticket, event: TicketEvent) -> bool:
+    """Whether an agent's *event* is routine, so the router isn't woken for it.
+
+    Needs-human changes, final updates and moves to a human review or an end stage still
+    wake the router, as does anything this doesn't recognize.
+    """
+    if not _agent_authored(event):
+        return False
+    payload = event.payload
+    if event.kind == "comment":
+        escalates = payload.get("final") is True or payload.get("ask")
+        return not (escalates or payload.get("cleared_needs_human"))
+    changes = payload.get("changes")
+    if event.kind != "updated" or not isinstance(changes, dict):
+        return False
+    if "labels" in changes and (
+        needs_human(changes["labels"] or ()) is not None or needs_human(ticket.labels) is not None
+    ):
+        return False
+    if "stage_id" in changes:
+        return _routine_stage(settings, changes["stage_id"])
+    return True
 
 
 class FactoryNotifications:
@@ -1183,6 +1223,8 @@ class FactoryNotifications:
     # ── Planning, on a worker thread ────────────────────────────────────────
 
     def _plan(self, project: Project, event: TicketEvent) -> _Plan | int:
+        if event.kind == "output" and _agent_authored(event):
+            return NOTIFICATION_SKIPPED
         if event.kind not in ("comment", "updated"):
             return NOTIFICATION_DIGEST_PENDING
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
@@ -1190,7 +1232,14 @@ class FactoryNotifications:
             return NOTIFICATION_SKIPPED
         if event.kind == "comment" and event.actor.session_id is None:
             return self._person_comment(project, ticket, event)
-        return self._review(project, ticket, event)
+        plan = self._review(project, ticket, event)
+        if (
+            isinstance(plan, int)
+            and plan == NOTIFICATION_DIGEST_PENDING
+            and _routine_agent_event(factory_settings(project.config), ticket, event)
+        ):
+            return NOTIFICATION_SKIPPED
+        return plan
 
     def _roles(self, project: Project) -> dict[str, ProjectIdentity]:
         retired = retired_identities(factory_settings(project.config))

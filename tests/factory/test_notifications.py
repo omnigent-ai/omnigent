@@ -34,6 +34,7 @@ from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, normalize_question
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
@@ -1235,7 +1236,8 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
         assert "Retry after reconnect" in board.sent.turns[-1].text
         board.comment(project, ticket, "Budget reached", by=worker)
         await board.worker.run_pass()
-        assert board.states(project, ticket)[-1] == NOTIFICATION_DIGEST_PENDING
+        # A routine agent comment past the relay budget is skipped, not digested.
+        assert board.states(project, ticket)[-1] == NOTIFICATION_SKIPPED
 
 
 @pytest.mark.asyncio
@@ -1293,7 +1295,7 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
     board.comment(project, ticket, "Second opinion: looks fine.", by=also_listed)
     await board.worker.run_pass()
-    assert board.states(project, ticket)[1] == NOTIFICATION_DIGEST_PENDING
+    assert board.states(project, ticket)[1] == NOTIFICATION_SKIPPED
     # The first reviewer's reply goes to the worker, not to the other reviewer, even
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
@@ -2833,6 +2835,186 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
 
 
+_WAKE_START = 1_800_000_001
+FINAL_TEXT = (
+    "The login fix is delivered and ready for the owner to review. The evidence is the "
+    "test run on the linked pull request. No caveats are known, and there are no follow-ups."
+)
+
+
+@dataclass(frozen=True)
+class _WakeRow:
+    """One kind of ticket activity, how it's written, and when the router should hear of it."""
+
+    name: str
+    kind: str
+    act: Callable[[_Board, Project, str, FactoryCaller], object]
+    # "now" for an immediate turn, "window" for the digest once its window closes, or "never".
+    wake: str
+    prepare: Callable[[_Board, Project, str], object] | None = None
+
+
+def _person_moves_to_done(board: _Board, project: Project, ticket: str) -> None:
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="done")
+
+
+_WAKE_ROWS = [
+    _WakeRow(
+        "agent comment",
+        "comment",
+        lambda b, p, t, a: tickets.comment_on_ticket(b.factory, a, t, text="Working on it."),
+        "never",
+    ),
+    _WakeRow(
+        "agent label edit",
+        "updated",
+        lambda b, p, t, a: tickets.update_ticket(
+            b.factory, a, t, add_labels=[{"key": "area", "value": "login"}]
+        ),
+        "never",
+    ),
+    _WakeRow(
+        "agent move to Building",
+        "updated",
+        lambda b, p, t, a: tickets.update_ticket(b.factory, a, t, stage_id="in_progress"),
+        "never",
+    ),
+    _WakeRow(
+        "agent move to Agent review",
+        "updated",
+        lambda b, p, t, a: tickets.update_ticket(b.factory, a, t, stage_id="review"),
+        "never",
+    ),
+    _WakeRow(
+        "agent move to Your review",
+        "updated",
+        lambda b, p, t, a: tickets.update_ticket(b.factory, a, t, stage_id="human_review"),
+        "window",
+    ),
+    _WakeRow(
+        "agent move to done",
+        "updated",
+        lambda b, p, t, a: tickets.update_ticket(b.factory, a, t, stage_id="done"),
+        "window",
+    ),
+    _WakeRow(
+        "person comment",
+        "comment",
+        lambda b, p, t, a: tickets.comment_on_ticket(
+            b.factory, b.person(p), t, text="Can you check this?"
+        ),
+        "now",
+    ),
+    _WakeRow(
+        "needs-human change",
+        "updated",
+        lambda b, p, t, a: tickets.update_ticket(
+            b.factory, a, t, add_labels=[{"key": "needs-human", "value": "Which login?"}]
+        ),
+        "window",
+    ),
+    _WakeRow(
+        "final update",
+        "comment",
+        lambda b, p, t, a: tickets.comment_on_ticket(b.factory, a, t, text=FINAL_TEXT, final=True),
+        "window",
+        prepare=_person_moves_to_done,
+    ),
+    _WakeRow(
+        "scanner stall reminder",
+        "execution",
+        lambda b, p, t, a: b.factory.tickets.append_scan_reminder(
+            b.factory.tickets.get_ticket(p.id, t),
+            event_id=uuid.uuid4().hex,
+            actor=EventActor(user_id=OWNER, agent_id=SYSTEM_ACTOR),
+            text="Stalled: no update for a day.",
+        ),
+        "window",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", _WAKE_ROWS, ids=[row.name for row in _WAKE_ROWS])
+async def test_only_people_needs_human_final_and_escalations_wake_the_router(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, row: _WakeRow
+) -> None:
+    """Agents' routine activity is skipped; people's edits, needs-human changes, final updates,
+    moves to review or done and scanner reminders still wake the router."""
+    clock = [_WAKE_START]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=LEVEL_MANAGE,
+        document={
+            "stages": [
+                {"id": stage_id, "name": stage_id.replace("_", " ").title()}
+                for stage_id in ("open", "in_progress", "review", "human_review", "done")
+            ]
+        },
+        moves={},
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    router = board.lead(project)
+    worker = board.session(project)
+    ticket = board.ticket(project, worker)
+    if row.prepare is not None:
+        row.prepare(board, project, ticket)
+    # Settle the setup's own digest, then act at a point a full window away.
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    row.act(board, project, ticket, board.agent(project, worker))
+
+    await board.worker.run_pass()
+    assert bool(board.sent.turns) is (row.wake == "now")
+    # Less than a full window later, a digest isn't due yet.
+    clock[0] += 300
+    await board.worker.run_pass()
+    assert bool(board.sent.turns) is (row.wake == "now")
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS - 300
+    await board.worker.run_pass()
+    assert bool(board.sent.turns) is (row.wake != "never")
+    if row.wake == "window":
+        assert board.sent.to() == [router]
+    if row.wake == "never":
+        assert board.states(project, ticket, row.kind)[-1] == NOTIFICATION_SKIPPED
+
+
+@pytest.mark.asyncio
+async def test_agent_only_activity_is_skipped_and_a_persons_wake_carries_none_of_it(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Routine agent activity stays on the board; a later person's wake doesn't carry it."""
+    clock = [_WAKE_START]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    board.lead(project)
+    worker = board.session(project)
+    ticket = board.ticket(project, worker)
+    agent = board.agent(project, worker)
+    tickets.comment_on_ticket(board.factory, agent, ticket, text="Working on the login fix.")
+    tickets.update_ticket(
+        board.factory, agent, ticket, add_labels=[{"key": "area", "value": "login"}]
+    )
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, ticket, "comment") == [NOTIFICATION_SKIPPED]
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED]
+
+    board.comment(project, ticket, "Can you check the login flow?")
+    await board.worker.run_pass()
+    texts = [turn.text for turn in board.sent.turns]
+    assert any("Can you check the login flow?" in text for text in texts)
+    assert not any("Working on the login fix." in text for text in texts)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured", [False, True], ids=["lead", "configured-router"])
 async def test_digest_does_not_send_the_router_its_own_edits(
@@ -2850,7 +3032,6 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         board.factory.settings.update(
             project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: role.id}
         )
-    worker = board.session(project)
     clock = [1_800_000_001]
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
@@ -2864,13 +3045,12 @@ async def test_digest_does_not_send_the_router_its_own_edits(
     assert board.sent.turns == []
     assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED]
 
-    # A mixed batch still carries another session's work, without echoing the router.
+    # A mixed batch still carries a person's edit, without echoing the router. Agents'
+    # routine edits are skipped, so they don't make a batch.
     tickets.update_ticket(
         board.factory, board.agent(project, router), ticket, title="Another router edit"
     )
-    tickets.update_ticket(
-        board.factory, board.agent(project, worker), ticket, title="Worker's edit"
-    )
+    tickets.update_ticket(board.factory, board.person(project), ticket, title="Owner's edit")
     clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
     board.sent.refused.add(router)
     await board.worker.run_pass()
@@ -2891,7 +3071,7 @@ async def test_digest_does_not_send_the_router_its_own_edits(
     assert board.sent.to() == [router]
     assert board.sent.turns[0].stable_id == input_id
     assert not board.worker._retry_at
-    assert "Worker's edit" in board.sent.turns[0].text
+    assert "Owner's edit" in board.sent.turns[0].text
     assert "Another router edit" not in board.sent.turns[0].text
     assert board.states(project, ticket, "updated") == [
         NOTIFICATION_SKIPPED,
@@ -2925,7 +3105,14 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
         notification_state=NOTIFICATION_DIGEST_PENDING,
     )
     agent = board.session(project)
-    board.comment(project, ticket, "Background activity", by=agent)
+    board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="execution",
+        actor=EventActor(user_id=OWNER, session_id=agent),
+        payload={"text": "Background activity"},
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
     await board.worker.run_pass()
     assert board.sent.turns == []
     board.share(project, EDITOR, LEVEL_READ)
@@ -2944,9 +3131,9 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
     assert all(turn.session_id == lead for turn in board.sent.turns)
     assert all(len(turn.text.encode()) <= 8192 for turn in board.sent.turns)
     assert all(turn.text.count("Ticket `") <= 32 for turn in board.sent.turns)
-    assert board.states(project, ticket, "comment") == [NOTIFICATION_DIGEST_PENDING]
+    assert board.states(project, ticket, "execution")[-1] == NOTIFICATION_DIGEST_PENDING
     board.sent.turns.clear()
-    clock[0] = 1_800_000_180
+    clock[0] = 1_800_000_600
     await board.worker.run_pass()
     assert board.sent.to() == [lead]
     assert "Background activity" in board.sent.turns[0].text
