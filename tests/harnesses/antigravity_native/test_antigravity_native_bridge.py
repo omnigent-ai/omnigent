@@ -27,6 +27,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     build_antigravity_native_spawn_env,
     build_mcp_config,
     clear_bridge_state,
+    clear_recorded_agy_workspace_trust,
     ensure_agy_feedback_survey_disabled,
     ensure_agy_onboarding_complete,
     inject_user_message_via_tui,
@@ -1018,7 +1019,7 @@ def test_inject_user_message_via_tui_status_line_pane_delivers_without_readiness
     [
         "> {draft}\nesc to cancel",
         "> {draft}\n  Press up to edit queued messages ... Gemini 4 Neon · high",
-        "⣾  Generating...\n> {draft}\n  Hindsight",
+        "⣾  Generating...\n" + "─" * 60 + "\n> {draft}\n" + "─" * 60 + "\n  Hindsight",
     ],
     ids=["active-footer", "queued-footer", "activity-row-under-status-line"],
 )
@@ -1292,6 +1293,51 @@ def test_inject_user_message_via_tui_raises_when_turn_never_starts(
 _AGY_TRUST_MENU_PANE = (
     "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n"
 )
+# The menu framed by agy's rules, which gives it the shape of a prompt box.
+_AGY_BOXED_TRUST_MENU_PANE = f"{'─' * 60}\n{_AGY_TRUST_MENU_PANE}{'─' * 60}\n"
+_AGY_IDLE_COMPOSER_PANE = f"{'─' * 60}\n>\n{'─' * 60}\n? for shortcuts"
+_AGY_SOCKET = "/tmp/ex/tmux.sock"
+
+
+class _FakeAgyPane:
+    """
+    tmux stand-in for one agy pane: serves ``screen`` and records keys typed into it.
+
+    :param screen: Text ``capture-pane`` returns.
+    :param workspace: ``pane_current_path`` tmux reports.
+    :param pane_pid: ``pane_pid`` tmux reports; a relaunched agy gets a new one.
+    """
+
+    def __init__(self, screen: str, *, workspace: str, pane_pid: str = "4242") -> None:
+        self.screen = screen
+        self.workspace = workspace
+        self.pane_pid = pane_pid
+        self.typed: list[list[str]] = []
+
+    def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Answer tmux queries; record every other command, which would type into agy."""
+        del kwargs
+        stdout = ""
+        if "capture-pane" in cmd:
+            stdout = self.screen
+        elif "display-message" in cmd:
+            stdout = f"{self.pane_pid}\t{self.workspace}\n"
+        elif "has-session" not in cmd:
+            self.typed.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+
+@pytest.fixture
+def agy_pane(monkeypatch: pytest.MonkeyPatch) -> _FakeAgyPane:
+    """
+    Route tmux through one fake agy pane showing an idle composer.
+
+    :param monkeypatch: pytest monkeypatch fixture.
+    :returns: The pane; tests set its screen and workspace.
+    """
+    pane = _FakeAgyPane(_AGY_IDLE_COMPOSER_PANE, workspace="/work/repo")
+    monkeypatch.setattr("subprocess.run", pane.run)
+    return pane
 
 
 def test_agy_trust_prompt_needs_the_menu_without_a_composer_footer() -> None:
@@ -1302,42 +1348,46 @@ def test_agy_trust_prompt_needs_the_menu_without_a_composer_footer() -> None:
     assert not _mod._agy_trust_prompt_shown("> hi\n? for shortcuts")
 
 
+@pytest.mark.parametrize(
+    "menu_pane",
+    [_AGY_BOXED_TRUST_MENU_PANE, "⣾  Generating...\n" + _AGY_BOXED_TRUST_MENU_PANE],
+    ids=["boxed", "boxed-under-stale-activity-row"],
+)
+def test_agy_trust_menu_boxed_like_a_composer_is_still_the_menu(menu_pane: str) -> None:
+    """Rules around the menu, or a leftover activity row above it, never make it a composer."""
+    assert _mod._agy_trust_prompt_shown(menu_pane)
+    assert not _mod._agy_composer_ready(menu_pane)
+
+
+@pytest.mark.parametrize("menu_pane", [_AGY_TRUST_MENU_PANE, _AGY_BOXED_TRUST_MENU_PANE])
 @pytest.mark.parametrize("timeout_s", [0.0, 5.0])
 def test_inject_user_message_via_tui_stops_at_workspace_trust_menu(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
     _fast_tmux_timeouts: None,
     timeout_s: float,
+    menu_pane: str,
 ) -> None:
     """
     agy's trust menu fails at once, naming the workspace, with nothing typed into it.
 
     A zero budget reaches the paste-time check; a positive one must not wait out
-    the readiness budget on a screen that never draws a footer.
+    the readiness budget on a screen that never draws a footer. The bridge notes the
+    menu so the user's own answer can be recorded later.
     """
     bridge_dir = tmp_path / "bridge"
-    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
-    sent: list[list[str]] = []
-
-    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        """Show the trust menu; record any command that would type into the pane."""
-        del kwargs
-        if "has-session" in cmd:
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-        if "capture-pane" in cmd:
-            return SimpleNamespace(returncode=0, stdout=_AGY_TRUST_MENU_PANE, stderr="")
-        if "display-message" in cmd:
-            return SimpleNamespace(returncode=0, stdout="/work/repo\n", stderr="")
-        sent.append(cmd)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = menu_pane
     started = time.monotonic()
     with pytest.raises(RuntimeError, match="agy is asking whether to trust /work/repo") as raised:
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=timeout_s)
     assert time.monotonic() - started < 2.0
     assert "Yes, I trust this folder" in str(raised.value)
-    assert sent == []
+    assert agy_pane.typed == []
+    assert json.loads((bridge_dir / "trust_pending.json").read_text(encoding="utf-8")) == {
+        "pane_pid": "4242",
+        "workspace": "/work/repo",
+    }
 
 
 def test_inject_user_message_via_tui_rejects_empty_content(tmp_path: Path) -> None:
@@ -1682,6 +1732,53 @@ def test_agy_turn_running_ignores_chat_text_mentioning_activity(chat_line: str) 
     pane = f"{chat_line}\n{sep}\n>\n{sep}\n  Hindsight"
     assert not _mod._agy_turn_running(pane)
     assert _mod._agy_composer_ready(pane)
+
+
+@pytest.mark.parametrize(
+    ("rows_above_composer", "footer"),
+    [
+        ("  • Generating...", "? for shortcuts"),
+        ("  │ Generating...", "? for shortcuts"),
+        ("      Generating...", "? for shortcuts"),
+        ("⣽ Running command... 3s", "? for shortcuts"),
+        ("• Running command... npm test", "  Hindsight"),
+        ("│ Sending to agent...", "  Hindsight"),
+        ("Generating...\n  wrote _site/index.html", "  Hindsight"),
+        ("⣽ Running command... 3s\nDone.\nAll 12 tests passed.\nSee the log.", "  Hindsight"),
+    ],
+    ids=[
+        "bullet-generating-idle",
+        "gutter-generating-idle",
+        "indented-generating-idle",
+        "spinner-row-idle",
+        "bullet-running-command",
+        "gutter-sending-to-agent",
+        "generating-not-directly-above",
+        "spinner-row-far-above",
+    ],
+)
+def test_agy_turn_running_ignores_stale_activity_rows(
+    rows_above_composer: str, footer: str
+) -> None:
+    """Leftover activity text is not a running turn.
+
+    The idle footer always wins. Without it, only agy's own row shapes just above
+    the prompt box count, so idle turns still get a verified Enter.
+    """
+    sep = "─" * 60
+    pane = f"{rows_above_composer}\n{sep}\n>\n{sep}\n{footer}"
+    assert not _mod._agy_turn_running(pane)
+
+
+@pytest.mark.parametrize(
+    "activity_row",
+    ["⣽ Running command... 3s", "Generating...", "  ⎿  Sending to agent..."],
+)
+def test_agy_turn_running_reads_agy_activity_rows_above_the_composer(activity_row: str) -> None:
+    """agy's activity row right above the composer shows a turn whose footer is hidden."""
+    sep = "─" * 60
+    pane = f"> fix the tests\n{activity_row}\n{sep}\n>\n{sep}\n  Hindsight"
+    assert _mod._agy_turn_running(pane)
 
 
 def test_draft_in_input_region_keeps_prompt_text_with_status_words() -> None:
@@ -2250,10 +2347,10 @@ def agy_trust_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _record_agy_trust(bridge_dir: Path, workspace: Path) -> None:
     """
-    Simulate agy appending *workspace* after the user answers its trust menu.
+    Simulate a write of *workspace* into agy's isolated ``trustedWorkspaces``.
 
-    :param bridge_dir: Session whose isolated settings agy updates.
-    :param workspace: Folder the user trusted, written as given (unresolved).
+    :param bridge_dir: Session whose isolated settings are updated.
+    :param workspace: Folder written as given (unresolved).
     """
     settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     data = json.loads(settings.read_text(encoding="utf-8"))
@@ -2272,76 +2369,196 @@ def _trusted_workspaces(bridge_dir: Path) -> list[object]:
     return json.loads(settings.read_text(encoding="utf-8")).get("trustedWorkspaces", [])
 
 
-def test_seed_inherits_trust_recorded_by_a_sibling_session(
-    agy_trust_root: Path, tmp_path: Path
+def _show_agy_trust_menu(bridge_dir: Path, agy_pane: _FakeAgyPane, workspace: Path) -> None:
+    """
+    Let the bridge's readiness check see agy's trust menu for *workspace*.
+
+    :param bridge_dir: Session whose pane shows the menu.
+    :param agy_pane: Fake pane installed as ``subprocess.run``.
+    :param workspace: Folder the pane runs in.
+    """
+    agy_pane.workspace = str(workspace)
+    agy_pane.screen = _AGY_TRUST_MENU_PANE
+    with pytest.raises(RuntimeError, match="asking whether to trust"):
+        _mod._wait_for_agy_prompt_ready(bridge_dir, _AGY_SOCKET, "main", timeout_s=0.5)
+
+
+def _check_agy_ready(bridge_dir: Path, agy_pane: _FakeAgyPane) -> None:
+    """
+    Run the bridge's readiness check against an idle composer.
+
+    :param bridge_dir: Session whose pane is checked.
+    :param agy_pane: Fake pane installed as ``subprocess.run``.
+    """
+    agy_pane.screen = _AGY_IDLE_COMPOSER_PANE
+    _mod._wait_for_agy_prompt_ready(bridge_dir, _AGY_SOCKET, "main", timeout_s=0.5)
+
+
+def _answer_agy_trust_menu(bridge_dir: Path, agy_pane: _FakeAgyPane, workspace: Path) -> None:
+    """
+    Show agy's trust menu to the bridge, then answer "Yes" in the terminal as the user.
+
+    :param bridge_dir: Session whose pane shows the menu.
+    :param agy_pane: Fake pane installed as ``subprocess.run``.
+    :param workspace: Folder the pane runs in; agy records it as given.
+    """
+    _show_agy_trust_menu(bridge_dir, agy_pane, workspace)
+    _record_agy_trust(bridge_dir, workspace)
+    _check_agy_ready(bridge_dir, agy_pane)
+
+
+def test_trust_answered_at_agy_menu_carries_to_later_sessions(
+    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane
 ) -> None:
-    """A folder trusted in one session is pre-trusted in the next, via its resolved path."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    link = tmp_path / "repo-link"
-    link.symlink_to(repo)
-    sibling = prepare_bridge_dir("bridge_sibling")
-    seed_isolated_agy_home(sibling)
-    _record_agy_trust(sibling, link)
-
-    later = prepare_bridge_dir("bridge_later")
-    seed_isolated_agy_home(later)
-
-    assert _trusted_workspaces(later) == [str(repo.resolve())]
-
-
-def test_recorded_trust_outlives_the_session_that_recorded_it(
-    agy_trust_root: Path, tmp_path: Path
-) -> None:
-    """The host record keeps a decision after its session directory is deleted."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    sibling = prepare_bridge_dir("bridge_sibling")
-    seed_isolated_agy_home(sibling)
-    _record_agy_trust(sibling, repo)
-    # Any launch harvests the decisions of the sessions on this host.
-    seed_isolated_agy_home(prepare_bridge_dir("bridge_harvester"))
-    shutil.rmtree(sibling)
-
-    later = prepare_bridge_dir("bridge_later")
-    seed_isolated_agy_home(later)
-
-    assert _trusted_workspaces(later) == [str(repo.resolve())]
-    record = json.loads((agy_trust_root / "trusted_workspaces.json").read_text(encoding="utf-8"))
-    assert record == {"trustedWorkspaces": [str(repo.resolve())]}
-
-
-def test_relaunch_keeps_the_decisions_its_own_session_recorded(
-    agy_trust_root: Path, tmp_path: Path
-) -> None:
-    """A relaunch of the same bridge harvests its own decisions before the next session."""
+    """The user's answer at a menu the bridge saw is recorded and outlives its session."""
     repo = tmp_path / "repo"
     repo.mkdir()
     session = prepare_bridge_dir("bridge_session")
     seed_isolated_agy_home(session)
-    _record_agy_trust(session, repo)
 
-    seed_isolated_agy_home(session)
-    other = prepare_bridge_dir("bridge_other")
-    seed_isolated_agy_home(other)
+    _answer_agy_trust_menu(session, agy_pane, repo)
+    assert not (session / "trust_pending.json").exists()
+    shutil.rmtree(session)
+    later = prepare_bridge_dir("bridge_later")
+    seed_isolated_agy_home(later)
 
-    assert _trusted_workspaces(session) == [str(repo.resolve())]
-    assert _trusted_workspaces(other) == [str(repo.resolve())]
+    assert _trusted_workspaces(later) == [str(repo)]
+    assert agy_pane.typed == []
 
 
-def test_seed_merges_real_and_sibling_trust_without_duplicates(
-    agy_trust_root: Path, tmp_path: Path
+@pytest.mark.parametrize(
+    "fault", ["no_menu_seen", "menu_seen_in_an_earlier_agy", "note_writable_by_others"]
+)
+def test_trust_written_without_an_observed_answer_is_never_recorded(
+    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane, fault: str
 ) -> None:
-    """Real-settings and sibling entries follow the isolated list, and no entry repeats."""
+    """
+    Trust reaching agy's settings any other way never becomes a host-wide decision.
+
+    For example an older Omnigent pre-trusting the launch directory, or a relaunched
+    agy (a new pane process) whose menu the bridge never saw.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    session = prepare_bridge_dir("bridge_session")
+    seed_isolated_agy_home(session)
+    agy_pane.workspace = str(repo)
+    if fault != "no_menu_seen":
+        _show_agy_trust_menu(session, agy_pane, repo)
+    if fault == "menu_seen_in_an_earlier_agy":
+        agy_pane.pane_pid = "5151"
+    elif fault == "note_writable_by_others":
+        os.chmod(session / "trust_pending.json", 0o666)
+
+    _record_agy_trust(session, repo)
+    _check_agy_ready(session, agy_pane)
+    later = prepare_bridge_dir("bridge_later")
+    seed_isolated_agy_home(later)
+
+    assert _trusted_workspaces(later) == []
+    assert not _mod.host_trust_record_path().exists()
+    assert not (session / "trust_pending.json").exists()
+
+
+def test_recorded_trust_keeps_the_path_agy_wrote(
+    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane
+) -> None:
+    """A symlinked workspace stays the link: resolving it would move trust with the link."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    link = tmp_path / "repo-link"
+    link.symlink_to(repo)
+    session = prepare_bridge_dir("bridge_session")
+    seed_isolated_agy_home(session)
+
+    _answer_agy_trust_menu(session, agy_pane, link)
+    later = prepare_bridge_dir("bridge_later")
+    seed_isolated_agy_home(later)
+
+    assert _trusted_workspaces(later) == [str(link)]
+    record = json.loads(_mod.host_trust_record_path().read_text(encoding="utf-8"))
+    assert record == {"trustedWorkspaces": [str(link)]}
+
+
+def test_clearing_recorded_trust_stops_new_sessions_inheriting_it(
+    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane
+) -> None:
+    """After a clear no new session inherits the folder, and seeded copies are not re-recorded."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    session = prepare_bridge_dir("bridge_session")
+    seed_isolated_agy_home(session)
+    _answer_agy_trust_menu(session, agy_pane, repo)
+    inherited = prepare_bridge_dir("bridge_inherited")
+    seed_isolated_agy_home(inherited)
+    assert _trusted_workspaces(inherited) == [str(repo)]
+
+    clear_recorded_agy_workspace_trust()
+    _check_agy_ready(inherited, agy_pane)
+    seed_isolated_agy_home(session)
+    seed_isolated_agy_home(inherited)
+    later = prepare_bridge_dir("bridge_later")
+    seed_isolated_agy_home(later)
+
+    assert _trusted_workspaces(later) == []
+    assert not _mod.host_trust_record_path().exists()
+    clear_recorded_agy_workspace_trust()
+
+
+def test_concurrent_trust_records_and_seeds_keep_every_answer(
+    agy_trust_root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Racing recorders lose no answer, and racing seeds never read a torn record."""
+    caplog.set_level(logging.WARNING, logger=_mod.__name__)
+    answers_per_thread = 15
+    failures: list[BaseException] = []
+
+    def _record_answers(name: str) -> None:
+        try:
+            for index in range(answers_per_thread):
+                _mod._add_to_host_trust_record(f"/work/{name}-{index}")
+        except BaseException as exc:
+            failures.append(exc)
+
+    def _seed_sessions(name: str) -> None:
+        try:
+            for index in range(answers_per_thread):
+                seed_isolated_agy_home(prepare_bridge_dir(f"bridge_{name}_{index}"))
+        except BaseException as exc:
+            failures.append(exc)
+
+    threads = [
+        threading.Thread(target=_record_answers, args=("a",)),
+        threading.Thread(target=_record_answers, args=("b",)),
+        threading.Thread(target=_seed_sessions, args=("seed_a",)),
+        threading.Thread(target=_seed_sessions, args=("seed_b",)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert failures == []
+    record = json.loads(_mod.host_trust_record_path().read_text(encoding="utf-8"))
+    expected = {f"/work/{name}-{index}" for name in "ab" for index in range(answers_per_thread)}
+    assert sorted(record["trustedWorkspaces"]) == sorted(expected)
+    assert [entry.name for entry in agy_trust_root.glob("trusted_workspaces.json.*")] == []
+    assert caplog.records == []
+
+
+def test_seed_merges_real_and_recorded_trust_without_duplicates(
+    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane
+) -> None:
+    """Real-settings and recorded entries follow the isolated list, and no entry repeats."""
     real_settings = tmp_path / "real-home" / ".gemini" / "antigravity-cli" / "settings.json"
     real_settings.parent.mkdir(parents=True)
     real_payload = {"theme": "dark", "trustedWorkspaces": ["/real/repo", "/shared"]}
     real_settings.write_text(json.dumps(real_payload), encoding="utf-8")
     repo = tmp_path / "repo"
     repo.mkdir()
-    sibling = prepare_bridge_dir("bridge_sibling")
-    seed_isolated_agy_home(sibling)
-    _record_agy_trust(sibling, repo)
+    session = prepare_bridge_dir("bridge_session")
+    seed_isolated_agy_home(session)
+    _answer_agy_trust_menu(session, agy_pane, repo)
 
     later = prepare_bridge_dir("bridge_later")
     later_settings = agy_gemini_dir(later) / "antigravity-cli" / "settings.json"
@@ -2354,116 +2571,63 @@ def test_seed_merges_real_and_sibling_trust_without_duplicates(
 
     isolated = json.loads(later_settings.read_text(encoding="utf-8"))
     assert isolated["model"] == "session-pick"
-    assert isolated["trustedWorkspaces"] == [
-        "/shared",
-        "/existing",
-        "/real/repo",
-        str(repo.resolve()),
-    ]
+    assert isolated["trustedWorkspaces"] == ["/shared", "/existing", "/real/repo", str(repo)]
     assert json.loads(real_settings.read_text(encoding="utf-8")) == real_payload
 
 
-def test_sibling_without_a_trust_baseline_contributes_no_trust(
-    agy_trust_root: Path, tmp_path: Path
+def test_broad_trust_is_honored_only_from_the_users_agy_settings(
+    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane
 ) -> None:
-    """Sessions from before the baseline may hold trust the old seeder pre-granted."""
-    launch_cwd = tmp_path / "launch-cwd"
-    launch_cwd.mkdir()
-    legacy = prepare_bridge_dir("bridge_legacy")
-    legacy_settings = agy_gemini_dir(legacy) / "antigravity-cli" / "settings.json"
-    legacy_settings.parent.mkdir(parents=True)
-    legacy_settings.write_text(
-        json.dumps({"trustedWorkspaces": [str(launch_cwd)]}), encoding="utf-8"
-    )
+    """``/`` and the home dir come only from agy's own settings, never the record or a menu."""
+    home = tmp_path / "real-home"
+    real_settings = home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(json.dumps({"trustedWorkspaces": ["/", str(home)]}), encoding="utf-8")
+    agy_trust_root.mkdir()
+    record_path = _mod.host_trust_record_path()
+    record = {"trustedWorkspaces": ["/", f"{home}/", "relative/repo", 7, "/work/repo"]}
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    os.chmod(record_path, 0o600)
+    session = prepare_bridge_dir("bridge_session")
 
-    seed_isolated_agy_home(prepare_bridge_dir("bridge_harvester"))
-    later = prepare_bridge_dir("bridge_later")
-    seed_isolated_agy_home(later)
+    seed_isolated_agy_home(session)
+    assert _trusted_workspaces(session) == ["/", str(home), "/work/repo"]
 
-    assert _trusted_workspaces(later) == []
-    assert not (agy_trust_root / "trusted_workspaces.json").exists()
-
-    # Re-seeding adopts the legacy list as the baseline, so only later answers count.
-    seed_isolated_agy_home(legacy)
-    user_repo = tmp_path / "user-repo"
-    user_repo.mkdir()
-    _record_agy_trust(legacy, user_repo)
-    after = prepare_bridge_dir("bridge_after")
-    seed_isolated_agy_home(after)
-
-    assert _trusted_workspaces(after) == [str(user_repo.resolve())]
+    _answer_agy_trust_menu(session, agy_pane, home)
+    assert json.loads(record_path.read_text(encoding="utf-8")) == record
 
 
-@pytest.mark.parametrize(
-    "fault", ["settings_not_json", "baseline_not_json", "baseline_not_object", "trust_not_list"]
-)
-def test_seed_skips_sibling_with_unusable_trust_files(
-    agy_trust_root: Path, tmp_path: Path, fault: str
+@pytest.mark.parametrize("fault", ["malformed", "writable_by_others", "symlink"])
+def test_unusable_host_record_is_ignored_and_left_untouched(
+    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane, fault: str
 ) -> None:
-    """A malformed sibling contributes nothing, and a healthy sibling still does."""
-    good_repo = tmp_path / "good"
-    good_repo.mkdir()
-    bad_repo = tmp_path / "bad"
-    bad_repo.mkdir()
-    healthy = prepare_bridge_dir("bridge_healthy")
-    seed_isolated_agy_home(healthy)
-    _record_agy_trust(healthy, good_repo)
-    faulty = prepare_bridge_dir("bridge_faulty")
-    seed_isolated_agy_home(faulty)
-    _record_agy_trust(faulty, bad_repo)
-    faulty_settings = agy_gemini_dir(faulty) / "antigravity-cli" / "settings.json"
-    faulty_baseline = faulty / _mod._TRUST_BASELINE_FILE
-    if fault == "settings_not_json":
-        faulty_settings.write_text("{not json", encoding="utf-8")
-    elif fault == "baseline_not_json":
-        faulty_baseline.write_text("{", encoding="utf-8")
-    elif fault == "baseline_not_object":
-        faulty_baseline.write_text("[]", encoding="utf-8")
+    """An unusable record adds no trust and is never overwritten; real settings still apply."""
+    real_settings = tmp_path / "real-home" / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(json.dumps({"trustedWorkspaces": ["/real/repo"]}), encoding="utf-8")
+    agy_trust_root.mkdir()
+    record_path = _mod.host_trust_record_path()
+    planted = json.dumps({"trustedWorkspaces": ["/planted"]})
+    if fault == "malformed":
+        record_path.write_text("{corrupt", encoding="utf-8")
+    elif fault == "writable_by_others":
+        record_path.write_text(planted, encoding="utf-8")
+        os.chmod(record_path, 0o666)
     else:
-        faulty_settings.write_text(json.dumps({"trustedWorkspaces": str(bad_repo)}))
-
-    later = prepare_bridge_dir("bridge_later")
-    seed_isolated_agy_home(later)
-
-    assert _trusted_workspaces(later) == [str(good_repo.resolve())]
-
-
-def test_seed_ignores_relative_and_non_string_trust_entries(
-    agy_trust_root: Path, tmp_path: Path
-) -> None:
-    """Only absolute string paths are harvested; other entries are dropped, not copied."""
+        target = tmp_path / "planted.json"
+        target.write_text(planted, encoding="utf-8")
+        record_path.symlink_to(target)
+    original = record_path.read_bytes()
     repo = tmp_path / "repo"
     repo.mkdir()
-    sibling = prepare_bridge_dir("bridge_sibling")
-    seed_isolated_agy_home(sibling)
-    sibling_settings = agy_gemini_dir(sibling) / "antigravity-cli" / "settings.json"
-    sibling_settings.write_text(
-        json.dumps({"trustedWorkspaces": ["relative/repo", 7, None, str(repo)]}),
-        encoding="utf-8",
-    )
+    session = prepare_bridge_dir("bridge_session")
 
-    later = prepare_bridge_dir("bridge_later")
-    seed_isolated_agy_home(later)
+    seed_isolated_agy_home(session)
+    _answer_agy_trust_menu(session, agy_pane, repo)
 
-    assert _trusted_workspaces(later) == [str(repo.resolve())]
-
-
-def test_malformed_host_record_is_left_untouched(agy_trust_root: Path, tmp_path: Path) -> None:
-    """A corrupt host record is never overwritten; the session still inherits in memory."""
-    agy_trust_root.mkdir(parents=True)
-    host_record = agy_trust_root / "trusted_workspaces.json"
-    host_record.write_text("{corrupt", encoding="utf-8")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    sibling = prepare_bridge_dir("bridge_sibling")
-    seed_isolated_agy_home(sibling)
-    _record_agy_trust(sibling, repo)
-
-    later = prepare_bridge_dir("bridge_later")
-    seed_isolated_agy_home(later)
-
-    assert _trusted_workspaces(later) == [str(repo.resolve())]
-    assert host_record.read_text(encoding="utf-8") == "{corrupt"
+    assert _trusted_workspaces(session) == ["/real/repo", str(repo)]
+    assert record_path.is_symlink() == (fault == "symlink")
+    assert record_path.read_bytes() == original
 
 
 @pytest.mark.parametrize("fault", ["read", "replace"])
@@ -2497,7 +2661,7 @@ def test_relay_permissions_preserve_settings_and_remove_temporary_files_after_io
 
 
 @pytest.mark.parametrize("escaped_parent", ["gemini", "cli"])
-def test_relay_permissions_leave_settings_outside_the_bridge_unchanged(
+def test_settings_seeders_leave_settings_outside_the_bridge_unchanged(
     tmp_path: Path, escaped_parent: str
 ) -> None:
     bridge_dir = tmp_path / "bridge"
@@ -2512,8 +2676,13 @@ def test_relay_permissions_leave_settings_outside_the_bridge_unchanged(
     linked = gemini_dir if escaped_parent == "gemini" else gemini_dir / "antigravity-cli"
     linked.parent.mkdir(parents=True)
     linked.symlink_to(outside, target_is_directory=True)
+    real_home = tmp_path / "real-home"
+    real_settings = real_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(json.dumps({"trustedWorkspaces": ["/real/repo"]}), encoding="utf-8")
 
     _mod._seed_isolated_agy_mcp_permissions(bridge_dir)
+    _mod._seed_isolated_agy_trusted_workspaces(bridge_dir, real_home)
 
     assert settings.read_bytes() == original
     assert list(settings.parent.iterdir()) == [settings]
@@ -3295,7 +3464,7 @@ def test_send_interaction_keys_via_tui_sends_one_send_keys_invocation(
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         captured.append(cmd)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -3319,7 +3488,7 @@ def test_send_interaction_keys_via_tui_reject_sequence(
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         captured.append(cmd)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -3330,6 +3499,21 @@ def test_send_interaction_keys_via_tui_reject_sequence(
     assert captured == [
         ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "4", "Enter"]
     ]
+
+
+@pytest.mark.parametrize("menu_pane", [_AGY_TRUST_MENU_PANE, _AGY_BOXED_TRUST_MENU_PANE])
+def test_send_interaction_keys_via_tui_refuses_at_workspace_trust_menu(
+    tmp_path: Path, agy_pane: _FakeAgyPane, menu_pane: str
+) -> None:
+    """An approval's ``1`` + Enter would answer agy's trust menu "Yes", so nothing is sent."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = menu_pane
+
+    with pytest.raises(RuntimeError, match="agy is asking whether to trust /work/repo"):
+        send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
+
+    assert agy_pane.typed == []
 
 
 def test_send_interaction_keys_via_tui_raises_without_target(tmp_path: Path) -> None:

@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from filelock import FileLock
+
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -636,8 +638,8 @@ def seed_isolated_agy_home(
     lifecycle hooks (``config/hooks.json``), and onboarding/migration state
     (NEVER moving or modifying the real files) into
     ``<bridge_dir>/agy-home/.gemini``. Workspace trust the user already granted
-    (real settings, host record, sibling sessions) is merged into the isolated
-    ``trustedWorkspaces`` so agy does not ask again.
+    (real settings, and answers recorded at agy's trust menu in earlier sessions) is
+    merged into the isolated ``trustedWorkspaces`` so agy does not ask again.
     The runner keeps agy's real ``HOME`` intact and passes this directory through
     ``--gemini_dir``; on macOS that is required because agy uses keyring-backed
     auth that is not portable to a relocated ``HOME``. The ``mcp_config.json``
@@ -755,15 +757,15 @@ def _load_isolated_agy_settings(bridge_dir: Path) -> tuple[Path, dict[str, objec
     return settings_path, data
 
 
-def _write_isolated_agy_settings(settings_path: Path, data: dict[str, object]) -> None:
-    """Atomically replace the isolated ``settings.json`` (mode 0600) with *data*.
+def _write_private_json(path: Path, data: dict[str, object]) -> None:
+    """Atomically replace *path* (mode 0600) with *data* through a unique temp file.
 
-    :param settings_path: Path returned by :func:`_load_isolated_agy_settings`.
-    :param data: The settings object to write.
+    :param path: JSON file to write, e.g. the isolated ``settings.json``.
+    :param data: The object to write.
     :raises OSError: When the write or replace fails; no temp file is left behind.
     """
-    settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2, sort_keys=True)
@@ -771,7 +773,7 @@ def _write_isolated_agy_settings(settings_path: Path, data: dict[str, object]) -
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, settings_path)
+        os.replace(tmp_name, path)
     finally:
         with contextlib.suppress(OSError):
             if os.path.exists(tmp_name):
@@ -795,7 +797,7 @@ def _strip_isolated_agy_status_line(bridge_dir: Path) -> None:
         return
     del data[_AGY_STATUS_LINE_SETTING]
     try:
-        _write_isolated_agy_settings(settings_path, data)
+        _write_private_json(settings_path, data)
     except OSError:
         _logger.warning(
             "Could not remove statusLine from agy settings.json at %s",
@@ -848,7 +850,7 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
     data["permissions"] = perms
 
     try:
-        _write_isolated_agy_settings(settings_path, data)
+        _write_private_json(settings_path, data)
     except OSError:
         _logger.warning(
             "Could not write agy settings.json at %s to allow Omnigent MCP tools",
@@ -857,23 +859,49 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
         )
 
 
-# Workspace trust the user granted in agy, kept at the bridge root so it outlives the
-# session that recorded it. Only _seed_isolated_agy_trusted_workspaces writes it.
+# Workspace-trust answers the user gave at agy's trust menu, kept at the bridge root so
+# they outlive the session. Clear them with clear_recorded_agy_workspace_trust().
 _HOST_TRUST_FILE = "trusted_workspaces.json"
-# Snapshot of a bridge's trusted workspaces taken before agy first runs. Entries agy adds
-# after it are decisions the user made in that session.
-_TRUST_BASELINE_FILE = "trust_baseline.json"
+# Per-bridge note that agy's trust menu was seen for a workspace in a given tmux pane.
+_TRUST_PENDING_FILE = "trust_pending.json"
 _TRUSTED_WORKSPACES_KEY = "trustedWorkspaces"
+# Bound on waiting for another process's host-record update.
+_HOST_TRUST_LOCK_TIMEOUT_S = 5.0
 
 
-def _isolated_agy_settings_path(bridge_dir: Path) -> Path:
+def host_trust_record_path() -> Path:
     """
-    Return the isolated agy ``settings.json`` for a bridge.
+    Return the host record of agy workspace trust the user granted in Omnigent sessions.
 
-    :param bridge_dir: Native Antigravity bridge directory.
-    :returns: Path of the settings file under the bridge-owned ``--gemini_dir``.
+    :returns: ``<data dir>/antigravity-native/trusted_workspaces.json``, e.g.
+        ``Path("~/.omnigent/antigravity-native/trusted_workspaces.json")``.
     """
-    return agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    return bridge_root() / _HOST_TRUST_FILE
+
+
+def clear_recorded_agy_workspace_trust() -> None:
+    """
+    Forget every agy workspace-trust answer recorded on this host.
+
+    Deletes :func:`host_trust_record_path`. The record does not follow agy: removing a
+    folder from agy's own ``trustedWorkspaces`` leaves it here, and sessions already
+    seeded keep their copy, so clear the record to make new sessions ask again.
+
+    :raises OSError: When the record cannot be locked or removed.
+    """
+    with _host_trust_record_lock(), contextlib.suppress(FileNotFoundError):
+        host_trust_record_path().unlink()
+
+
+def _host_trust_record_lock() -> FileLock:
+    """Return the cross-process lock serializing host-record updates."""
+    lock_dir = bridge_root() / ".locks"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return FileLock(
+        str(lock_dir / f"{_HOST_TRUST_FILE}.lock"),
+        mode=0o600,
+        timeout=_HOST_TRUST_LOCK_TIMEOUT_S,
+    )
 
 
 def _read_json_object(path: Path) -> dict[str, object] | None:
@@ -906,6 +934,50 @@ def _read_json_object(path: Path) -> dict[str, object] | None:
     return loaded
 
 
+def _read_owned_json_object(path: Path) -> dict[str, object] | None:
+    """
+    Return the JSON object at *path* when only the current user can have written it.
+
+    Symlinks, non-regular files, and files another uid owns or that group or others can
+    write are rejected, so no other account can plant trust. Rejections are logged.
+
+    :param path: The host record or a pending-trust marker.
+    :returns: The parsed object, or ``None`` when the file is unusable.
+    :raises FileNotFoundError: When *path* does not exist.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        _logger.warning("Skipping unreadable agy trust file at %s", path)
+        return None
+    getuid = getattr(os, "getuid", None)
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            foreign = getuid is not None and (
+                info.st_uid != getuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            )
+            if not stat.S_ISREG(info.st_mode) or foreign:
+                _logger.warning("Skipping agy trust file at %s: not private to this user", path)
+                return None
+            raw = handle.read()
+    except OSError:
+        _logger.warning("Skipping unreadable agy trust file at %s", path)
+        return None
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        _logger.warning("Skipping malformed agy trust file at %s", path)
+        return None
+    if not isinstance(loaded, dict):
+        _logger.warning("Skipping agy trust file at %s: not a JSON object", path)
+        return None
+    return loaded
+
+
 def _trusted_workspaces_of(document: dict[str, object], path: Path) -> list[object] | None:
     """
     Return the ``trustedWorkspaces`` list of a settings or record object.
@@ -927,7 +999,7 @@ def _read_trusted_workspaces(path: Path) -> list[object] | None:
     """
     Return the trust list stored at *path*.
 
-    :param path: Settings or record file, e.g. ``<bridge>/trusted_workspaces.json``.
+    :param path: An agy settings file, e.g. ``~/.gemini/antigravity-cli/settings.json``.
     :returns: ``[]`` when the file is absent, ``None`` when it is unusable.
     """
     if not path.exists():
@@ -936,119 +1008,175 @@ def _read_trusted_workspaces(path: Path) -> list[object] | None:
     return None if document is None else _trusted_workspaces_of(document, path)
 
 
-def _normalized_trusted_workspace(entry: object) -> str | None:
+def _trust_entry_allowed(entry: str, real_home: Path) -> bool:
     """
-    Return a trust entry as the resolved absolute path agy stores.
+    Return whether *entry* may be trusted from a source other than the user's agy settings.
 
-    :param entry: One ``trustedWorkspaces`` item, e.g. ``"/Users/me/repo"``.
-    :returns: The resolved path, or ``None`` for a non-string or relative entry.
+    :param entry: A workspace path as agy wrote it, e.g. ``"/Users/me/repo"``.
+    :param real_home: The user's real home directory.
+    :returns: ``False`` for a relative path, ``/`` or the home dir, which would trust
+        every project below it.
     """
-    if not isinstance(entry, str) or not Path(entry).is_absolute():
-        return None
+    if not os.path.isabs(entry) or Path(entry) == Path(entry).parent:
+        return False
+    homes = {os.path.normpath(str(real_home))}
+    with contextlib.suppress(OSError, RuntimeError):
+        homes.add(os.path.normpath(str(real_home.resolve())))
+    return os.path.normpath(entry) not in homes
+
+
+def _host_trusted_workspaces(real_home: Path) -> list[str]:
+    """
+    Return the host-record entries a session may inherit.
+
+    An absent, malformed or foreign-owned record reads as empty, and nothing here
+    raises, so the record can never block seeding.
+
+    :param real_home: The user's real home directory.
+    :returns: Allowed entries, verbatim and in record order.
+    """
+    path = host_trust_record_path()
     try:
-        return str(Path(entry).resolve())
-    except (OSError, RuntimeError):
-        return None
+        record = _read_owned_json_object(path)
+    except OSError:
+        return []
+    entries = (_trusted_workspaces_of(record, path) or []) if record is not None else []
+    return [
+        entry
+        for entry in entries
+        if isinstance(entry, str) and _trust_entry_allowed(entry, real_home)
+    ]
 
 
-def _merge_trusted_workspaces(existing: list[object], additions: list[str]) -> list[object]:
+def _add_to_host_trust_record(workspace: str) -> None:
     """
-    Append the additions that *existing* does not already trust.
+    Append *workspace* to the host record under its lock; a failure is only logged.
 
-    :param existing: Current list; its entries are kept verbatim and in order.
-    :param additions: Resolved workspace paths to add.
-    :returns: *existing* followed by the missing additions.
+    An unusable record is logged and left as it is rather than replaced.
+
+    :param workspace: Workspace path exactly as agy wrote it.
     """
-    known = {_normalized_trusted_workspace(entry) for entry in existing}
-    merged = list(existing)
-    for addition in additions:
-        if addition not in known:
-            known.add(addition)
-            merged.append(addition)
-    return merged
+    record_path = host_trust_record_path()
+    try:
+        with _host_trust_record_lock():
+            try:
+                record = _read_owned_json_object(record_path)
+            except FileNotFoundError:
+                record = {}
+            entries = None if record is None else _trusted_workspaces_of(record, record_path)
+            if record is None or entries is None:
+                _logger.warning(
+                    "Not recording agy trust for %s: %s is unusable", workspace, record_path
+                )
+                return
+            if workspace in entries:
+                return
+            record[_TRUSTED_WORKSPACES_KEY] = [*entries, workspace]
+            _write_private_json(record_path, record)
+    except OSError:
+        _logger.warning("Could not record agy trust for %s", workspace, exc_info=True)
 
 
-def _harvest_agy_trust_decisions(root: Path) -> list[str]:
+def _note_agy_trust_prompt(bridge_dir: Path, *, workspace: str, pane_pid: str) -> None:
     """
-    Return workspaces agy trusted in a bridge dir after that dir's baseline was taken.
+    Note that agy's trust menu is up for *workspace* in the pane running *pane_pid*.
 
-    A dir without a baseline contributes nothing. Dirs created before the baseline
-    existed may hold entries the old seeder pre-trusted for the launch cwd, which the
-    user never answered.
+    Best-effort: the note only lets a later readiness check record the user's answer.
 
-    :param root: Bridge root holding one directory per session.
-    :returns: Resolved workspace paths in directory-name order, possibly repeated.
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param workspace: The pane's directory, e.g. ``"/Users/me/repo"``.
+    :param pane_pid: tmux ``pane_pid`` of the agy pane, e.g. ``"4242"``.
     """
-    harvested: list[str] = []
-    if not root.is_dir():
-        return harvested
-    for bridge_dir in sorted(root.iterdir()):
-        if bridge_dir.is_symlink() or not bridge_dir.is_dir():
-            continue
-        baseline_path = bridge_dir / _TRUST_BASELINE_FILE
-        settings_path = _isolated_agy_settings_path(bridge_dir)
-        baseline_doc = _read_json_object(baseline_path)
-        settings_doc = _read_json_object(settings_path)
-        if baseline_doc is None or settings_doc is None:
-            continue
-        baseline = _trusted_workspaces_of(baseline_doc, baseline_path)
-        current = _trusted_workspaces_of(settings_doc, settings_path)
-        if baseline is None or current is None:
-            continue
-        known = {_normalized_trusted_workspace(entry) for entry in baseline}
-        for entry in current:
-            resolved = _normalized_trusted_workspace(entry)
-            if resolved is not None and resolved not in known:
-                harvested.append(resolved)
-    return harvested
+    try:
+        _write_private_json(
+            bridge_dir / _TRUST_PENDING_FILE, {"workspace": workspace, "pane_pid": pane_pid}
+        )
+    except OSError:
+        _logger.warning("Could not note agy's trust menu in %s", bridge_dir, exc_info=True)
+
+
+def _record_observed_agy_trust_decision(
+    bridge_dir: Path, socket_path: str, tmux_target: str
+) -> None:
+    """
+    Record the user's answer to a trust menu this bridge saw, once the menu is gone.
+
+    Called when a readiness check finds agy's composer. The noted workspace is recorded
+    only if the same pane now lists it verbatim in the isolated ``trustedWorkspaces``,
+    so trust written any other way (seeding, an older Omnigent pre-trusting the launch
+    directory) never becomes a decision. The note is then dropped.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    """
+    marker_path = bridge_dir / _TRUST_PENDING_FILE
+    try:
+        marker = _read_owned_json_object(marker_path)
+    except FileNotFoundError:
+        return
+    pane = _pane_identity(socket_path, tmux_target)
+    if pane is None:
+        return
+    workspace = None if marker is None else marker.get("workspace")
+    if (
+        marker is not None
+        and marker.get("pane_pid") == pane[0]
+        and isinstance(workspace, str)
+        and workspace in _isolated_trusted_workspaces(bridge_dir)
+        and _trust_entry_allowed(workspace, Path.home())
+    ):
+        _add_to_host_trust_record(workspace)
+    with contextlib.suppress(OSError):
+        marker_path.unlink()
+
+
+def _isolated_trusted_workspaces(bridge_dir: Path) -> list[object]:
+    """
+    Return the ``trustedWorkspaces`` agy reads for this session.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :returns: The list, or ``[]`` when unset, unusable, or outside the bridge dir.
+    """
+    loaded = _load_isolated_agy_settings(bridge_dir)
+    if loaded is None:
+        return []
+    return _trusted_workspaces_of(loaded[1], loaded[0]) or []
 
 
 def _seed_isolated_agy_trusted_workspaces(bridge_dir: Path, real_home: Path) -> None:
     """
-    Merge the user's agy workspace trust into this session's isolated settings.
+    Merge the workspace trust the user already granted into this session's settings.
 
-    Sources are the user's real ``settings.json``, the host record, and decisions
-    harvested from every bridge dir on this host. Merge-only: existing entries keep
-    their place and nothing is removed. The host record is rewritten only when a
-    harvest adds to it, and the bridge baseline is written once, before agy runs.
-    Malformed files are left untouched. Best-effort: an OSError is logged and
-    seeding continues.
+    Sources are the user's real agy ``settings.json`` (read only, honored as agy wrote
+    it) and the host record of answers seen at agy's trust menu. Seeding never writes
+    the record, and a seeded entry never shows the menu, so it is never recorded as a
+    decision. Entries are compared verbatim, never resolved, so trust does not follow a
+    moved symlink. Merge-only; malformed files are left untouched and failures logged.
 
     :param bridge_dir: Native Antigravity bridge directory being seeded.
     :param real_home: The user's real home directory, read only.
     """
-    host_path = bridge_root() / _HOST_TRUST_FILE
-    settings_path = _isolated_agy_settings_path(bridge_dir)
-    baseline_path = bridge_dir / _TRUST_BASELINE_FILE
+    real_path = real_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_entries = [
+        entry for entry in _read_trusted_workspaces(real_path) or [] if isinstance(entry, str)
+    ]
+    additions = [*real_entries, *_host_trusted_workspaces(real_home)]
+    if not additions:
+        return
+    loaded = _load_isolated_agy_settings(bridge_dir)
+    if loaded is None:
+        return
+    settings_path, data = loaded
+    existing = _trusted_workspaces_of(data, settings_path)
+    if existing is None:
+        return
+    missing = [entry for entry in dict.fromkeys(additions) if entry not in existing]
+    if not missing:
+        return
+    data[_TRUSTED_WORKSPACES_KEY] = [*existing, *missing]
     try:
-        host_entries = _read_trusted_workspaces(host_path)
-        host_writable = host_entries is not None
-        host_entries = host_entries or []
-        host_merged = _merge_trusted_workspaces(
-            host_entries, _harvest_agy_trust_decisions(bridge_root())
-        )
-        if host_writable and host_merged != host_entries:
-            atomic_write_json(host_path, {_TRUSTED_WORKSPACES_KEY: host_merged})
-
-        real_path = real_home / ".gemini" / "antigravity-cli" / "settings.json"
-        real_entries = _read_trusted_workspaces(real_path) or []
-        isolated_doc = _read_json_object(settings_path) if settings_path.exists() else {}
-        if isolated_doc is None:
-            return
-        isolated_entries = _trusted_workspaces_of(isolated_doc, settings_path)
-        if isolated_entries is None:
-            return
-        additions = [
-            resolved
-            for entry in [*real_entries, *host_merged]
-            if (resolved := _normalized_trusted_workspace(entry)) is not None
-        ]
-        merged = _merge_trusted_workspaces(isolated_entries, additions)
-        if merged != isolated_entries:
-            isolated_doc[_TRUSTED_WORKSPACES_KEY] = merged
-            atomic_write_json(settings_path, isolated_doc)
-        if not baseline_path.exists():
-            atomic_write_json(baseline_path, {_TRUSTED_WORKSPACES_KEY: merged})
+        _write_private_json(settings_path, data)
     except OSError:
         _logger.warning("Could not seed agy workspace trust for %s", bridge_dir, exc_info=True)
 
@@ -1545,12 +1673,17 @@ _AGY_ACTIVE_MARKER = "esc to cancel"
 # active marker) and right after Alt+M sends it.
 _AGY_QUEUED_MARKER = "Press up to edit queued messages"
 _AGY_RUNNING_FOOTER_MARKERS = (_AGY_ACTIVE_MARKER, _AGY_QUEUED_MARKER)
-# Activity rows agy renders while a turn runs, matched at the start of a stripped
-# line after an optional spinner glyph so a ``>`` draft or mid-line chat text never counts.
-_AGY_ACTIVITY_LINE_RE = re.compile(
-    r"^(?:[^\w\s>]\s*)?(?:Generating|Running command|Sending to agent)\.\.\."
+# Activity rows agy draws just above the composer while a turn runs: a braille spinner
+# label (``⣽ Running command... 3s``), a sub-agent row, or a follow-up queued behind it.
+_AGY_ACTIVITY_ROW_RE = re.compile(
+    r"^[\u2801-\u28ff]\s+(?:Generating|Running command|Sending to agent)\.\.\."
+    r"|^⎿\s+Sending to agent\.\.\."
     r"|^▸\s.*\(alt\+m to send immediately"
 )
+# agy's bare generating label, which counts only on the row right above the composer.
+_AGY_GENERATING_ROW_RE = re.compile(r"^Generating\.\.\.(?:\s|$)")
+# Rows above the composer's top rule that can hold agy's activity rows.
+_AGY_ACTIVITY_WINDOW_ROWS = 3
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
@@ -1876,42 +2009,62 @@ def _agy_input_region(pane: str) -> str:
     return "\n".join(lines[-8:])
 
 
-def _agy_prompt_box(pane: str) -> str | None:
-    """Return the bottom-most separator-bounded section holding agy's ``>`` prompt.
+def _agy_prompt_box_bounds(lines: list[str]) -> tuple[int, int] | None:
+    """Return the indexes of the rules around the bottom-most box holding agy's ``>`` prompt.
 
     ``None`` means no composer is structurally visible (agy still booting, or a
     layout this detector does not know).
     """
-    lines = pane.splitlines()
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     for index in range(len(separator_indexes) - 2, -1, -1):
-        candidate = lines[separator_indexes[index] + 1 : separator_indexes[index + 1]]
+        top, bottom = separator_indexes[index], separator_indexes[index + 1]
         if any(
             line.strip().startswith(">") or _AGY_PASTE_PLACEHOLDER_RE.search(line)
-            for line in candidate
+            for line in lines[top + 1 : bottom]
         ):
-            return "\n".join(candidate)
+            return top, bottom
     return None
+
+
+def _agy_prompt_box(pane: str) -> str | None:
+    """Return the bottom-most separator-bounded section holding agy's ``>`` prompt, if any."""
+    lines = pane.splitlines()
+    bounds = _agy_prompt_box_bounds(lines)
+    return None if bounds is None else "\n".join(lines[bounds[0] + 1 : bounds[1]])
 
 
 def _agy_turn_running(pane: str) -> bool:
     """Return whether *pane* shows agy running a turn.
 
-    The footer (``esc to cancel`` or the queued-message hint) is the primary
-    signal; activity rows such as ``Generating...`` cover a footer that a status
-    line or a narrow pane hides.
+    The idle footer means it is not. Otherwise the running footer (``esc to cancel``
+    or the queued-message hint) is the primary signal, and an activity row just above
+    the prompt box covers a footer that a narrow pane hides. Text elsewhere in the
+    transcript never counts.
     """
+    if _AGY_IDLE_MARKER in pane:
+        return False
     if any(marker in pane for marker in _AGY_RUNNING_FOOTER_MARKERS):
         return True
-    return any(_AGY_ACTIVITY_LINE_RE.match(line.strip()) for line in pane.splitlines())
+    lines = pane.splitlines()
+    bounds = _agy_prompt_box_bounds(lines)
+    if bounds is None:
+        return False
+    rows = [line.strip() for line in lines[: bounds[0]] if line.strip()]
+    rows = rows[-_AGY_ACTIVITY_WINDOW_ROWS:]
+    if rows and _AGY_GENERATING_ROW_RE.match(rows[-1]):
+        return True
+    return any(_AGY_ACTIVITY_ROW_RE.match(row) for row in rows)
 
 
 def _agy_composer_ready(pane: str) -> bool:
     """Return whether agy's composer is mounted and can take a paste, idle or mid-turn.
 
     Accepts the idle footer, a running turn, or a structurally visible prompt box,
-    so a footer replaced by a status line does not stall delivery.
+    so a footer replaced by a status line does not stall delivery. agy's trust menu
+    is never ready, even when it is boxed like a composer.
     """
+    if _agy_trust_prompt_shown(pane):
+        return False
     return _AGY_IDLE_MARKER in pane or _agy_turn_running(pane) or _agy_prompt_box(pane) is not None
 
 
@@ -2005,13 +2158,14 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     return candidates
 
 
-def _pane_workspace(socket_path: str, tmux_target: str) -> str:
+def _pane_identity(socket_path: str, tmux_target: str) -> tuple[str, str] | None:
     """
-    Return the pane's current directory, the workspace agy runs in, for messages.
+    Return the agy pane's process id and current directory, the workspace agy runs in.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :returns: The directory, or ``"this workspace"`` when tmux cannot report it.
+    :returns: ``(pane_pid, workspace)``, e.g. ``("4242", "/Users/me/repo")``, or
+        ``None`` when tmux cannot report them.
     """
     try:
         proc = subprocess.run(
@@ -2023,7 +2177,7 @@ def _pane_workspace(socket_path: str, tmux_target: str) -> str:
                 "-p",
                 "-t",
                 tmux_target,
-                "#{pane_current_path}",
+                "#{pane_pid}\t#{pane_current_path}",
             ],
             check=False,
             capture_output=True,
@@ -2031,9 +2185,13 @@ def _pane_workspace(socket_path: str, tmux_target: str) -> str:
             timeout=_TMUX_SEND_TIMEOUT_S,
         )
     except (subprocess.TimeoutExpired, OSError):
-        return "this workspace"
-    path = proc.stdout.strip() if proc.returncode == 0 else ""
-    return path or "this workspace"
+        return None
+    if proc.returncode != 0:
+        return None
+    pane_pid, _, workspace = proc.stdout.rstrip("\r\n").partition("\t")
+    if not pane_pid.isdigit() or not workspace:
+        return None
+    return pane_pid, workspace
 
 
 def _agy_trust_prompt_shown(pane: str) -> bool:
@@ -2041,20 +2199,27 @@ def _agy_trust_prompt_shown(pane: str) -> bool:
     Return whether agy is waiting on its unanswered workspace-trust menu.
 
     The menu replaces the composer, so a pane that still shows a footer is a
-    transcript that merely quotes the question, not the live prompt.
+    transcript that merely quotes the question. Activity rows are not a footer:
+    a stale one left above the menu must not hide it.
 
     :param pane: Captured pane text.
     :returns: ``True`` when the trust question is shown with no composer footer.
     """
     if _AGY_TRUST_PROMPT_MARKER not in _collapse_ws(pane):
         return False
-    return _AGY_IDLE_MARKER not in pane and not _agy_turn_running(pane)
+    return not any(marker in pane for marker in (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS))
 
 
-def _raise_if_agy_trust_prompt(socket_path: str, tmux_target: str, pane: str) -> None:
+def _raise_if_agy_trust_prompt(
+    bridge_dir: Path, socket_path: str, tmux_target: str, pane: str
+) -> None:
     """
-    Fail before a paste that agy's trust menu would swallow or misread.
+    Fail before sending keys that agy's trust menu would take as its answer.
 
+    Notes the menu for the bridge so the user's own answer can be recorded later
+    (see :func:`_record_observed_agy_trust_decision`).
+
+    :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param pane: Pane text just captured.
@@ -2063,14 +2228,20 @@ def _raise_if_agy_trust_prompt(socket_path: str, tmux_target: str, pane: str) ->
     """
     if not _agy_trust_prompt_shown(pane):
         return
-    workspace = _pane_workspace(socket_path, tmux_target)
+    identity = _pane_identity(socket_path, tmux_target)
+    workspace = "this workspace"
+    if identity is not None:
+        pane_pid, workspace = identity
+        _note_agy_trust_prompt(bridge_dir, workspace=workspace, pane_pid=pane_pid)
     raise RuntimeError(
         f"agy is asking whether to trust {workspace}; open this session's Terminal view "
         "and choose 'Yes, I trust this folder', then resend your message"
     )
 
 
-def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+def _wait_for_agy_prompt_ready(
+    bridge_dir: Path, socket_path: str, tmux_target: str, *, timeout_s: float
+) -> None:
     """
     Best-effort wait until agy's input box is mounted.
 
@@ -2081,8 +2252,10 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     status line waits out the whole budget. Falls through after *timeout_s* rather
     than raising: the submit step is the real guard, and a changed footer string in
     a future agy build must not hard-block delivery. The one exception is agy's
-    workspace trust menu, which draws no footer; it is raised at once, not after the budget.
+    workspace trust menu, which draws no footer; it is raised at once, not after the
+    budget. A ready composer also settles a trust menu this bridge saw earlier.
 
+    :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param timeout_s: Maximum seconds to wait for a footer to render.
@@ -2092,8 +2265,9 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
-        _raise_if_agy_trust_prompt(socket_path, tmux_target, pane)
+        _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
         if _agy_composer_ready(pane):
+            _record_observed_agy_trust_decision(bridge_dir, socket_path, tmux_target)
             return
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
@@ -2120,6 +2294,7 @@ def _draft_left_composer(
 
 
 def _submit_and_verify(
+    bridge_dir: Path,
     socket_path: str,
     tmux_target: str,
     *,
@@ -2149,18 +2324,23 @@ def _submit_and_verify(
     re-sends beyond that or hard-fails — the forwarder is the system-of-record for
     whether the message registered as a ``USER_INPUT``.
 
+    :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :returns: None.
-    :raises RuntimeError: When the agy TUI exits mid-submit, or the visible
-        draft remains in the composer after :data:`_MAX_SUBMIT_ATTEMPTS` attempts.
+    :raises RuntimeError: When agy's trust menu is up, the agy TUI exits mid-submit,
+        or the visible draft remains in the composer after
+        :data:`_MAX_SUBMIT_ATTEMPTS` attempts.
     """
     if not _session_alive(socket_path, tmux_target):
         raise RuntimeError(
             "the agy terminal exited before the message could be submitted; restart the session"
         )
+    pane = _capture_pane(socket_path, tmux_target)
+    # A submit key on agy's trust menu would answer its highlighted "Yes".
+    _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
-    if _agy_turn_running(_capture_pane(socket_path, tmux_target)):
+    if _agy_turn_running(pane):
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
         if draft_seen and not _draft_left_composer(
             socket_path,
@@ -2266,7 +2446,9 @@ def _paste_and_submit(
         has exited, a tmux command fails, the pasted draft never renders, or the
         submit never starts a turn.
     """
-    _raise_if_agy_trust_prompt(socket_path, tmux_target, _capture_pane(socket_path, tmux_target))
+    _raise_if_agy_trust_prompt(
+        bridge_dir, socket_path, tmux_target, _capture_pane(socket_path, tmux_target)
+    )
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
@@ -2328,6 +2510,7 @@ def _paste_and_submit(
         )
     time.sleep(_PASTE_SETTLE_S)
     _submit_and_verify(
+        bridge_dir,
         socket_path,
         tmux_target,
         needle=needle,
@@ -2396,7 +2579,7 @@ def inject_user_message_via_tui(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _wait_for_agy_prompt_ready(
-        socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
+        bridge_dir, socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
     )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
@@ -2439,11 +2622,15 @@ def send_interaction_keys_via_tui(
     reordered or split across the pane's input handling. Keys are interpreted by
     tmux (no ``-l``), so named keys like ``Enter`` / ``Escape`` work.
 
+    Refuses while agy's workspace-trust menu is up: ``("1", "Enter")`` would
+    answer it "Yes, I trust this folder" on the user's behalf.
+
     :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
     :param keys: Ordered tmux key arguments, e.g. ``("1", "Enter")`` to approve.
     :returns: None.
     :raises RuntimeError: When the tmux target is not advertised, the agy TUI has
-        exited, or the ``send-keys`` invocation fails.
+        exited, agy is waiting on its workspace-trust menu, or the ``send-keys``
+        invocation fails.
     """
     if not keys:
         raise RuntimeError("antigravity-native TUI selection requires at least one key")
@@ -2458,6 +2645,9 @@ def send_interaction_keys_via_tui(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
+    _raise_if_agy_trust_prompt(
+        bridge_dir, socket_path, tmux_target, _capture_pane(socket_path, tmux_target)
+    )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, *keys)
 
 
