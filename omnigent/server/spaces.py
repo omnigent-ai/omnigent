@@ -22,7 +22,6 @@ import json
 import logging
 import os
 import random
-import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -777,36 +776,34 @@ class _OwnershipInbox:
     """Ownership changes posted from any thread, applied on the event loop in bounded batches.
 
     A space keeps only its latest unapplied ownership change; catch-up reports keep their order.
-    A short lock makes a post and its *then* one step: no change is taken before what its poster
-    published with it.
+    Dict and deque stores are atomic, so neither posting nor taking takes a lock: the event
+    loop never waits on a notifier.
     """
 
     def __init__(self) -> None:
         self._latest: dict[str, tuple[Any, ...]] = {}
         self._reports: collections.deque[tuple[Any, ...]] = collections.deque()
         self._wake_scheduled = False
-        self._lock = threading.Lock()
 
-    def post(self, change: tuple[Any, ...], then: Callable[[], None] | None = None) -> bool:
-        """Queue *change*, then run *then* before the change can be taken. Returns whether the
-        caller must schedule a drain: one is scheduled at a time, however many changes arrive
-        meanwhile."""
-        with self._lock:
-            if change[0] == "caught_up":
-                self._reports.append(change)
-            else:
-                self._latest[change[1]] = change
-            if then is not None:
-                then()
-            if self._wake_scheduled:
-                return False
-            self._wake_scheduled = True
-            return True
+    def post(self, change: tuple[Any, ...]) -> bool:
+        """Queue *change*. Returns whether the caller must schedule a drain: one is scheduled at
+        a time, however many changes arrive meanwhile."""
+        if change[0] == "caught_up":
+            self._reports.append(change)
+        else:
+            self._latest[change[1]] = change
+        if self._wake_scheduled:
+            return False
+        self._wake_scheduled = True
+        return True
+
+    def queued_for(self, space_id: str) -> bool:
+        """Whether an ownership change for *space_id* waits to be applied. Any thread."""
+        return space_id in self._latest
 
     def take(self, space_id: str) -> tuple[Any, ...] | None:
         """The space's pending ownership change, for a request about to be admitted for it."""
-        with self._lock:
-            return self._latest.pop(space_id, None)
+        return self._latest.pop(space_id, None)
 
     def take_batch(self, limit: int) -> list[tuple[Any, ...]]:
         """Up to *limit* changes: ownership changes oldest first, then catch-up reports.
@@ -814,13 +811,11 @@ class _OwnershipInbox:
         Clears the wake flag first, so a change posted while the batch is applied schedules
         (or finds) the next drain.
         """
-        with self._lock:
-            self._wake_scheduled = False
-            keys = list(itertools.islice(self._latest, limit))
-            batch = [self._latest.pop(key) for key in keys]
-            while len(batch) < limit and self._reports:
-                batch.append(self._reports.popleft())
-            return batch
+        self._wake_scheduled = False
+        batch = [self._latest.pop(key) for key in list(itertools.islice(self._latest, limit))]
+        while len(batch) < limit and self._reports:
+            batch.append(self._reports.popleft())
+        return batch
 
     def pending(self) -> bool:
         return bool(self._latest) or bool(self._reports)
@@ -1168,9 +1163,9 @@ def create_spaces_router(
         """Apply the space's queued ownership change and name what a write admitted now holds:
         the acquisition's generation and the last notification's stamp. On the loop.
 
-        The stamp is read before the queue is taken, and notifiers stamp after they queue: a
-        change stamped before the read is already queued and applied here, and one stamped
-        after it changes the stamp, which the write's fence then refuses."""
+        Notifiers stamp before they queue. A change stamped after the read changes the stamp,
+        and one queued after the take waits in the queue: the write's fence refuses either. One
+        stamped before the read and queued before the take is applied here."""
         stamp = ownership_stamps.get(space_id, 0)
         change = inbox.take(space_id)
         if change is not None:
@@ -1228,11 +1223,10 @@ def create_spaces_router(
                 inbox.reschedule()
                 loop_box[0].call_soon(_drain)
 
-    def _post(change: tuple[Any, ...], then: Callable[[], None] | None = None) -> None:
-        """Queue an acquisition change for the event loop, running *then* before it can be taken.
-        Safe from any thread. The wake-up is skipped while no loop is known; the first request
-        schedules the drain."""
-        if not inbox.post(change, then):
+    def _post(change: tuple[Any, ...]) -> None:
+        """Queue an acquisition change for the event loop. Safe from any thread. The wake-up is
+        skipped while no loop is known; the first request schedules the drain."""
+        if not inbox.post(change):
             return
         loop = loop_box[0]
         if loop is None:
@@ -1312,22 +1306,18 @@ def create_spaces_router(
         loop.run_in_executor(None, reset)
         return done
 
-    def _stamping(space_id: str, stamp: int) -> Callable[[], None]:
-        def publish() -> None:
-            ownership_stamps[space_id] = stamp
-
-        return publish
-
     def _on_acquired(space_id: str) -> None:
         # On the notifying thread: the cache forgets what it held before the change is applied.
         owner_cache.drop_space(space_id)
-        # Stamped once the change is queued, and before it can be taken (see _admit), so applying
-        # it always sees its stamp.
-        _post(("acquired", space_id, clock()), _stamping(space_id, next(stamps)))
+        # Stamped before the change is queued, so applying it always finds its stamp; a write's
+        # fence refuses while the change is still queued (see _admit).
+        ownership_stamps[space_id] = next(stamps)
+        _post(("acquired", space_id, clock()))
 
     def _on_lost(space_id: str) -> None:
         stamp = next(stamps)
-        _post(("lost", space_id, stamp), _stamping(space_id, stamp))
+        ownership_stamps[space_id] = stamp  # before the change is queued, as above
+        _post(("lost", space_id, stamp))
 
     ownership.on_acquired(_on_acquired)
     ownership.on_lost(_on_lost)
@@ -1565,6 +1555,8 @@ def create_spaces_router(
                     return False
                 if ownership_stamps.get(app_id, 0) != admitted_stamp:
                     return False
+                if inbox.queued_for(app_id):
+                    return False  # a change for the space is notified and not applied yet
                 return ownership.owns(app_id)
 
             try:
