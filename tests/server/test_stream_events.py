@@ -24,11 +24,18 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from omnigent.server.schemas import (
+    OutputItemDoneEvent,
+    OutputTextDeltaEvent,
     PolicyDeniedEvent,
     ServerStreamEvent,
+    SessionChildSessionUpdatedEvent,
     SessionCreatedEvent,
     SessionModelOptionsEvent,
     SessionStatusEvent,
+    SessionUsageEvent,
+    StreamEventModelDump,
+    TurnCompletedEvent,
+    is_canonical_stream_event_dump,
     is_known_event,
 )
 
@@ -540,3 +547,215 @@ def test_session_created_event_payload_shape() -> None:
     assert parsed.conversation_id == "conv_parent"
     assert parsed.child_session_id == "conv_child"
     assert parsed.agent_id == "agent_xyz"
+
+
+# ── Part 5: live-tail serializer fast path ─────────────────────────
+#
+# The session live-tail SSE loop serializes each published event with
+# ``canonical_stream_event_payload``: a variant's default-option
+# ``model_dump()`` output is emitted verbatim (it is a fixed point of
+# the validate-and-redump round trip), everything else is validated
+# against the union as before. These tests pin the wire equivalence —
+# byte-identical SSE frames — between the fast path and the round
+# trip it replaces, on representative payloads for every event family
+# the stream relays: text deltas, completed conversation items,
+# session status/usage, child-session (pull-request) updates, and
+# turn lifecycle.
+
+
+def _old_path_payload(event: dict[str, Any]) -> dict[str, Any]:
+    """Serialize *event* the way the live-tail loop did before the fast path."""
+    return _ADAPTER.validate_python(event).model_dump()
+
+
+def _new_path_payload(event: dict[str, Any]) -> dict[str, Any]:
+    """Serialize *event* the way the live-tail loop does now."""
+    from omnigent.server.routes._sessions.common import canonical_stream_event_payload
+
+    return canonical_stream_event_payload(event, event["type"])  # type: ignore[index]
+
+
+def _representative_stream_events() -> list[tuple[str, dict[str, Any]]]:
+    """Build one representative published payload per streamed event family."""
+    text_delta = OutputTextDeltaEvent(
+        type="response.output_text.delta",
+        delta="Hello, world",
+        message_id="msg_abc",
+        index=3,
+        final=True,
+    ).model_dump()
+    reasoning_delta = OutputTextDeltaEvent(
+        type="response.output_text.delta",
+        delta="…",
+    ).model_dump()
+    item_done = OutputItemDoneEvent(
+        type="response.output_item.done",
+        item={
+            "id": "msg_abc",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Hello, world"}],
+        },
+    ).model_dump()
+    status = SessionStatusEvent(
+        type="session.status",
+        conversation_id="conv_abc",
+        status="failed",
+        error={"code": "setup_failed", "message": "no runner"},
+    ).model_dump()
+    usage = SessionUsageEvent(
+        type="session.usage",
+        conversation_id="conv_abc",
+        context_tokens=12000,
+        context_window=200000,
+        total_cost_usd=0.42,
+        usage_by_model={"claude-sonnet-4-6": {"input_tokens": 12000, "output_tokens": 3400}},
+    ).model_dump()
+    child_updated = SessionChildSessionUpdatedEvent(
+        type="session.child_session.updated",
+        conversation_id="conv_parent",
+        child_session_id="conv_child",
+        child={"id": "conv_child", "status": "running", "pull_requests": []},
+    ).model_dump()
+    turn_done = TurnCompletedEvent(type="turn.completed", session_id="conv_abc").model_dump()
+    return [
+        ("text delta (native streaming)", text_delta),
+        ("text delta (response-scoped)", reasoning_delta),
+        ("conversation item done", item_done),
+        ("session status with error", status),
+        ("session usage with per-model breakdown", usage),
+        ("child session updated (pull requests)", child_updated),
+        ("turn completed", turn_done),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("label", "event"),
+    _representative_stream_events(),
+    ids=[
+        label.replace(" ", "-").replace("(", "").replace(")", "")
+        for label, _ in _representative_stream_events()
+    ],
+)
+def test_fast_path_payload_is_byte_identical_to_round_trip(label: str, event: Any) -> None:
+    """Verbatim serialization of a variant dump matches the round trip exactly.
+
+    The live-tail loop used to run every event through
+    ``TypeAdapter.validate_python`` + ``model_dump`` before writing the
+    SSE frame. The fast path returns the published ``model_dump()``
+    output as-is; anything other than byte-identical JSON would change
+    the wire contract (field order, defaults, nested normalization) for
+    every connected client.
+    """
+    assert isinstance(event, StreamEventModelDump), (
+        f"{label}: default-option model_dump() output must carry the "
+        f"canonical marker for the fast path to engage"
+    )
+    assert json.dumps(_new_path_payload(event)) == json.dumps(_old_path_payload(event)), (
+        f"{label}: fast-path and round-trip payloads differ"
+    )
+    assert is_canonical_stream_event_dump(event, event["type"])  # type: ignore[index]
+
+
+def test_fast_path_sse_frame_is_byte_identical_to_round_trip() -> None:
+    """The full SSE frame (event line + data line) is byte-identical too."""
+    from omnigent.server.routes.sessions import _format_sse
+
+    for label, event in _representative_stream_events():
+        frame_new = _format_sse(event["type"], _new_path_payload(event))  # type: ignore[index]
+        frame_old = _format_sse(event["type"], _old_path_payload(event))  # type: ignore[index]
+        assert frame_new == frame_old, f"{label}: SSE frames differ"
+
+
+def test_default_dump_is_marked_but_option_dumps_are_not() -> None:
+    """Only default-option dumps are fixed points, so only they are marked.
+
+    ``exclude_none`` (and any other shape-changing option) strips
+    fields that re-validation would fill back in — treating such a
+    dump as canonical would change the wire shape. They must stay
+    plain dicts that take the validation path.
+    """
+    event = SessionUsageEvent(type="session.usage", conversation_id="conv_abc")
+    assert isinstance(event.model_dump(), StreamEventModelDump)
+    exclude_none = event.model_dump(exclude_none=True)
+    assert type(exclude_none) is dict
+    assert not is_canonical_stream_event_dump(exclude_none, "session.usage")
+    # The exclude_none dump still serializes exactly as the old
+    # round trip did: Nones are filled back in on the wire.
+    assert json.dumps(_new_path_payload(exclude_none)) == json.dumps(
+        _old_path_payload(exclude_none)
+    )
+
+
+def test_raw_dict_payload_still_validated_and_normalized() -> None:
+    """Hand-built raw dicts keep full union validation: defaults filled, extras dropped.
+
+    Runtime helpers publish literal dicts (compaction progress, turn
+    lifecycle) rather than model dumps. The fast path must leave
+    their serialization unchanged: defaults the union supplies
+    (``sequence_number``) appear, and fields the union does not know
+    are dropped, exactly as the round trip did.
+    """
+    raw = {
+        "type": "response.compaction.completed",
+        "total_tokens": 1234,
+        "unknown_future_field": "dropped by extra=ignore",
+    }
+    assert not is_canonical_stream_event_dump(raw, "response.compaction.completed")
+    payload = _new_path_payload(raw)
+    # The union fills the variant's defaults (``sequence_number``,
+    # optional summary fields) and drops the unknown extra key.
+    assert payload == {
+        "type": "response.compaction.completed",
+        "total_tokens": 1234,
+        "sequence_number": None,
+        "summary": None,
+        "summary_model": None,
+        "compacted_messages": None,
+    }
+    assert json.dumps(payload) == json.dumps(_old_path_payload(raw))
+
+
+def test_mutated_dump_falls_back_to_validation() -> None:
+    """A dump modified after creation takes the validation path, not the fast path.
+
+    The item-done emit site appends a ``message_id`` /
+    ``cleared_pending_id`` key to the dumped payload — fields the
+    variant does not declare. The key-set gate must notice the
+    change and re-validate, so the extra key is dropped from the
+    wire exactly as it was before the fast path existed.
+    """
+    event = OutputItemDoneEvent(
+        type="response.output_item.done",
+        item={"id": "msg_abc", "type": "message", "content": []},
+    )
+    dumped = event.model_dump()
+    dumped["message_id"] = "msg_abc"  # the real emit-site mutation
+    assert not is_canonical_stream_event_dump(dumped, "response.output_item.done")
+    payload = _new_path_payload(dumped)
+    assert "message_id" not in payload
+    assert json.dumps(payload) == json.dumps(_old_path_payload(dumped))
+
+
+def test_raw_dict_coercion_unchanged_by_fast_path() -> None:
+    """Coercion the union performs on raw payloads is preserved verbatim.
+
+    A raw payload carrying a string where the union declares an int
+    used to be coerced by ``validate_python``; the fast path must
+    not short-circuit that for plain dicts.
+    """
+    raw = {"type": "session.usage", "conversation_id": "conv_abc", "context_tokens": "12000"}
+    payload = _new_path_payload(raw)
+    assert payload["context_tokens"] == 12000
+    assert payload == _old_path_payload(raw)
+
+
+def test_unknown_event_type_still_fails_loud() -> None:
+    """An unmodelled event type still raises ValidationError at the boundary.
+
+    The typed boundary is what catches emit-site drift; the fast
+    path must not weaken it for raw dicts.
+    """
+    raw = {"type": "response.not.a.real.event"}
+    with pytest.raises(ValidationError):
+        _new_path_payload(raw)
