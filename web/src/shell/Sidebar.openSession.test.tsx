@@ -12,6 +12,7 @@ import * as identity from "@/lib/identity";
 import { writeSessionFilter } from "@/lib/sessionFilterPreferences";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
+import { setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 
 const mocks = vi.hoisted(() => ({
@@ -112,6 +113,7 @@ function sessionsSection() {
 }
 
 beforeEach(() => {
+  setSidebarWidth(400);
   mocks.archive.mutate.mockReset();
   mocks.projects = [];
   listLoading = false;
