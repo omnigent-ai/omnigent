@@ -5094,10 +5094,7 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
 # changes get Omnigent's human review, and a workflow run's journal, timer and reminder
 # calls happen unattended.
-_OMNIGENT_ALLOW_RULES = (
-    "mcp__omnigent__sys_session_compact",
-    "mcp__omnigent__sys_scheduled_task_create",
-    "mcp__omnigent__sys_scheduled_task_update",
+_UNPROMPTED_ALLOW_RULES = (
     "mcp__omnigent__sys_journal_read",
     "mcp__omnigent__sys_journal_write_plan",
     "mcp__omnigent__sys_journal_write_status",
@@ -5105,6 +5102,12 @@ _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_timer_set",
     "mcp__omnigent__sys_timer_cancel",
     "mcp__omnigent__sys_reminder_set",
+)
+_OMNIGENT_ALLOW_RULES = (
+    "mcp__omnigent__sys_session_compact",
+    "mcp__omnigent__sys_scheduled_task_create",
+    "mcp__omnigent__sys_scheduled_task_update",
+    *_UNPROMPTED_ALLOW_RULES,
 )
 
 
@@ -5703,7 +5706,7 @@ def test_augment_claude_args_limits_permission_hook_without_omnigent_server(
     settings = _load_invocation_settings(args)
     [entry] = settings["hooks"]["PermissionRequest"]
     matcher = re.compile(entry["matcher"])
-    for tool in _OMNIGENT_ALLOW_RULES[3:]:
+    for tool in _UNPROMPTED_ALLOW_RULES:
         assert matcher.search(tool), tool
     for tool in (
         "mcp__omnigent__sys_session_rename",

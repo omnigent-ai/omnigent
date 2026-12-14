@@ -138,10 +138,18 @@ def assert_family_ran(run: ToolRun, mode: str) -> None:
         lowered = result.lower()
         assert not result.startswith("is_error=True"), (mode, name, result)
         assert not any(word in lowered for word in _REFUSALS), (mode, name, result)
+        # Codex nests the tool's JSON in its own, so compare with the quotes unescaped.
+        for expected in _SUCCESS_FIELDS.get(name, ()):
+            assert expected in result.replace('\\"', '"'), (mode, name, expected, result)
     # The journal write reached Omnigent's server, not just the CLI's transcript.
     assert NOTE_BODY in run.journal, f"{mode}: the note is missing from the journal\n{report}"
 
 
+# What the timer and the reminder return once the server has saved them.
+_SUCCESS_FIELDS = {
+    "sys_timer_set": ('"status": "scheduled"', '"durable": true', '"timer_id": "'),
+    "sys_reminder_set": ('"status": "scheduled"', '"scheduled_task_id": "'),
+}
 # How a CLI reports a call that a permission check stopped instead of its result.
 _REFUSALS = (
     "permission",
