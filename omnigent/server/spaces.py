@@ -1837,30 +1837,17 @@ def create_spaces_router(
         """Publish ``{"revision_id", "if_version"}``; answers the space. An agent cannot publish
         a template (403): its owner does."""
         body = await _body(request)
-        outcome = WriteOutcome()
-        from_agent = request_from_agent(request)
-        try:
-            result = await run(
-                request,
-                lambda service: service.publish(
-                    app_id, body, outcome=outcome, from_agent=from_agent
-                ),
-            )
-        except BaseException:
-            work = getattr(request.state, "space_work", None)
-            if work is not None and not work.done():
-                # Cancelled while its shielded worker runs: the worker may still commit, and its
-                # sockets go once it ends, whatever it committed.
-                work.add_done_callback(
-                    lambda _work: hub.reconnect_space(app_id) if outcome.created else None
-                )
-            elif outcome.created:
-                # The publication committed and a later step failed: its sockets still go.
-                hub.reconnect_space(app_id)
-            raise
         # Sockets authorized under the previous publication may no longer read this one (its
-        # capability set decides): each reconnects and is re-authorized. A replay does it too,
-        # so retrying a publish whose request failed after its commit repairs a missed close.
+        # capability set decides): each reconnects and is re-authorized. That happens the moment
+        # the publication commits, on the writing thread, before the bookkeeping after it can
+        # stall or fail, and whether or not the request is still waiting for it.
+        outcome = WriteOutcome(on_created=lambda: hub.reconnect_space(app_id))
+        from_agent = request_from_agent(request)
+        result = await run(
+            request,
+            lambda service: service.publish(app_id, body, outcome=outcome, from_agent=from_agent),
+        )
+        # A replay reconnects them too, so retrying a publish repairs any close a failure missed.
         hub.reconnect_space(app_id)
         # A replay of an earlier identical publish publishes nothing new.
         if outcome.created:
@@ -2301,7 +2288,9 @@ def create_spaces_router(
 
         def authorized_service() -> SpaceService | None:
             # One memoized resolution answers the permission check and every collection read;
-            # None means the viewer may not read the space now.
+            # None means the viewer may not read the space now. Each subscriber also checks the
+            # revision it asks for against the publication now live, so one that arrives after
+            # a republish cannot join a load started before it.
             service = SpaceService(
                 space_store,
                 space_access,
@@ -2311,14 +2300,24 @@ def create_spaces_router(
                 cache=cache,
                 memoize_access=True,
             )
-            return service if service.can_read(app_id) else None
+            if not service.can_read(app_id):
+                return None
+            service.require_data_read(app_id, revision_id)
+            return service
 
         def still_reads() -> bool:
-            # A fresh, unmemoized resolution each time: a revoke between the checks must be
-            # seen, not the answer from before it.
-            return SpaceService(space_store, space_access, viewer, None, _display_names).can_read(
-                app_id
+            # A fresh, unmemoized resolution each time: a revoke, or a publication that withdrew
+            # the revision or its data.read, between the checks must be seen.
+            service = SpaceService(
+                space_store, space_access, viewer, None, _display_names, cache=cache
             )
+            if not service.can_read(app_id):
+                return False
+            try:
+                service.require_data_read(app_id, revision_id)
+            except (NotFound, SpaceError, Conflict):
+                return False
+            return True
 
         def read_collections(service: SpaceService) -> dict[str, Any]:
             # The revision and its data.read approval are checked before anything is read, as a

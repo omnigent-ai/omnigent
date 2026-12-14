@@ -1559,7 +1559,7 @@ async def test_a_cascaded_delete_reaches_a_watching_socket_and_removes_both_reco
     _put(service, app, "items", "i", {"parent": "p", "n": 1}, "i")
     cursor = watch(hub, app["id"], viewer)
 
-    rpc(
+    deleted = rpc(
         service,
         app,
         "delete",
@@ -1569,10 +1569,18 @@ async def test_a_cascaded_delete_reaches_a_watching_socket_and_removes_both_reco
         operation_id="p-del",
     )
 
-    assert await delivered(cursor) == [
+    events = await delivered(cursor)
+    assert [(scope, name, record, gone) for scope, name, record, _, gone in events] == [
         ("shared", "parents", "p", True),
         ("shared", "items", "i", True),
     ]
+    # Each names the tombstone it committed: the parent's is the delete's answer, and the
+    # cascaded item's is the version its stored history holds for the delete.
+    assert events[0][3] == deleted["version"]
+    history = documents_module.ImmutableDocumentStore(
+        spaces.store.space_files(app["id"]), "data", limits=StoreLimits()
+    )
+    assert history.get_version("items", "i", events[1][3]) is None  # a tombstone
     later = SpaceService(spaces.store, spaces.access, viewer)  # a later request reads storage
     assert rpc(later, app, "get", collection="parents", id="p") is None
     assert rpc(later, app, "get", collection="items", id="i") is None

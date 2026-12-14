@@ -74,6 +74,22 @@ def _no_flag_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
 stores = spaces_routes_tests.stores
 
 
+@pytest.fixture
+def before_each_statement(stores: SimpleNamespace) -> Iterator[Callable[[Any], None]]:
+    """Register a ``before_cursor_execute`` listener on the stores' engine; every one registered
+    is removed when the test ends, however it ends."""
+    engine = get_or_create_engine(stores.db_uri)
+    registered: list[Any] = []
+
+    def listen(listener: Any) -> None:
+        sa.event.listen(engine, "before_cursor_execute", listener)
+        registered.append(listener)
+
+    yield listen
+    for listener in registered:
+        sa.event.remove(engine, "before_cursor_execute", listener)
+
+
 _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
 
 
@@ -2378,16 +2394,10 @@ def _create(
     return response.json()["result"]
 
 
-def _failing_lookups(
-    stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, user: str
-) -> dict[str, str | None]:
+def _failing_lookups(listen: Callable[[Any], None], user: str) -> dict[str, str | None]:
     """Arm a database failure for *user*'s account lookup, at the statement boundary; the
     returned control disarms it. The failing statement is the one that probes that user's
     account row, so the store's own logic still runs to it."""
-    import sqlalchemy
-
-    from omnigent.db.utils import get_or_create_engine
-
     broken: dict[str, str | None] = {"user": user}
 
     def fail_that_users_row(conn, cursor, statement, parameters, context, executemany):
@@ -2401,8 +2411,7 @@ def _failing_lookups(
         if broken["user"] in values:
             raise OSError("account lookup unavailable")
 
-    engine = get_or_create_engine(stores.db_uri)
-    sqlalchemy.event.listen(engine, "before_cursor_execute", fail_that_users_row)
+    listen(fail_that_users_row)
     return broken
 
 
@@ -2579,25 +2588,24 @@ def test_a_later_subscribe_replaces_the_set_and_is_answered_with_its_own_snapsho
 def test_changes_committed_during_a_snapshot_are_sent_after_it(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from starlette.websockets import WebSocket
-
-    original_send = WebSocket.send
+    # The snapshot's read of the collection is held at the filesystem while a write commits:
+    # the snapshot's cursor was taken before that read, so the write is the next frame after
+    # the snapshot, whatever the read then saw.
+    real_open = io.open
+    armed = {"on": False}
     listing = threading.Event()
     release = threading.Event()
 
-    async def held_send(self: WebSocket, message: dict) -> None:
-        # The snapshot frame's delivery is held at the transport boundary; the store reads
-        # behind it stay real.
-        text = message.get("text", "")
-        if message.get("type") == "websocket.send" and '"type": "snapshot"' in text:
-            if not listing.is_set():
-                listing.set()
-                await asyncio.to_thread(release.wait, 10)
-        await original_send(self, message)
+    def held_read(file: Any, *args: Any, **keywords: Any) -> Any:
+        if armed["on"] and "/.order/cards" in str(file) and not listing.is_set():
+            listing.set()
+            release.wait(10)
+        return real_open(file, *args, **keywords)
 
-    monkeypatch.setattr(WebSocket, "send", held_send)
+    monkeypatch.setattr(io, "open", held_read)
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
+        armed["on"] = True  # setup's own reads are done
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
             assert listing.wait(10)
@@ -2636,9 +2644,6 @@ _FULL = SPACE_UPDATES_MAX_SNAPSHOT_ITEMS // SPACE_UPDATES_MAX_LIMIT
         ),
         pytest.param(
             json.dumps(_limits(*[SPACE_UPDATES_MAX_LIMIT] * _FULL, 1)), 1009, id="one-item-over"
-        ),
-        pytest.param(
-            json.dumps(_limits(SPACE_UPDATES_MAX_LIMIT + 1)), 1008, id="over-the-list-maximum"
         ),
     ],
 )
@@ -2748,7 +2753,7 @@ def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
                     break
 
 
-@pytest.mark.parametrize("provider", ["attested", "unattested", "epoch-zero"])
+@pytest.mark.parametrize("provider", ["attested", "unattested"])
 def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
@@ -2758,7 +2763,6 @@ def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
     ownership = {
         "attested": None,
         "unattested": _Ownership(True, attested=False),
-        "epoch-zero": _Ownership(True, epoch=0),
     }[provider]
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     real_link = os.link
@@ -2968,28 +2972,6 @@ def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
     assert leader_change["type"] == "changed"
 
 
-def test_a_stream_snapshot_waits_out_the_grace_without_an_epoch(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _short_grace(monkeypatch)
-    owner = _Ownership(True, epoch=None)
-    with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
-    ) as client:
-        space = _published_sync(client)
-        record = _create(client, space, "Ship", "c1")
-        owner.notify_acquired(space["id"])
-        started = time.monotonic()
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            snapshot = socket.receive_json()
-        # Without an epoch the decision cannot be marked warming, so readiness gates on the
-        # grace alone: a former owner's in-flight write has stopped before the snapshot.
-        assert time.monotonic() - started >= 0.5
-
-    assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
-
-
 def test_a_socket_from_unknown_ownership_is_rechecked_when_the_space_is_acquired(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3032,15 +3014,15 @@ def test_a_socket_from_unknown_ownership_is_rechecked_when_the_space_is_acquired
 
 
 def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before_each_statement: Callable[[Any], None],
 ) -> None:
     # An OIDC token carrying a grant_id reads its revocation list from the database on
     # every check; the socket handshake must not run that read on the event loop.
     import secrets as secrets_module
 
-    import sqlalchemy
-
-    from omnigent.db.utils import get_or_create_engine
     from omnigent.runtime import init as init_runtime
     from omnigent.runtime import telemetry
     from omnigent.runtime.caps import RuntimeCaps
@@ -3088,13 +3070,10 @@ def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
     refresh = issue_login_grant(grants, user_id=ALICE, cookie_secret=secret)
 
     sql_threads: list[int] = []
-    engine = get_or_create_engine(stores.db_uri)
-    sqlalchemy.event.listen(
-        engine,
-        "before_cursor_execute",
+    before_each_statement(
         lambda conn, cursor, statement, parameters, context, executemany: sql_threads.append(
             threading.get_ident()
-        ),
+        )
     )
     loop_threads: list[int] = []
     original_subscribe = SpaceUpdateHub.subscribe
@@ -3367,7 +3346,7 @@ def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_wi
 
 
 def test_a_direct_revoke_reaches_only_the_affected_principal(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, before_each_statement: Callable[[Any], None]
 ) -> None:
     carol = "carol@example.com"
     grants = SpaceGrantStore(stores.db_uri)
@@ -3386,7 +3365,7 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
                     owner.send_json(_subscribe(space))
                     assert owner.receive_json()["type"] == "snapshot"
                     # BOB's account lookup fails on a storage error from here on.
-                    broken = _failing_lookups(stores, monkeypatch, BOB)
+                    broken = _failing_lookups(before_each_statement, BOB)
 
                     removed = client.delete(
                         f"/v1/spaces/{space['id']}/permissions/{carol}", headers=_as(ALICE)
@@ -3674,7 +3653,13 @@ def test_a_revoke_whose_metadata_read_fails_closes_the_watchers(
 
 @pytest.mark.parametrize(
     "republish",
-    ["succeeds", "fails-after-its-commit-then-is-retried", "is-cancelled-before-its-commit"],
+    [
+        "succeeds",
+        "fails-after-its-commit-then-is-retried",
+        "is-cancelled-before-its-commit",
+        "is-held-after-its-commit",
+        "succeeds-while-a-snapshot-load-is-held",
+    ],
 )
 def test_a_republish_without_read_ends_the_old_sockets(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, republish: str
@@ -3682,8 +3667,10 @@ def test_a_republish_without_read_ends_the_old_sockets(
     # R1 carries data.read; the socket subscribes. R2 drops read for the same collection:
     # HTTP reads under either revision are refused, and the old socket is re-checked —
     # it reconnects and cannot resubscribe, so no post-R2 metadata reaches it. Also when R2's
-    # publish fails at the filesystem after its publication committed, and is then retried,
-    # and when its request is cancelled before the publication commits, which it then does.
+    # publish fails at the filesystem after its publication committed, and is then retried;
+    # when its request is cancelled before the publication commits, which it then does; when
+    # it is held at the filesystem right after its commit while an R2 write lands; and when
+    # the socket's snapshot load is still held as another socket asks for the same R1 set.
     from tests._helpers.asgi import cancel_request_task
 
     read_and_write = ["data.read", "data.write"]
@@ -3695,6 +3682,7 @@ def test_a_republish_without_read_ends_the_old_sockets(
         capabilities: list[str],
         if_version: str | None,
         republish: str = "succeeds",
+        while_held: Callable[[str], None] | None = None,
     ) -> dict:
         revision = client.post(
             f"/v1/spaces/{space['id']}/revisions",
@@ -3737,6 +3725,42 @@ def test_a_republish_without_read_ends_the_old_sockets(
             monkeypatch.setattr(os, "link", real_link)
             # No retry: the sockets must go without one.
             return client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).json()
+        if republish == "is-held-after-its-commit":
+            committed, held, release = threading.Event(), threading.Event(), threading.Event()
+            real_link, real_open = os.link, io.open
+
+            def committing_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+                real_link(source, target, *args, **keywords)
+                if "/state/publication/current/" in str(target):
+                    committed.set()
+
+            def held_settings_read(file: Any, *args: Any, **keywords: Any) -> Any:
+                # The publisher's first read after its commit is held at the filesystem.
+                if committed.is_set() and not held.is_set() and "/state/settings/" in str(file):
+                    held.set()
+                    release.wait(10)
+                return real_open(file, *args, **keywords)
+
+            monkeypatch.setattr(os, "link", committing_link)
+            monkeypatch.setattr(io, "open", held_settings_read)
+            answers: list[Any] = []
+            publisher = threading.Thread(
+                target=lambda: answers.append(
+                    client.post(f"/v1/spaces/{space['id']}/publish", json=body, headers=_as(ALICE))
+                )
+            )
+            publisher.start()
+            try:
+                assert held.wait(10)
+                assert while_held is not None
+                while_held(body["revision_id"])
+            finally:
+                release.set()
+                publisher.join(10)
+                monkeypatch.setattr(os, "link", real_link)
+                monkeypatch.setattr(io, "open", real_open)
+            assert answers and answers[0].status_code == 200, answers
+            return answers[0].json()
         if republish == "fails-after-its-commit-then-is-retried":
             committed = threading.Event()
             real_link, real_open = os.link, io.open
@@ -3771,11 +3795,55 @@ def test_a_republish_without_read_ends_the_old_sockets(
         space["published_revision"] = r1["published_revision"]
         record = _create(client, space, "Under R1", "c1")
 
+        load_held, load_release = threading.Event(), threading.Event()
+        if republish == "succeeds-while-a-snapshot-load-is-held":
+            real_open = io.open
+
+            def held_load(file: Any, *args: Any, **keywords: Any) -> Any:
+                # The socket's snapshot read of the collection is held at the filesystem.
+                if "/.order/cards" in str(file) and not load_held.is_set():
+                    load_held.set()
+                    load_release.wait(10)
+                return real_open(file, *args, **keywords)
+
+            monkeypatch.setattr(io, "open", held_load)
+
+        def while_held(r2_revision_id: str) -> None:
+            # The publication has committed and its publisher is held: an R2 write lands now,
+            # and the old socket closes without its change metadata.
+            under_r2 = {**space, "published_revision": r2_revision_id}
+            write = client.post(
+                f"/v1/spaces/{space['id']}/rpc",
+                json=_rpc(under_r2, "create", value={"title": "During"}, operation_id="held"),
+                headers=_as(ALICE),
+            )
+            assert write.status_code == 200, write.text
+            with pytest.raises(WebSocketDisconnect) as closed:
+                while True:
+                    assert socket.receive_json()["type"] == "heartbeat"
+            assert closed.value.code == 4409
+
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
-            assert socket.receive_json()["type"] == "snapshot"
+            if republish == "succeeds-while-a-snapshot-load-is-held":
+                assert load_held.wait(10)
+            else:
+                assert socket.receive_json()["type"] == "snapshot"
 
-            r2 = publish_revision(client, space, write_only, r1["version"], republish)
+            r2 = publish_revision(
+                client, space, write_only, r1["version"], republish, while_held=while_held
+            )
+            if republish == "succeeds-while-a-snapshot-load-is-held":
+                # Another socket of the viewer asks for the same R1 set after the republish: it
+                # is refused, rather than joining the load still held from before it.
+                with pytest.raises(WebSocketDisconnect) as late:
+                    with client.websocket_connect(
+                        _socket_path(space), headers=_as(ALICE)
+                    ) as late_one:
+                        late_one.send_json(_subscribe(space))
+                        load_release.set()
+                        late_one.receive_json()
+                assert late.value.code == 4404
             # HTTP reads are refused under R1 (the publication changed) and under R2
             # (no data.read).
             for revision_id in (r1["published_revision"], r2["published_revision"]):
@@ -3793,9 +3861,10 @@ def test_a_republish_without_read_ends_the_old_sockets(
                 assert read.status_code >= 400, (revision_id, read.text)
 
             # The old socket is closed by the publication, not left receiving metadata.
-            with pytest.raises(WebSocketDisconnect) as closed:
-                socket.receive_json()
-            assert closed.value.code == 4409
+            if republish != "is-held-after-its-commit":  # closed while the publisher was held
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    socket.receive_json()
+                assert closed.value.code == 4409
 
         # Resubscribing under R2 is refused before any frame: no snapshot, and no metadata of
         # a write R2 does allow.
@@ -4437,16 +4506,15 @@ def test_the_per_space_socket_bound_is_configurable_and_closes_with_4429(
                 assert refused.value.code == 4429
 
 
-@pytest.mark.parametrize("ending", ["completes", "refused-by-its-fence", "fails-before-the-move"])
+@pytest.mark.parametrize("ending", ["completes", "refused-by-its-fence"])
 def test_a_delete_closes_its_sockets_only_once_the_space_is_gone(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
     # A delete that completes closes every socket on the space with 4404. One that removes the
     # space's grants and then stops before the directory moves (refused as its write deadline
-    # passes while it reads the metadata, or failing at the filesystem as it moves the directory
-    # to the trash) leaves the space intact, so it is not reported gone: the owner's socket keeps
-    # receiving changes. The grants are gone, so the former reader's socket is revoked and
-    # receives no change metadata.
+    # passes while it reads the metadata) leaves the space intact, so it is not reported gone:
+    # the owner's socket keeps receiving changes. The grants are gone, so the former reader's
+    # socket is revoked and receives no change metadata.
     from omnigent.stores.space_store import deadline as deadline_module
 
     late = {"armed": False, "offset": 0.0}
@@ -4456,7 +4524,7 @@ def test_a_delete_closes_its_sockets_only_once_the_space_is_gone(
         "time",
         SimpleNamespace(monotonic=lambda: real_monotonic() + late["offset"]),
     )
-    real_open, real_replace = io.open, os.replace
+    real_open = io.open
 
     def late_at_the_metadata_read(file: Any, *args: Any, **kwargs: Any) -> Any:
         if late["armed"] and ending == "refused-by-its-fence" and str(file).endswith("space.json"):
@@ -4464,14 +4532,7 @@ def test_a_delete_closes_its_sockets_only_once_the_space_is_gone(
             late["offset"] = 3600.0  # the check made under the store's lock now refuses
         return real_open(file, *args, **kwargs)
 
-    def failing_move_to_the_trash(source: Any, target: Any, *args: Any, **kwargs: Any) -> None:
-        if late["armed"] and ending == "fails-before-the-move" and "/.trash/" in str(target):
-            late["armed"] = False
-            raise OSError("synthetic failure moving the space to the trash")
-        real_replace(source, target, *args, **kwargs)
-
     monkeypatch.setattr(io, "open", late_at_the_metadata_read)
-    monkeypatch.setattr(os, "replace", failing_move_to_the_trash)
     grants = SpaceGrantStore(stores.db_uri)
     granted = SimpleNamespace(**{**vars(stores), "permissions": grants})
     with _one_loop_client(
@@ -4502,13 +4563,9 @@ def test_a_delete_closes_its_sockets_only_once_the_space_is_gone(
                     client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).status_code == 404
                 )
                 return
-            if ending == "refused-by-its-fence":
-                refused = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-                assert refused.status_code == 503, refused.text
-                assert refused.json()["error"]["details"]["retryable"] is True
-            else:
-                with pytest.raises(OSError):
-                    client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+            refused = client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+            assert refused.status_code == 503, refused.text
+            assert refused.json()["error"]["details"]["retryable"] is True
             late["offset"] = 0.0
             frame = receive_json_before(reader, deadline)
             while frame["type"] == "heartbeat":

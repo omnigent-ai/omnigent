@@ -313,9 +313,10 @@ async def test_a_viewer_change_reaches_only_the_registration_that_wrote_it(
     again = SpaceViewer(person(2), registration="again")
     assert first.key != again.key
     cursors = {viewer.key: watch(hub, app["id"], viewer) for viewer in (first, again)}
+    versions: dict[str, str] = {}
     for viewer, operation in ((first, "p1"), (again, "p2")):
         service = SpaceService(spaces.store, spaces.access, viewer, None, publish=hub.publish)
-        call(
+        versions[viewer.key] = call(
             service,
             app,
             "create",
@@ -323,10 +324,12 @@ async def test_a_viewer_change_reaches_only_the_registration_that_wrote_it(
             id="c1",
             value={"state": operation},
             operation_id=operation,
-        )
+        )["version"]
 
     for viewer, operation in ((first, "p1"), (again, "p2")):
         # Each registration's socket got its own change only, and reads back its own record.
-        assert await delivered(cursors[viewer.key]) == [("viewer", "progress", "c1", False)]
+        assert await delivered(cursors[viewer.key]) == [
+            ("viewer", "progress", "c1", versions[viewer.key], False)
+        ]
         reader = SpaceService(spaces.store, spaces.access, viewer)
         assert call(reader, app, "get", "progress", id="c1")["value"] == {"state": operation}

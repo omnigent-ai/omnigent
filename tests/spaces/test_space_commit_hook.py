@@ -29,14 +29,17 @@ async def test_each_committed_change_reaches_a_watching_socket_once_and_a_replay
     created = rpc(service, app, "create", id="c1", value={"title": "Ship"}, operation_id="op-1")
     replayed = rpc(service, app, "create", id="c1", value={"title": "Ship"}, operation_id="op-1")
     assert replayed == created
-    assert await delivered(cursor) == [("shared", "cards", "c1", False)]
+    assert await delivered(cursor) == [("shared", "cards", "c1", created["version"], False)]
     assert rpc(service, app, "get", id="c1")["version"] == created["version"]
 
-    rpc(service, app, "delete", id="c1", if_version=created["version"], operation_id="op-2")
+    deleted = rpc(
+        service, app, "delete", id="c1", if_version=created["version"], operation_id="op-2"
+    )
 
+    # Each change names the version it committed, the delete its tombstone's.
     assert await delivered(cursor) == [
-        ("shared", "cards", "c1", False),
-        ("shared", "cards", "c1", True),
+        ("shared", "cards", "c1", created["version"], False),
+        ("shared", "cards", "c1", deleted["version"], True),
     ]
     later = SpaceService(spaces.store, spaces.access, viewer)  # a later request reads storage
     assert rpc(later, app, "get", id="c1") is None
@@ -60,7 +63,8 @@ async def test_a_committed_create_is_announced_even_when_its_index_write_fails(
         rpc(service, app, "create", id="c1", value={"title": "Ship"}, operation_id="op-1")
     monkeypatch.setattr(os, "link", original_link)
 
-    # The record is in storage, so the socket was told about it.
-    assert await delivered(cursor) == [("shared", "cards", "c1", False)]
+    # The record is in storage, so the socket was told about it, at its stored version.
     later = SpaceService(spaces.store, spaces.access, viewer)
-    assert rpc(later, app, "get", id="c1")["value"] == {"title": "Ship"}
+    stored = rpc(later, app, "get", id="c1")
+    assert stored["value"] == {"title": "Ship"}
+    assert await delivered(cursor) == [("shared", "cards", "c1", stored["version"], False)]

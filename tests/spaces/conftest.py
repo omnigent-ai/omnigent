@@ -179,11 +179,11 @@ def watch(hub: SpaceUpdateHub, space_id: str, viewer: SpaceViewer) -> Cursor:
     return hub.cursor(space_id, viewer.key)
 
 
-async def delivered(cursor: Cursor) -> list[tuple[str, str, str, bool]]:
+async def delivered(cursor: Cursor) -> list[tuple[str, str, str, str, bool]]:
     """The changes the hub has appended to *cursor*'s logs, in sequence order, as
-    ``(scope, collection, id, deleted)``. Changes published from the loop thread land once the
-    loop runs its callbacks, so a few turns come first."""
+    ``(scope, collection, id, version, deleted)``. Changes published from the loop thread land
+    once the loop runs its callbacks, so a few turns come first."""
     for _ in range(3):
         await asyncio.sleep(0)
     events = sorted([*cursor.space.entries, *cursor.viewer.entries], key=lambda e: e["seq"])
-    return [(e["scope"], e["collection"], e["id"], e["deleted"]) for e in events]
+    return [(e["scope"], e["collection"], e["id"], e["version"], e["deleted"]) for e in events]

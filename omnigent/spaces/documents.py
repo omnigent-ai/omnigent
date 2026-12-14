@@ -272,10 +272,17 @@ DEFAULT_LIMITS: Final = StoreLimits()
 class WriteOutcome:
     """Set by a document write (``create`` or ``replace``) that wrote its revision.
 
-    A replay of an earlier identical request leaves it unset.
+    A replay of an earlier identical request leaves it unset. *on_created* runs on the writing
+    thread the moment the revision commits, before any bookkeeping after it can fail or stall.
     """
 
     created: bool = False
+    on_created: Callable[[], None] | None = None
+
+    def mark_created(self) -> None:
+        self.created = True
+        if self.on_created is not None:
+            self.on_created()
 
 
 @dataclass(frozen=True)
@@ -1138,7 +1145,7 @@ class ImmutableDocumentStore:
             ) from None
         if outcome is not None:
             # Only the create-only write above can make the document; a replay never does.
-            outcome.created = True
+            outcome.mark_created()
         revision = self._parse_revision(ref, body, number)
         if self._committed is not None and kind in _CHANGING:
             # Right after the commit, before the index write: a failure of that write must not

@@ -64,6 +64,8 @@ RING_SIZE: Final = 1024
 MAX_LOGGED_SPACES: Final = 256
 # Waiters woken, and sockets closed, per loop turn.
 WAKE_CHUNK: Final = 64
+# How long a worker thread waits for the loop to answer a question about its sockets.
+LOOP_ANSWER_TIMEOUT_SECONDS: Final = 5.0
 # Sockets one space may hold in this process. A close or revocation walks them, so the bound keeps
 # that walk to a fixed size; a socket past it is refused with 4429.
 MAX_SUBSCRIBERS_PER_SPACE: Final = 1024
@@ -200,8 +202,17 @@ class SpaceUpdateHub:
             except BaseException as error:  # reported to the waiting caller
                 answer.set_exception(error)
 
-        loop.call_soon_threadsafe(copy_back)
-        return answer.result()
+        try:
+            loop.call_soon_threadsafe(copy_back)
+        except RuntimeError:
+            return []  # the loop is closed: it serves no socket any more
+        try:
+            return answer.result(timeout=LOOP_ANSWER_TIMEOUT_SECONDS)
+        except concurrent.futures.TimeoutError:
+            # The loop did not answer in time. Rather than skip what the caller checks, every
+            # socket on the space reconnects, once the loop runs again, and is checked anew.
+            self.reconnect_space(space_id)
+            return []
 
     def _users_of(self, space_id: str) -> list[str]:
         """The distinct users with a live socket on *space_id*. Loop only."""

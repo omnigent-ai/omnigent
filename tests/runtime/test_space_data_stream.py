@@ -152,33 +152,31 @@ async def test_a_closed_space_marks_the_cursor_evicted_and_a_new_log_has_a_new_i
     assert not after.space.evicted
 
 
-async def test_closing_a_space_notifies_a_socket_registered_before_its_log_existed() -> None:
-    hub = SpaceUpdateHub()
-    subscriber = hub.subscribe(SPACE, "alice")
-    assert subscriber is not None
-
-    hub.close_space(SPACE, CLOSE_MOVED)
-    await _settle()
-
-    assert subscriber.closed == CLOSE_MOVED
-    assert subscriber.notice.is_set()
-
-
 @pytest.mark.parametrize(
-    ("operation", "reached"),
+    ("operation", "reached", "closed_with"),
     [
         pytest.param(
-            lambda hub: hub.close_space(SPACE, CLOSE_MOVED), {"alice", "bob"}, id="close-space"
+            lambda hub: hub.close_space(SPACE, CLOSE_MOVED),
+            {"alice", "bob"},
+            CLOSE_MOVED,
+            id="close-space",
         ),
-        pytest.param(lambda hub: hub.revoke_user(SPACE, "alice"), {"alice"}, id="revoke-on-space"),
+        pytest.param(
+            lambda hub: hub.revoke_user(SPACE, "alice"), {"alice"}, None, id="revoke-on-space"
+        ),
         pytest.param(
             lambda hub: hub.revoke_user_sockets("alice"),
             {"alice", "alice-elsewhere"},
+            None,
             id="revoke-everywhere",
         ),
     ],
 )
-async def test_a_close_or_revoke_reaches_only_its_target_sockets(operation, reached) -> None:
+async def test_a_close_or_revoke_reaches_only_its_target_sockets(
+    operation, reached, closed_with
+) -> None:
+    # No socket has taken a cursor, so no log exists yet: the sockets are reached by the hub's
+    # own index of them.
     hub = SpaceUpdateHub()
     sockets = {
         "alice": hub.subscribe(SPACE, "alice"),
@@ -195,6 +193,8 @@ async def test_a_close_or_revoke_reaches_only_its_target_sockets(operation, reac
     for name, socket in sockets.items():
         ended = socket.closed is not None or socket.revoked
         assert ended is (name in reached), name
+        if name in reached:
+            assert socket.closed == closed_with, name  # a revoke closes nothing itself
 
 
 async def test_a_user_past_the_cap_is_refused_until_a_socket_leaves_and_ends_the_space() -> None:
@@ -220,15 +220,41 @@ async def test_a_user_past_the_cap_is_refused_until_a_socket_leaves_and_ends_the
     assert hub.subscribe(SPACE, "one-more") is not None
 
 
-def test_publishing_after_the_loop_closed_is_ignored() -> None:
+def test_publishing_or_asking_after_the_loop_closed_is_ignored() -> None:
     hub = SpaceUpdateHub()
 
     async def subscribe() -> None:
         assert hub.subscribe(SPACE, "alice") is not None
 
     asyncio.run(subscribe())
-    # The loop is gone and its sockets with it; the commit must still succeed.
+    # The loop is gone and its sockets with it; the commit must still succeed, and a question
+    # about the sockets is answered at once, with none.
     hub.publish(SPACE, "shared", CHANGE, "alice")
+    assert hub.watching_users(SPACE) == []
+
+
+async def test_a_question_the_loop_cannot_answer_in_time_reconnects_the_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hub_module, "LOOP_ANSWER_TIMEOUT_SECONDS", 0.1)
+    hub = SpaceUpdateHub()
+    subscriber = hub.subscribe(SPACE, "alice")
+    assert subscriber is not None
+    answers: list[list[str]] = []
+    answered = threading.Event()
+
+    def ask() -> None:
+        answers.append(hub.watching_users(SPACE))
+        answered.set()
+
+    threading.Thread(target=ask).start()
+    # Waiting here holds the loop, so it runs no callback until the question has given up.
+    assert answered.wait(5)
+    await _settle()
+
+    assert answers == [[]]
+    # Nothing was skipped: the space's sockets reconnect, to be checked again.
+    assert subscriber.closed == CLOSE_MOVED
 
 
 async def test_a_departed_viewers_log_does_not_hold_capacity_for_the_space() -> None:
