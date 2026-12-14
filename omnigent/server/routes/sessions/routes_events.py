@@ -874,6 +874,7 @@ async def _resume_codex_side_chat(
         user_id=user_id,
         permission_store=permission_store,
         raise_host_refusal=True,
+        source=parent,
     )
     if runner_client is None:
         raise OmnigentError(

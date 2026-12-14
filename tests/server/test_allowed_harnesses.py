@@ -2598,6 +2598,122 @@ async def test_allowed_codex_side_chat_reads_parent_once(
     assert restricted == unrestricted, (unrestricted, restricted)
 
 
+@pytest.mark.parametrize("recovery", ["closed", "unbound"])
+async def test_allowed_codex_side_chat_recovery_reads_parent_no_more_than_unrestricted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: str
+) -> None:
+    """Recovering a closed or unbound Codex side chat reuses the parent admission read."""
+    import json
+    from unittest.mock import AsyncMock
+
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import (
+        _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+        _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+    )
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+    from tests.server.helpers import register_test_runner
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    register_test_runner(app, "runner_live", capabilities=[CAP_CODEX_SIDE_CHAT_RESUME])
+    forwarded: list[dict[str, Any]] = []
+
+    def _runner_answer(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content)
+        forwarded.append(payload)
+        if payload.get("type") == "codex_side_chat_resume":
+            return httpx.Response(200, json={"resumed": True})
+        return httpx.Response(202, json={})
+
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_answer), base_url="http://runner"
+    )
+
+    async def _source_connected(*, conv: Any, **_kw: Any) -> tuple[httpx.AsyncClient, Any]:
+        return runner_client, conv
+
+    monkeypatch.setattr(orchestration, "ensure_runner_connected", _source_connected)
+    monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner_client))
+    monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=runner_client))
+    monkeypatch.setattr(
+        routes_events, "_ensure_runner_session_initialized", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock())
+    watched: dict[str, str] = {}
+    parent_reads: list[str] = []
+    real_get_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def _counting_get_conversation(self: Any, conversation_id: str, *a: Any, **kw: Any) -> Any:
+        if conversation_id == watched.get("parent_id"):
+            parent_reads.append(conversation_id)
+        return real_get_conversation(self, conversation_id, *a, **kw)
+
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "get_conversation", _counting_get_conversation
+    )
+    message = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "follow up"}]},
+    }
+
+    async def _parent_reads_for_one_recovery(client: httpx.AsyncClient, store: Any) -> int:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        parent = await client.post(
+            "/v1/sessions", json={"agent_id": agents["codex-native-ui"], "title": "parent"}
+        )
+        assert parent.status_code == 201, parent.text
+        parent_id = parent.json()["id"]
+        store.set_runner_id(parent_id, "runner_live")
+        labels = {
+            WRAPPER_LABEL_KEY: _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+            _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "thread_side",
+            "omnigent.codex_native.agent_nickname": "Side chat",
+        }
+        if recovery == "closed":
+            labels[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
+        child = store.create_conversation(
+            title="side chat",
+            kind="sub_agent",
+            parent_conversation_id=parent_id,
+            agent_id=agents["codex-native-ui"],
+            labels=labels,
+        )
+        if recovery == "closed":
+            store.set_runner_id(child.id, "runner_live")
+        store.set_task_summary(child.id, "Side chat")
+        watched["parent_id"] = parent_id
+        forwarded.clear()
+        before = len(parent_reads)
+        resp = await client.post(f"/v1/sessions/{child.id}/events", json=message)
+        assert resp.status_code == 202, resp.text
+        resume = {"type": "codex_side_chat_resume", "codex_side_session_id": child.id}
+        assert forwarded.count(resume) == 1, forwarded
+        assert forwarded[-1]["codex_side_thread_id"] == "thread_side", forwarded
+        assert forwarded[-1]["content"][0]["text"] == "follow up", forwarded
+        recovered = store.get_conversation(child.id)
+        assert recovered.runner_id == "runner_live"
+        assert CLOSED_LABEL_KEY not in recovered.labels
+        return len(parent_reads) - before
+
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            store = get_conversation_store()
+            unrestricted = await _parent_reads_for_one_recovery(client, store)
+            state["allowed"] = ["codex-native"]
+            restricted = await _parent_reads_for_one_recovery(client, store)
+    finally:
+        await runner_client.aclose()
+
+    assert restricted <= unrestricted, (unrestricted, restricted)
+
+
 def _replacement_tree_bundle(*worker_harnesses: str) -> bytes:
     """Build a bundle whose root uses claude-native and declares one worker per harness given."""
     import yaml
