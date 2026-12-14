@@ -7,7 +7,7 @@ by a turn when the session has no terminal yet. An envelope with ``""`` clears t
 saved text. An envelope without the field leaves it as it was; the server leaves
 the field out when it could not read a provider. The framework skills the server
 offers a session (``session_skills``) are kept the same way.
-Processes without a launch record after restart or eviction wait until their next launch.
+Processes without a launch record after a runner restart wait until their next launch.
 Unknown removals are not announced, avoiding removal notices for non-Factory sessions.
 Terminal-only users receive edits on the next routed message or relaunch.
 An update read by a prompt that a policy or routing hook then blocks arrives with the
@@ -26,7 +26,6 @@ _given: dict[str, str | None] = {}
 # Marks a session whose last delivery attempt failed, so the next turn always retries.
 _UNRESOLVED = object()
 _pending: dict[str, object] = {}
-_GIVEN_MAX = 4096
 
 
 def remember_session_instructions(session_id: str, text: str | None) -> None:
@@ -73,11 +72,7 @@ def latest_session_skills(session_id: str) -> frozenset[str]:
 
 
 def remember_given_instructions(session_id: str, text: str | None) -> None:
-    """Record launch or completed delivery text with bounded session memory."""
-    if len(_given) >= _GIVEN_MAX and session_id not in _given:
-        evicted = next(iter(_given))
-        _given.pop(evicted)
-        _pending.pop(evicted, None)
+    """Record launch or completed delivery text, kept until the session is deleted."""
     _given[session_id] = text
     _pending.pop(session_id, None)
 
