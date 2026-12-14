@@ -6,7 +6,10 @@ from pathlib import Path
 import pytest
 
 from omnigent.harnesses.codex_native import app_server as codex_native_app_server
-from omnigent.harnesses.codex_native.app_server import codex_model_window_overrides
+from omnigent.harnesses.codex_native.app_server import (
+    codex_auto_compact_launch_args,
+    codex_model_window_overrides,
+)
 
 
 @pytest.mark.parametrize(
@@ -96,3 +99,25 @@ def test_build_carries_launch_window_into_the_app_server(
         ],
     )
     assert server.config_overrides == ["model_context_window=872000", 'model="gpt-5.5"']
+
+
+@pytest.mark.parametrize(
+    ("args", "window", "expected"),
+    [
+        (["--model", "gpt-6"], None, ["--model", "gpt-6"]),
+        (
+            ["--model", "gpt-6"],
+            250_000,
+            ["-c", "model_auto_compact_token_limit=250000", "--model", "gpt-6"],
+        ),
+        (
+            ["-c", "model_auto_compact_token_limit=90000"],
+            250_000,
+            ["-c", "model_auto_compact_token_limit=90000"],
+        ),
+    ],
+)
+def test_auto_compact_limit_is_added_unless_the_args_set_one(
+    args: list[str], window: int | None, expected: list[str]
+) -> None:
+    assert codex_auto_compact_launch_args(args, window) == expected

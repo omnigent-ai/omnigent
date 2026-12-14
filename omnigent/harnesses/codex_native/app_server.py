@@ -5433,6 +5433,28 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
     return [f"{key}={value}" for key, value in windows.items()]
 
 
+def codex_auto_compact_launch_args(
+    terminal_launch_args: Sequence[str] | None, auto_compact_window: int | None
+) -> list[str] | None:
+    """Return the launch args with Codex's auto-compaction limit set, unless the args set one.
+
+    The limit goes first, ahead of any ``--`` prompt separator the args carry.
+
+    :param terminal_launch_args: Persisted Codex launch arguments, e.g.
+        ``["--model", "gpt-6"]``.
+    :param auto_compact_window: Token count to compact at, e.g. ``250000``;
+        ``None`` leaves the args unchanged.
+    :returns: The launch args, e.g. ``["-c", "model_auto_compact_token_limit=250000", ...]``.
+    """
+    args = list(terminal_launch_args) if terminal_launch_args is not None else None
+    if auto_compact_window is None or any(
+        key == "model_auto_compact_token_limit"
+        for key, _ in _codex_config_assignments(terminal_launch_args)
+    ):
+        return args
+    return ["-c", f"model_auto_compact_token_limit={auto_compact_window}", *(args or [])]
+
+
 _OMNIGENT_TOOL_APPROVAL_KEY = re.compile(r"mcp_servers\.omnigent\.tools\.([a-z_]+)\.approval_mode")
 
 

@@ -312,6 +312,8 @@ FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
 FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
+# Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
+AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 
@@ -319,6 +321,14 @@ MAX_SESSION_FAMILY_MEMBERS = 100
 def family_pinned_label_key(user_id: str | None) -> str:
     """Derive the caller's family pin key within the label column's length limit."""
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
+
+
+def auto_compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
+    """The session's auto-compaction token count, or ``None`` when unset or invalid."""
+    raw = labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY) if labels is not None else None
+    if not isinstance(raw, str) or not raw.isdecimal() or int(raw) <= 0:
+        return None
+    return int(raw)
 
 
 # Labels that must NOT cross into a new session context — deliberately

@@ -178,6 +178,9 @@ async def resolve_project_session_create(
         and saved_provider in launchable_sandbox_providers
     ):
         updates["sandbox_provider"] = saved_provider
+    if "labels" in updates:
+        # Launch labels are added to the request's own labels, which they never replace.
+        updates["labels"] = {**(getattr(body, "labels", None) or {}), **updates["labels"]}
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as

@@ -15,6 +15,11 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.stores.conversation_store import AUTO_COMPACT_WINDOW_LABEL_KEY
+
+# Token count a role session auto-compacts at unless its identity or project sets one.
+AUTO_COMPACT_WINDOW_DEFAULT = 250_000
+AUTO_COMPACT_WINDOW_MAX = 1_000_000
 
 _FIELD_FOR_KEY = {
     "model": "model_override",
@@ -102,6 +107,35 @@ def identity_create_fields(
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("An identity's sessions can't use a mode that skips approval")
     return fields
+
+
+def auto_compact_window_value(value: object) -> int:
+    """*value* as an auto-compaction token count; anything but a whole number in range is refused.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a value that isn't a whole number from
+        1000 to :data:`AUTO_COMPACT_WINDOW_MAX`.
+    """
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not 1_000 <= value <= AUTO_COMPACT_WINDOW_MAX
+    ):
+        raise _invalid(
+            f"auto_compact_window must be a whole number from 1000 to {AUTO_COMPACT_WINDOW_MAX}"
+        )
+    return value
+
+
+def identity_launch_labels(launch_settings: Mapping[str, Any]) -> dict[str, str]:
+    """The session labels a role's launch settings set, from the merged role-over-project values.
+
+    Every role session gets the auto-compaction window, the default when neither the role
+    nor its project sets one.
+    """
+    window = auto_compact_window_value(
+        launch_settings.get("auto_compact_window", AUTO_COMPACT_WINDOW_DEFAULT)
+    )
+    return {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
 
 
 def identity_start_key(

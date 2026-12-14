@@ -24,7 +24,11 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.session_overlay import identity_create_fields
+from omnigent.factory.session_overlay import (
+    identity_create_fields,
+    identity_launch_labels,
+    with_project_defaults,
+)
 from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
     CODEX_NATIVE_AGENT_NAME,
@@ -57,6 +61,7 @@ from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
@@ -575,6 +580,21 @@ async def test_overrides_map_onto_create_fields_the_request_left_open(
 ) -> None:
     monkeypatch.setattr("omnigent.factory.session_overlay.uuid.uuid4", lambda: uuid.UUID(int=1))
     assert identity_create_fields(overrides, explicit=explicit) == expected
+
+
+@pytest.mark.parametrize(
+    ("project_config", "role_overrides", "expected"),
+    [
+        ({}, {}, "250000"),
+        ({"auto_compact_window": 180_000}, {}, "180000"),
+        ({"auto_compact_window": 180_000}, {"auto_compact_window": 120_000}, "120000"),
+    ],
+)
+async def test_role_sessions_auto_compact_at_role_over_project_over_default(
+    project_config: dict[str, Any], role_overrides: dict[str, Any], expected: str
+) -> None:
+    launch_settings = with_project_defaults(role_overrides, project_config)
+    assert identity_launch_labels(launch_settings) == {AUTO_COMPACT_WINDOW_LABEL_KEY: expected}
 
 
 @pytest.mark.parametrize(
@@ -2751,6 +2771,7 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     session = conversations.get_conversation(started.json()["session_id"])
     assert session is not None and (session.agent_id, session.title) == (NATIVE_AGENT_ID, "Lead")
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == LEAD_IDENTITY_UUID
+    assert session.labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "250000"
     assert session.terminal_launch_args == ["--permission-mode", "default"]
     assert not [key for key in session.labels if "permission_mode" in key]
 

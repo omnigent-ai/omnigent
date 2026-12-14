@@ -54,6 +54,7 @@ _ROLE_CREATE_FIELDS = frozenset(
         "host_type",
         "sandbox_provider",
         "workspaces",
+        "labels",
     }
 )
 

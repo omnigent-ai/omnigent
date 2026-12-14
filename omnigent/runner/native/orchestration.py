@@ -1640,7 +1640,9 @@ async def _codex_native_launch_config(
         not isinstance(external_session_id, str) or not external_session_id
     ):
         raise RuntimeError(f"Invalid external_session_id for Codex session {session_id!r}.")
+    from omnigent.harnesses.codex_native.app_server import codex_auto_compact_launch_args
     from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.stores.conversation_store import auto_compact_window_from_labels
     from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS, validate_effort
 
     reasoning_effort = snapshot.get("reasoning_effort")
@@ -1714,7 +1716,9 @@ async def _codex_native_launch_config(
     return _CodexNativeLaunchConfig(
         workspace=_codex_session_workspace(session_workspace),
         policy_server_url=_required_runner_env("RUNNER_SERVER_URL"),
-        terminal_launch_args=terminal_launch_args,
+        terminal_launch_args=codex_auto_compact_launch_args(
+            terminal_launch_args, auto_compact_window_from_labels(labels)
+        ),
         model_override=model_override,
         external_session_id=external_session_id,
         fork_source_id=fork_source_id,
@@ -10087,6 +10091,7 @@ async def _auto_create_claude_terminal(
         resolve_claude_native_model_selection,
         resolve_native_claude_config,
     )
+    from omnigent.stores.conversation_store import auto_compact_window_from_labels
 
     launch_metadata = await _load_claude_launch_metadata(
         server_client=server_client,
@@ -10804,6 +10809,9 @@ async def _auto_create_claude_terminal(
             **build_native_claude_terminal_env(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
+                auto_compact_window=auto_compact_window_from_labels(
+                    session_init.snapshot.labels if session_init is not None else None
+                ),
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
