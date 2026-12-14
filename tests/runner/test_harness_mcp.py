@@ -900,7 +900,7 @@ async def test_a_hanging_call_is_bounded_by_the_call_timeout(
     )
     assert [schema["name"] for schema in warm] == GITHUB_SCHEMA_NAMES
     assert github.startups(), "initialization completed before the deadline was shortened"
-    monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 2.0)
     github.set_mode("hang")
 
     with pytest.raises(TimeoutError):
@@ -944,7 +944,7 @@ async def test_a_real_server_that_never_initializes_is_abandoned_and_reaped(
     The pool must report the failure within its bound, cancel the connection's lifecycle,
     and leave no server process behind, so later checks never pile up behind its lock.
     """
-    monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(harness_mcp, "CONNECT_TIMEOUT_SECONDS", 0.5)
     script = tmp_path / "never-initializes.py"
     script.write_text(
         "import os, time\n"
@@ -1006,9 +1006,12 @@ async def test_concurrent_listings_each_open_their_own_connection(home, tmp_path
     assert first[1] == second[1] == {}
     assert first[0] == second[0]
     assert [schema["name"] for schema in first[0]] == GITHUB_SCHEMA_NAMES
-    # Two concurrent requests, two processes started.
+    # Two concurrent requests, two processes started — and every recorded
+    # PID exits, not just the latest one.
     assert len(github.startups()) == 2
-    await poll_until_async(lambda: not github.alive(), timeout_s=15)
+    await poll_until_async(
+        lambda: not any(github.alive(pid) for pid in github.startups()), timeout_s=15
+    )
 
 
 async def test_a_tool_beyond_the_discovery_limit_refuses_the_server(

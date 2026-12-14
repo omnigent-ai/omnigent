@@ -582,22 +582,32 @@ async def list_harness_tools(
         skipped[source] = "more matching servers than a check may open"
         return [], skipped
     schemas: list[dict[str, Any]] = []
-    for server in resolved:
-        try:
-            connection, tools = await _open_harness_connection(server)
-        except Exception:
-            _logger.exception("Harness MCP server %r could not be listed", server.name)
-            skipped[server.name] = "could not be reached"
-            continue
-        try:
-            if len(tools) > MAX_TOOLS_PER_SERVER or connection._discovery_overflowed:
-                # More tools exist than the listing read, so the source's search tool
-                # may be beyond it: the server is refused rather than certified absent.
-                skipped[server.name] = "lists more tools than a check can read"
-                continue
-            schemas.extend(_tool_schema(server.name, tool) for tool in tools)
-        finally:
-            await _close_quietly(connection)
+    try:
+        async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
+            for server in resolved:
+                try:
+                    connection, tools = await _open_harness_connection(server)
+                except Exception:
+                    _logger.exception("Harness MCP server %r could not be listed", server.name)
+                    skipped[server.name] = "could not be reached"
+                    continue
+                try:
+                    if len(tools) > MAX_TOOLS_PER_SERVER or connection._discovery_overflowed:
+                        # More tools exist than the listing read, so the source's
+                        # search tool may be beyond it: the server is refused rather
+                        # than certified absent.
+                        skipped[server.name] = "lists more tools than a check can read"
+                        continue
+                    schemas.extend(_tool_schema(server.name, tool) for tool in tools)
+                finally:
+                    await _close_quietly(connection)
+    except TimeoutError:
+        # Eight servers cannot chain twenty-second opens past the server's own
+        # deadline: the whole operation, cleanup included, shares one bound,
+        # and an exhausted one leaves a thinner listing the check reads as
+        # inconclusive through its failures.
+        skipped["session"] = "harness discovery timed out"
+        return [], skipped
     return schemas, skipped
 
 
@@ -636,9 +646,11 @@ async def call_harness_tool(
         # Never first-match: one server is the listing's answer, and anything else
         # is a refusal the check reads as inconclusive.
         raise LookupError(f"no single harness MCP server serving tool {tool_name!r}")
-    connection, _tools = await _open_harness_connection(matches[0])
+    connection: McpServerConnection | None = None
     try:
         async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
+            connection, _tools = await _open_harness_connection(matches[0])
             return await connection.call_tool(bare_name, dict(arguments))
     finally:
-        await _close_quietly(connection)
+        if connection is not None:
+            await _close_quietly(connection)
