@@ -4719,14 +4719,14 @@ def register_core_routes(
                 results.append(await _bulk_update_session_one(request, item))
             committed = await asyncio.to_thread(
                 conversation_store.get_conversations,
-                [item.session_id for item in body.items],
+                [normalize_uuid(item.session_id) or item.session_id for item in body.items],
             )
         finally:
             ticket.release()
-        for result in results:
+        for item, result in zip(body.items, results, strict=True):
             if result["status"] != 200:
                 continue
-            row = committed.get(result["session_id"])
+            row = committed.get(normalize_uuid(item.session_id) or item.session_id)
             if row is None:
                 result.update(
                     status=404, error={"code": ErrorCode.NOT_FOUND, "message": "Session not found"}
