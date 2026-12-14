@@ -70,7 +70,7 @@ from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
@@ -4260,7 +4260,18 @@ async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips
             assert "skips approval" in response.text, (edit, response.text)
             assert conversations.get_conversation(target.id) == before
         else:
+            expected_status = 400 if "permission_mode" in edit or "approval_mode" in edit else 200
+            assert response.status_code == expected_status, (edit, response.text)
             assert "skips approval" not in response.text, (edit, response.text)
+            saved = conversations.get_conversation(target.id)
+            assert saved is not None and before is not None
+            if expected_status == 400:
+                assert saved == before
+            else:
+                assert saved.terminal_launch_args == edit.get(
+                    "terminal_launch_args", before.terminal_launch_args
+                )
+                assert saved.labels == {**before.labels, **edit.get("labels", {})}
     if refused:
         # Launch args are bounded before any check scans them.
         oversized = ["--dangerously-skip-permissions"] * 257
@@ -4433,11 +4444,40 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         assert started.json()["host_id"] == host_id
         assert started.json()["runner_id"] is not None
     role = f"/v1/sessions/{started.json()['id']}"
+    validation_agent_reads = []
+    if not native:
+        with recorded_statements(db_uri) as statements:
+            await client.patch(
+                role,
+                json={"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "0"}},
+                headers=HEADERS,
+            )
+        validation_statements = statements[
+            : next(index for index, sql in enumerate(statements) if is_write_statement(sql))
+        ]
+        validation_agent_reads = [sql for sql in validation_statements if "FROM agents" in sql]
+        SqlAlchemyConversationStore(db_uri).delete_label(
+            started.json()["id"], CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+        )
+    loop_agent_reads = []
+    loop_thread = threading.get_ident()
+
+    def record_loop_agent_read(_conn, _cursor, statement, *_args):
+        if "FROM agents" in statement and threading.get_ident() == loop_thread:
+            loop_agent_reads.append(statement)
+
+    engine = SqlAlchemyConversationStore(db_uri)._engine
+    sa.event.listen(engine, "before_cursor_execute", record_loop_agent_read)
     # Refused for the owner too: a role's session runs with the owner's credentials.
-    for edit in APPROVAL_SKIPPING_EDITS:
-        refused = await client.patch(role, json=edit, headers=HEADERS)
-        assert refused.status_code == 400, (edit, refused.text)
-        assert "skips approval" in refused.text, (edit, refused.text)
+    try:
+        for edit in APPROVAL_SKIPPING_EDITS:
+            refused = await client.patch(role, json=edit, headers=HEADERS)
+            assert refused.status_code == 400, (edit, refused.text)
+            assert "skips approval" in refused.text, (edit, refused.text)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_loop_agent_read)
+    if not native:
+        assert (len(validation_agent_reads), len(loop_agent_reads)) == (0, 0)
     if native:
         from omnigent.server.routes._sessions.common import (
             _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,

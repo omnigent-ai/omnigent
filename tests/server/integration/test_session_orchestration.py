@@ -2913,6 +2913,7 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
 ):
     """In a Factory project a child on the creator's host can't take its approval-skipping mode."""
     from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.statements import recorded_statements
     from tests.server.routes.test_factory_identity_sessions import _project_with_identity
 
     client = factory_client_for("factory")
@@ -2951,14 +2952,23 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
             {FEATURES_ENV_VAR: "factory,scripted_sessions"}
         )
         arguments.update(placement="host", host_id=creator["host_id"], workspace="/tmp")
-    raw = await execute_tool(
-        tool_name="sys_session_create",
-        arguments=json.dumps(arguments),
-        server_client=client,
-        conversation_id=caller_id,
-    )
+    with recorded_statements(db_uri) as statements:
+        raw = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(arguments),
+            server_client=client,
+            conversation_id=caller_id,
+        )
     assert "skips approval" in raw, raw
     assert "conversation_id" not in raw
+    if filed == "parent":
+        lead_reads = [
+            sql
+            for sql in statements
+            if "select project_identities.id from project_identities"
+            in " ".join(sql.lower().split())
+        ]
+        assert len(lead_reads) == 1, lead_reads
 
 
 async def test_factory_worker_reuses_activity_for_creator_permission_inheritance(
