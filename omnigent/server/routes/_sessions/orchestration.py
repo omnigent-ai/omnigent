@@ -14793,6 +14793,36 @@ def _spec_pins_launch_mode(spec: AgentSpec, launch_args: list[str] | None) -> bo
     return owner_mode is not None and owner_mode == spec.executor.config.get("permission_mode")
 
 
+def _person_creates_top_level(
+    request: Request,
+    body: SessionCreateInput,
+    *,
+    created_by: Conversation | None,
+    created_by_scheduled_task_id: str | None,
+    identity_source_session_id: str | None,
+    continuation: Conversation | None,
+    role_session: RoleSessionRequest | None,
+    approval_required: bool,
+) -> bool:
+    """Whether a person creates this top-level session in person, e.g. from New Chat.
+
+    Not an agent, automation, child, worker, identity, continuation or role session, and
+    not one whose actions need approval.
+    """
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+
+    return (
+        not request_from_agent(request)
+        and body.parent_session_id is None
+        and created_by is None
+        and created_by_scheduled_task_id is None
+        and identity_source_session_id is None
+        and continuation is None
+        and role_session is None
+        and not approval_required
+    )
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -15549,16 +15579,15 @@ async def _create_session_from_existing_agent(
                 selected_harness, body.permission_mode
             )
         else:
-            # A person's own New Chat, not an agent, automation, child, continuation or role.
-            person_top_level = (
-                not request_from_agent(request)
-                and body.parent_session_id is None
-                and created_by is None
-                and created_by_scheduled_task_id is None
-                and identity_source_session_id is None
-                and continuation is None
-                and role_session is None
-                and not approval_required
+            person_top_level = _person_creates_top_level(
+                request,
+                body,
+                created_by=created_by,
+                created_by_scheduled_task_id=created_by_scheduled_task_id,
+                identity_source_session_id=identity_source_session_id,
+                continuation=continuation,
+                role_session=role_session,
+                approval_required=approval_required,
             )
             try:
                 permission_launch_args = created_session_launch_args(
