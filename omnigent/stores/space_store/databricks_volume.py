@@ -547,8 +547,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         self._drain_admission = threading.Semaphore(_DRAIN_CONCURRENCY)
         # This thread's open lease and the lock keys it holds, with how deeply.
         self._held = threading.local()
-        # This thread's nesting of record-lock scopes: the piggybacked
-        # cleanup runs once per request, after the outermost successful one.
+        # This thread's nesting of exclusive scopes: the piggybacked cleanup
+        # runs once per request, after the outermost successful one.
         self._cleanup_depth = threading.local()
         # This thread's active drain call budget, if a step is running.
         self._drain_budget = threading.local()
@@ -1444,8 +1444,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         )
 
     def _drain_piggyback(self) -> None:
-        """Run one request-scoped bounded cleanup step after a committed outer
-        write; skip while disabled or inside an open record scope."""
+        """Run one request-scoped bounded cleanup step after a successful outer
+        exclusive scope; skip while disabled or inside an open record scope."""
         state = getattr(self._cleanup_depth, "state", None)
         if state is not None and state["depth"] > 0:
             return  # A record-lock scope is still open; its exit runs it.
@@ -1623,10 +1623,31 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         return removed, complete, False
 
     def _retain_note(self, note: str, raw: bytes) -> None:
-        """Move a rejected note out of the queue into the kept folder, bytes intact."""
+        """Move a rejected note out of the queue into the kept folder, bytes intact.
+
+        A note past the size limit was read only up to it, so its whole body is
+        streamed from its download into the copy rather than held in memory.
+        """
+        source, kept = self._join(_TRASH_DIR, note), self._join(_KEPT_DIR, note)
         with contextlib.suppress(_BudgetSpent):  # A later step moves it instead.
-            self._upload(self._join(_KEPT_DIR, note), raw, overwrite=True)
-            self._delete_file(self._join(_TRASH_DIR, note))
+            if len(raw) > MAX_FILE_BYTES:
+                self._stream_copy(source, kept)
+            else:
+                self._upload(kept, raw, overwrite=True)
+            self._delete_file(source)
+
+    def _stream_copy(self, source: str, target: str) -> None:
+        """Copy *source* to *target* by streaming its download into the upload."""
+        self._spend_calls(2)
+        contents = self._client.files.download(source).contents
+        if contents is None:
+            self._client.files.upload(target, io.BytesIO(b""), overwrite=True)
+            return
+        try:
+            self._client.files.upload(target, contents, overwrite=True)
+        finally:
+            with contextlib.suppress(Exception):
+                contents.close()
 
     def _note_scope_root(self, plan: dict) -> tuple[str | None, list[str] | None]:
         """The plan's own validated scope root and its logical parts.
@@ -2070,10 +2091,9 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
-        # A record lock's release ends a committed write; the request's one
-        # bounded cleanup step follows its outermost successful one, after
-        # that lock's lease closes — never a failed acquisition, and never
-        # once per nested lock.
+        # The request's one bounded cleanup step follows its outermost
+        # successful exclusive scope, written to or not, after that lock's
+        # lease closes — never a failed acquisition, never once per nested lock.
         state = getattr(self._store._cleanup_depth, "state", None)
         if state is None:
             state = {"depth": 0}

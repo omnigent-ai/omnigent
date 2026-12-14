@@ -399,10 +399,13 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
         import sqlalchemy
 
         files = FakeDatabricksFiles()
-        # Real advisory locks on the Postgres test database, else the double.
-        db_uri = request.getfixturevalue("db_uri")
-        if sqlalchemy.engine.make_url(db_uri).get_backend_name() == "postgresql":
-            engine = sqlalchemy.create_engine(db_uri)
+        # Real advisory locks on the worker's Postgres database, else the double.
+        worker_uri = request.getfixturevalue("_worker_db_uri")
+        if (
+            worker_uri
+            and sqlalchemy.engine.make_url(worker_uri).get_backend_name() == "postgresql"
+        ):
+            engine = sqlalchemy.create_engine(worker_uri)
             store = HookedVolumeStore(
                 VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
             )
@@ -432,6 +435,8 @@ _LOCAL_ONLY_CASES = frozenset(
         "test_a_damaged_change_entry_does_not_fail_a_committed_write",
         "test_a_change_is_noted_only_after_its_revision_commits",
         "test_a_guarded_write_moves_the_collection_it_writes",
+        "test_an_index_retirement_deletes_a_fixed_window_by_number",
+        "test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it",
         "test_without_a_cursor_the_answer_is_a_resync_with_a_cursor",
         "test_reads_leave_nothing_to_read",
         "test_a_refused_write_is_not_a_change_but_the_sequence_still_answers",

@@ -59,10 +59,11 @@ def case(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[SpaceStoreC
     # The Databricks extra and a test database are needed only for the volume
     # cases; local cases collect and run without either.
     pytest.importorskip("databricks.sdk")
-    db_uri = request.getfixturevalue("db_uri")
+    # The worker's database chooses the locks, so SQLite runs set up nothing.
+    lock_db = request.getfixturevalue("_worker_db_uri") or None
     from sqlalchemy.engine import Engine
 
-    store, files, coordinator = make_volume_space_store(db_uri=db_uri)
+    store, files, coordinator = make_volume_space_store(db_uri=lock_db)
     engine = coordinator if isinstance(coordinator, Engine) else None
     yield SpaceStoreCase(
         kind="volume",

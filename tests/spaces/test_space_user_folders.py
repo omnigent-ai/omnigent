@@ -106,7 +106,7 @@ def test_a_viewer_reaches_no_ones_drafts_or_space_session(spaces: Fixture) -> No
     # gives a Can view grant: they're in the owner's own files. The check is
     # the raw snapshot: no file of the space, live or retired, holds them.
     raw = spaces.snapshot()
-    space_files = [path for path in raw if path.startswith(f"spaces/{app['id']}/files")]
+    space_files = [path for path in raw if path.startswith(f"spaces/{app['id']}/")]
     assert not [path for path in space_files if pending["id"] in path.rsplit("/", 1)[-1]]
     assert not [path for path in space_files if b"s_owner" in raw[path]]
     mine = user_folder(spaces, 1, app)
@@ -121,7 +121,10 @@ def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixtur
     other = spaces.service(1).content(app["id"])
 
     assert first["viewer"]["id"] == again["viewer"]["id"] != other["viewer"]["id"]
-    assert spaces.store.space_files(app["id"]).list_paths("data/_sessions/meta")
+    salt = spaces.store.space_files(app["id"])
+    assert "viewer-salt" in salt.list_paths("data/_sessions/meta")
+    revisions = salt.list_paths("data/_sessions/meta/viewer-salt")
+    assert [name for name in revisions if name.endswith(".json")], revisions
 
 
 def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(

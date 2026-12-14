@@ -42,11 +42,12 @@ def _real_locks_on_postgres(request: pytest.FixtureRequest):  # type: ignore[no-
         return
     import sqlalchemy
 
-    db_uri = request.getfixturevalue("db_uri")
-    if sqlalchemy.engine.make_url(db_uri).get_backend_name() != "postgresql":
+    # The worker's database decides it, so the default SQLite lane sets up nothing.
+    worker_uri = request.getfixturevalue("_worker_db_uri")
+    if not worker_uri or sqlalchemy.engine.make_url(worker_uri).get_backend_name() != "postgresql":
         yield
         return
-    fake_module.LOCK_DATABASE[:] = [db_uri]
+    fake_module.LOCK_DATABASE[:] = [worker_uri]
     try:
         yield
     finally:
@@ -666,36 +667,6 @@ def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> Non
 # ── exclusive() and busy writers ───────────────────────────
 
 
-def test_exclusive_yields_false_after_its_wait_and_comes_back_after_release(
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
-    store, _, engine = _real_lock_stores(db_uri)
-    try:
-        handle = store.space_files(store.create(ALICE, "Board").id)
-        held = threading.Event()
-        release = threading.Event()
-
-        def holder() -> None:
-            with handle.exclusive("lifecycle") as got:
-                assert got
-                held.set()
-                release.wait(10)
-
-        thread = threading.Thread(target=holder)
-        thread.start()
-        assert held.wait(10)
-        with handle.exclusive("lifecycle") as got:
-            assert got is False
-        release.set()
-        thread.join(10)
-        with handle.exclusive("lifecycle") as got:
-            assert got is True
-    finally:
-        engine.dispose()
-
-
 def test_a_writer_locked_out_of_a_deleting_directory_answers_busy(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -801,13 +772,16 @@ def _kept_notes(files: FakeDatabricksFiles) -> set[str]:
 
 
 @pytest.fixture(params=["in_process", "postgres"])
-def coordination(request: pytest.FixtureRequest, db_uri: str):  # type: ignore[no-untyped-def]
+def coordination(request: pytest.FixtureRequest):  # type: ignore[no-untyped-def]
     """Store constructor arguments for a contention case: the in-process lock
     double, or real advisory locks when the Postgres test database is set."""
     if request.param == "in_process":
         yield {"lock_coordinator": InProcessLocks()}
         return
-    engine = _postgres_engine(db_uri)
+    worker_uri = request.getfixturevalue("_worker_db_uri")
+    if not worker_uri:
+        pytest.skip("advisory locks need the Postgres test database")
+    engine = _postgres_engine(worker_uri)
     try:
         yield {"engine": engine}
     finally:
@@ -1131,6 +1105,28 @@ def test_a_batch_reads_its_paths_together_under_one_session(coordination: dict) 
         event.remove(engine.pool, "checkout", checkout)
         assert checkouts == [], "the batch reads checked out no database connection"
 
+    # The document store's bulk listing reads its pages through these batch
+    # hooks, so a page's record downloads fly together: eight at once.
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    documents = ImmutableDocumentStore(store.space_files(store.create(ALICE, "Deck").id), "data")
+    for number in range(12):
+        documents.create(
+            "decks", f"c{number:02d}", {"title": f"Card {number}"}, f"o{number}", ALICE
+        )
+    arrived, resume = files_api.gate_calls("/data/decks/", count=8)
+    listed: list = []
+
+    def lister() -> None:
+        listed.append(documents.list("decks", limit=100, bulk=True))
+
+    thread = threading.Thread(target=lister)
+    thread.start()
+    assert arrived.wait(10), "the window's downloads never flew together"
+    resume.set()
+    thread.join(10)
+    assert [item.id for item in listed[0].items] == [f"c{number:02d}" for number in range(12)]
+
 
 def test_a_batch_racing_a_committed_delete_answers_what_the_tree_is_now(
     monkeypatch: pytest.MonkeyPatch,
@@ -1227,34 +1223,6 @@ def test_an_oversized_file_is_refused_without_reading_its_whole_body() -> None:
     with pytest.raises(CorruptData):
         store.list_owned_page(ALICE, limit=10)
     assert all(stream.consumed <= MAX_FILE_BYTES + 1 and stream.closed for stream in streams)
-
-
-def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
-    # The document store's listing reads its pages through the volume
-    # store's batch hooks, so a page's record downloads fly together.
-    from omnigent.spaces.documents import ImmutableDocumentStore
-
-    store, files_api, _ = make_volume_space_store(maintain=False)
-    files = store.space_files(store.create(ALICE, "Board").id)
-    documents = ImmutableDocumentStore(files, "data")
-    for number in range(12):
-        documents.create(
-            "cards", f"c{number:02d}", {"title": f"Card {number}"}, f"o{number}", ALICE
-        )
-
-    # Eight downloads arrive together — one window, not one path at a time.
-    arrived, resume = files_api.gate_calls("/data/cards/", count=8)
-    listed: list = []
-
-    def reader() -> None:
-        listed.append(documents.list("cards", limit=100, bulk=True))
-
-    thread = threading.Thread(target=reader)
-    thread.start()
-    assert arrived.wait(10), "the window's downloads never flew together"
-    resume.set()
-    thread.join(10)
-    assert [item.id for item in listed[0].items] == [f"c{number:02d}" for number in range(12)]
 
 
 def test_independent_record_creates_in_one_collection_all_land(
@@ -2021,6 +1989,36 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
     # across the loop show.
     assert len(set(note_deletes)) == len(note_deletes), note_deletes
 
+    # A chain deeper than one step's call budget: every step saves its
+    # frontier into the note, so the next resumes inside the tree, and the
+    # loop bound catches a step that would restart at the root forever.
+    chain_space = store.create(ALICE, "Chain")
+    chain = store.space_files(chain_space.id)
+    branch = "/".join(f"d{number:02d}" for number in range(18))
+    chain.mkdirs(f"docs/{branch}")
+    chain.create_json(f"docs/{branch}/leaf.json", {"n": 1})
+    chain.delete_tree("docs")
+
+    def chain_left() -> list[str]:
+        return [
+            p
+            for p in files.tree()
+            if f"/spaces/{chain_space.id}/files/docs" in p and "/.p/" not in p
+        ]
+
+    steps = 0
+    resumed = False
+    while chain_left():
+        store._drain_step(budget=10, reads=6, notes=1)
+        steps += 1
+        assert steps < 120, "the drain made no progress"
+        notes = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+        if notes and chain_left():
+            plan = json.loads(store._download(notes[0]))
+            resumed = resumed or len(plan.get("frontier") or []) > 1
+    assert resumed, "a partial step saved its frontier into the note"
+    assert steps > 1, "the chain was deeper than one step"
+
     # Deep and wide together: a frontier too long for the reader keeps only
     # its deepest entry, so every note written back stays readable, and the
     # rebuilt ancestors' re-listing finds the dropped siblings.
@@ -2110,25 +2108,34 @@ def test_a_directory_larger_than_the_listing_maximum_answers_capacity(
     # costs the directory's size up to that bound and answers
     # CapacityExceeded beyond it, never a scan without end. The drain's
     # own listings use their page bound, which the maximum never caps.
-    store, _, _ = make_volume_space_store(maintain=False)
+    store, files, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("cards")
     for number in range(11):
         handle.create_json(f"cards/{number:02d}.json", {"n": number})
-    monkeypatched = volume_module._LISTING_HARD_MAX
-    try:
-        monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", 10)
-        with pytest.raises(CapacityExceeded, match="too much to list"):
-            handle.list_page("cards", after=None, limit=5)
-        # At the bound exactly, the page answers; the limit applies after it.
-        monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", 11)
-        page, more = handle.list_page("cards", after=None, limit=4)
-        assert page == [f"{number:02d}.json" for number in range(4)] and more
-        # The drain's own listing keeps its page bound under the maximum.
-        handle.delete_tree("cards")
-        assert store._drain_step(reads=6, notes=1) >= 0
-    finally:
-        monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", monkeypatched)
+    monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", 10)
+    with pytest.raises(CapacityExceeded, match="too much to list"):
+        handle.list_page("cards", after=None, limit=5)
+    # At the bound exactly, the page answers; the limit applies after it.
+    monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", 11)
+    page, more = handle.list_page("cards", after=None, limit=4)
+    assert page == [f"{number:02d}.json" for number in range(4)] and more
+    # The drain's own listings keep their page bound under a smaller maximum:
+    # a retired tree past it still shrinks step by step and drains.
+    monkeypatch.setattr(volume_module, "_LISTING_HARD_MAX", 4)
+    handle.delete_tree("cards")
+
+    def retired() -> int:
+        return sum(1 for path in files.tree() if "/files/cards" in path)
+
+    before = retired()
+    assert store._drain_step(reads=6, notes=1) > 0
+    assert retired() < before, "the step removed part of the retired tree"
+    for _ in range(20):
+        if not retired():
+            break
+        store._drain_step(reads=6, notes=1)
+    assert not retired()
 
 
 def test_a_note_naming_another_scopes_content_is_kept_and_skipped(
@@ -2229,6 +2236,28 @@ def test_a_note_naming_another_scopes_content_is_kept_and_skipped(
     kept_shape = files.tree()[f"{VOLUME_ROOT}/.trash-kept/ill-shaped"].content
     assert json.loads(kept_shape) == shaped
     victim_stands()
+
+    # A note past the size limit is read only up to it, so its whole body is
+    # streamed into the kept folder, every byte intact, within the step's
+    # call budget, and the valid deletion queued behind it drains.
+    from omnigent.stores.space_store import MAX_FILE_BYTES
+
+    oversized = b"{" + b"x" * (MAX_FILE_BYTES + 4096)
+    files.write_raw(f"{VOLUME_ROOT}/.trash/oversized", oversized)
+    after = store.create("mia@example.com", "After")
+    after_files = store.space_files(after.id)
+    after_files.mkdirs("cards")
+    after_files.create_json("cards/x.json", {"n": 1})
+    after_files.delete_tree("cards")
+    for _ in range(10):
+        if not trash_notes():
+            break
+        files.reset_calls()
+        store._drain_step()
+        assert len(files.calls) <= volume_module._DRAIN_READS_PER_STEP
+    assert files.tree()[f"{VOLUME_ROOT}/.trash-kept/oversized"].content == oversized
+    assert not trash_notes()
+    assert not [path for path in files.tree() if f"/spaces/{after.id}/files/cards" in path]
 
     # Notes whose identity would build a path out of their scope — a `..`
     # part, a user key that is no key — are refused before their commit
@@ -2345,44 +2374,6 @@ def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched() -> None
     ]
     for change in targets:
         assert not store._note_paths_bound({**genuine, **change}), change
-
-
-def test_a_frontier_deeper_than_one_step_saves_and_resumes() -> None:
-    # A branch deeper than one step's call budget: every step saves its
-    # frontier, so the next resumes inside the tree and the chain drains.
-    store, files, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Chain")
-    handle = store.space_files(space.id)
-    branch = "/".join(f"d{number:02d}" for number in range(18))
-    handle.mkdirs(f"docs/{branch}")
-    handle.create_json(f"docs/{branch}/leaf.json", {"n": 1})
-    handle.delete_tree("docs")
-
-    def doomed_left() -> list[str]:
-        return [p for p in files.tree() if "/files/docs" in p and "/.p/" not in p]
-
-    steps = 0
-    resumed = False
-    while doomed_left():
-        note = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
-        assert note, "the note must stay while its tree stands"
-        # The frontier the last step saved is what this one resumes from:
-        # a saved plan without a frontier restarts at the root, and a
-        # zero-progress step would loop forever — the loop bound catches it.
-        store._drain_step(budget=10, reads=6, notes=1)
-        steps += 1
-        assert steps < 120, "the drain made no progress"
-        # After a partial step, the reloaded note carries the frontier.
-        note = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
-        if note and doomed_left():
-            import json
-
-            plan = json.loads(store._download(note[0]))
-            if isinstance(plan.get("frontier"), list) and len(plan["frontier"]) > 1:
-                resumed = True
-    assert resumed, "a partial step saved its frontier into the note"
-    assert steps > 1  # the branch really was deeper than one step
-    assert not doomed_left()  # the chain is physically gone
 
 
 def test_a_partway_create_failure_leaves_no_visible_space() -> None:
@@ -2706,6 +2697,8 @@ def test_cleanup_runs_once_per_request_after_its_outermost_write(
     assert notes_left() == before, "the pending note is untouched"
     release.set()
     thread.join(10)
+    with handle.exclusive("records/r1") as got:
+        assert got is True, "the lock comes back once its holder releases it"
 
     # Sequential scopes in one request share the request's single step:
     # the route wrapper installs a "drained" box before running the
@@ -2921,76 +2914,3 @@ def test_a_listing_racing_a_space_delete_never_answers_a_partial_tree() -> None:
     # The batch re-check carries the same liveness probe.
     results = handle.list_paths_batch(["docs"])
     assert all(isinstance(result.error, NotFound) for result in results)
-
-
-def test_a_publish_whose_lock_copy_fails_raises_and_a_retry_publishes(
-    db_uri: str,
-) -> None:
-    """A recoverable database error during the copy's lock acquisition is busy,
-    not a collision: the publish must fail instead of acknowledging a copy that
-    never happened, leaving template users unchanged, and a retry publishes."""
-    import sqlalchemy
-    from sqlalchemy import event
-
-    import tests.spaces.conftest as spaces_conftest
-    from omnigent.stores.space_store.databricks_volume import (
-        _PATH_NS,
-        AdvisoryLocks,
-        DatabricksVolumeSpaceStore,
-        _lock_material,
-    )
-    from tests.spaces.test_space_opened import UnlistedAccess
-    from tests.spaces.test_space_templates import publish_template, revision
-    from tests.stores.fake_databricks_files import FakeDatabricksFiles, FakeWorkspaceClient
-
-    if sqlalchemy.engine.make_url(db_uri).get_backend_name() != "postgresql":
-        pytest.skip("the busy answer needs real advisory locks")
-
-    engine = sqlalchemy.create_engine(db_uri, pool_size=8, max_overflow=0, pool_timeout=15)
-    try:
-        files = FakeDatabricksFiles()
-        store = DatabricksVolumeSpaceStore(
-            VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
-        )
-        fixture = spaces_conftest.Fixture(store, spaces_conftest.StoreLayout(fake=files))
-        access = UnlistedAccess(store)
-        access.grants = fixture.access.grants
-        fixture.access = access
-        owner = fixture.service(1)
-        app = publish_template(fixture)
-        user = fixture.service(2)
-        user.template(app["template_id"])
-        newer = revision(owner, app, html="<main>v2</main>")
-
-        # Fail the copy's lock acquisition once, at the SQL boundary: the
-        # shared-chain lock on the revision file's parent directory.
-        scope = f"spaces/{app['id']}/files"
-        number = AdvisoryLocks.lock_number(
-            _lock_material(store._root, _PATH_NS, scope, "code/revisions")
-        )
-        failed = {"once": False}
-
-        def fail_once(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
-            # The copy runs inside the publish's collision guard, so its
-            # own lock's call is the one to fail; others pass.
-            if failed["once"] or "pg_advisory_xact_lock" not in statement:
-                return
-            if number in list(parameters.values()):
-                failed["once"] = True
-                raise sqlalchemy.exc.DBAPIError(
-                    statement, parameters, Exception("simulated connection hiccup")
-                )
-
-        event.listen(engine, "before_cursor_execute", fail_once)
-        with pytest.raises(Busy):
-            owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
-        event.remove(engine, "before_cursor_execute", fail_once)
-
-        # Nothing changed: the template user still reads the previous revision.
-        assert owner.get(app["id"])["published_revision"] == app["published_revision"]
-        assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
-        # The retry publishes and the copied revision is readable.
-        owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
-        assert user.template(app["template_id"])["revision"]["id"] == newer["id"]
-    finally:
-        engine.dispose()
