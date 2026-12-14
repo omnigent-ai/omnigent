@@ -1829,6 +1829,7 @@ def test_overview_lists_all_harnesses_in_priority_order(isolated_config, monkeyp
         "Devin",
         "Grok Build",
         "Jcode",
+        "Lumo Code",
         "Copilot",
         "Kiro",
         "Kimi Code",
@@ -2000,7 +2001,7 @@ def test_setup_imports_openclaw_agents(isolated_config) -> None:
 
     # 16 is the OpenClaw import row: hiding Devin's builtin ACP row moved every
     # row after it one lower (see the dispatch table's note).
-    stdin = "\n".join(["17", "", "", "q"]) + "\n"
+    stdin = "\n".join(["18", "", "", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -2022,7 +2023,7 @@ def test_setup_imports_openclaw_agents_from_user_selected_path(isolated_config) 
         encoding="utf-8",
     )
 
-    stdin = "\n".join(["17", "", str(selected), "", "q"]) + "\n"
+    stdin = "\n".join(["18", "", str(selected), "", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -2039,7 +2040,7 @@ def test_setup_rejects_user_selected_unrelated_file(isolated_config) -> None:
     selected = isolated_config / "package.json"
     selected.write_text('{"name": "unrelated"}', encoding="utf-8")
 
-    stdin = "\n".join(["17", "", str(selected), "2", "q"]) + "\n"
+    stdin = "\n".join(["18", "", str(selected), "2", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -2233,16 +2234,17 @@ def test_overview_truncates_long_status_for_narrow_terminal(isolated_config, mon
         ("9", "_manage_qwen_harness"),
         ("10", "_manage_goose_harness"),
         # 11 is Devin's NATIVE row (devin-native), in the slot its builtin ACP
-        # row used to hold. The ACP path is deprecated (not offered), so 12-13
-        # are the remaining builtin ACP CLI rows (Grok Build, Jcode; sorted by
-        # id); every row after them sits one lower.
+        # row used to hold. The ACP path is deprecated (not offered), so 12-14
+        # are the remaining builtin ACP CLI rows (Grok Build, Jcode, Lumo Code;
+        # sorted by id); every row after them sits one lower.
         ("11", "_manage_devin_harness"),
         ("12", "_show_acp_cli_harness"),
         ("13", "_show_acp_cli_harness"),
-        ("14", "_manage_copilot_harness"),
-        ("15", "_manage_kiro_harness"),
-        ("16", "_manage_kimi_harness"),
-        ("18", "_add_acp_agent"),
+        ("14", "_show_acp_cli_harness"),
+        ("15", "_manage_copilot_harness"),
+        ("16", "_manage_kiro_harness"),
+        ("17", "_manage_kimi_harness"),
+        ("19", "_add_acp_agent"),
     ],
 )
 def test_overview_dispatches_to_correct_manager(
