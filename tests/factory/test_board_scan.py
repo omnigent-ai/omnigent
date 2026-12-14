@@ -565,7 +565,7 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
         "threshold",
     ],
 )
-async def test_stall_exclusion_grid(scan_board, excluded, monkeypatch):
+async def test_stall_exclusion_grid(scan_board, excluded):
     # Explicit waits and human ownership must never produce automatic stall work.
     board, clock = scan_board
     project = board.project()
@@ -618,21 +618,29 @@ async def test_stall_exclusion_grid(scan_board, excluded, monkeypatch):
             user_id=OWNER,
             config={"reliability": {"enabled": excluded != "disabled", "stall_minutes": 60}},
         )
-    opened: list[object] = []
+    cipher = None
     if excluded == "disabled":
-        from omnigent.factory import board_scan
+        from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
+        from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
+        from tests.factory.test_project_settings import _CountingCipher
 
-        # Opening sealed settings can call the key service, so reminders that are off skip it.
-        real_settings = board_scan.factory_settings
-        monkeypatch.setattr(
-            board_scan,
-            "factory_settings",
-            lambda config: opened.append(config) or real_settings(config),
+        # Sealed settings, cold: opening them is a key-service call, which reminders that are off
+        # must not make.
+        cipher = _CountingCipher()
+        set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={"mandate": "Sealed while reminders are off."}
         )
-    clock.now += 1801
-    await board.worker._board_scan.maybe_scan(leased=False)
-    assert _reminders(board, project, ticket) == []
-    assert not opened
+        clear_opened_settings_cache()
+    try:
+        clock.now += 1801
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert _reminders(board, project, ticket) == []
+        assert cipher is None or cipher.decrypts == 0
+    finally:
+        if cipher is not None:
+            set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+            clear_opened_settings_cache()
 
 
 @pytest.mark.asyncio
