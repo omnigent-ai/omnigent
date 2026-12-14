@@ -1183,11 +1183,55 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
         "slack-thread",
         "slack_thread_reply_slot",
         "No slot, no post",
+        "refused_before_send=true",
+        "after_waiting",
         "in the Slack thread:",
     ):
         assert rule in guidance
     posts = []
     text = f"The result is ready. /projects/{env.project}/tickets/{ticket_id}"
+    failed, refused_slot = await _call(
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text=text
+    )
+    assert not failed, refused_slot
+    for invalid in (
+        {"ok": True, "refused_before_send": True, "retry_after": 60},
+        {"ok": False, "refused_before_send": True},
+        {"ok": False, "refused_before_send": True, "retry_after": -1},
+        {"ok": False, "refused_before_send": True, "retry_after": True},
+        {"ok": False, "refused_before_send": True, "retry_after": 1.5},
+        {"ok": False, "retry_after": 60},
+        {
+            "ok": False,
+            "refused_before_send": True,
+            "retry_after": 60,
+            "slack_ts": "1700000001.000100",
+        },
+    ):
+        failed, invalid_record = await _call(
+            env.client,
+            headers,
+            "slack_thread_reply_record",
+            reservation=refused_slot["reservation"],
+            **invalid,
+        )
+        assert failed, invalid_record
+    failed, recorded = await _call(
+        env.client,
+        headers,
+        "slack_thread_reply_record",
+        reservation=refused_slot["reservation"],
+        ok=False,
+        refused_before_send=True,
+        retry_after=60,
+    )
+    assert not failed and recorded == {"recorded": True}, recorded
+    clock.now += 59
+    failed, waiting = await _call(
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text=text
+    )
+    assert failed and "try again after 1s" in waiting, waiting
+    clock.now += 1
     for number in range(10):
         clock.now += 5
         message = text if number == 0 else f"Update {number}: {text}"
@@ -1232,6 +1276,25 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
             failed, refused = await _call(env.client, caller, tool, **arguments)
             assert failed and "current router" in refused, refused
     clock.now += 3600
+    for message in ("Terminal refusal", "Uncertain post"):
+        failed, terminal_slot = await _call(
+            env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text=message
+        )
+        assert not failed, terminal_slot
+        if message == "Terminal refusal":
+            failed, recorded = await _call(
+                env.client,
+                headers,
+                "slack_thread_reply_record",
+                reservation=terminal_slot["reservation"],
+                ok=False,
+            )
+            assert not failed and recorded == {"recorded": True}, recorded
+        clock.now += 3600
+        failed, duplicate = await _call(
+            env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text=message
+        )
+        assert failed and "Duplicate" in duplicate, duplicate
     failed, live = await _call(
         env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="Before unlink"
     )

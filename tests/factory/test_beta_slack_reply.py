@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from omnigent.factory.beta import kinds, slack_reply
@@ -76,3 +78,79 @@ def test_reply_destinations_have_independent_hourly_limits_and_stable_keys(
     assert slack_reply.reserve_reply(
         store, project, "new-hour", DIGEST, CHANNEL, thread_ts
     ) == slack_reply.ReplyReservation("reserved")
+
+
+@pytest.mark.parametrize("terminal", ["posted", "unconfirmed", "failed"])
+def test_only_refused_before_send_can_reopen_after_its_wait(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, terminal: str
+) -> None:
+    reply_id = "retryable"
+    assert slack_reply.reserve_reply(
+        store, project, reply_id, DIGEST, CHANNEL, THREAD
+    ) == slack_reply.ReplyReservation("reserved")
+    original = store.get_doc(project, "slack_msg", f"r:{reply_id}")
+    assert original is not None
+    clock.now += 10
+    assert slack_reply.record_reply_outcome(
+        store, project, reply_id, "refused_before_send", retry_after=60
+    )
+    refused = store.get_doc(project, "slack_msg", f"r:{reply_id}")
+    assert refused is not None and refused.expires_day == original.expires_day
+    assert refused.payload == {
+        **original.payload,
+        "status": "refused_before_send",
+        "slack_ts": None,
+        "retry_at": int(clock.now) + 60,
+    }
+    assert not slack_reply.record_reply_outcome(
+        store, project, reply_id, "refused_before_send", retry_after=3600
+    )
+    clock.now += 59
+    assert slack_reply.reserve_reply(
+        store, project, reply_id, DIGEST, CHANNEL, THREAD
+    ) == slack_reply.ReplyReservation("refused_before_send", retry_after=1)
+    clock.now += 1
+    assert slack_reply.reserve_reply(
+        store, project, reply_id, "b" * 64, CHANNEL, THREAD
+    ) == slack_reply.ReplyReservation("conflict")
+    for number in range(9):
+        assert slack_reply.reserve_reply(
+            store, project, f"same-hour-{number}", DIGEST, CHANNEL, THREAD
+        ) == slack_reply.ReplyReservation("reserved")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = list(
+            executor.map(
+                lambda _: slack_reply.reserve_reply(
+                    store, project, reply_id, DIGEST, CHANNEL, THREAD
+                ),
+                range(2),
+            )
+        )
+    assert sorted(result.status for result in attempts) == ["in_progress", "reserved"]
+    assert slack_reply.record_reply_outcome(
+        store, project, reply_id, "refused_before_send", retry_after=3601
+    )
+    clock.now += 3601
+    for number in range(10):
+        assert slack_reply.reserve_reply(
+            store, project, f"next-hour-{number}", DIGEST, CHANNEL, THREAD
+        ) == slack_reply.ReplyReservation("reserved")
+    assert slack_reply.reserve_reply(
+        store, project, reply_id, DIGEST, CHANNEL, THREAD
+    ) == slack_reply.ReplyReservation("rate_limited", retry_after=3600 - int(clock.now) % 3600)
+    clock.now += 3600
+    assert slack_reply.reserve_reply(
+        store, project, reply_id, DIGEST, CHANNEL, THREAD
+    ) == slack_reply.ReplyReservation("reserved")
+    reopened = store.get_doc(project, "slack_msg", f"r:{reply_id}")
+    assert reopened is not None and reopened.expires_day == original.expires_day
+    assert reopened.payload == {**original.payload, "reserved_at": int(clock.now)}
+    timestamp = "1700000001.000100" if terminal == "posted" else None
+    assert slack_reply.record_reply_outcome(store, project, reply_id, terminal, slack_ts=timestamp)
+    assert not slack_reply.record_reply_outcome(
+        store, project, reply_id, "refused_before_send", retry_after=0
+    )
+    clock.now += 3600
+    assert slack_reply.reserve_reply(
+        store, project, reply_id, DIGEST, CHANNEL, THREAD
+    ) == slack_reply.ReplyReservation(terminal, slack_ts=timestamp)

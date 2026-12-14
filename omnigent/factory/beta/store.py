@@ -1219,6 +1219,7 @@ class SqlAlchemyBetaFactoryStore:
         *,
         marker: str,
         limits: Sequence[tuple[str, int]],
+        replace_if: Callable[[dict[str, Any]], bool] | None = None,
     ) -> DocReservation | None:
         """Reserve a new key and its marker atomically, under the kind counter's lock.
 
@@ -1226,6 +1227,8 @@ class SqlAlchemyBetaFactoryStore:
         limit counts marker keys only, bounded to ``most + 1`` rows. A full prefix
         returns without writing either document. Both new documents count toward
         the normal caps and expire under the kind's TTL. A closed gate returns None.
+        ``replace_if`` may reopen an existing key, keeping its expiry and reusing
+        its marker when present. It must have no effects and may run again on retry.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
@@ -1247,14 +1250,37 @@ class SqlAlchemyBetaFactoryStore:
 
         def write(session: Session) -> DocReservation:
             self._lock_kind(session, workspace, project, spec, now)
-            row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk)).first()
+            row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
             if row is not None:
-                return DocReservation(created=False, existing=_readable(row[0]))
-            for prefix, most in limits:
-                if self._key_count(session, workspace, project, spec, prefix, most + 1) >= most:
-                    return DocReservation(created=False, full=prefix)
-            self._upsert(session, workspace, project, spec, raw_key, now, payload, exists=False)
-            self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
+                current = _readable(row[0])
+                if replace_if is None or not current or not replace_if(current):
+                    return DocReservation(created=False, existing=current)
+            marker_exists = (
+                row is not None
+                and session.execute(
+                    select(SqlBetaFactoryDoc.doc_key).where(
+                        *_doc_pk(workspace, project, spec.code, raw_marker)
+                    )
+                ).first()
+                is not None
+            )
+            if not marker_exists:
+                for prefix, most in limits:
+                    if (
+                        self._key_count(session, workspace, project, spec, prefix, most + 1)
+                        >= most
+                    ):
+                        return DocReservation(created=False, full=prefix)
+            if row is None:
+                self._upsert(
+                    session, workspace, project, spec, raw_key, now, payload, exists=False
+                )
+            else:
+                session.execute(
+                    update(SqlBetaFactoryDoc).where(*pk).values(payload=payload, updated_at=now)
+                )
+            if not marker_exists:
+                self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
             return DocReservation(created=True)
 
         return self._write("reserve_doc", write)

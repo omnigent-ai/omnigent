@@ -1,9 +1,9 @@
 """Reservations for a deployment's Slack reply tool; this module posts nothing.
 
-A new reservation allows one posting attempt. Repeats return the stored outcome,
-including an unconfirmed outcome after a pending attempt times out, and never
-allow another attempt. Failed and unconfirmed attempts still consume their hourly
-slots. Records and hourly markers expire 30 days after reservation. Callers use
+A new reservation allows one posting attempt. Only an explicit refusal before
+send can be reserved again after its wait. Failed and unconfirmed attempts still
+consume their hourly slots. Records and hourly markers expire 30 days after
+reservation. Callers use
 an authorized project's runtime beta store, whose gate checks the owner's Factory
 flag and the project's opt-in. Callers without a project are outside this API.
 """
@@ -24,9 +24,16 @@ THREAD_HOURLY_LIMIT = 10
 POST_TIMEOUT_SECONDS = 60
 
 ReplyStatus = Literal[
-    "reserved", "in_progress", "posted", "failed", "unconfirmed", "conflict", "rate_limited"
+    "reserved",
+    "in_progress",
+    "posted",
+    "failed",
+    "unconfirmed",
+    "conflict",
+    "rate_limited",
+    "refused_before_send",
 ]
-ReplyOutcome = Literal["posted", "failed", "unconfirmed"]
+ReplyOutcome = Literal["posted", "failed", "unconfirmed", "refused_before_send"]
 _DIGEST = re.compile("[0-9a-f]{64}")
 
 
@@ -34,7 +41,7 @@ _DIGEST = re.compile("[0-9a-f]{64}")
 class ReplyReservation:
     """A reservation or recorded outcome; only ``reserved`` permits a posting attempt.
 
-    ``retry_after`` is seconds until the next UTC hour for an hourly refusal.
+    ``retry_after`` is seconds until a refusal can be retried.
     ``None`` from reserve_reply means the project's beta gate is closed.
     """
 
@@ -55,8 +62,8 @@ def reserve_reply(
 
     The digest is the lowercase SHA-256 hex digest of the reply content. Reusing
     an id with a different digest or destination returns ``conflict``. No content
-    is stored, and no repeat permits another posting attempt. Omitting *thread_ts*
-    reserves a top-level post in the channel's own hourly bucket.
+    is stored. Only an expired refusal before send permits another attempt. Omitting
+    *thread_ts* reserves a top-level post in the channel's own hourly bucket.
     """
     if not _DIGEST.fullmatch(digest):
         raise BetaStoreError("a reply digest is a lowercase SHA-256 hex digest")
@@ -81,6 +88,13 @@ def reserve_reply(
             (prefix, PROJECT_HOURLY_LIMIT),
             (f"{prefix}{channel_id}:{destination}:", THREAD_HOURLY_LIMIT),
         ),
+        replace_if=lambda payload: (
+            payload.get("v") == 1
+            and payload.get("status") == "refused_before_send"
+            and type(payload.get("retry_at")) is int
+            and payload["retry_at"] <= now
+            and all(payload.get(key) == value for key, value in fingerprint.items())
+        ),
     )
     if reservation is None:
         return None
@@ -103,6 +117,10 @@ def reserve_reply(
         return ReplyReservation("posted", slack_ts=payload.get("slack_ts"))
     if status in ("failed", "unconfirmed"):
         return ReplyReservation(status)
+    if status == "refused_before_send" and type(payload.get("retry_at")) is int:
+        return ReplyReservation(
+            "refused_before_send", retry_after=max(0, payload["retry_at"] - now)
+        )
     return ReplyReservation("unconfirmed")
 
 
@@ -113,23 +131,36 @@ def record_reply_outcome(
     outcome: ReplyOutcome,
     *,
     slack_ts: str | None = None,
+    retry_after: int | None = None,
 ) -> bool:
     """Move a pending reply to its outcome once, without extending its retention.
 
     A posted outcome needs Slack's message timestamp. Returns whether it changed
     a pending record; terminal, missing, damaged and gated-off records stay as is.
     """
-    if outcome not in ("posted", "failed", "unconfirmed"):
-        raise BetaStoreError("a reply outcome is posted, failed or unconfirmed")
+    if outcome not in ("posted", "failed", "unconfirmed", "refused_before_send"):
+        raise BetaStoreError(
+            "a reply outcome is posted, failed, unconfirmed or refused_before_send"
+        )
+    if outcome == "refused_before_send":
+        if type(retry_after) is not int or retry_after < 0:
+            raise BetaStoreError("a refusal before send needs nonnegative retry_after seconds")
+    elif retry_after is not None:
+        raise BetaStoreError("only a refusal before send has retry_after seconds")
     if outcome == "posted":
         if slack_ts is None or not key_format(SLACK_TS).matches(slack_ts):
             raise BetaStoreError("a posted reply needs Slack's message timestamp")
     elif slack_ts is not None:
         raise BetaStoreError("only a posted reply has a Slack message timestamp")
 
+    retry_at = int(store.now()) + retry_after if retry_after is not None else None
+
     def change(payload: dict[str, Any]) -> dict[str, Any] | None:
         if payload.get("v") != 1 or payload.get("status") != "pending":
             return None
-        return {**payload, "status": outcome, "slack_ts": slack_ts}
+        result = {**payload, "status": outcome, "slack_ts": slack_ts}
+        if retry_at is not None:
+            result["retry_at"] = retry_at
+        return result
 
     return store.update_doc(project_id, KIND, f"r:{reply_id}", change)
