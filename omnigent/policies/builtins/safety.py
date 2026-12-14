@@ -1016,7 +1016,7 @@ def enforce_sandbox(
 class _PiiPattern(Protocol):
     """What the PII scan needs from a category's matcher: ``re.Pattern.search``."""
 
-    def search(self, text: str) -> _re.Match[str] | None:
+    def search(self, text: str, /) -> _re.Match[str] | None:
         """Return the first match in *text*, or ``None``."""
         ...
 
