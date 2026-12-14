@@ -1131,14 +1131,19 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     env, sent, launched = manager, [], []
     stream = httpx.Response(200, headers={"content-type": "text/event-stream"})
     # A current runner confirms the Lead's terminal is up once it's set up.
-    ready = {"session_init_protocol_version": 2, "terminal_ready": True}
+    ready = {
+        "/v1/sessions": httpx.Response(
+            201, json={"session_init_protocol_version": 2, "terminal_ready": True}
+        )
+    }
     faults = {
-        "terminal-not-ready": {},  # Set up, but the runner doesn't confirm its terminal.
-        "relay-fails": {"/stream": stream},  # The stream closes before its ready heartbeat.
+        # Set up without confirming its terminal, which then fails to start.
+        "terminal-not-ready": {"/resources/terminals": httpx.Response(500, json={})},
+        "relay-fails": {**ready, "/stream": stream},  # The stream closes before its heartbeat.
         "agent-removed": {
             "/v1/sessions": httpx.Response(410, json={"error": "session_agent_missing"})
         },
-    }.get(lead, {"/v1/sessions": httpx.Response(201, json=ready)})
+    }.get(lead, ready)
     runner = _fake_runner(monkeypatch, sent, faults)
     env.conversations.update_conversation(env.router, harness_override="claude-native")
     env.conversations.set_runner_id(env.router, "lead-runner")
@@ -1182,6 +1187,11 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
             assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
             assert "session_init" in json.dumps(sent[0]), "set up before it's sent"
             return
+        if lead == "terminal-not-ready":
+            # The next poll, in the same runner generation, is refused the same way.
+            response = await env.client.post(
+                "/v1/sessions/lead/events", headers=env.headers, json=event
+            )
         assert response.status_code == 409, response.text
         assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
         today = day_of(time.time())

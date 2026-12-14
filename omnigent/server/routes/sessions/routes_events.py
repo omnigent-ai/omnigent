@@ -4656,10 +4656,6 @@ def register_events_routes(
                     trigger="web_message",
                 )
             )
-            if forwarding_source_id is not None and not native_terminal_ready:
-                # The terminal isn't confirmed up: refused for a retry, not left to wait for it.
-                if await native_terminal(conv):
-                    await refuse_forwarding_unavailable()
         await unless_forward_unavailable(
             _ensure_runner_relay_ready(
                 session_id,
@@ -4669,6 +4665,19 @@ def register_events_routes(
                 conversation=conv,
             )
         )
+        if (
+            forwarding_source_id is not None
+            and not native_terminal_ready
+            and body.type == "message"
+            and await native_terminal(conv)
+        ):
+            # Ready the terminal once, without the reconnect wait: a forward is retried instead.
+            terminal = await unless_forward_unavailable(
+                _ensure_native_terminal_ready(runner_client, session_id, conv)
+            )
+            if terminal.error is not None:
+                await refuse_forwarding_unavailable()
+            native_terminal_ready = True
         if message_agent is not None and message_agent.id == conv.agent_id:
             _agent = message_agent
         else:
