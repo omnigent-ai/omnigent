@@ -25,7 +25,7 @@ from collections.abc import Mapping
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.acp_executor import AcpAgentConfig
-from omnigent.inner.acp_extension import AcpExtension
+from omnigent.inner.acp_extension import AcpExtension, AcpPermissionStance
 
 GOOGLE_SIGN_IN_METHOD = "oauth-personal"
 API_KEY_METHOD = "gemini-api-key"
@@ -111,6 +111,21 @@ def antigravity_turn_error(text: str) -> str | None:
     return None
 
 
+# agy offers only ``default``, ``accept-edits`` and ``plan`` (``yolo`` and ``auto_edit``
+# are refused), so Omnigent answers its requests itself and keeps agy in ``default``
+# for the modes it has no session id for.
+ANTIGRAVITY_PERMISSION_STANCE = AcpPermissionStance(
+    session_modes={
+        "auto": "default",
+        "default": "default",
+        "bypassPermissions": "default",
+        "acceptEdits": "accept-edits",
+        "plan": "plan",
+    },
+    read_tool_names=frozenset({"read_file", "list_dir", "grep_search", "view_file"}),
+    auto_edit_modes=frozenset({"acceptEdits"}),
+)
+
 ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
     name="antigravity",
     configure=configure_antigravity_acp,
@@ -120,6 +135,7 @@ ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
     # agy rejects unknown model ids; answering on its default would mislabel the turn.
     strict_model_selection=True,
     steers_with_prompt=antigravity_steers_with_prompt,
+    permission_stance=ANTIGRAVITY_PERMISSION_STANCE,
 )
 
 __all__ = ["ANTIGRAVITY_ACP_EXTENSION"]

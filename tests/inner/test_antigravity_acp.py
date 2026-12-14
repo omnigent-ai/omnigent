@@ -57,6 +57,11 @@ def update(sid, upd):
 
 tool = {"toolCallId": "tc-1", "name": "run_command", "title": "echo hi", "kind": "execute",
         "rawInput": {"CommandLine": "echo hi"}}
+read_tool = {"toolCallId": "tc-2", "name": "view_file", "title": "view_file a.txt",
+             "kind": "read", "rawInput": {"AbsolutePath": "/work/a.txt"}}
+edit_tool = {"toolCallId": "tc-3", "name": "replace_file_content", "title": "Edit a.txt",
+             "kind": "edit", "rawInput": {"TargetFile": "/work/a.txt"}}
+pending_call_id = "tc-1"
 for line in sys.stdin:
     msg = json.loads(line)
     record.write(line)
@@ -80,13 +85,19 @@ for line in sys.stdin:
         else:
             send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-1", "models": {
                 "availableModels": [{"modelId": "gemini-a", "name": "Gemini A"}],
-                "currentModelId": "gemini-a"}}})
+                "currentModelId": "gemini-a"},
+                "modes": {"currentModeId": "default", "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "accept-edits", "name": "Accept edits"},
+                    {"id": "plan", "name": "Plan"}]}}})
     elif method == "session/set_model":
         if params["modelId"] == "gemini-a":
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32602, "message": "Unknown model ID: " + params["modelId"]}})
+    elif method == "session/set_mode":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/prompt" and held is not None:
         # A prompt sent mid-turn steers the held turn. agy answers the held prompt first, then
         # streams the steered reply, so updates arrive after the first prompt's response.
@@ -145,14 +156,16 @@ for line in sys.stdin:
                              "content": {"type": "text", "text": "plain reply"}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
-        update("agy-1", {"sessionUpdate": "tool_call", "status": "pending", **tool})
+        call = read_tool if "read tool" in text else edit_tool if "edit tool" in text else tool
+        pending_call_id = call["toolCallId"]
+        update("agy-1", {"sessionUpdate": "tool_call", "status": "pending", **call})
         send({"jsonrpc": "2.0", "id": "1", "method": "session/request_permission", "params": {
-            "sessionId": "agy-1", "toolCall": {"sessionUpdate": "tool_call", **tool},
+            "sessionId": "agy-1", "toolCall": {"sessionUpdate": "tool_call", **call},
             "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
                         {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
         pending = mid
     elif mid == "1" and method is None:
-        update("agy-1", {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1",
+        update("agy-1", {"sessionUpdate": "tool_call_update", "toolCallId": pending_call_id,
                          "status": "completed"})
         update("agy-1", {"sessionUpdate": "agent_message_chunk",
                          "content": {"type": "text", "text": "done"}})
@@ -172,14 +185,21 @@ async def _run(
     ]
 
 
-def _wire_executor(tmp_path: Path, *, agy_version: str = "1.5.30") -> tuple[AcpExecutor, Path]:
+def _wire_executor(
+    tmp_path: Path, *, agy_version: str = "1.5.30", permission_mode: str = "auto"
+) -> tuple[AcpExecutor, Path]:
     """An executor driving the fake agy, and the file its received frames are recorded in."""
     agent = tmp_path / "fake_agy.py"
     agent.write_text(_FAKE_AGY)
     record = tmp_path / "requests.jsonl"
     command = shlex.join([sys.executable, str(agent), str(record), agy_version])
     executor = AcpExecutor(
-        AcpAgentConfig(command=command, name="Antigravity ACP", auth_method_id="gemini-api-key"),
+        AcpAgentConfig(
+            command=command,
+            name="Antigravity ACP",
+            auth_method_id="gemini-api-key",
+            permission_mode=permission_mode,
+        ),
         cwd=str(tmp_path),
         os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
         extension=ANTIGRAVITY_ACP_EXTENSION,
@@ -647,3 +667,45 @@ async def test_a_fork_from_another_harness_replays_its_conversation_into_agy(
     assert prompt_text.endswith("user: plain: summarize it")
     assert "OMNIGENT_SYSTEM_PROMPT" not in prompt_text
     assert prompt_frame["params"]["_meta"] == {"ai.omnigent/inputItemId": "msg_2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "agy_mode", "asked_tools", "outcomes"),
+    [
+        # Ask: reads run unasked; edits and commands keep their card.
+        ("default", None, ["replace_file_content", "run_command"], ["allow", "deny", "deny"]),
+        # Accept edits: agy's own accept-edits mode, edits answered client-side too.
+        ("acceptEdits", "accept-edits", ["run_command"], ["allow", "allow", "deny"]),
+        ("plan", "plan", ["replace_file_content", "run_command"], ["allow", "deny", "deny"]),
+    ],
+    ids=["ask", "accept-edits", "plan"],
+)
+async def test_permission_mode_sets_agys_session_mode_and_answers_its_requests(
+    tmp_path: Path,
+    mode: str,
+    agy_mode: str | None,
+    asked_tools: list[str],
+    outcomes: list[str],
+) -> None:
+    """Each mode sets agy's session mode, and Omnigent answers agy's reads and edits itself.
+
+    **What breaks if this fails**: the New Chat permission choice never reaches agy, so
+    every read raises a card (the reported bug) or accept-edits stops applying edits.
+    """
+    executor, record = _wire_executor(tmp_path, permission_mode=mode)
+    executor._elicitation_handler = AsyncMock(return_value=False)
+    try:
+        await _run(executor, "read tool")
+        await _run(executor, "edit tool")
+        await _run(executor, "command tool")
+    finally:
+        await executor.close()
+
+    frames = _frames(record)
+    set_modes = [f["params"] for f in frames if f.get("method") == "session/set_mode"]
+    assert set_modes == ([] if agy_mode is None else [{"sessionId": "agy-1", "modeId": agy_mode}])
+    assert [call.args[0] for call in executor._elicitation_handler.await_args_list] == asked_tools
+    replies = [f["result"]["outcome"] for f in frames if f.get("id") == "1" and "method" not in f]
+    option_ids = {"allow": "allow", "deny": "deny"}
+    assert [r["optionId"] for r in replies] == [option_ids[o] for o in outcomes]

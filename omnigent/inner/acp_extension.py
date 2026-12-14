@@ -51,6 +51,22 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class AcpPermissionStance:
+    """How a vendor's permission modes map onto its session modes and its requests.
+
+    :param session_modes: Omnigent mode -> the agent's own session mode id, sent with
+        ``session/set_mode`` when ``session/new`` advertises that id.
+    :param read_tool_names: Tool names that only read, allowed in every mode the stance
+        serves. ACP's ``read``, ``search`` and ``think`` kinds count too.
+    :param auto_edit_modes: Omnigent modes that also allow requests of kind ``edit``.
+    """
+
+    session_modes: Mapping[str, str] = field(default_factory=dict)
+    read_tool_names: frozenset[str] = frozenset()
+    auto_edit_modes: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class AcpExtension:
     """Vendor behavior layered onto the generic ACP executor.
 
@@ -76,6 +92,9 @@ class AcpExtension:
     :param steers_with_prompt: Given the ``initialize`` result, returns whether a
         ``session/prompt`` sent during a running turn steers that turn. Off by
         default, so a mid-turn message waits for the next turn.
+    :param permission_stance: Which permission modes the vendor serves and what the
+        client answers without asking. ``None`` (the default) keeps the protocol-only
+        behavior: approval cards unless ``bypassPermissions``.
     """
 
     name: str
@@ -88,6 +107,7 @@ class AcpExtension:
     turn_error_text: Callable[[str], str | None] | None = None
     strict_model_selection: bool = False
     steers_with_prompt: Callable[[Mapping[str, object]], bool] | None = None
+    permission_stance: AcpPermissionStance | None = None
 
     @property
     def surfaces_subagents(self) -> bool:

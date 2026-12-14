@@ -46,6 +46,8 @@ Env vars read at startup:
 - ``HARNESS_ACP_PERMISSION_MODE``: Omnigent permission stance, ``auto`` (default) or
   ``bypassPermissions`` — the latter skips the approval card for a tool call no
   policy had an opinion on, so a headless agent runs without parking on prompts.
+  A vendor stance may also serve ``default``, ``acceptEdits`` and ``plan`` (see
+  :class:`~omnigent.inner.acp_extension.AcpPermissionStance`).
 - ``HARNESS_ACP_INJECT_SYSTEM_PROMPT``: ``"0"`` to skip folding the Omnigent system
   prompt into the first ACP turn. Recommended for Pi-fork agents (e.g. ``omp``) that
   fully own their own system prompt — prepending Omnigent's text can cause the agent's
