@@ -820,52 +820,73 @@ describe("Factory files", () => {
     },
   );
 
-  it("keeps created comments beyond loaded pages visible through edit, resolution and deletion", async () => {
-    const state = await serve();
-    state.onRequest = (r) =>
-      r.method === "GET" && r.url.pathname.endsWith("/comments")
-        ? json(page([], "later"))
-        : undefined;
-    state.content += "\n\n[Related notes](/v1/projects/project/files/other/content)";
-    vi.spyOn(window, "open").mockReturnValue(null);
-    const client = mount(
-      <>
-        <URLState />
-        <ProjectFileViewerHost projectId="project" level={2} />
-      </>,
-      undefined,
-      ["/?artifact=file"],
-    );
-    await screen.findByLabelText("File comment");
-    fill("File comment", "Fresh comment");
-    click("Post comment");
-    await screen.findByText("Fresh comment", { selector: "p" });
-    expect(state.posted[0]).toMatchObject({ start_index: 0, end_index: 0, anchor_content: null });
-    click("Edit comment");
-    fill("Edit file comment", "Edited comment");
-    click("Save comment");
-    await screen.findByText("Edited comment", { selector: "p" });
-    click("Resolve");
-    fireEvent.click(await screen.findByRole("button", { name: /^Resolved/ }));
-    click("Edit comment");
-    fill("Edit file comment", "Resolved edit");
-    click("Save comment");
-    await screen.findByText("Resolved edit", { selector: "p" });
-    const finish = holdRequest(state, "DELETE", "/comments/created-1");
-    click("Delete comment");
-    click("Edit comment");
-    fill("Edit file comment", "Edit during deletion");
-    await act(async () => finish());
-    await waitFor(() => expect(client.isMutating()).toBe(0));
-    const draft = readProjectFileDraft("project", "file", OWNER);
-    expect
-      .soft([draft?.edits["created-1"], draft?.editRevisions?.["created-1"]])
-      .toEqual([undefined, undefined]);
-    await waitFor(() => expect(state.comments).toEqual([]));
-    await waitFor(() => expect(screen.queryByText("Resolved edit")).toBeNull());
-    fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
-    await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=other"));
-  });
+  it.each(["mounted", "reopened"])(
+    "keeps created comments beyond loaded pages visible through edit, resolution and deletion: %s",
+    async (lifetime) => {
+      const state = await serve();
+      state.onRequest = (r) =>
+        r.method === "GET" && r.url.pathname.endsWith("/comments")
+          ? json(page([], "later"))
+          : undefined;
+      state.content += "\n\n[Related notes](/v1/projects/project/files/other/content)";
+      vi.spyOn(window, "open").mockReturnValue(null);
+      const viewer = (
+        <>
+          <URLState />
+          <ProjectFileViewerHost projectId="project" level={2} />
+        </>
+      );
+      const client = mount(viewer, undefined, ["/?artifact=file"]);
+      await screen.findByLabelText("File comment");
+      fill("File comment", "Fresh comment");
+      click("Post comment");
+      await screen.findByText("Fresh comment", { selector: "p" });
+      expect(state.posted[0]).toMatchObject({ start_index: 0, end_index: 0, anchor_content: null });
+      click("Edit comment");
+      fill("Edit file comment", "Edited comment");
+      click("Save comment");
+      await screen.findByText("Edited comment", { selector: "p" });
+      click("Resolve");
+      fireEvent.click(await screen.findByRole("button", { name: /^Resolved/ }));
+      click("Edit comment");
+      fill("Edit file comment", "Resolved edit");
+      click("Save comment");
+      await screen.findByText("Resolved edit", { selector: "p" });
+      if (lifetime === "reopened") {
+        click(/^Open\s*\d*$/);
+        fill("File comment", "Draft cleared after reopening");
+        click(/^Resolved/);
+      }
+      const finish = holdRequest(state, "DELETE", "/comments/created-1");
+      click("Delete comment");
+      click("Edit comment");
+      fill("Edit file comment", "Edit during deletion");
+      if (lifetime === "reopened") {
+        cleanup();
+        mount(viewer, client, ["/?artifact=file"]);
+        await screen.findByLabelText("File comment");
+        click(/^Resolved/);
+        click("Cancel");
+        click(/^Open\s*\d*$/);
+        fill("File comment", "");
+        cleanup();
+      }
+      await act(async () => finish());
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      if (lifetime === "reopened") {
+        mount(viewer, client, ["/?artifact=file"]);
+        expect.soft(await screen.findByLabelText("File comment")).toHaveValue("");
+      }
+      const draft = readProjectFileDraft("project", "file", OWNER);
+      expect
+        .soft([draft?.edits["created-1"], draft?.editRevisions?.["created-1"]])
+        .toEqual([undefined, undefined]);
+      await waitFor(() => expect(state.comments).toEqual([]));
+      await waitFor(() => expect(screen.queryByText("Resolved edit")).toBeNull());
+      fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+      await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=other"));
+    },
+  );
 
   it("holds pending deletion through Escape and removes the hosted artifact URL only after closing", async () => {
     const state = await serve();
@@ -1704,10 +1725,51 @@ describe("project document anchors", () => {
 
 // Reopen/refresh and delayed completion must never erase a different local revision.
 describe("project comment draft lifetimes", () => {
-  it.each([500, 401, 403, 404, "comments-401", "comments-403"] as const)(
+  it.each([500, 401, 403, 404, "comments-401", "comments-403", "storage"] as const)(
     "retains new and edit drafts across read refusal and Retry: %s",
     async (refusal) => {
       const state = await serve();
+      if (refusal === "storage") {
+        const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(JSON.stringify([OWNER, "project", "file"]))}`;
+        saveProjectFileDraft(
+          "project",
+          "file",
+          { body: "Stored text", selection: null, edits: {} },
+          OWNER,
+        );
+        const nativeRead = Storage.prototype.getItem;
+        const refusedRead = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+          this: Storage,
+          entryKey,
+        ) {
+          if (entryKey === storageKey) throw new Error("Storage read refused");
+          return nativeRead.call(this, entryKey);
+        });
+        const storedWrite = vi.spyOn(Storage.prototype, "setItem");
+        const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
+        mount();
+        await screen.findByLabelText("File comment");
+        fill("File comment", "Pasted text");
+        expect
+          .soft({
+            body: (screen.getByLabelText("File comment") as HTMLTextAreaElement).value,
+            storageChanges: [...storedWrite.mock.calls, ...storedRemoval.mock.calls].filter(
+              ([entryKey]) => entryKey === storageKey,
+            ),
+          })
+          .toEqual({ body: "Pasted text", storageChanges: [] });
+        refusedRead.mockRestore();
+        const recovered = readProjectFileDraft("project", "file", OWNER, () => {});
+        fill("File comment", "Pasted text continued");
+        expect
+          .soft({
+            recovered: recovered?.body,
+            stored: JSON.parse(window.sessionStorage.getItem(storageKey)!).value.body,
+          })
+          .toEqual({ recovered: "Pasted text", stored: "Pasted text continued" });
+        saveProjectFileDraft("project", "file", null, OWNER);
+        return;
+      }
       const commentsRefusal = typeof refusal === "string";
       const status = commentsRefusal ? Number(refusal.slice(-3)) : refusal;
       const viewer = commentsRefusal ? (

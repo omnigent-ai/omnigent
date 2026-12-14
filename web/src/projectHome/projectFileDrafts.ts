@@ -68,18 +68,25 @@ export function updateProjectFileDraft(
   value: Partial<ProjectFileDraft> | ((current: ProjectFileDraft) => Partial<ProjectFileDraft>),
   owner = draftOwner(),
   fallback?: ProjectFileDraft | null,
+  mode: "update" | "acknowledge" = "update",
 ) {
+  const draftKey = key(projectId, fileId, owner);
   let readFailed = false;
   const stored = readProjectFileDraft(projectId, fileId, owner, () => {
     readFailed = true;
   });
+  const existing =
+    stored ??
+    ((readFailed && !memoryDrafts.has(draftKey)) || owner === SIGNED_OUT_DRAFT_OWNER
+      ? fallback
+      : null);
   const current: ProjectFileDraft = {
     body: "",
     selection: null,
     edits: {},
-    ...(stored ?? fallback),
+    ...existing,
   };
-  if (readFailed && !stored && !fallback) return current;
+  if (mode === "acknowledge" && !existing) return current;
   const next = { ...current, ...(typeof value === "function" ? value(current) : value) };
   if (
     next.body !== current.body ||
@@ -97,7 +104,7 @@ export function updateProjectFileDraft(
     }
   }
   const retained = next.body || Object.keys(next.edits).length ? next : null;
-  if (readFailed) memoryDrafts.set(key(projectId, fileId, owner), retained);
+  if (readFailed) memoryDrafts.set(draftKey, retained);
   else saveProjectFileDraft(projectId, fileId, retained, owner);
   return next;
 }
@@ -141,6 +148,8 @@ export function acknowledgeProjectFileDraft(
       return { body: "", selection: null };
     },
     owner,
+    undefined,
+    "acknowledge",
   );
   if (cleared) {
     for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
@@ -170,6 +179,7 @@ export function acknowledgeProjectFileEditDraft(
     },
     owner,
     owner === SIGNED_OUT_DRAFT_OWNER ? fallback : undefined,
+    "acknowledge",
   );
   if (cleared) {
     for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
