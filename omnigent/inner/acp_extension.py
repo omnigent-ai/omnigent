@@ -71,6 +71,8 @@ class AcpExtension:
     :param turn_error_text: Given an ``agent_message_chunk`` text, returns an error
         message when the agent reports a failed turn as message text instead of
         a JSON-RPC error, else ``None``.
+    :param strict_model_selection: Fail the turn when the agent rejects a model
+        selection, instead of answering on the model it already has.
     """
 
     name: str
@@ -81,6 +83,7 @@ class AcpExtension:
     )
     delegate_fs_writes: bool = True
     turn_error_text: Callable[[str], str | None] | None = None
+    strict_model_selection: bool = False
 
     @property
     def surfaces_subagents(self) -> bool:

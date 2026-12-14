@@ -21,7 +21,13 @@ from omnigent.inner.antigravity_acp import (
     configure_antigravity_acp,
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
-from omnigent.inner.executor import ExecutorError, TextChunk, ToolCallRequest, TurnComplete
+from omnigent.inner.executor import (
+    ExecutorConfig,
+    ExecutorError,
+    TextChunk,
+    ToolCallRequest,
+    TurnComplete,
+)
 from omnigent.onboarding import secrets
 from omnigent.onboarding.configure_models import build_gateway_provider_entry
 
@@ -65,7 +71,15 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid,
                   "error": {"code": -32000, "message": "Authentication required"}})
         else:
-            send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-1"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-1", "models": {
+                "availableModels": [{"modelId": "gemini-a", "name": "Gemini A"}],
+                "currentModelId": "gemini-a"}}})
+    elif method == "session/set_model":
+        if params["modelId"] == "gemini-a":
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32602, "message": "Unknown model ID: " + params["modelId"]}})
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
         if "fail" in text or "missing" in text:
@@ -91,17 +105,19 @@ for line in sys.stdin:
 """
 
 
-async def _run(executor: AcpExecutor, text: str) -> list[object]:
+async def _run(
+    executor: AcpExecutor, text: str, config: ExecutorConfig | None = None
+) -> list[object]:
     return [
         event
         async for event in executor.run_turn(
-            [{"role": "user", "content": text}], [], "OMNIGENT_SYSTEM_PROMPT"
+            [{"role": "user", "content": text}], [], "OMNIGENT_SYSTEM_PROMPT", config
         )
     ]
 
 
-@pytest.mark.asyncio
-async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path) -> None:
+def _wire_executor(tmp_path: Path) -> tuple[AcpExecutor, Path]:
+    """An executor driving the fake agy, and the file its received frames are recorded in."""
     agent = tmp_path / "fake_agy.py"
     agent.write_text(_FAKE_AGY)
     record = tmp_path / "requests.jsonl"
@@ -112,6 +128,29 @@ async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path
         os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
         extension=ANTIGRAVITY_ACP_EXTENSION,
     )
+    return executor, record
+
+
+@pytest.mark.asyncio
+async def test_agy_rejecting_a_picked_model_fails_the_turn(tmp_path: Path) -> None:
+    executor, record = _wire_executor(tmp_path)
+    try:
+        events = await _run(executor, "run it", ExecutorConfig(model="gemini-typo"))
+    finally:
+        await executor.close()
+
+    assert not [e for e in events if isinstance(e, (TextChunk, TurnComplete))]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert len(errors) == 1
+    assert "ACP model selection failed" in errors[0].message
+    assert "Unknown model ID: gemini-typo" in errors[0].message
+    sent = [json.loads(line) for line in record.read_text().splitlines()]
+    assert "session/prompt" not in [r.get("method") for r in sent]
+
+
+@pytest.mark.asyncio
+async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path) -> None:
+    executor, record = _wire_executor(tmp_path)
 
     class _Allow:
         action = "POLICY_ACTION_ALLOW"
