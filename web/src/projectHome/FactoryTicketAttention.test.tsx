@@ -1,4 +1,5 @@
 // Routed asks must never make another person's question look like the viewer's approval.
+import type { ComponentProps } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
@@ -8,6 +9,7 @@ import type * as IdentityModule from "@/lib/identity";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { useLoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { askAttentionText } from "./factoryTicketDecision";
 
@@ -476,4 +478,23 @@ it("names nobody on a question that waits on no one", () => {
   );
   const detail = screen.getByRole("region", { name: "Question · Waiting on a person" });
   expect(detail).not.toHaveTextContent(/\bfor\b/);
+});
+
+it("leaves pull request references as text when a caller supplies its own link component", () => {
+  const ownLink = (props: ComponentProps<"a">) => <a data-testid="own-link" {...props} />;
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <TicketMarkdown
+          linkComponent={ownLink}
+          linkedPullRequests={{ urls: ["https://github.com/example/repo/pull/12"], complete: true }}
+        >
+          {"See #12 and [the notes](https://example.test/notes)."}
+        </TicketMarkdown>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByRole("link", { name: "#12" })).toBeNull();
+  expect(screen.getByText(/#12/)).toBeInTheDocument();
+  expect(screen.getByTestId("own-link")).toHaveAccessibleName("the notes");
 });

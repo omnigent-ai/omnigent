@@ -198,7 +198,11 @@ export function TicketMarkdown({
                         ? TICKET_LINK_COMPONENTS
                         : undefined
                 }
-                linkPullRequestRefs={linkedPullRequests !== undefined}
+                // References resolve only through the ticket link component; a caller's own
+                // link component gets them as plain text.
+                linkPullRequestRefs={
+                  linkedPullRequests !== undefined && (Boolean(projectId) || !linkComponent)
+                }
                 allowWorkspaceImages={Boolean(projectId)}
                 personMentions={personMentions}
                 roleMentions={roleMentions}
