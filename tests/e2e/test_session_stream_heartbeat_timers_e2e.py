@@ -1,8 +1,8 @@
 """E2E: an SSE session-stream subscriber arms no loop timer per delivered event.
 
 ``GET /v1/sessions/{id}/stream`` sends a heartbeat when no event has arrived for an
-interval. Every live event a subscriber waits for used to arm, cancel and close a loop
-timer just to bound that wait, so busy streams paid one timer per event per viewer.
+interval. Bounding that wait must not arm, cancel and close a loop timer for every live
+event, or busy streams pay one timer per event per viewer.
 
 This boots a real ``omnigent server`` (``isolated_local_server``) with a test-owned
 bootstrap that:
@@ -38,11 +38,11 @@ import pytest
 
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.live_server import isolated_local_server
+from tests._helpers.polling import poll_until
 
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux event loop"),
     pytest.mark.timeout(300),
-    pytest.mark.min_server_version("0.26.0"),
 ]
 
 HEARTBEAT_INTERVAL_S = 1.0
@@ -196,13 +196,6 @@ def _read_stream(
                 frames.append((time.monotonic(), json.loads(line[len("data: ") :])))
 
 
-def _wait_for(predicate: Any, timeout_s: float, what: str) -> None:
-    deadline = time.monotonic() + timeout_s
-    while not predicate():
-        assert time.monotonic() < deadline, f"timed out waiting for {what}"
-        time.sleep(0.02)
-
-
 def test_session_stream_arms_no_timer_per_delivered_event(tmp_path: Path) -> None:
     with _server(tmp_path) as server:
         session_id = (
@@ -215,7 +208,7 @@ def test_session_stream_arms_no_timer_per_delivered_event(tmp_path: Path) -> Non
             target=_read_stream, args=(server.base_url, session_id, frames), daemon=True
         )
         reader.start()
-        _wait_for(lambda: frames, 30, "the stream's ready event")
+        poll_until(lambda: frames, timeout_s=30, interval_s=0.02)
 
         def deltas() -> list[int]:
             return [
@@ -234,9 +227,9 @@ def test_session_stream_arms_no_timer_per_delivered_event(tmp_path: Path) -> Non
                 }
             )
         )
-        _wait_for(lambda: len(deltas()) >= EVENTS, 60, f"{EVENTS} events")
+        poll_until(lambda: len(deltas()) >= EVENTS, timeout_s=60, interval_s=0.02)
         server.stop_file.write_text("stop")
-        _wait_for(server.state_file.exists, 10, "the publisher's timer counts")
+        poll_until(server.state_file.exists, timeout_s=10, interval_s=0.02)
         state = json.loads(server.state_file.read_text())
         idle_ended = time.monotonic()
         time.sleep(3.5 * HEARTBEAT_INTERVAL_S)

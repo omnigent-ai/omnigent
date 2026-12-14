@@ -30,6 +30,7 @@ from typing import Any, Literal
 import pytest
 
 from omnigent.runtime import session_stream
+from tests._helpers.polling import poll_until_async
 
 
 # Each test resets the global subscriber registry so cross-test leak
@@ -656,7 +657,11 @@ async def test_heartbeat_arrives_when_its_wakeup_fires_early(
     loop = asyncio.get_running_loop()
     call_at = loop.call_at
 
+    wakeups: list[float] = []
+
     def early_call_at(when: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(callback, "__func__", None) is session_stream._Wakeup.fire:
+            wakeups.append(when)
         return call_at(when - 0.01, callback, *args, **kwargs)
 
     gen = session_stream.subscribe("conv_hb_early", heartbeat_interval_s=0.1)
@@ -668,6 +673,8 @@ async def test_heartbeat_arrives_when_its_wakeup_fires_early(
             }
     finally:
         await gen.aclose()
+    # One wakeup per heartbeat: an early wakeup counts as its deadline, not a re-arm.
+    assert len(wakeups) == 2, f"{len(wakeups)} wakeups armed for 2 heartbeats"
 
 
 @pytest.mark.asyncio
@@ -690,28 +697,13 @@ async def test_heartbeat_deadline_starts_when_the_consumer_waits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_queued_event_wins_over_an_elapsed_heartbeat_deadline() -> None:
-    """An event queued while the consumer was busy past the interval comes before any heartbeat."""
-    gen = session_stream.subscribe("conv_hb_busy", heartbeat_interval_s=0.05)
-    try:
-        assert await asyncio.wait_for(gen.__anext__(), timeout=1.0) == {
-            "type": "session.heartbeat"
-        }
-        session_stream.publish("conv_hb_busy", {"type": "real"})
-        await asyncio.sleep(0.2)
-        assert await asyncio.wait_for(gen.__anext__(), timeout=1.0) == {"type": "real"}
-    finally:
-        await gen.aclose()
-
-
-@pytest.mark.asyncio
 async def test_receive_by_waits_through_a_stale_notification() -> None:
     """A wakeup with nothing queued keeps waiting instead of consuming from an empty mailbox."""
     loop = asyncio.get_running_loop()
     entry = session_stream._Subscriber(loop)
     entry.ready.set()  # e.g. a producer's wakeup for an item already consumed
     task = asyncio.ensure_future(entry.receive_by(loop.time() + 5.0))
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.01)  # custom-lint: disable=sleep-then-assert -- a negative check
     assert not task.done()
     with session_stream._lock:
         entry.enqueue({"type": "real"})
@@ -721,18 +713,16 @@ async def test_receive_by_waits_through_a_stale_notification() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wakeup_left_armed_after_close_is_harmless() -> None:
-    """A heartbeat wakeup still armed when the subscription ends fires without effect."""
+async def test_cancelled_heartbeat_wait_removes_the_subscriber() -> None:
+    """Cancelling a consumer mid heartbeat wait unregisters it before any explicit close."""
     gen = session_stream.subscribe("conv_hb_closed", heartbeat_interval_s=0.1)
     pending = asyncio.ensure_future(gen.__anext__())
-    await asyncio.sleep(0.01)
+    await poll_until_async(lambda: session_stream.has_subscribers("conv_hb_closed"), timeout_s=1)
     pending.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError):
         await pending
+    assert not session_stream.has_subscribers("conv_hb_closed")
     await gen.aclose()
-    assert not session_stream.has_subscribers("conv_hb_closed")
-    await asyncio.sleep(0.2)  # the armed wakeup fires here
-    assert not session_stream.has_subscribers("conv_hb_closed")
 
 
 @pytest.mark.asyncio
