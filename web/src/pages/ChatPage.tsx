@@ -1656,15 +1656,12 @@ export interface WarmTerminalEntry {
 
 /**
  * How many sessions' terminal surfaces stay warm at once (the active one
- * included). Each warm surface holds a WebSocket + a runner-side
- * tmux control client, a WebGL context (browsers cap those per page; losing
- * one falls back to xterm's DOM renderer), an xterm buffer, and keeps parsing
- * any output its TUI streams while hidden — so the cache is bounded rather than
- * unbounded, but sized to cover a working set of sessions, not just a
- * pair. Idle shells cost ~nothing in the background; the practical
- * ceiling is many simultaneously *busy* TUIs.
+ * included). Each warm surface holds a WebSocket + a runner-side tmux control
+ * client, about 15 MB of xterm state, and a WebGL context: a page gets about 16,
+ * shared with split panes, and losing one falls back to xterm's DOM renderer.
+ * It also keeps parsing any output its TUI streams while hidden.
  */
-export const MAX_WARM_TERMINAL_SURFACES = 8;
+export const MAX_WARM_TERMINAL_SURFACES = 4;
 
 /**
  * LRU update for the warm terminal-surface cache: move (or insert)
@@ -1790,7 +1787,13 @@ function WarmTerminalSurfaces({
             key={entry.conversationId}
             // xterm's .visible scrollbar overrides inherited visibility. Opacity
             // hides the entire subtree without disturbing its layout or connection.
-            className={cn("absolute inset-0 flex flex-col", !isShown && "invisible opacity-0")}
+            // Another session's terminal also moves off screen, where xterm stops
+            // drawing it; the active one stays in place for the panes' drop preview.
+            className={cn(
+              "absolute inset-0 flex flex-col",
+              !isShown && "invisible opacity-0",
+              !isActive && "translate-x-[-200vw]",
+            )}
             aria-hidden={!isShown}
           >
             <MainTerminalSurface
