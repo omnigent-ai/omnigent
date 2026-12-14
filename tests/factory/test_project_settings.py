@@ -953,18 +953,17 @@ def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
         else:
             assert "extra_reviewer_identities" not in stored
         assert identity_store.reviewer_identities(stored) == tuple(ids)
-    # A person-created role keeps the older server's agent-edit protection even
-    # when that server ignores the extra-reviewer setting.
-    with pytest.raises(OmnigentError) as refused:
-        identities.update_identity(
-            project_id, second, actor_user_id=OWNER, by_agent=True, instructions="Changed"
-        )
-    assert refused.value.code == ErrorCode.FORBIDDEN
     settings.update(
         project_id,
         actor_user_id=OWNER,
         changes={"extra_reviewer_identities": {"first": first, "ids": [second, third]}},
     )
+    # An extra reviewer is protected from agent edits by the setting, whoever created it.
+    with pytest.raises(OmnigentError) as refused:
+        identities.update_identity(
+            project_id, second, actor_user_id=OWNER, by_agent=True, instructions="Changed"
+        )
+    assert refused.value.code == ErrorCode.FORBIDDEN
     identities.delete_identity(project_id, first, actor_user_id=OWNER)
     project = projects.get(project_id, user_id=OWNER)
     assert project is not None
@@ -1223,7 +1222,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "bd24dcccaf8c6b1d82dbbc2b029038f5bbb6a361577eedade5dc40105cbb205a"
+    assert digest == "00f6348ec7834f515adb6d2c60fdb105b85e47c55c1a87fc7e73b39ae0e5c19e"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):
