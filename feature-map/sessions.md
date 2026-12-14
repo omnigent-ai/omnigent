@@ -1260,7 +1260,7 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, or to both Me and Others for a viewer with Factory on, so shared projects and sessions appear too; a picked Owner is remembered. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five

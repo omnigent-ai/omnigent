@@ -27,16 +27,19 @@ const SESSION_FILTERS = new Set<string>(["all", "mine", "shared", "archived"]);
  * is unavailable, a saved "shared" value falls back to the default rather than
  * scoping the list to a slice with no menu entry to leave it by.
  */
-export function readSessionFilter(multiUser: boolean): SessionFilter {
-  if (typeof window === "undefined") return DEFAULT_SESSION_FILTER;
+export function readSessionFilter(
+  multiUser: boolean,
+  defaultFilter: SessionFilter = DEFAULT_SESSION_FILTER,
+): SessionFilter {
+  if (typeof window === "undefined") return defaultFilter;
   let raw: string | null;
   try {
     raw = window.localStorage.getItem(STORAGE_KEY);
   } catch {
-    return DEFAULT_SESSION_FILTER;
+    return defaultFilter;
   }
-  if (raw === null || !SESSION_FILTERS.has(raw)) return DEFAULT_SESSION_FILTER;
-  if (raw === "shared" && !multiUser) return DEFAULT_SESSION_FILTER;
+  if (raw === null || !SESSION_FILTERS.has(raw)) return defaultFilter;
+  if (raw === "shared" && !multiUser) return defaultFilter;
   return raw as SessionFilter;
 }
 
@@ -55,17 +58,18 @@ export function writeSessionFilter(value: SessionFilter): void {
 
 const OWNER_STORAGE_KEY = "omnigent:sidebar-owner";
 
-export function readSidebarOwnerFilter(multiUser: boolean): SidebarOwnerFilter {
+export function readSidebarOwnerFilter(
+  multiUser: boolean,
+  defaultOwner: "all" | "mine" = DEFAULT_SIDEBAR_OWNER,
+): SidebarOwnerFilter {
   try {
     const value = window.localStorage.getItem(OWNER_STORAGE_KEY);
     if (["all", "mine", "shared", "none"].includes(value ?? ""))
-      return value === "shared" && !multiUser
-        ? DEFAULT_SIDEBAR_OWNER
-        : (value as SidebarOwnerFilter);
+      return value === "shared" && !multiUser ? defaultOwner : (value as SidebarOwnerFilter);
   } catch {
-    return DEFAULT_SIDEBAR_OWNER;
+    return defaultOwner;
   }
-  const previous = readSessionFilter(multiUser);
+  const previous = readSessionFilter(multiUser, defaultOwner);
   // The former Archived view included accessible sessions from every owner.
   return previous === "archived" ? "all" : previous;
 }

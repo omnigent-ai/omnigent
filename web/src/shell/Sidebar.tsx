@@ -39,6 +39,7 @@ import {
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
 import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
+import { personName } from "@/projectHome/factoryTicketLabels";
 import {
   useFactorySessionRole,
   useFactorySessionProjectFixed,
@@ -984,7 +985,14 @@ function SidebarImpl({
   const multiUser = sidebarData.sharedAvailable;
   // Active filter from the Sessions heading's menu, seeded from the persisted
   // preference so a reload keeps the slice the viewer was last on.
-  const [ownerFilter, setOwnerFilter] = useState(() => readSidebarOwnerFilter(multiUser));
+  // Only a viewer with Factory on starts on "all", which lists and refreshes shared projects.
+  const defaultOwner = multiUser && isFeatureEnabled(serverInfo, "factory") ? "all" : "mine";
+  const [ownerFilter, setOwnerFilter] = useState(() =>
+    readSidebarOwnerFilter(multiUser, defaultOwner),
+  );
+  useEffect(() => {
+    setOwnerFilter(readSidebarOwnerFilter(multiUser, defaultOwner));
+  }, [multiUser, defaultOwner]);
   const [showArchived, setShowArchived] = useState(
     () => readSessionFilter(multiUser) === "archived",
   );
@@ -1894,7 +1902,13 @@ function SidebarImpl({
                   componentId="sidebar.new_chat"
                   aria-keyshortcuts={newSessionAriaShortcut()}
                   onClick={(e) => {
-                    switchTab("mine");
+                    // Snap back only from a view that hides the new session; "all" shows it.
+                    if (
+                      activeTab === "shared" ||
+                      activeTab === "archived" ||
+                      ownerFilter === "none"
+                    )
+                      switchTab("mine");
                     onNavClick(e);
                   }}
                 >
@@ -4675,6 +4689,11 @@ function ConversationList({
                             >
                               <FolderIcon aria-hidden className="size-4 shrink-0" />
                               <span className="truncate">{project.name}</span>
+                              {project.owner_id && (
+                                <span className="truncate text-ui-xs text-muted-foreground">
+                                  {personName(project.owner_id)}
+                                </span>
+                              )}
                               <UsersIcon
                                 aria-label="Shared project"
                                 className="ml-auto size-3.5 shrink-0 text-muted-foreground"

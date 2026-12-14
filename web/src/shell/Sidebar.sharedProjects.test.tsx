@@ -46,7 +46,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderSharedProjects(ownerFilter?: "mine" | "shared") {
+function renderSharedProjects(ownerFilter?: "mine" | "shared", factoryOn = false) {
   localStorage.clear();
   if (ownerFilter) writeSidebarOwnerFilter(ownerFilter);
   const sharing = {
@@ -63,6 +63,7 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared") {
     config: {},
     shared: true,
     permission_level: 1,
+    owner_id: "casey.morgan@example.test",
   };
   const mine = {
     id: "conv_mine",
@@ -127,6 +128,8 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared") {
           data: sharing.shared ? (sharing.sharedTwin ? [other, twin] : [other]) : [],
           next_cursor: null,
         };
+      } else if (url.pathname === `/v1/projects/${namesake.id}/factory`) {
+        body = { enabled: false, permission_level: 4, stages: { stages: [] } };
       } else if (url.pathname === `/v1/projects/${other.id}/factory`) {
         status = sharing.shared ? 200 : 404;
         body = sharing.shared
@@ -142,13 +145,13 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared") {
     }),
   );
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  render(
+  const sidebar = (
     <QueryClientProvider client={client}>
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
           factory_available: true,
-          features: { sidebar_grouping_ui: true, project_kanban: true },
+          features: { sidebar_grouping_ui: true, project_kanban: true, factory: factoryOn },
         }}
       >
         <SidebarDataProvider config={{ ...sidebarConfig, sharedAvailable: true }}>
@@ -164,13 +167,54 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared") {
           </TooltipProvider>
         </SidebarDataProvider>
       </CapabilitiesProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { own, other, mine, theirs, namesake, sharing };
+  const view = render(sidebar);
+  const remount = () => {
+    view.unmount();
+    render(sidebar);
+  };
+  return { own, other, mine, theirs, namesake, sharing, remount };
 }
 
+// Guards listing shared projects with owners by default and keeping a picked owner; missed because tests always picked one.
+it.each(["default", "remounted"])("lists marked shared projects with owners (%s)", async (mode) => {
+  const { own, other, remount } = renderSharedProjects(undefined, true);
+  if (mode === "remounted") {
+    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    chooseSidebarOwners("shared");
+    remount();
+  }
+  const shared = await screen.findByTitle(`Shared project: ${other.name}`);
+  expect([
+    screen.queryByRole("button", { name: own.name })?.compareDocumentPosition(shared) ?? null,
+    shared.textContent,
+    within(shared).queryByLabelText("Shared project") !== null,
+  ]).toEqual([
+    mode === "default" ? Node.DOCUMENT_POSITION_FOLLOWING : null,
+    `${other.name}Casey Morgan`,
+    true,
+  ]);
+});
+
+// Guards a viewer with Factory off keeping "mine"; missed because "might be on" looks the same.
+it("keeps a Factory-off viewer on their own projects without listing shared ones", async () => {
+  const { own, other } = renderSharedProjects(undefined, false);
+  await screen.findByRole("button", { name: own.name });
+  expect(screen.queryByTitle(`Shared project: ${other.name}`)).toBeNull();
+});
+
+// Guards the default owner through New session; missed because an async lookup returned a detached link.
+it("keeps shared projects listed after New session from the default view", async () => {
+  const { other } = renderSharedProjects(undefined, true);
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  fireEvent.click(screen.getByTestId("new-chat-button"));
+  expect(localStorage.getItem("omnigent:sidebar-owner")).not.toBe("mine");
+});
+
 it("lists the server's shared projects only in the selected owner scope", async () => {
-  const { own, other, mine, theirs } = renderSharedProjects();
+  const { own, other, mine, theirs } = renderSharedProjects("mine");
   const conversations = within(await screen.findByTestId("sidebar-conversation-list"));
   await conversations.findByRole("button", { name: own.name });
   await screen.findByText(mine.title);
