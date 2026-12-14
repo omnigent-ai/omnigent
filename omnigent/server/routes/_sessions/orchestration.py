@@ -481,6 +481,7 @@ from omnigent.server.startup_inputs import (
     StartupInputContext,
     awaits_saved_echo,
     restore_pending_inputs,
+    saved_pending_inputs_missing_from,
     session_inputs,
     wake_startup_worker,
 )
@@ -1773,6 +1774,7 @@ def _build_session_response(
     host_online: bool | None = None,
     host_resumable: bool = False,
     pending_elicitation_events: list[dict[str, Any]] | None = None,
+    saved_pending_inputs: list[dict[str, Any]] | None = None,
     subtree_usage: dict[str, Any] | None = None,
     model_options: list[dict[str, Any]] | None = None,
     viewer_id: str | None = None,
@@ -1968,7 +1970,7 @@ def _build_session_response(
         # so a client that posted then navigated away / rebound re-
         # hydrates the optimistic bubble. Empty for non-native sessions
         # (their message is already persisted into ``items``).
-        pending_inputs=pending_inputs.snapshot_for(conv.id),
+        pending_inputs=[*pending_inputs.snapshot_for(conv.id), *(saved_pending_inputs or [])],
         workspace=conv.workspace,
         git_branch=conv.git_branch,
         archived=conv.archived,
@@ -17294,16 +17296,27 @@ async def _get_session_snapshot(
             else None
         )
         pending = _pending_elicitation_snapshot_for_session(conv_store, conv)
+        indexed_pending_ids = {
+            entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)
+        }
+        saved_pending = saved_pending_inputs_missing_from(
+            conv_store, session_id, indexed_pending_ids
+        )
         families = None
         if request is not None:
             from omnigent.server.session_families import project_families
 
             _, families = project_families(conv_store, permission_store, [conv], viewer_id)
-        return liveness, usage, host, pending, families
+        return liveness, usage, host, pending, families, saved_pending
 
-    liveness, subtree_usage, host_for_resume, pending_events, families = await asyncio.to_thread(
-        _read_overlays
-    )
+    (
+        liveness,
+        subtree_usage,
+        host_for_resume,
+        pending_events,
+        families,
+        saved_pending,
+    ) = await asyncio.to_thread(_read_overlays)
     runner_online: bool | None = None
     host_online: bool | None = None
     if liveness is not None:
@@ -17341,6 +17354,7 @@ async def _get_session_snapshot(
         host_online=host_online,
         host_resumable=host_resumable,
         pending_elicitation_events=pending_events,
+        saved_pending_inputs=saved_pending,
         subtree_usage=subtree_usage,
         viewer_id=viewer_id,
         agent_store=agent_store,

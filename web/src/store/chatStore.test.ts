@@ -734,6 +734,29 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().sessionStatus).toBe("waiting");
     });
 
+    // A send the server saved (queued behind a busy or unconnected agent) stays
+    // as a waiting bubble across the turn-end edge until its consumed event lands.
+    it("keeps a saved send waiting through a turn-end idle edge", () => {
+      const saved = {
+        tempId: "temp_saved",
+        content: [{ type: "input_text" as const, text: "queued while busy" }],
+        posted: true,
+        pendingId: "pending_saved",
+      };
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        sessionStatus: "running",
+        status: "streaming",
+        pendingUserMessages: [saved],
+      });
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "idle",
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([saved]);
+    });
+
     it.each([
       {
         agentName: "claude-native-ui (fork ag_old) (switch ag_current)",

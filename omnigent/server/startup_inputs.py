@@ -458,6 +458,31 @@ def _saved_input_waits_behind(items: list[ConversationItem], position: int) -> b
     return any(item.status == "in_progress" for item in items[position + 1 :])
 
 
+def saved_pending_inputs_missing_from(
+    store: ConversationStore, session_id: str, indexed_pending_ids: set[str]
+) -> list[dict[str, Any]]:
+    """Saved inputs the in-memory pending index lacks, as snapshot entries.
+
+    A send accepted behind a busy or unconnected agent is saved, not indexed, so a
+    snapshot would otherwise leave its bubble out until delivery.
+    """
+    entries: list[dict[str, Any]] = []
+    for item in store.list_pending_inputs(session_id):
+        if not awaits_saved_echo(item):
+            continue
+        pending_id = pending_inputs.make_pending_id(session_id, item.id)
+        if pending_id in indexed_pending_ids:
+            continue
+        entries.append(
+            {
+                "pending_id": pending_id,
+                "content": input_content(item),
+                **({"created_by": item.created_by} if item.created_by is not None else {}),
+            }
+        )
+    return entries
+
+
 def awaits_saved_echo(item: ConversationItem | None) -> bool:
     """Whether *item* is a saved input that was submitted and still awaits its transcript echo."""
     return (
