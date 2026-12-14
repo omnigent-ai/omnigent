@@ -145,9 +145,14 @@ def assert_family_ran(run: ToolRun, mode: str) -> None:
     assert NOTE_BODY in run.journal, f"{mode}: the note is missing from the journal\n{report}"
 
 
-# What the timer and the reminder return once the server has saved them.
+# What each tool returns once the server has done its work.
 _SUCCESS_FIELDS = {
+    "sys_journal_read": ('"entries": [',),
+    "sys_journal_write_plan": ('"id": "', '"position": ', '"version": '),
+    "sys_journal_write_status": ('"id": "', '"position": '),
+    "sys_journal_write_note": ('"id": "', '"position": '),
     "sys_timer_set": ('"status": "scheduled"', '"durable": true', '"timer_id": "'),
+    "sys_timer_cancel": ('"timer_id": "timer_absent"', '"status": "not_found"'),
     "sys_reminder_set": ('"status": "scheduled"', '"scheduled_task_id": "'),
 }
 # How a CLI reports a call that a permission check stopped instead of its result.

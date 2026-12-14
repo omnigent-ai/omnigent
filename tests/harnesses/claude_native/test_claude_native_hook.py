@@ -902,17 +902,58 @@ def test_non_session_start_hook_does_not_emit_conversation_url_context(
     assert captured.err == ""
 
 
+_BASH_REQUEST = {"hook_event_name": "PermissionRequest", "tool_name": "Bash"}
+_TITLE_CASE_HEADERS = {"Authorization": "Bearer xyz"}
+
+
 @pytest.mark.parametrize(
-    "persisted_headers",
+    ("persisted_headers", "payload"),
     [
-        {"Authorization": "Bearer xyz"},
+        (_TITLE_CASE_HEADERS, _BASH_REQUEST),
         # The launching CLI's httpx snapshot lowercases its User-Agent.
-        {"Authorization": "Bearer xyz", "user-agent": "omnigent-cli/0.22.0 python-httpx/0.28.1"},
+        (
+            {
+                "Authorization": "Bearer xyz",
+                "user-agent": "omnigent-cli/0.22.0 python-httpx/0.28.1",
+            },
+            _BASH_REQUEST,
+        ),
+        # Only plan mode's prompt for an unprompted tool, with an input Claude can
+        # re-check, is answered locally; these still go to the person.
+        (
+            _TITLE_CASE_HEADERS,
+            {**_BASH_REQUEST, "permission_mode": "plan", "tool_input": {"command": "ls"}},
+        ),
+        (
+            _TITLE_CASE_HEADERS,
+            {
+                "hook_event_name": "PermissionRequest",
+                "permission_mode": "plan",
+                "tool_name": "mcp__omnigent__sys_timer_set",
+                "tool_input": "not an object",
+            },
+        ),
+        (
+            _TITLE_CASE_HEADERS,
+            {
+                "hook_event_name": "PermissionRequest",
+                "permission_mode": "default",
+                "tool_name": "mcp__omnigent__sys_timer_set",
+                "tool_input": {"seconds": 60},
+            },
+        ),
     ],
-    ids=["title-case-only", "persisted-lowercase-user-agent"],
+    ids=[
+        "title-case-only",
+        "persisted-lowercase-user-agent",
+        "plan-other-tool",
+        "plan-unprompted-tool-bad-input",
+        "explicit-ask-unprompted-tool",
+    ],
 )
 def test_permission_request_hook_posts_to_active_session_from_bridge_config(
     persisted_headers: dict[str, str],
+    payload: dict[str, object],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -994,7 +1035,6 @@ def test_permission_request_hook_posts_to_active_session_from_bridge_config(
         ap_server_url="http://127.0.0.1:8787",
         ap_auth_headers=persisted_headers,
     )
-    payload = {"hook_event_name": "PermissionRequest", "tool_name": "Bash"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
 
     exit_code = claude_native_hook.main(

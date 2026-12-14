@@ -143,8 +143,8 @@ implements them separately, so a fix for one harness does not reach the others.
   still apply to them, and so do explicit ask and deny rules. In plan mode, an
   explicit ask rule for a journal, timer or reminder tool shows Claude's own dialog
   in the terminal rather than a chat card; the sidebar marks the session as needing
-  input. Codex pre-approves the same tools unless its launch arguments or managed
-  config set their `approval_mode` to `prompt`. In a session a person started in auto or in a mode that skips
+  input. Codex pre-approves the same tools unless its launch arguments, the user's
+  Codex config or managed config set their `approval_mode` to `prompt`. In a session a person started in auto or in a mode that skips
   approval, the scheduled-task review allows some changes without asking (see
   `docs/AUTOMATIONS.md`).
 - `questions`: Claude's questions show an answer form in chat. An answer
@@ -1657,7 +1657,8 @@ gate with a shorter prompt: the reminder's time, resolved as the tool will
 minute`), and its full message, which arrives later as a new turn in the same
 session. Native Claude Code and Codex skip that prompt for a valid reminder and
 still refuse a malformed one; only an explicit ask rule for the tool (Claude) or a
-`prompt` approval mode in launch args or managed config (Codex) brings one back.
+`prompt` approval mode in launch args, the user's config or managed config (Codex)
+brings one back.
 `tests/policies/builtins/test_safety.py::test_ask_on_scheduled_task_change_asks_for_a_reminder`
 covers the prompt, `::test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text`
 covers padded and long-fraction times, and `::test_reminder_approval_denies_a_time_the_tool_would_reject`

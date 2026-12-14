@@ -6,7 +6,7 @@ timer and reminder tool once in one Omnigent Codex mode, and must get each call'
 result with no approval card and without asking Codex's automatic reviewer. Controls: a
 tool outside those families still raises a card, and an explicit per-tool
 ``approval_mode = "prompt"`` still raises one, whether it comes from the session's launch
-arguments or the machine's managed config.
+arguments, the user's Codex config or the machine's managed config.
 
 The runner sees test-owned ``/etc`` Claude and Codex config (see
 ``tests/_helpers/system_config.py``), so a machine's own Codex layers neither redirect
@@ -92,7 +92,7 @@ _MODES: dict[str, dict[str, Any]] = {
 
 
 class _CodexStack:
-    """A server and runner whose Codex reads the given managed config."""
+    """A server and runner whose Codex reads the given user and managed config."""
 
     def __init__(
         self,
@@ -100,6 +100,7 @@ class _CodexStack:
         root: Path,
         mock_url: str,
         *,
+        user_config: str | None,
         managed_config: str | None,
     ) -> None:
         self.mock_url = mock_url
@@ -107,6 +108,8 @@ class _CodexStack:
         write_model_config(config, mock_url, "claude-sonnet-4-20250514", _MODEL)
         source_home = root / "codex-home"
         source_home.mkdir()
+        if user_config is not None:
+            (source_home / "config.toml").write_text(user_config)
         system_files = (
             {} if managed_config is None else {"codex/managed_config.toml": managed_config}
         )
@@ -222,17 +225,23 @@ def stacks(
             '"outcome":"allow","rationale":"Isolated test"}'
         ),
     )
-    profiles: dict[str, str | None] = {"plain": None, "managed-config": _ASK_TABLE}
+    profiles: dict[str, tuple[str | None, str | None]] = {
+        "plain": (None, None),
+        "user-config": (_ASK_TABLE, None),
+        "managed-config": (None, _ASK_TABLE),
+    }
     started: dict[str, _CodexStack] = {}
     with ExitStack() as resources:
 
         def stack(profile: str) -> _CodexStack:
             if profile not in started:
+                user, managed = profiles[profile]
                 started[profile] = _CodexStack(
                     resources,
                     tmp_path_factory.mktemp(profile),
                     mock_llm_server_url,
-                    managed_config=profiles[profile],
+                    user_config=user,
+                    managed_config=managed,
                 )
             return started[profile]
 
@@ -262,7 +271,7 @@ def test_a_tool_outside_the_families_still_raises_a_card(
     assert all(result is None for result in run.results.values()), run.report()
 
 
-@pytest.mark.parametrize("source", ["launch-args", "managed-config"])
+@pytest.mark.parametrize("source", ["launch-args", "user-config", "managed-config"])
 def test_an_explicit_prompt_still_raises_a_card(
     stacks: Callable[[str], _CodexStack], source: str
 ) -> None:
