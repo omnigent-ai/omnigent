@@ -1237,6 +1237,8 @@ def create_spaces_router(
         stops between viewers once the feature is off: its sockets are closing anyway, and
         the checks would only add database work after them.
         """
+        if not still_enabled():
+            return
         try:
             space = space_store.get(space_id)
         except Exception:  # noqa: BLE001 - unverifiable reads as revoked: fail closed
@@ -1257,12 +1259,31 @@ def create_spaces_router(
                 hub.revoke_user(space_id, user_id)
 
     access_checks: set[asyncio.Task[None]] = set()
+    # One pass per space at a time; True when a revoke arrived while it ran, so the pass runs
+    # once more and covers every revoke since it started. Only the event loop touches this.
+    access_passes: dict[str, bool] = {}
 
     def _access_check_done(check: asyncio.Task[None]) -> None:
         access_checks.discard(check)
         if not check.cancelled() and check.exception() is not None:
             # A revoke's re-check failed: a watcher may still hold access it lost.
             _log.warning("a space access re-check failed", exc_info=check.exception())
+
+    def _start_access_pass(space_id: str, still_enabled: Callable[[], bool]) -> None:
+        check = asyncio.ensure_future(
+            asyncio.to_thread(_revoke_lost_access, space_id, still_enabled)
+        )
+        access_checks.add(check)
+
+        def done(finished: asyncio.Task[None]) -> None:
+            _access_check_done(finished)
+            if access_passes.get(space_id) and still_enabled():
+                access_passes[space_id] = False
+                _start_access_pass(space_id, still_enabled)
+            else:
+                access_passes.pop(space_id, None)
+
+        check.add_done_callback(done)
 
     def _access_revoked(request: Request, space_id: str) -> None:
         # Only the feature's own sockets can hold access it ended: with it off nothing is
@@ -1273,13 +1294,11 @@ def create_spaces_router(
             return
         # A revoke: the affected viewers are found off the loop, and the pass stops once
         # the feature is off: its sockets are closing, and the rest is only database work.
-        check = asyncio.ensure_future(
-            asyncio.to_thread(
-                _revoke_lost_access, space_id, lambda: space_owner_cache_enabled(request.app.state)
-            )
-        )
-        access_checks.add(check)
-        check.add_done_callback(_access_check_done)
+        if space_id in access_passes:
+            access_passes[space_id] = True  # the running pass runs once more for this revoke
+            return
+        access_passes[space_id] = False
+        _start_access_pass(space_id, lambda: space_owner_cache_enabled(request.app.state))
 
     def _user_gone(user_id: str) -> None:
         # A deleted account or a revoked session on this process: the user's sockets are
@@ -1342,10 +1361,10 @@ def create_spaces_router(
             )
             _bind_agent_source_session(request)
 
-            def push(space_id: str, scope: str, change: dict[str, Any], user_id: str) -> None:
+            def push(space_id: str, scope: str, change: dict[str, Any], viewer_key: str) -> None:
                 # Re-read per push: a write that outlives the flag turning off pushes nothing.
                 if space_owner_cache_enabled(request.app.state):
-                    hub.publish(space_id, scope, change, user_id)
+                    hub.publish(space_id, scope, change, viewer_key)
 
             def deny(space_id: str) -> None:
                 if space_owner_cache_enabled(request.app.state):
@@ -2128,7 +2147,7 @@ def create_spaces_router(
         def take_cursor() -> Cursor:
             # On the loop, before the store is read, so the snapshot covers the cursor.
             try:
-                return hub.cursor(app_id, viewer.user_id)
+                return hub.cursor(app_id, viewer.key)
             except HubBusy:
                 # Every logged space is watched: this process cannot take another socket.
                 raise _Close(CLOSE_TOO_MANY) from None
@@ -2218,6 +2237,22 @@ def create_spaces_router(
                 websocket.app.state
             )
 
+        def may_still_read() -> bool:
+            # A fresh resolution, failing closed: an error establishes no access.
+            try:
+                return SpaceService(
+                    space_store, space_access, viewer, None, _display_names
+                ).can_read(app_id)
+            except Exception:  # noqa: BLE001 - an unverifiable reader is treated as revoked
+                return False
+
+        async def reauthorize() -> None:
+            """Revoke this socket unless the viewer can read the space now. Run around a shared
+            re-read, so a revoke whose re-check has not reached this socket yet still stops it."""
+            if not await raced(asyncio.to_thread(may_still_read)):
+                await send({"type": "revoked"})
+                raise _Close(4403)
+
         def current_records_of(name: str, limit: int) -> dict[str, list[dict[str, Any]]]:
             """The collection's current first *limit* records, as a snapshot frame's collections
             field.
@@ -2239,14 +2274,19 @@ def create_spaces_router(
         async def take_snapshot() -> None:
             if not feature_on():
                 raise _Close(4404)
+            # The subscription as it is now: an unsubscribe or replace while the snapshot loads
+            # retires its result instead of delivering it.
+            generation = state["generation"]
+            revision_id = state["revision_id"]
+            collections = list(state["collections"])
 
             async def load() -> tuple[dict[str, Any], Cursor]:
                 cache = await _until_warm(app_id, feature_on)
                 return await _snapshot_of(
                     app_id,
                     viewer,
-                    state["revision_id"],
-                    state["collections"],
+                    revision_id,
+                    collections,
                     cache,
                     shared=True,
                     feature_on=feature_on,
@@ -2259,6 +2299,8 @@ def create_spaces_router(
                 raise _Close(4404) from None
             except StoreError:
                 raise _Close(1011) from None
+            if state["generation"] != generation:
+                return
             state["cursor"] = cursor
             await raced(
                 send(
@@ -2410,17 +2452,30 @@ def create_spaces_router(
 
                         return run()
 
-                    answer, reload_frontier = await asyncio.shield(
-                        _single_flight(
-                            inflight_overflows,
-                            (app_id, state["revision_id"], name, limit, viewer.key),
-                            reload,
+                    # Each socket establishes its own access before it joins the shared re-read and
+                    # again before delivery; its wait races its close notice, while the shared
+                    # re-read itself is shielded for the sockets still waiting on it.
+                    await reauthorize()
+                    try:
+                        answer, reload_frontier = await raced(
+                            asyncio.shield(
+                                _single_flight(
+                                    inflight_overflows,
+                                    (app_id, state["revision_id"], name, limit, viewer.key),
+                                    reload,
+                                )
+                            )
                         )
-                    )
+                    except (NotFound, SpaceError, Conflict):
+                        # The space or its published revision is gone, as for a snapshot.
+                        raise _Close(4404) from None
+                    except StoreError:
+                        raise _Close(1011) from None
                     if state["generation"] != batch_generation:
                         # A replacement subscribe arrived during the reconciliation: its
                         # snapshot supersedes this one.
                         break
+                    await reauthorize()
                     # The cursor retreats to the reconciliation's own frontier, so changes
                     # that committed while the shared re-read ran are still delivered.
                     reconciled_through = min(reconciled_through, reload_frontier)

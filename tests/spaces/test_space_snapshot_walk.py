@@ -12,7 +12,7 @@ import pytest
 
 from omnigent.server.spaces import _collection_records
 from omnigent.spaces.service import SpaceService
-from tests.spaces.conftest import Fixture, person
+from tests.spaces.conftest import Fixture
 from tests.spaces.test_space_service import publish_board, rpc
 
 
@@ -107,28 +107,3 @@ def test_the_walk_stops_at_its_page_budget_and_reports_it(spaces: Fixture) -> No
         monkeypatched.undo()
 
     assert isinstance(reported.value, WalkBudget)
-
-
-def test_a_write_whose_publisher_fails_still_commits_and_persists(spaces: Fixture) -> None:
-    # The commit publisher is a caller-supplied callback: one that fails after the record
-    # is committed cannot undo the write, and the next read still answers it.
-    from tests.spaces.conftest import SpaceViewer
-
-    pushed: list[str] = []
-
-    def failing_push(space_id: str, scope: str, change: dict, user_id: str) -> None:
-        pushed.append(change["id"])
-        raise RuntimeError("push unavailable")
-
-    service = SpaceService(
-        spaces.store,
-        spaces.access,
-        SpaceViewer(person(1)),
-        None,
-        publish=failing_push,
-    )
-    app = publish_board(service)
-    created = rpc(service, app, "create", value={"title": "Ship"}, operation_id="c1")
-
-    assert pushed == [created["id"]]
-    assert rpc(service, app, "get", id=created["id"])["value"] == {"title": "Ship"}

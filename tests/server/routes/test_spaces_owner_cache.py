@@ -2442,8 +2442,12 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
 
 
 def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.server import spaces as spaces_routes
+
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.05)
+    opened, scanned = _record_store_access(monkeypatch, tmp_path)
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         first = _create(client, space, "Ship", "c1")
@@ -2452,6 +2456,14 @@ def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write
             snapshot = socket.receive_json()
             second = _create(client, space, "Next", "c2")
             pushed = socket.receive_json()
+            while pushed["type"] == "heartbeat":  # heartbeats are frequent in this test
+                pushed = socket.receive_json()
+            # An idle socket only sends heartbeats, and they read nothing from the store.
+            assert socket.receive_json()["type"] == "heartbeat"
+            opened.clear()
+            scanned.clear()
+            assert socket.receive_json()["type"] == "heartbeat"
+            assert opened == [] and scanned == []
 
     assert snapshot["type"] == "snapshot"
     assert "cursor" not in snapshot and "resync" not in snapshot
@@ -3093,84 +3105,42 @@ def test_turning_the_feature_off_stops_a_snapshot_between_its_collections(
 def test_a_write_that_outlives_the_feature_turning_off_pushes_nothing(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The write is accepted while the feature is on and the feature goes off as the write
+    # commits: the record is stored, the watching socket receives no change for it, and the
+    # flag watcher closes the socket with 4404.
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-    from omnigent.runtime.space_data_stream import SpaceUpdateHub
-    from omnigent.stores.space_store.local import LocalSpaceFiles
-
-    published: list[str] = []
-    original_publish = SpaceUpdateHub.publish
-
-    def counting_publish(self: SpaceUpdateHub, space_id: str, *args: Any) -> None:
-        published.append(space_id)
-        return original_publish(self, space_id, *args)
-
-    monkeypatch.setattr(SpaceUpdateHub, "publish", counting_publish)
     apps: dict[str, TestClient] = {}
-    armed = {"on": True}
-    original_write = LocalSpaceFiles.create_json
+    armed = {"on": False}
+    real_link = os.link
 
-    def flipping_write(self, path: str, value: dict) -> None:
-        if "cards" in path and armed["on"]:
-            # The request was accepted while the feature was on; it goes off mid-write.
+    def flipping_link(source: Any, target: Any, *args: Any, **kwargs: Any) -> None:
+        if armed["on"] and "/data/cards/" in os.fspath(target):
             armed["on"] = False
             apps["client"].app.state.feature_flags = off
-        return original_write(self, path, value)
+        real_link(source, target, *args, **kwargs)
 
-    monkeypatch.setattr(LocalSpaceFiles, "create_json", flipping_write)
+    monkeypatch.setattr(os, "link", flipping_link)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
     ) as client:
         apps["client"] = client
         space = _published_sync(client)
-        published.clear()
-        created = client.post(
-            f"/v1/spaces/{space['id']}/rpc",
-            json=_rpc(space, "create", value={"title": "Committed"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        assert created.status_code == 200, created.text
-
-    # The write committed, but its change reached no hub.
-    assert published == []
-
-
-def test_a_heartbeat_frame_does_no_store_io(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.server import spaces as spaces_routes
-    from omnigent.stores.space_store.local import LocalSpaceFiles
-
-    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.05)
-    reads: list[str] = []
-    writes: list[str] = []
-    original_read = LocalSpaceFiles.read_json
-    original_write = LocalSpaceFiles.create_json
-
-    def counting_read(self, path: str) -> dict:
-        reads.append(path)
-        return original_read(self, path)
-
-    def counting_write(self, path: str, value: dict) -> None:
-        writes.append(path)
-        original_write(self, path, value)
-
-    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
-    monkeypatch.setattr(LocalSpaceFiles, "create_json", counting_write)
-    with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
-        space = _published_sync(client)
+        frames: list[dict] = []
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
             assert socket.receive_json()["type"] == "snapshot"
-            # The load's lazy state writes settle during the first heartbeat's interval.
-            assert socket.receive_json()["type"] == "heartbeat"
-            reads.clear()
-            writes.clear()
-            assert socket.receive_json()["type"] == "heartbeat"
+            armed["on"] = True
+            created = _create(client, space, "Committed", "c1")
+            with pytest.raises(WebSocketDisconnect) as closed:
+                while True:
+                    frames.append(socket.receive_json())
+        listed = client.post(
+            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        )
 
-    assert reads == []
-    assert writes == []
+    assert closed.value.code == 4404
+    assert [frame for frame in frames if frame["type"] == "changed"] == []
+    assert [item["id"] for item in listed.json()["result"]["items"]] == [created["id"]]
 
 
 def test_concurrent_subscribers_with_one_set_share_a_single_snapshot_load(
@@ -3512,16 +3482,8 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
 def test_a_revoke_with_the_feature_off_schedules_no_recheck(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # With the feature off no socket is accepted, so no revocation can reach one: a real
-    # revoke and a same-mode share request must schedule nothing and look up nothing.
-    original_watchers = SpaceUpdateHub.watching_users
-    checks: list[str] = []
-
-    def counting_watchers(self: SpaceUpdateHub, space_id: str) -> list[str]:
-        checks.append(space_id)
-        return original_watchers(self, space_id)
-
-    monkeypatch.setattr(SpaceUpdateHub, "watching_users", counting_watchers)
+    # With the feature off no socket is accepted, so no revocation can reach one: after a real
+    # revoke and a same-mode share request return, nothing more reads the store or the database.
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     with _one_loop_client(grouped, tmp_path, features="spaces") as client:
@@ -3536,8 +3498,64 @@ def test_a_revoke_with_the_feature_off_schedules_no_recheck(
             headers=_as(ALICE),
         )
         assert shared.status_code == 200, shared.text
+        opened, scanned = _record_store_access(monkeypatch, tmp_path)
+        with recorded_statements(stores.db_uri) as statements:
+            time.sleep(0.5)  # a scheduled re-check would read the space and its viewers here
 
-    assert checks == []
+    assert opened == [] and scanned == []
+    assert statements == []
+
+
+def test_revokes_that_arrive_while_a_pass_runs_share_one_more_pass(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first revoke's pass is held as it starts; two more revokes arrive meanwhile. They
+    # share one more pass when it ends instead of one each, and every revoked viewer is closed.
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    passes: list[str] = []
+    held = threading.Event()
+    release = threading.Event()
+    original_watching = SpaceUpdateHub.watching_users
+
+    def counting_watching(self: SpaceUpdateHub, space_id: str) -> list[str]:
+        if asyncio._get_running_loop() is None:  # a pass, on its worker thread
+            passes.append(space_id)
+            if len(passes) == 1:
+                held.set()
+                release.wait(10)
+        return original_watching(self, space_id)
+
+    monkeypatch.setattr(SpaceUpdateHub, "watching_users", counting_watching)
+    viewers = (BOB, "carol@example.com", "dave@example.com")
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        for user in viewers:
+            _grant_read(client, space, user)
+        with contextlib.ExitStack() as sockets:
+            members = []
+            for user in viewers:
+                member = sockets.enter_context(
+                    client.websocket_connect(_socket_path(space), headers=_as(user))
+                )
+                member.send_json(_subscribe(space))
+                assert member.receive_json()["type"] == "snapshot"
+                members.append(member)
+            for index, user in enumerate(viewers):
+                removed = client.delete(
+                    f"/v1/spaces/{space['id']}/permissions/{user}", headers=_as(ALICE)
+                )
+                assert removed.status_code == 204, removed.text
+                if index == 0:
+                    assert held.wait(10)  # the first pass runs; the next revokes arrive during it
+            release.set()
+            for member in members:
+                assert member.receive_json()["type"] == "revoked"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    member.receive_json()
+                assert closed.value.code == 4403
+
+    assert len(passes) == 2, passes
 
 
 def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
@@ -3961,6 +3979,122 @@ def test_a_replaced_subscription_during_an_overflow_keeps_the_socket_working(
                 if frame["type"] == "changed" and "notes" in frame["changed"]:
                     assert frame["scope"] == "shared"
                     break
+
+
+@pytest.mark.parametrize("revoke", ["through-the-route", "in-the-store-only"])
+def test_a_viewer_revoked_during_an_overflow_re_read_receives_no_snapshot(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revoke: str
+) -> None:
+    # BOB's overflowing collection is re-read for him, and the re-read is held at the store. A
+    # revoke through the route closes his socket while the read is still held; a revoke whose
+    # re-check has not reached the socket (made in the store alone) is caught by the socket's
+    # own check after the read. Either way no snapshot built for him reaches him.
+    from starlette.websockets import WebSocket
+
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    snapshot_sent = threading.Event()
+    snapshot_release = threading.Event()
+    original_send = WebSocket.send
+    read_held = threading.Event()
+    read_release = threading.Event()
+    read_timed_out = threading.Event()
+    armed = {"on": False}
+    real_open = io.open
+
+    async def latching_send(self: WebSocket, message: dict) -> None:
+        text = message.get("text", "").replace(" ", "")
+        if message.get("type") == "websocket.send" and '"type":"snapshot"' in text:
+            if not snapshot_sent.is_set():
+                snapshot_sent.set()  # the burst accumulates while the snapshot is held
+                await asyncio.to_thread(snapshot_release.wait, 30)
+        await original_send(self, message)
+
+    def held_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if armed["on"] and "b" in mode and "/data/cards/" in str(file):
+            armed["on"] = False
+            read_held.set()
+            if not read_release.wait(10):
+                read_timed_out.set()
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(WebSocket, "send", latching_send)
+    monkeypatch.setattr(io, "open", held_open)
+    with _one_loop_client(
+        grouped, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
+        space = _published_sync(client)
+        _grant_read(client, space, BOB)
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+            member.send_json(_subscribe(space))
+            assert snapshot_sent.wait(30)
+            for number in range(SPACE_UPDATES_MAX_IDS_PER_COLLECTION + 60):
+                _create(client, space, f"Card {number}", f"c{number}")
+            armed["on"] = True
+            snapshot_release.set()
+            frames = [member.receive_json()]  # the snapshot that was held
+            assert read_held.wait(30)
+            try:
+                if revoke == "through-the-route":
+                    removed = client.delete(
+                        f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+                    )
+                    assert removed.status_code == 204, removed.text
+                else:
+                    assert grants.revoke_for_space(BOB, space["id"])
+                    read_release.set()
+                from tests._helpers.websocket import receive_json_before
+
+                deadline = time.monotonic() + 20
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    while True:
+                        frames.append(receive_json_before(member, deadline))
+            finally:
+                read_release.set()
+
+    assert closed.value.code == 4403
+    assert frames[-1] == {"type": "revoked"}
+    # The route's revoke closed the socket while the read was still held.
+    assert not read_timed_out.is_set()
+    # Only the snapshot from before the revoke reached him; the re-read's never did.
+    assert [frame["type"] for frame in frames].count("snapshot") == 1
+
+
+def test_an_unsubscribe_while_a_snapshot_loads_retires_it(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The snapshot's store read is held; the client unsubscribes meanwhile. The finished load
+    # is not delivered, and a later subscribe still gets its own snapshot.
+    from tests._helpers.websocket import receive_json_before
+
+    read_held = threading.Event()
+    read_release = threading.Event()
+    armed = {"on": False}
+    real_open = io.open
+
+    def held_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if armed["on"] and "b" in mode and "/data/cards/" in str(file):
+            armed["on"] = False
+            read_held.set()
+            read_release.wait(10)
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", held_open)
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
+        space = _published_sync(client)
+        _create(client, space, "First", "c1")
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            armed["on"] = True
+            socket.send_json(_subscribe(space))
+            assert read_held.wait(10)
+            socket.send_json({"type": "unsubscribe"})
+            read_release.set()
+            with pytest.raises(TimeoutError):
+                receive_json_before(socket, time.monotonic() + 1.0)
+            socket.send_json(_subscribe(space))
+            assert receive_json_before(socket, time.monotonic() + 10)["type"] == "snapshot"
 
 
 def test_a_cancelled_revoke_still_invalidates_the_sockets(

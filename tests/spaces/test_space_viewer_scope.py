@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from omnigent.spaces.constraints import ConstraintViolation
-from omnigent.spaces.service import SpaceError, SpaceService
+from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import InvalidInput, NotFound
 from tests.spaces.conftest import READ, Fixture, person
 
@@ -297,3 +297,34 @@ def test_an_older_release_refuses_to_publish_a_revision_with_viewer_collections(
     published = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
     assert "storage.viewer_collections" not in owner.content(published["id"])["capabilities"]
     assert owner.describe(published["id"])["collection_scopes"] == {"progress": "viewer"}
+
+
+def test_a_viewer_change_is_published_under_the_registration_that_wrote_it(
+    spaces: Fixture,
+) -> None:
+    # A name registered again is someone else: its viewer records, and the pushes that announce
+    # them, are keyed by the registration, so the earlier registration's sockets never see them.
+    owner = spaces.service(1)
+    app = publish(owner)
+    spaces.access.share(app, 2, READ)
+    pushed: list[tuple[str, str, str]] = []
+
+    def record(space_id: str, scope: str, change: dict, viewer_key: str) -> None:
+        pushed.append((scope, change["id"], viewer_key))
+
+    first = SpaceViewer(person(2), registration="first")
+    again = SpaceViewer(person(2), registration="again")
+    for viewer, operation in ((first, "p1"), (again, "p2")):
+        service = SpaceService(spaces.store, spaces.access, viewer, None, publish=record)
+        call(
+            service,
+            app,
+            "create",
+            "progress",
+            id="c1",
+            value={"state": operation},
+            operation_id=operation,
+        )
+
+    assert pushed == [("viewer", "c1", first.key), ("viewer", "c1", again.key)]
+    assert first.key != again.key

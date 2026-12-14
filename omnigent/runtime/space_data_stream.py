@@ -146,12 +146,14 @@ class SpaceUpdateHub:
 
     # -- handing work to the loop (any thread) --------------------------------------------
 
-    def publish(self, space_id: str, scope: str, change: dict[str, Any], user_id: str) -> None:
+    def publish(self, space_id: str, scope: str, change: dict[str, Any], viewer_key: str) -> None:
         """Hand a committed change to the loop, which assigns its sequence number. Any thread.
 
-        Called after the change is committed, so a cursor taken later covers it.
+        Called after the change is committed, so a cursor taken later covers it. *viewer_key*
+        names the writer's viewer log (its registration, not only its username), so a name
+        registered again never reads the earlier registration's viewer changes.
         """
-        self._to_loop(self._publish, space_id, scope, change, user_id)
+        self._to_loop(self._publish, space_id, scope, change, viewer_key)
 
     def close_space(self, space_id: str, code: int = CLOSE_MOVED) -> None:
         """Drop the space's logs and close its sockets with *code*. Any thread."""
@@ -239,8 +241,9 @@ class SpaceUpdateHub:
 
     # -- the loop -------------------------------------------------------------------------
 
-    def cursor(self, space_id: str, user_id: str) -> Cursor:
-        """The cursor a snapshot for *user_id* on *space_id* reflects, creating logs as needed.
+    def cursor(self, space_id: str, viewer_key: str) -> Cursor:
+        """The cursor a snapshot for the viewer *viewer_key* on *space_id* reflects, creating
+        logs as needed.
 
         Taken on the loop before the snapshot reads the store, so every change at or below the
         cursor is in the store read.
@@ -248,7 +251,7 @@ class SpaceUpdateHub:
         :raises HubBusy: when every logged space is watched, so no log can be made.
         """
         log = self._log(space_id)
-        viewer = self._viewer_log(space_id, user_id)
+        viewer = self._viewer_log(space_id, viewer_key)
         return Cursor(space=log, viewer=viewer, seq=log.counter)
 
     def subscribe(self, space_id: str, user_id: str) -> Subscriber | None:
@@ -323,8 +326,8 @@ class SpaceUpdateHub:
         log = self._logs[space_id] = SpaceLog(incarnation=secrets.token_hex(8))
         return log
 
-    def _viewer_log(self, space_id: str, user_id: str) -> SpaceLog:
-        key = (space_id, user_id)
+    def _viewer_log(self, space_id: str, viewer_key: str) -> SpaceLog:
+        key = (space_id, viewer_key)
         log = self._viewer_logs.get(key)
         if log is not None:
             return log
@@ -353,7 +356,7 @@ class SpaceUpdateHub:
             evicted.evicted = True
             self._wake(evicted)
 
-    def _publish(self, space_id: str, scope: str, change: dict[str, Any], user_id: str) -> None:
+    def _publish(self, space_id: str, scope: str, change: dict[str, Any], viewer_key: str) -> None:
         """Assign the next sequence number to a committed change and append it. Loop only.
 
         A space with no log is unwatched: nothing is recorded, and a later cursor reads the store.
@@ -365,14 +368,14 @@ class SpaceUpdateHub:
         event = {
             "seq": log.counter,
             "scope": scope,
-            "user": user_id if scope == "viewer" else None,
+            "viewer": viewer_key if scope == "viewer" else None,
             "incarnation": log.incarnation,
             **change,
         }
         if scope == "shared":
             target: SpaceLog | None = log
         else:
-            target = self._viewer_logs.get((space_id, user_id))
+            target = self._viewer_logs.get((space_id, viewer_key))
         if target is not None and not target.evicted:
             target.entries.append(event)
             if len(target.entries) > self._ring_size:
