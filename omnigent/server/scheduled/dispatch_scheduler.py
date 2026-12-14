@@ -565,11 +565,6 @@ class _Delivery:
     handoff_ends: float | None = None
 
 
-# The cadence lookup's certification cache holds one entry per distinct prompt;
-# past this many, it is rebuilt from scratch rather than evicted per key.
-_CERTIFY_CACHE_LIMIT = 256
-
-
 @dataclass(frozen=True)
 class _TriggerCheckRun:
     """A trigger check started for one occurrence of one configuration, and its answer."""
@@ -708,9 +703,12 @@ class PersistentTaskScheduler:
         self._delivering: dict[tuple[int, str], _Delivery] = {}
         self._now = now
         self._poll_seconds = config.poll_seconds
-        # Certification results keyed by the exact prompt value, so the
-        # cadence lookup never rehashes a prompt on the loop.
-        self._certifiable_cache: dict[str, bool] = {}
+        # Each trigger's certification, kept with its prompt's length and hash so
+        # an edited prompt is certified again; the cadence lookup never
+        # certifies on the loop.
+        self._certifiable_cache: LRUCache[tuple[int, str], tuple[int, int, bool]] = LRUCache(
+            maxsize=4096
+        )
         self._renewal_seconds = config.renewal_seconds
         self._lease_seconds = config.lease_seconds
         self._batch_size = config.batch_size
@@ -1110,19 +1108,20 @@ class PersistentTaskScheduler:
 
         A cadence applies only to a prompt the check would certify. The
         certification hashes the prompt body, so it runs off the loop and is
-        cached by the exact prompt value: one prompt is certified once however
-        often its cadence is read.
+        cached per trigger until its prompt changes.
         """
         resolved = self._trigger_poll.resolve(task, now)
         if not resolved.check_enabled or not resolved.check_seconds:
             return 0
-        cached = self._certifiable_cache.get(task.prompt)
-        if cached is None:
-            cached = await asyncio.to_thread(trigger_prompt_certifiable, task.prompt) is None
-            if len(self._certifiable_cache) >= _CERTIFY_CACHE_LIMIT:
-                self._certifiable_cache.clear()
-            self._certifiable_cache[task.prompt] = cached
-        return resolved.check_seconds if cached else 0
+        key = (task.workspace_id, task.id)
+        identity = (len(task.prompt), hash(task.prompt))
+        entry = self._certifiable_cache.get(key)
+        if entry is not None and entry[:2] == identity:
+            certifiable = entry[2]
+        else:
+            certifiable = await asyncio.to_thread(trigger_prompt_certifiable, task.prompt) is None
+            self._certifiable_cache[key] = (*identity, certifiable)
+        return resolved.check_seconds if certifiable else 0
 
     def _sweep_trigger_checks(self, now: int) -> None:
         """Cancel and forget every pending check whose trigger no longer has checks enabled."""

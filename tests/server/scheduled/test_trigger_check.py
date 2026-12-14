@@ -260,11 +260,6 @@ def anchored_trigger_check(deps, resolver=None, fire_identity=None):
     return _AnchoredCheck(_build_trigger_check_real(deps, resolver, fire_identity), deps)
 
 
-# Compatibility alias for the round's in-flight edits; new call sites use the
-# explicit name above.
-build_trigger_check = anchored_trigger_check
-
-
 class _Response:
     """A runner reply, with its wire form carried so a size bound can read it."""
 
@@ -4895,8 +4890,7 @@ async def test_a_check_cadence_never_speeds_full_polls(store, monkeypatch) -> No
 
 async def test_the_cadence_lookup_never_certifies_on_the_loop(store, monkeypatch) -> None:
     # The cadence lookup certifies the prompt off the loop — the fingerprint
-    # hashes the body — and caches it by the exact prompt value, so a prompt
-    # is certified once however often its cadence is read.
+    # hashes the body — and caches it per trigger until the prompt changes.
     loop_thread = threading.get_ident()
     cert_threads: list[int] = []
 
@@ -4927,3 +4921,8 @@ async def test_the_cadence_lookup_never_certifies_on_the_loop(store, monkeypatch
     cert_threads.clear()
     assert await scheduler._check_seconds(task, clock["now"]) == 30
     assert cert_threads == []
+    # An edited prompt is certified again, and an edit that breaks the header
+    # turns the cadence off.
+    edited = store.update(task.id, prompt=GITHUB_PROMPT + "\nAlso label it.")
+    assert await scheduler._check_seconds(edited, clock["now"]) == 0
+    assert len(cert_threads) == 1 and cert_threads[0] != loop_thread
