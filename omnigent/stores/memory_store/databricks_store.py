@@ -240,6 +240,11 @@ class DatabricksManagedMemoryStore(MemoryStore):
         path_prefix: str | None = None,
         limit: int = DEFAULT_SEARCH_LIMIT,
     ) -> builtins.list[MemoryHit]:
+        """Search entries; under a prefix, fewer than ``limit`` hits may return.
+
+        The service matches prefixes lexically (``path LIKE prefix || '%'``), so siblings such
+        as ``/projects-old/...`` can take upstream slots before the whole-segment filter here.
+        """
         actor_id = self._actor_id(actor)
         prefix = validate_path_prefix(path_prefix)
         validate_limit(limit, MAX_SEARCH_LIMIT)

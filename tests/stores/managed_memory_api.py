@@ -33,7 +33,9 @@ class ManagedMemoryAPI:
         self.failure: tuple[int, str] | None = None
         self.response_override: dict[str, object] | None = None
         self.list_page_cap = 100
-        self.race_create = False
+        self.race_create: str | None = None
+        self.race_update = False
+        self.persistent_conflict = False
         self.race_delete = False
         self._tick = 0
         for method in (responses.GET, responses.POST, responses.PATCH, responses.DELETE):
@@ -54,6 +56,13 @@ class ManagedMemoryAPI:
         return self._reply(status, {"error_code": code, "message": "private-test-credential"})
 
     def _handle(self, request: requests.PreparedRequest) -> tuple[int, dict[str, str], str]:
+        recorded = len(self.requests)
+        response = self._dispatch(request)
+        if len(self.requests) > recorded:
+            self.requests[-1]["status"] = response[0]
+        return response
+
+    def _dispatch(self, request: requests.PreparedRequest) -> tuple[int, dict[str, str], str]:
         url = urlsplit(request.url or "")
         if url.path == "/.well-known/databricks-config":
             return self._reply(200, {"workspace_id": "1234567890"})
@@ -84,6 +93,8 @@ class ManagedMemoryAPI:
             return self._reply(200, {"permission": self.permission})
         if suffix == "/entries" and request.method == "POST":
             entry_id = query["managed_memory_entry_id"]
+            if self.persistent_conflict:
+                return self._error(409, "ALREADY_EXISTS")
             if entry_id in self.entries:
                 return self._error(409, "ALREADY_EXISTS")
             if any(
@@ -96,12 +107,13 @@ class ManagedMemoryAPI:
             timestamp = datetime.fromtimestamp(1_700_000_000 + self._tick, tz=UTC).isoformat()
             self.entries[entry_id] = {
                 **body,
+                **({"content": self.race_create} if self.race_create is not None else {}),
                 "name": f"{STORE_NAME}/entries/{entry_id}",
                 "create_time": timestamp,
                 "update_time": timestamp,
             }
-            if self.race_create:
-                self.race_create = False
+            if self.race_create is not None:
+                self.race_create = None
                 return self._error(409, "ALREADY_EXISTS")
             return self._reply(200, self.entries[entry_id])
         if suffix == "/entries" and request.method == "GET":
@@ -121,6 +133,10 @@ class ManagedMemoryAPI:
         if entry_id not in self.entries:
             return self._error(404, "NOT_FOUND")
         if request.method == "PATCH":
+            if self.race_update:
+                self.race_update = False
+                del self.entries[entry_id]
+                return self._error(404, "NOT_FOUND")
             for field in query["update_mask"].split(","):
                 if field not in ("content", "description"):
                     return self._error(400, "INVALID_PARAMETER_VALUE")

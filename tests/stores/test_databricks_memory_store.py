@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from typing import cast
+
 import pytest
 
 from omnigent.db.db_models import workspace_scope
@@ -64,16 +67,59 @@ def test_writes_use_stable_ids_and_explicit_agent_source(
     assert "session_id" not in entry
 
 
+def _calls(api: ManagedMemoryAPI, start: int = 0) -> list[tuple[str, int]]:
+    return [(cast(str, r["method"]), cast(int, r["status"])) for r in api.requests[start:]]
+
+
 def test_a_concurrent_first_write_is_replaced(
     managed_memory_api: ManagedMemoryAPI, store: MemoryStore
 ) -> None:
-    managed_memory_api.race_create = True
+    managed_memory_api.race_create = "their content"
 
     saved = store.write(ALICE, "/p", "our content")
+    write_calls = _calls(managed_memory_api)
 
+    (stored,) = managed_memory_api.entries.values()
+    assert stored["content"] == "our content"
     assert saved.content == "our content"
-    assert len(managed_memory_api.entries) == 1
-    assert [r["method"] for r in managed_memory_api.requests].count("PATCH") == 1
+    fetched = store.get(ALICE, "/p")
+    assert fetched is not None
+    assert fetched.content == "our content"
+    assert saved.created_at == int(datetime.fromisoformat(str(stored["create_time"])).timestamp())
+    assert write_calls == [("GET", 404), ("POST", 409), ("GET", 200), ("PATCH", 200)]
+
+
+def test_an_entry_deleted_before_update_is_recreated(
+    managed_memory_api: ManagedMemoryAPI, store: MemoryStore
+) -> None:
+    store.write(ALICE, "/p", "old")
+    managed_memory_api.race_update = True
+    start = len(managed_memory_api.requests)
+
+    saved = store.write(ALICE, "/p", "new")
+
+    assert saved.content == "new"
+    (stored,) = managed_memory_api.entries.values()
+    assert stored["content"] == "new"
+    assert _calls(managed_memory_api, start) == [
+        ("GET", 200),
+        ("PATCH", 404),
+        ("GET", 404),
+        ("POST", 200),
+    ]
+
+
+def test_persistent_write_conflicts_fail_with_conflict(
+    managed_memory_api: ManagedMemoryAPI, store: MemoryStore
+) -> None:
+    managed_memory_api.persistent_conflict = True
+
+    with pytest.raises(OmnigentError) as error:
+        store.write(ALICE, "/p", "x")
+
+    assert error.value.code == ErrorCode.CONFLICT
+    assert [r["method"] for r in managed_memory_api.requests].count("POST") == 3
+    assert managed_memory_api.entries == {}
 
 
 def test_a_concurrent_delete_returns_false(
