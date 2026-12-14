@@ -34,6 +34,7 @@ import pytest
 from dev.repro_env.runtime import write_model_config
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+from tests._helpers.compat import resolve_server_version
 from tests._helpers.mock_llm import advertised_tool_names
 from tests._helpers.native_session import create_native_session
 from tests._helpers.server_runner import ServerRunner, server_runner
@@ -248,10 +249,19 @@ def stacks(
         yield stack
 
 
+@pytest.fixture
+def server_version(stacks: Callable[[str], _CodexStack]) -> str:
+    """Check compatibility against the same server the scenarios use."""
+    return resolve_server_version(stacks("plain").stack.base_url)
+
+
 def _carded_for(run: ToolRun, tool: str) -> bool:
     return any(tool in card for card in run.cards)
 
 
+# The approvals ship in the runner, and the reminder's exemption in the server.
+@pytest.mark.min_server_version("0.26.0")
+@pytest.mark.min_runner_version("0.26.0")
 @pytest.mark.parametrize("mode", list(_MODES))
 def test_family_tools_run_without_an_approval(
     stacks: Callable[[str], _CodexStack], mode: str

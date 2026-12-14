@@ -843,8 +843,10 @@ def test_the_native_review_runs_a_valid_reminder_and_still_asks_for_a_scheduled_
     for timing in ({"delay_seconds": 2700}, {"at": local.isoformat()}):
         assert _reminder_review({"message": "Check CI.", **timing}, policy) == {"result": "ALLOW"}
     # The same validation still refuses a malformed reminder.
-    assert _reminder_review({"message": None, "delay_seconds": 60}, policy)["result"] == "DENY"
-    assert _reminder_review({"message": "ping", "at": "tomorrow"}, policy)["result"] == "DENY"
+    missing = _reminder_review({"message": None, "delay_seconds": 2700}, policy)
+    assert missing["result"] == "DENY" and "reminder message" in missing["reason"]
+    late = _reminder_review({"message": "ping", "at": "tomorrow"}, policy)
+    assert late["result"] == "DENY" and "not an ISO-8601" in late["reason"]
     create = ask_on_scheduled_task_change_except_reminders(
         {
             "type": "tool_call",

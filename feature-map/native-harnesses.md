@@ -293,8 +293,9 @@ Routes configured by ug retain the additional `ug` surface.
 ask a native session to remind it later ("remind me in 45 minutes to check CI").
 The agent calls `sys_reminder_set` and the message arrives in the same session at
 the resolved time. Native Claude Code (outside plan mode) and Codex set it without
-an approval card, like their journal and timer calls; other native harnesses show
-a card with the time and the full message first. See the reminder recipe under "Driving it with
+an approval card, like their journal and timer calls. Elsewhere a card shows the
+time and the full message first, unless the session's harness doesn't ask a
+person, as `docs/AUTOMATIONS.md` describes. See the reminder recipe under "Driving it with
 the repro environment".
 
 **Agent instructions:** supported native startup paths add Omnigent's guidance

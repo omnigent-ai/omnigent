@@ -34,6 +34,7 @@ import pytest
 
 from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY, bridge_dir_for_bridge_id
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from tests._helpers.compat import resolve_server_version
 from tests._helpers.native_session import create_native_session
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, send_user_text
@@ -283,6 +284,12 @@ def stacks(
         yield stack
 
 
+@pytest.fixture
+def server_version(stacks: Callable[[str], _ClaudeStack]) -> str:
+    """Check compatibility against the same server the scenarios use."""
+    return resolve_server_version(stacks("plain").stack.base_url)
+
+
 def _prompted_for(run: ToolRun, tool: str) -> bool:
     """A web approval card for *tool*, or Claude's own dialog for it, which the sidebar flags."""
     if any(_PREFIX + tool in card for card in run.cards):
@@ -290,6 +297,9 @@ def _prompted_for(run: ToolRun, tool: str) -> bool:
     return "Do you want to proceed" in run.pane and any(tool in why for why in run.blocked_on)
 
 
+# The allow rules ship in the runner, and the reminder's exemption in the server.
+@pytest.mark.min_server_version("0.26.0")
+@pytest.mark.min_runner_version("0.26.0")
 @pytest.mark.parametrize("mode", _UNPROMPTED_MODES)
 def test_family_tools_run_without_a_prompt(
     stacks: Callable[[str], _ClaudeStack], mode: str
@@ -300,6 +310,7 @@ def test_family_tools_run_without_a_prompt(
     assert "Do you want to proceed" not in run.pane, f"{mode}: Claude's dialog is open"
 
 
+@pytest.mark.min_server_version("0.26.0")
 def test_plan_mode_asks_for_a_family_tool_on_purpose(
     stacks: Callable[[str], _ClaudeStack],
 ) -> None:
