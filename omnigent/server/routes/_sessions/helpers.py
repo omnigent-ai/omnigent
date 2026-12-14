@@ -2170,9 +2170,9 @@ def _pending_descendant_session_ids(
     Matches what listing ``conv``'s sub-agent tree would reach: every
     session on the path below ``conv`` must be a readable, unarchived
     ``sub_agent``. All candidates move up one level per batch read, so
-    the cost follows the deepest candidate's depth, not the tree size.
-    A session's root never changes, so candidates from another tree stop
-    after the first read.
+    database cost follows the deepest candidate's depth, not the tree size.
+    Shared ancestor paths are resolved once per call. A session's root never
+    changes, so candidates from another tree stop after the first read.
 
     :param conv_store: Store used to batch-read conversations.
     :param conv: Session whose descendants are wanted.
@@ -2203,18 +2203,27 @@ def _pending_descendant_session_ids(
                 next_ids.append(parent_id)
         frontier = list(dict.fromkeys(next_ids))
 
+    descendant_by_id: dict[str, bool] = {}
+
     def below_conv(session_id: str) -> bool:
         visited: set[str] = set()
         current: str | None = session_id
+        is_descendant = False
         while current is not None and current not in visited:
+            if current in descendant_by_id:
+                is_descendant = descendant_by_id[current]
+                break
             visited.add(current)
             node = known.get(current)
             if node is None or not on_visible_path(node):
-                return False
+                break
             if node.parent_conversation_id == conv.id:
-                return True
+                is_descendant = True
+                break
             current = node.parent_conversation_id
-        return False
+        for visited_id in visited:
+            descendant_by_id[visited_id] = is_descendant
+        return is_descendant
 
     return [session_id for session_id in dict.fromkeys(candidate_ids) if below_conv(session_id)]
 
