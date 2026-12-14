@@ -4313,14 +4313,17 @@ describe("Right workspace card visibility", () => {
       renderShell("/c/conv_tasks", serverInfo());
 
       await tasksSettled();
+      const strip = within(screen.getByRole("toolbar", { name: "Session tools" }));
+      const changes = strip.getByRole("button", { name: "Changes" });
       if (expectOpen) {
         expect(workspaceRail()).toBeInTheDocument();
       } else {
         expect(workspaceRail()).toBeNull();
-        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+        expect(screen.queryByRole("button", { name: "Expand right panel" })).toBeNull();
+        fireEvent.click(changes);
       }
-      expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
-      expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "false");
+      expect(changes).toHaveAttribute("aria-pressed", "true");
+      expect(workspaceRail()).toBeInTheDocument();
       expect(readSessionWorkspaceState("conv_tasks").rightRailTab).toBe("changes");
     },
   );
@@ -4343,7 +4346,21 @@ describe("Right workspace card visibility", () => {
     );
     await waitFor(() => expect(workspaceRail()).toBeInTheDocument());
 
-    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+    const strip = within(screen.getByRole("toolbar", { name: "Session tools" }));
+    const changes = strip.getByRole("button", { name: "Changes" });
+    fireEvent.click(changes);
+    expect(changes).toHaveAttribute("aria-pressed", "true");
+    const header = within(
+      within(workspaceRail()!).getByRole("toolbar", { name: "Workspace tabs" }),
+    );
+    expect(header.queryByRole("button", { name: "Open new" })).toBeNull();
+    expect(header.queryByRole("button", { name: "Select panel" })).toBeNull();
+    expect(header.getByRole("button", { name: "Collapse right panel" })).toBeEnabled();
+    fireEvent.click(header.getByRole("button", { name: "Full screen" }));
+    expect(workspaceRail()).toHaveAttribute("data-maximized");
+    fireEvent.click(changes);
+    expect(workspaceRail()).toBeNull();
+    expect(changes).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(screen.getByRole("link", { name: "Other chat" }));
     fireEvent.click(screen.getByRole("link", { name: "Chat with tasks" }));
 
@@ -4365,7 +4382,11 @@ describe("Right workspace card visibility", () => {
     act(requestTasksTab);
 
     expect(workspaceRail()).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+    expect(within(workspaceRail()!).getByTestId("tasks-panel")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "More tools" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   it("opens a collapsed rail on the Tasks tab for a click that navigates to its session", async () => {
@@ -4383,7 +4404,11 @@ describe("Right workspace card visibility", () => {
     fireEvent.click(link);
 
     await waitFor(() => expect(workspaceRail()).toBeInTheDocument());
-    expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+    expect(within(workspaceRail()!).getByTestId("tasks-panel")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "More tools" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   it.each([
@@ -4603,12 +4628,12 @@ describe("Right workspace card visibility", () => {
         expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
         expect(rightSidebarWindow.reset).toHaveBeenCalledOnce();
 
-        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+        fireEvent.click(screen.getByRole("button", { name: "Files" }));
         // The shell gets the remembered width, not the width clamped to this narrow window.
         expect(rightSidebarWindow.opened).toHaveBeenCalledExactlyOnceWith(450);
         fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
         expect(rightSidebarWindow.closed).toHaveBeenCalledOnce();
-        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+        fireEvent.click(screen.getByRole("button", { name: "Files" }));
         expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(2);
         expect(rightSidebarWindow.reset).toHaveBeenCalledOnce();
 
@@ -4620,7 +4645,7 @@ describe("Right workspace card visibility", () => {
         expect(rightSidebarWindow.closed).toHaveBeenCalledOnce();
 
         if (!nextOpen) {
-          fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+          fireEvent.click(screen.getByRole("button", { name: "Files" }));
           expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(3);
           expect(rightSidebarWindow.opened).toHaveBeenLastCalledWith(520);
         }
@@ -5268,7 +5293,7 @@ describe("Right workspace card visibility", () => {
       ]);
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       render(sessionShellTree(qc, "/c/conv_from", <SessionNavButton to="/c/conv_to" />));
-      expect(screen.getByRole("tab", { name: /Files/i })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("button", { name: "Files" })).toHaveAttribute("aria-pressed", "true");
 
       fireEvent.click(screen.getByTestId("nav-session"));
 
@@ -5470,8 +5495,8 @@ describe("Right workspace card visibility", () => {
 
       expect(screen.queryByRole("tab", { name: /Browser/i })).toBeNull();
       await waitFor(() =>
-        expect(screen.getByRole("tab", { name: /Files/i })).toHaveAttribute(
-          "aria-selected",
+        expect(screen.getByRole("button", { name: "Files" })).toHaveAttribute(
+          "aria-pressed",
           "true",
         ),
       );
@@ -5530,7 +5555,8 @@ describe("Right workspace card visibility", () => {
       expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Open cited file" }));
 
-      fireEvent.click(screen.getByRole("button", { name: "Close Browser 1" }));
+      fireEvent.contextMenu(screen.getByTitle("README.md"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
 
       await waitFor(() =>
         expect(screen.queryByRole("tab", { name: "Browser 1" })).not.toBeInTheDocument(),
@@ -8509,6 +8535,7 @@ describe("AppShell desktop Close", () => {
     act(() => sendCommand({ command: "new-terminal", browserViewId: null, closingQuits: false }));
     act(() => callbacks.onOpen?.(shell));
     // The user moves on to another file before the create fails.
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
     fireEvent.click(screen.getByTitle("a.ts"));
     act(() => callbacks.onError?.(new Error("launch failed"), shell));
 
