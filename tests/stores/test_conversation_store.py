@@ -2287,6 +2287,14 @@ def test_list_items_before_cursor(
     # asc order: [0, 1, 2, 3, 4]; before item[3] should give [0, 1, 2]
     page = conversation_store.list_items(conv.id, before=items[3].id, order="asc")
     assert [it.id for it in page.data] == [items[i].id for i in range(3)]
+    assert conversation_store.list_items(conv.id, before_position=3).data == page.data
+    assert (
+        conversation_store.list_items(conv.id, before=items[3].id, before_position=2).data
+        == items[:2]
+    )
+    assert conversation_store.list_items(conv.id, before_position=3, order="desc").data == list(
+        reversed(page.data)
+    )
 
 
 def test_list_items_cursor_scoped_to_conversation(
@@ -2301,15 +2309,21 @@ def test_list_items_cursor_scoped_to_conversation(
     items"), and must never silently use the other conversation's
     position as a cutoff.
     """
+    from omnigent.db.db_models import workspace_scope
+
     conv = conversation_store.create_conversation()
     other = conversation_store.create_conversation()
-    _make_5_items(conversation_store, conv.id)
+    items = _make_5_items(conversation_store, conv.id)
     other_items = _make_5_items(conversation_store, other.id)
 
     with pytest.raises(StaleCursorError):
         conversation_store.list_items(conv.id, after=other_items[1].id)
     with pytest.raises(StaleCursorError):
         conversation_store.list_items(conv.id, before=other_items[1].id)
+    with workspace_scope(17):
+        assert conversation_store.list_items(conv.id).data == []
+        with pytest.raises(StaleCursorError):
+            conversation_store.list_items(conv.id, after=items[1].id)
 
 
 def _captured_item_statement_limits(store: SqlAlchemyConversationStore, run) -> list[int]:
@@ -2377,16 +2391,30 @@ def test_list_items_large_page_reads_in_bounded_statements(
     bounded per-statement reads, while the returned page stays identical:
     complete, ordered, and correctly flagged ``has_more``.
     """
+    from omnigent.db.db_models import SqlConversationItem
+
     conv = conversation_store.create_conversation()
     items = _append_n_messages(conversation_store, conv.id, 550)
 
     pages = []
-    limits = _captured_item_statement_limits(
-        conversation_store,
-        lambda: pages.append(conversation_store.list_items(conv.id, limit=500)),
-    )
+    materialized_item_ids: list[str] = []
+
+    def record_item_load(row: SqlConversationItem, _context: object) -> None:
+        materialized_item_ids.append(row.id)
+
+    event.listen(SqlConversationItem, "load", record_item_load)
+    try:
+        limits = _captured_item_statement_limits(
+            conversation_store,
+            lambda: pages.append(conversation_store.list_items(conv.id, limit=500)),
+        )
+    finally:
+        event.remove(SqlConversationItem, "load", record_item_load)
     [page] = pages
 
+    assert materialized_item_ids == [], (
+        f"Item pages must not allocate ORM instances; loaded {len(materialized_item_ids)}"
+    )
     assert limits, "expected at least one conversation_items SELECT"
     oversized = [lim for lim in limits if lim > _DEPLOYED_SAFE_READ_ROWS]
     assert not oversized, (
@@ -2396,7 +2424,7 @@ def test_list_items_large_page_reads_in_bounded_statements(
     )
 
     # The stitched page is byte-for-byte what one big read used to return.
-    assert [it.id for it in page.data] == [it.id for it in items[:500]]
+    assert page.data == items[:500]
     assert page.has_more is True
     assert page.first_id == items[0].id
     assert page.last_id == items[499].id
@@ -2436,11 +2464,17 @@ def test_list_items_small_page_stays_single_statement(
     conv = conversation_store.create_conversation()
     _append_n_messages(conversation_store, conv.id, 12)
 
-    limits = _captured_item_statement_limits(
-        conversation_store,
-        lambda: conversation_store.list_items(conv.id, limit=10),
-    )
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        limits = _captured_item_statement_limits(
+            conversation_store,
+            lambda: conversation_store.list_items(conv.id, limit=10),
+        )
     assert limits == [11], limits  # limit + 1 sentinel row, one statement
+    [item_query] = [statement for statement in statements if statement.startswith("SELECT")]
+    projection = item_query.split("FROM", 1)[0]
+    assert "search_text" not in projection
+    assert "workspace_id" not in projection
+    assert "conversation_id" not in projection
 
 
 # ── Conversation ID / response ID lookups ────────────
