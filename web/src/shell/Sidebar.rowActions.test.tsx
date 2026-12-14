@@ -1534,28 +1534,33 @@ describe("narrow session action panel", () => {
     expect(within(secondRow).getByTestId("rename-conversation-input")).toBeInTheDocument();
   });
 
-  it("holds More open until dismissed away from the row, then restores the link", async () => {
-    renderSidebar();
-    const link = screen.getByRole("link", { name: "My Session" });
-    vi.useFakeTimers();
-    fireEvent.pointerEnter(link, { pointerType: "mouse" });
-    const panel = screen.getByTestId("session-actions-panel");
-    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
-    fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
-    fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
-      button: 0,
-      pointerType: "mouse",
-    });
-    const menu = screen.getByRole("menu");
-    fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: menu });
-    act(() => vi.advanceTimersByTime(1100));
-    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
-    expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
-    fireEvent.keyDown(menu, { key: "Escape" });
-    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
-    await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(link).toHaveFocus();
-  });
+  it.each([false, true])(
+    "holds More until dismissal and restores the link (unrelated dialog=%s)",
+    async (unrelatedDialog) => {
+      renderSidebar(undefined, undefined, {
+        header: unrelatedDialog ? <div role="dialog" aria-label="Unrelated dialog" /> : undefined,
+      });
+      const link = screen.getByRole("link", { name: "My Session" });
+      vi.useFakeTimers();
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      const panel = screen.getByTestId("session-actions-panel");
+      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+      fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+      fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+        button: 0,
+        pointerType: "mouse",
+      });
+      const menu = screen.getByRole("menu");
+      fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: menu });
+      act(() => vi.advanceTimersByTime(1100));
+      expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+      expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
+      fireEvent.keyDown(menu, { key: "Escape" });
+      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(link).toHaveFocus();
+    },
+  );
 
   it("keeps the panel when More closes over the row", () => {
     renderSidebar();
@@ -1588,6 +1593,7 @@ describe("narrow session action panel", () => {
   it("keeps a Delete dialog after the panel closes and restores the link on Cancel", async () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
+    const focusLink = vi.spyOn(link, "focus");
     vi.useFakeTimers();
     fireEvent.pointerEnter(link, { pointerType: "mouse" });
     const panel = screen.getByTestId("session-actions-panel");
@@ -1604,7 +1610,9 @@ describe("narrow session action panel", () => {
     fireEvent.click(screen.getByTestId("delete-conversation"));
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    expect(focusLink).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(screen.queryByRole("dialog")).toBeNull();

@@ -39,6 +39,7 @@ interface PendingRunningPrompt {
 export function useArchivePrompt(): {
   requestArchive: (conversations: readonly Conversation[], proceed: ProceedFn) => void;
   dialog: ReactNode;
+  isOpen: boolean;
 } {
   const [pending, setPending] = useState<PendingPrompt | null>(null);
   const [pendingRunning, setPendingRunning] = useState<PendingRunningPrompt | null>(null);
@@ -106,7 +107,7 @@ export function useArchivePrompt(): {
       />
     </>
   );
-  return { requestArchive, dialog };
+  return { requestArchive, dialog, isOpen: pending !== null || pendingRunning !== null };
 }
 
 function runningPromptCopy({ runningCount, sessionCount }: PendingRunningPrompt): {

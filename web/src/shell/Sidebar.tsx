@@ -7466,6 +7466,7 @@ function ConversationRowImpl({
     runArchive,
     runUnarchive,
     dialogs: actionDialogs,
+    dialogOpen,
   } = useSessionActions({
     conversation,
     label,
@@ -7478,6 +7479,8 @@ function ConversationRowImpl({
       : undefined,
     componentIdPrefix: "sidebar.conversation",
   });
+  const dialogOpenRef = useRef(dialogOpen);
+  dialogOpenRef.current = dialogOpen;
   // Subscribed so the just-recorded optimistic label flips the row
   // immediately instead of at the next conversations poll.
   const optimisticTitle = useOptimisticTitle(conversation.id);
@@ -7985,7 +7988,7 @@ function ConversationRowImpl({
       pointerFlyout &&
       !pointerOverRow.current &&
       !pointerOverPanel.current &&
-      !document.querySelector('[role="dialog"]')
+      !dialogOpenRef.current
     ) {
       event.preventDefault();
       restoringMenuFocus.current = true;
@@ -8455,6 +8458,7 @@ function ConversationRowImpl({
           if (!dialog || watchedDialog.current === dialog) return;
           watchedDialog.current = dialog;
           const restoreTarget = event.relatedTarget as HTMLElement | null;
+          // Radix dispatches this on dialog close; DialogContent's onCloseAutoFocus listens to it.
           dialog.addEventListener(
             "focusScope.autoFocusOnUnmount",
             (unmountEvent) => {

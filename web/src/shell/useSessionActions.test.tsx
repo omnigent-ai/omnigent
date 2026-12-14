@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { useEffect, useState } from "react";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { useEffect, useState, type ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -114,6 +114,43 @@ beforeEach(() => {
   stop.mutateAsync.mockReset();
 });
 afterEach(cleanup);
+
+it("reports whether any action dialog is open", () => {
+  const queryClient = new QueryClient();
+  const { result } = renderHook(
+    () =>
+      useSessionActions({
+        conversation: SHARED,
+        label: "Session A",
+        viewerId: "viewer@example.com",
+        serverInfo: "loading",
+        componentIdPrefix: "test.conversation",
+      }),
+    {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <SessionActionsProvider>{children}</SessionActionsProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      ),
+    },
+  );
+  for (const setter of [
+    "setShareOpen",
+    "setForkOpen",
+    "setAutomationOpen",
+    "setStopOpen",
+    "setDeleteOpen",
+    "setLeaveOpen",
+  ] as const) {
+    expect(result.current.dialogOpen).toBe(false);
+    act(() => result.current[setter](true));
+    expect(result.current.dialogOpen).toBe(true);
+    act(() => result.current[setter](false));
+  }
+  expect(result.current.dialogOpen).toBe(false);
+});
 
 describe("useSessionActions Leave, reporting after its caller unmounts", () => {
   it("leaves the view if the session is still the open one when the Leave succeeds", async () => {

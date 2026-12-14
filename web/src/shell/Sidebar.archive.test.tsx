@@ -340,6 +340,46 @@ describe("archive running-session prompt", () => {
     }
   });
 
+  it.each([
+    ["running", RUNNING_CONV, "archive-running-dialog"],
+    ["worktree", { ...CONV, git_branch: "feature/x" }, "archive-worktree-dialog"],
+  ])(
+    "keeps focus in the %s prompt opened from the narrow menu",
+    async (_name, conversation, dialogId) => {
+      setSidebarWidth(320);
+      mockConversations([conversation]);
+      renderSidebar();
+      vi.useFakeTimers();
+      try {
+        const link = screen.getByRole("link", { name: "My Session" });
+        const focusLink = vi.spyOn(link, "focus");
+        fireEvent.pointerEnter(link, { pointerType: "mouse" });
+        const panel = screen.getByTestId("session-actions-panel");
+        fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+        fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+        fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+          button: 0,
+          pointerType: "mouse",
+        });
+        fireEvent.pointerLeave(panel, {
+          pointerType: "mouse",
+          relatedTarget: screen.getByRole("menu"),
+        });
+        fireEvent.click(screen.getByTestId("archive-conversation"));
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        const dialog = screen.getByTestId(dialogId);
+        expect(dialog).toContainElement(document.activeElement as HTMLElement);
+        expect(focusLink).not.toHaveBeenCalled();
+        fireEvent.keyDown(dialog, { key: "Escape" });
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        expect(link).toHaveFocus();
+        expect(mocks.archive.mutate).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("archives a running session from the row menu once confirmed", async () => {
     mockConversations([RUNNING_CONV]);
     renderSidebar();
