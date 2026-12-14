@@ -4797,5 +4797,3 @@ async def test_a_shared_session_with_an_editor_still_checks(
     # The check never consulted the grants: the reserved namespaces, not a
     # permission read, carry the provenance.
     assert permissions.grant_lookups == []
-
-
