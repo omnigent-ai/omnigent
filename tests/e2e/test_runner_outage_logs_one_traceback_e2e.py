@@ -8,7 +8,10 @@ loop for several seconds. Only the first session to report an outage of its runn
 needs the traceback; the rest name the same error.
 
 The server, runner and model client are real; the model endpoint is the e2e mock. The
-test binds 100 sessions to one runner and waits until all 100 relays are connected.
+runner's bootstrap hands every session one unused harness client instead of spawning a
+harness process per session at bind (100 of them would exhaust a CI runner's memory);
+binding, the relay and its stream stay real, and no turn runs. The test binds 100
+sessions to one runner and waits until all 100 relays are connected.
 Then it kills the runner, waits out the real disconnect grace and reads the server's
 own log:
 
@@ -58,6 +61,30 @@ _READY = re.compile(r"Relay: runner stream ready for session=([0-9a-f]{32})")
 _OUTCOME = re.compile(r"Relay: runner transport lost for session=([0-9a-f]{32}) \(([a-z_]+)\)")
 _TRACEBACK = "_RelayTransportLost: runner stream transport lost"
 
+# Starts the real runner after making HarnessProcessManager.get_client hand every session
+# one shared, never-used client instead of spawning that session's harness process.
+_NO_HARNESS_RUNNER_BOOTSTRAP = r"""
+import runpy, sys
+
+import httpx
+
+from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+_unused_client = None
+
+
+async def _no_harness(self, conversation_id, harness, env=None):
+    global _unused_client
+    if _unused_client is None:
+        _unused_client = httpx.AsyncClient(base_url="http://harness-not-started.invalid")
+    return _unused_client
+
+
+HarnessProcessManager.get_client = _no_harness
+sys.argv = ["omnigent.runner._entry"]
+runpy.run_module("omnigent.runner._entry", run_name="__main__", alter_sys=True)
+"""
+
 
 def _server_log(stack: ServerRunner) -> str:
     """The server's own rolling process logs, in name order."""
@@ -90,7 +117,9 @@ def test_a_runner_outage_logs_one_traceback_for_all_its_relayed_sessions(
     runner_tmp = tempfile.mkdtemp(prefix="outage-tb-", dir="/tmp")
     try:
         with server_runner(tmp_path / "stack", server_cwd=_REPO) as stack:
-            stack.start_runner(cwd=_REPO, env={"TMPDIR": runner_tmp})
+            stack.start_runner(
+                cwd=_REPO, bootstrap=_NO_HARNESS_RUNNER_BOOTSTRAP, env={"TMPDIR": runner_tmp}
+            )
             spec = {
                 "name": f"outage-{uuid.uuid4().hex[:8]}",
                 "prompt": "Answer the user.",
