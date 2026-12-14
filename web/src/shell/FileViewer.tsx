@@ -1552,8 +1552,9 @@ function FileViewerBody({
     markdownOverCommentLimit;
   useEffect(() => {
     if (citedPreviewSource) {
-      if (markdownSourceFallback) setMarkdownMode({ conversationId, path, mode: "source" });
-      else if (isChartFile) setDeepLinkBiasPath(path);
+      if (markdownSourceFallback || markdownOverCommentLimit) {
+        setMarkdownMode({ conversationId, path, mode: "source" });
+      } else if (isChartFile) setDeepLinkBiasPath(path);
     } else if (citedMediumSource) {
       setMarkdownMode({ conversationId, path, mode: "source" });
     }
@@ -1561,6 +1562,7 @@ function FileViewerBody({
     citedPreviewSource,
     citedMediumSource,
     markdownSourceFallback,
+    markdownOverCommentLimit,
     isChartFile,
     conversationId,
     path,
@@ -1624,7 +1626,7 @@ function FileViewerBody({
   // would swallow the browser's find-in-page with no find widget to show.
   const isMonacoFindSurface =
     diffViewActive ||
-    ((lang !== "markdown" || markdownSourceFallback) &&
+    ((lang !== "markdown" || markdownSourceFallback || markdownOverCommentLimit) &&
       viewMode !== "preview" &&
       !isImage &&
       !isPdf &&

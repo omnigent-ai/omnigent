@@ -4036,6 +4036,22 @@ describe("large Markdown file routing", () => {
     expect(viewModeOf()).toBe(c.viewMode);
   });
 
+  it("keeps a medium Markdown draft opened from Preview when a plain link clears the citation", () => {
+    setContent("a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1));
+    const view = render(viewerTree({ open: true, path: "medium.md" }));
+    selectMode("Preview");
+    expect(viewModeOf()).toBe("preview");
+    view.rerender(viewerTree({ open: true, path: "medium.md", position: { line: 1 } }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    view.rerender(viewerTree({ open: true, path: "medium.md" }));
+    expect(viewModeOf()).toBe("source");
+    selectMode("Preview");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(viewModeOf()).toBe("source");
+  });
+
   it("keeps a cited medium Markdown source and its draft after the citation clears", () => {
     seedPreference("editor");
     setContent("a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1));
