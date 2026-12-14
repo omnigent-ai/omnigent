@@ -164,3 +164,28 @@ def test_the_subagent_router_hook_is_registered_above_its_own_request_budget(
     settings = build_hook_settings(bridge_dir, subagent_router_dir=bridge_dir)
     hook = _router_entries(settings)[0]["hooks"][0]
     assert hook["timeout"] > REQUEST_TIMEOUT_S
+
+
+def test_an_older_hook_without_instructions_update_never_blocks_the_prompt(
+    tmp_path: Path,
+) -> None:
+    """
+    A package downgraded under a live Claude leaves its saved hook command pointing at an
+    older hook module, which rejects ``instructions-update`` with exit 2. Claude reads exit 2
+    from ``UserPromptSubmit`` as "block this prompt", so the advisory hook must not pass it on.
+    """
+    import subprocess
+
+    bridge_dir = _bridge_dir(tmp_path)
+    older_python = tmp_path / "older-python"
+    # An argparse that doesn't know the subcommand exits 2, as the older hook's parser does.
+    older_python.write_text("#!/bin/sh\necho 'invalid choice: instructions-update' >&2\nexit 2\n")
+    older_python.chmod(0o755)
+    settings = build_hook_settings(
+        bridge_dir, ap_server_url="http://127.0.0.1:8787", python_executable=str(older_python)
+    )
+    [command] = [c for c in _commands(settings, "UserPromptSubmit") if "instructions-update" in c]
+    # A pending update, so the command runs the hook rather than skipping it.
+    (bridge_dir / "instructions_update.txt").write_text("An edited mandate.")
+    result = subprocess.run(["sh", "-c", command], input=b"{}", capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr

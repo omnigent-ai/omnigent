@@ -2802,13 +2802,15 @@ def build_hook_settings(
         if subcommand == "startup-context":
             project_file = shlex.quote(str(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE))
             missing_context += f" && [ ! -e {project_file} ]"
-        context_hooks[subcommand] = {
-            "type": "command",
-            "command": (
-                f"if {missing_context}; then cat >/dev/null; exit 0; fi; "
-                f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
-            ),
-        }
+        command_text = (
+            f"if {missing_context}; then cat >/dev/null; exit 0; fi; "
+            f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
+        )
+        if subcommand == "instructions-update":
+            # Advisory: an older hook installed under a live Claude rejects this subcommand,
+            # and exit 2 would block the prompt, so a failure here never does.
+            command_text += " || :"
+        context_hooks[subcommand] = {"type": "command", "command": command_text}
     session_start_hook = {
         "type": "command",
         "command": command,
