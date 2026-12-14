@@ -39,9 +39,20 @@ def _required_string(value: str, *, name: str) -> str:
     return value
 
 
+def _resource_identifier(value: str, *, name: str) -> str:
+    """Validate one identifier that names a REST resource."""
+    identifier = _required_string(value, name=name)
+    # quote() leaves "." and ".." unchanged, but HTTP stacks collapse them
+    # into parent paths, retargeting an authenticated request at another
+    # resource (e.g. delete_entry("..") would hit the store itself).
+    if identifier in (".", ".."):
+        raise ValueError(f"{name} must not be '.' or '..'")
+    return identifier
+
+
 def _path_segment(value: str, *, name: str) -> str:
     """Validate and URL-encode one resource path segment."""
-    return quote(_required_string(value, name=name), safe="")
+    return quote(_resource_identifier(value, name=name), safe="")
 
 
 def _without_none(values: dict[str, object | None]) -> dict[str, object]:
@@ -113,7 +124,9 @@ class DatabricksManagedMemoryClient:
     ) -> ManagedMemoryEntry:
         """Create an entry, optionally using a caller-selected entry ID."""
         if entry_id is not None:
-            _required_string(entry_id, name="entry_id")
+            # Entry IDs later address resources by path, so they must be
+            # path-safe even though creation passes this one as a query field.
+            entry_id = _resource_identifier(entry_id, name="entry_id")
         return self._workspace_client.agent_kit.create_memory(
             self._store_name,
             entry,
@@ -124,8 +137,11 @@ class DatabricksManagedMemoryClient:
         self, entry_id: str, *, view: ManagedMemoryEntryView | None = None
     ) -> ManagedMemoryEntry:
         """Read one entry by its ID."""
+        # Validate before any SDK access so bad IDs fail on validation
+        # rather than on the workspace client's surface.
+        entry_name = self._entry_name(entry_id)
         return self._workspace_client.agent_kit.get_memory(
-            self._entry_name(entry_id),
+            entry_name,
             view=view,
         )
 
@@ -190,19 +206,22 @@ class DatabricksManagedMemoryClient:
         """Update selected mutable fields on one entry."""
         if not update_mask.strip():
             raise ValueError("update_mask is required")
+        # Validate before any SDK import or access, as in the other entry methods.
+        entry_name = self._entry_name(entry_id)
         from databricks.sdk.common.types.fieldmask import FieldMask
 
         mask = FieldMask()
         mask.FromJsonString(update_mask)
         return self._workspace_client.agent_kit.update_memory(
-            self._entry_name(entry_id),
+            entry_name,
             entry,
             mask,
         )
 
     def delete_entry(self, entry_id: str) -> None:
         """Delete one entry by its ID."""
-        self._workspace_client.agent_kit.delete_memory(self._entry_name(entry_id))
+        entry_name = self._entry_name(entry_id)
+        self._workspace_client.agent_kit.delete_memory(entry_name)
 
     def _entry_name(self, entry_id: str) -> str:
         encoded_entry_id = _path_segment(entry_id, name="entry_id")

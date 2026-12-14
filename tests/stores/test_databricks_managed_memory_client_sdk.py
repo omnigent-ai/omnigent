@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
@@ -223,8 +223,11 @@ def test_real_sdk_m2m_refreshes_expired_credentials_for_each_request(
     managed_memory_server.token_expires_in = 0
     client = _m2m_client(managed_memory_server, monkeypatch)
 
-    client.get_store()
-    client.get_store()
+    first_store = client.get_store()
+    second_store = client.get_store()
+
+    assert first_store.name == "memory-stores/support-memory"
+    assert second_store.name == "memory-stores/support-memory"
 
     expected_basic_auth = "Basic " + base64.b64encode(b"memory-service:test-secret").decode()
     assert managed_memory_server.token_requests == [
@@ -264,7 +267,9 @@ def test_real_sdk_exchanges_workload_identity_without_a_client_secret(
         auth_type="env-oidc",
     )
 
-    client.get_store()
+    store = client.get_store()
+
+    assert store.name == "memory-stores/support-memory"
 
     assert managed_memory_server.token_requests == [
         {
@@ -460,40 +465,34 @@ def test_real_sdk_search_preserves_ranked_and_empty_results(
     }
 
 
+# The client adds no error handling of its own, so one representative per
+# call shape covers the SDK's translation: the raw GET path, a generated
+# synchronous call, and the lazy list() on the search iterator.
 @pytest.mark.parametrize(
-    ("status", "error_code", "exception_type"),
+    ("operation", "status", "error_code", "exception_type"),
     [
-        (401, "UNAUTHENTICATED", Unauthenticated),
-        (403, "PERMISSION_DENIED", PermissionDenied),
-        (404, "NOT_FOUND", NotFound),
+        ("permission", 403, "PERMISSION_DENIED", PermissionDenied),
+        ("get", 404, "NOT_FOUND", NotFound),
+        ("search", 401, "UNAUTHENTICATED", Unauthenticated),
     ],
-)
-@pytest.mark.parametrize(
-    "operation", ["store", "permission", "create", "get", "list", "search", "update", "delete"]
 )
 def test_real_sdk_api_errors_remain_typed_and_explicit(
     managed_memory_server: _ManagedMemoryServer,
     monkeypatch: pytest.MonkeyPatch,
+    operation: str,
     status: int,
     error_code: str,
     exception_type: type[Exception],
-    operation: str,
 ) -> None:
     managed_memory_server.managed_status = status
     managed_memory_server.managed_error_code = error_code
     managed_memory_server.managed_error_message = "forced memory-store failure"
     client = _m2m_client(managed_memory_server, monkeypatch)
 
-    entry = ManagedMemoryEntry(actor_id="alice", path="/preferences", content="Concise")
-    operations = {
-        "store": client.get_store,
+    operations: dict[str, Callable[[], object]] = {
         "permission": client.get_effective_permission,
-        "create": lambda: client.create_entry(entry),
         "get": lambda: client.get_entry("entry-one"),
-        "list": lambda: client.list_entries("alice"),
         "search": lambda: client.search_entries("alice", "response style"),
-        "update": lambda: client.update_entry("entry-one", entry, update_mask="content"),
-        "delete": lambda: client.delete_entry("entry-one"),
     }
 
     with pytest.raises(exception_type, match="forced memory-store failure"):
@@ -513,4 +512,22 @@ def test_real_sdk_authentication_failure_stops_before_memory_request(
         client.get_store()
 
     assert len(managed_memory_server.token_requests) == 1
+    assert managed_memory_server.managed_requests == []
+
+
+@pytest.mark.parametrize("identifier", [".", ".."])
+def test_real_sdk_dot_identifiers_never_reach_the_memory_api(
+    managed_memory_server: _ManagedMemoryServer,
+    monkeypatch: pytest.MonkeyPatch,
+    identifier: str,
+) -> None:
+    """Dot identifiers are rejected before any authenticated request is sent."""
+    client = _m2m_client(managed_memory_server, monkeypatch)
+
+    with pytest.raises(ValueError, match=r"entry_id must not be '\.' or '\.\.'"):
+        client.delete_entry(identifier)
+    with pytest.raises(ValueError, match=r"managed_memory_store_id must not be '\.' or '\.\.'"):
+        _m2m_client(managed_memory_server, monkeypatch, store_id=identifier)
+
+    assert managed_memory_server.token_requests == []
     assert managed_memory_server.managed_requests == []
