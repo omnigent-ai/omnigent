@@ -133,8 +133,9 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     # One space through the ownership answers a request can meet: owned (cached, writes
-    # persist, routing key on every response), unknown (fresh reads from the store, writes
-    # refused) and not owned (refused with the key the deployment computes).
+    # persist, routing key on every response), a loss notification (the cache is dropped),
+    # unknown (fresh reads from the store, writes refused) and not owned (refused with the key
+    # the deployment computes).
     class _Keyed(_Ownership):
         def routing_key(self, workspace_id: str | None, space_id: str) -> str:
             return "f" * 32
@@ -192,6 +193,18 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         assert replaced.status_code == 200, replaced.text
         renamed = await other.patch(base, json={"name": "Elsewhere"}, headers=_as(ALICE))
         assert renamed.status_code == 200, renamed.text
+
+        # A loss notification drops what the owner cached before any answer changes: while
+        # ownership still reads as held, the next read is fresh.
+        cached = await owned.post(
+            rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert cached.json()["result"]["value"] == {"title": "v1"}
+        owner.notify_lost(space["id"])
+        after_loss = await owned.post(
+            rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert after_loss.json()["result"]["value"] == {"title": "v2"}
 
         # Unknown: reads come from the store, so they are fresh; writes are refused, retryably.
         owner.answer = None
@@ -1194,60 +1207,6 @@ async def test_a_publish_is_seen_at_once_through_the_owner_cache(
     assert before.json()["published_revision"] == space["published_revision"]
     assert after.json()["published_revision"] == revision.json()["id"]
     assert after.json()["version"] != before.json()["version"]
-
-
-async def test_losing_ownership_drops_the_space_from_the_owner_cache(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    owner = _Ownership(True)
-    owner_app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    other_app = _app(stores, tmp_path, features="spaces")
-    async with (
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
-        ) as client,
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
-        ) as other,
-    ):
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record = created.json()["result"]
-        await client.post(
-            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-        )  # warm
-
-        # Another replica changes the record while this one is not the owner.
-        owner.notify_lost(space["id"])
-        replaced = await other.post(
-            base,
-            json=_rpc(
-                space,
-                "replace",
-                id=record["id"],
-                if_version=record["version"],
-                value={"title": "v2"},
-                operation_id="r2",
-            ),
-            headers=_as(ALICE),
-        )
-        assert replaced.status_code == 200, replaced.text
-
-        # Read before the space is taken back: only the loss drop can make this read fresh.
-        before_reacquisition = await client.post(
-            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-        )
-        owner.notify_acquired(space["id"])
-        fetched = await client.post(
-            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-        )
-    assert before_reacquisition.json()["result"]["value"] == {"title": "v2"}
-    assert fetched.json()["result"]["value"] == {"title": "v2"}
 
 
 async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(

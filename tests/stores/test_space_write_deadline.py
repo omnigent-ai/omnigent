@@ -171,3 +171,30 @@ def test_a_fence_that_expires_while_a_delete_waits_for_the_metadata_lock_moves_n
     assert len(outcome) == 1 and isinstance(outcome[0], WriteDeadlineExceeded), outcome
     assert store.get(space.id) is not None
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}
+
+
+def test_a_create_whose_deadline_passes_after_its_record_commits_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The record's file is the commit; its create index, written after it, is bookkeeping. A
+    # deadline that passes in between must not fail the done create, and the index is written.
+    from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
+
+    files = _files(tmp_path)
+    store = ImmutableDocumentStore(files, "data", limits=StoreLimits())
+    clock = [1000.0]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    real_link = os.link
+
+    def late_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+        real_link(source, target, *args, **keywords)
+        if "/data/cards/" in str(target) and "/." not in str(target):
+            clock[0] += 60  # the record committed; the deadline passes before its index
+
+    monkeypatch.setattr(os, "link", late_after_the_record)
+    with write_fence(5.0, admitted_at=1000.0):
+        created = store.create("cards", "c1", {"title": "Ship"}, "op-1", "alice")
+
+    assert store.get("cards", "c1").version == created.version
+    indexed = files.list_paths("data/.creates/cards/c1")
+    assert len(indexed) == 1, indexed

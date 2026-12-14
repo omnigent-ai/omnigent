@@ -1002,14 +1002,6 @@ def _hold_the_next_read_after_its_bytes(
     return taken, resume
 
 
-def _outcome(read) -> object:  # type: ignore[no-untyped-def]
-    """What a read answers: its value, or ``"absent"`` when the file is missing."""
-    try:
-        return read()
-    except NotFound:
-        return "absent"
-
-
 def test_an_entry_written_behind_the_owners_back_is_stale_until_the_max_age(
     scope: LocalSpaceFiles,
 ) -> None:
