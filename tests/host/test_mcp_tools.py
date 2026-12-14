@@ -7,6 +7,7 @@ import json
 import sys
 from contextlib import suppress
 from dataclasses import asdict
+from pathlib import Path
 
 import psutil
 import pytest
@@ -425,3 +426,24 @@ async def test_source_id_also_requires_matching_name_and_plugin(monkeypatch, nam
     monkeypatch.setattr(mcp_tools, "configured_mcp_servers", lambda: [entry])
     with pytest.raises(LookupError):
         await HostMcpTools().probe("claude", name, plugin, "a" * 64)
+
+
+def test_a_host_probe_keeps_the_account_home_without_home_set(tmp_path, monkeypatch):
+    # A host-level probe resolves relative paths against the account home even when
+    # HOME is unset; a session's own environment without HOME cannot say where its
+    # relative paths live, so it is refused rather than resolved against the cwd.
+    account_home = tmp_path / "account"
+    account_home.mkdir()
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: account_home)
+    entry = _entry({"command": "fixture", "cwd": "work"}, harness="codex")
+
+    _config, cwd, _transport = effective_mcp_config(entry)
+    assert cwd == account_home / "work"
+
+    with pytest.raises(ValueError, match="no HOME"):
+        effective_mcp_config(entry, launch_env={"PATH": "/usr/bin"})
+    _config, cwd, _transport = effective_mcp_config(
+        entry, launch_env={"HOME": str(tmp_path / "session")}
+    )
+    assert cwd == tmp_path / "session" / "work"

@@ -110,7 +110,14 @@ def effective_mcp_config(
     kind = raw.get("type", "auto")
     if kind not in {"auto", "stdio", "http", "streamable-http", "sse"}:
         raise ValueError("unsupported transport")
-    cwd = Path(env.get("HOME") or ".")
+    if launch_env is None:
+        # A host-level probe resolves against the account home, as it always has.
+        cwd = Path.home()
+    elif env.get("HOME"):
+        cwd = Path(env["HOME"])
+    else:
+        # A session environment without HOME cannot say where its relative paths live.
+        raise ValueError("the launch environment has no HOME")
     if harness == "codex" and "cwd" in raw:
         if not isinstance(raw["cwd"], str):
             raise ValueError("invalid working directory")

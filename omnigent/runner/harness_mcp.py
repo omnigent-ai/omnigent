@@ -99,8 +99,9 @@ def _codex_launch_env_overrides(codex_home: Path | None) -> tuple[dict[str, str]
     ``DATABRICKS_HOST`` to the workspace origin its materialized provider names.
     Both are reproduced from the session's own private home, so a server that
     reads either variable sees the session's value, never the runner's ambient
-    one. A materialized provider whose origin cannot be read back is not
-    reproducible, and the discovery declines rather than let a server answer
+    one. A provider whose origin cannot be read back, or gateway providers for
+    more than one workspace (the launch selects one on its command line), are
+    not reproducible, and the discovery declines rather than let a server answer
     for the wrong account.
     """
     if codex_home is None:
@@ -123,6 +124,7 @@ def _codex_launch_env_overrides(codex_home: Path | None) -> tuple[dict[str, str]
 
     from omnigent.databricks_ai_gateway import is_databricks_ai_gateway_url
 
+    origins: set[str] = set()
     for provider in providers.values():
         if not isinstance(provider, dict):
             continue
@@ -132,8 +134,14 @@ def _codex_launch_env_overrides(codex_home: Path | None) -> tuple[dict[str, str]
         origin = urlsplit(base_url)
         if not origin.scheme or not origin.netloc:
             return {}, "the codex provider's workspace origin cannot be reproduced"
-        overrides["DATABRICKS_HOST"] = f"{origin.scheme}://{origin.netloc}"
-        return overrides, None
+        origins.add(f"{origin.scheme}://{origin.netloc}")
+    if len(origins) > 1:
+        # The launch selects its provider on the command line, which the private
+        # home does not record; with gateway providers for different workspaces,
+        # the session's own one cannot be told apart.
+        return {}, "the session's codex provider workspace cannot be determined"
+    if origins:
+        overrides["DATABRICKS_HOST"] = origins.pop()
     return overrides, None
 
 
