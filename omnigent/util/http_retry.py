@@ -22,6 +22,39 @@ def clearly_unaccepted(error: httpx.HTTPError) -> bool:
     return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
 
 
+#: Statuses a gateway or a busy server answers without doing the work: safe to re-send
+#: a read or an idempotent write (transient-error retry policy, section 1).
+TRANSIENT_STATUSES = frozenset({502, 503, 504})
+#: Methods that have the same effect sent twice as once.
+IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+def transient_failure(
+    method: str, *, status: int | None = None, error: httpx.HTTPError | None = None
+) -> bool:
+    """Whether a request of *method* may be re-sent after this failure.
+
+    A connect failure sent nothing, so any request may go again. A 502, 503 or 504, a
+    reset or a read timeout leaves a write's outcome unknown, so only reads and
+    idempotent writes go again.
+
+    :param method: The request's HTTP method, e.g. ``"GET"``.
+    :param status: The response status, e.g. ``503``; ``None`` for a transport failure.
+    :param error: The transport failure, e.g. an ``httpx.ReadTimeout``.
+    :returns: ``True`` when the policy re-sends it.
+    """
+    if error is not None and clearly_unaccepted(error):
+        return True
+    if method.upper() not in IDEMPOTENT_METHODS:
+        return False
+    if error is not None:
+        return isinstance(
+            error,
+            (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.WriteError),
+        )
+    return status in TRANSIENT_STATUSES
+
+
 async def retry_unaccepted[T](
     operation: Callable[[float], Awaitable[T]],
     *,

@@ -279,3 +279,125 @@ def test_the_cross_agent_resume_picker_waits_out_a_rate_limited_list(
 
     assert chosen == _ROW["id"]
     assert (list_server.lists, len(waits)) == (2, 1)
+
+
+def _transient_client(handler, monkeypatch: pytest.MonkeyPatch, *, on: bool) -> httpx.AsyncClient:  # type: ignore[no-untyped-def]
+    if on:
+        monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    else:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    transport = sdk_rate_limit.RateLimitRetryTransport(httpx.MockTransport(handler))
+    return httpx.AsyncClient(base_url="http://127.0.0.1:9", transport=transport)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [502, 503, 504])
+async def test_with_the_feature_a_read_rides_out_a_gateway_error(
+    waits: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+) -> None:
+    answers = iter([status, status, 200])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(answers), json={})
+
+    async with _transient_client(handler, monkeypatch, on=True) as client:
+        response = await client.get(f"/v1/sessions/{_SESSION}")
+
+    assert response.status_code == 200
+    assert len(waits) == 2
+    err = capsys.readouterr().err
+    assert err.count(f"Server temporarily unavailable ({status}); retrying in") == 2
+
+
+@pytest.mark.asyncio
+async def test_with_the_feature_a_reset_read_is_sent_again(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:
+            raise httpx.RemoteProtocolError("Server disconnected", request=request)
+        return httpx.Response(200, json={})
+
+    async with _transient_client(handler, monkeypatch, on=True) as client:
+        response = await client.get(f"/v1/sessions/{_SESSION}")
+
+    assert (response.status_code, len(sent), len(waits)) == (200, 2, 1)
+
+
+@pytest.mark.asyncio
+async def test_with_the_feature_an_unkeyed_post_is_never_resent_after_a_gateway_error(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if request.url.path.endswith("/reset"):
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(502, json={})
+
+    async with _transient_client(handler, monkeypatch, on=True) as client:
+        response = await client.post(f"/v1/sessions/{_SESSION}/events", json={})
+        with pytest.raises(httpx.ReadTimeout):
+            await client.post("/reset", json={})
+
+    # The 502 and the timed-out POST may have been taken: neither is sent again.
+    assert (response.status_code, len(sent), waits) == (502, 2, [])
+
+
+@pytest.mark.asyncio
+async def test_with_the_feature_a_connect_failure_is_retried_for_any_method(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(202, json={})
+
+    async with _transient_client(handler, monkeypatch, on=True) as client:
+        response = await client.post(f"/v1/sessions/{_SESSION}/events", json={})
+
+    assert (response.status_code, len(sent), len(waits)) == (202, 2, 1)
+
+
+@pytest.mark.asyncio
+async def test_with_the_feature_a_lasting_outage_stops_at_the_budget(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    async with _transient_client(handler, monkeypatch, on=True) as client:
+        with pytest.raises(httpx.ConnectError):
+            await client.get(f"/v1/sessions/{_SESSION}")
+
+    assert waits and sum(waits) <= RATE_LIMIT_RETRY_BUDGET_S
+
+
+@pytest.mark.asyncio
+async def test_without_the_feature_a_gateway_error_and_a_reset_fail_at_once(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if request.url.path.endswith("/reset"):
+            raise httpx.RemoteProtocolError("Server disconnected", request=request)
+        return httpx.Response(503, json={})
+
+    async with _transient_client(handler, monkeypatch, on=False) as client:
+        response = await client.get(f"/v1/sessions/{_SESSION}")
+        with pytest.raises(httpx.RemoteProtocolError):
+            await client.get("/reset")
+
+    assert (response.status_code, len(sent), waits) == (503, 2, [])
