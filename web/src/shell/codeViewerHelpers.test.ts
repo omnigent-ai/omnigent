@@ -1045,6 +1045,7 @@ describe("resolveFileViewMode", () => {
     [{ preference: "source", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true, deepLinkedComment: true }, "source"],
     [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "editor" }, "source"],
     [
       {
         preference: "source",

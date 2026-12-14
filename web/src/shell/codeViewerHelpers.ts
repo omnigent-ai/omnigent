@@ -178,7 +178,10 @@ export function resolveFileViewMode({
   if (deepLinkedComment && previewHidesComments) return "source";
   // Markdown ignores the shared preference: a Source pick on one file (or on an
   // HTML file) must not make every later Markdown file open in Source.
-  if (lang === "markdown" && markdownVisitMode) return markdownVisitMode;
+  if (lang === "markdown" && markdownVisitMode) {
+    // An Edit picked before the size resolved means editable source for large files.
+    return largeMarkdown && markdownVisitMode === "editor" ? "source" : markdownVisitMode;
+  }
   if (lang === "markdown" && largeMarkdown) return deepLinkedComment ? "source" : "preview";
   if (lang === "markdown") return "editor";
   return preference === "editor" ? "preview" : preference;

@@ -3988,6 +3988,21 @@ describe("large Markdown file routing", () => {
     expect(viewModeOf()).toBe("preview");
   });
 
+  it("guards unsaved edits after Edit was chosen before the file size resolved", () => {
+    setContent(undefined);
+    const view = render(viewerTree({ open: true, path: "late.md" }));
+    selectMode("Source");
+    selectMode("Edit");
+    setContent(large);
+    view.rerender(viewerTree({ open: true, path: "late.md" }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    selectMode("Preview");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(viewModeOf()).toBe("source");
+  });
+
   it("guards unsaved source edits when returning to Preview", () => {
     setContent(large);
     render(viewerTree({ open: true, path: "large.md" }));
