@@ -4924,3 +4924,157 @@ async def test_relay_persists_recoverable_turn_and_terminal_fence(
         return
     assert state.response_id == "turn"
     assert state.phase == ("active" if outcome in {"unfinished", "idle"} else "stopped")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending", ["completed", "failed", "cancelled", "incomplete", "idle", "sticky-idle", "handoff"]
+)
+async def test_active_response_opener_is_immutable_and_cleared(db_uri: str, ending: str) -> None:
+    import uuid
+
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.helpers import _publish_status
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    opener = await _forward_user_input(store, session.id)
+    replacement = uuid.uuid4().hex
+    response_id = f"resp_{uuid.uuid4().hex}"
+    cache = getattr(common, "_session_response_opener_cache", {})
+    try:
+        with recorded_statements(db_uri) as statements:
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": opener,
+                    },
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": replacement,
+                    },
+                ],
+            )
+        assert cache.get(session.id) == (response_id, opener)
+        assert not statements, statements
+        if ending == "handoff":
+            _relinquish_session_live_state(session.id)
+        elif ending in {"idle", "sticky-idle"}:
+            if ending == "sticky-idle":
+                _publish_status(session.id, "failed", persist_live_status=False)
+                await _deliver_runner_events(
+                    store,
+                    session.id,
+                    [
+                        {
+                            "type": "response.in_progress",
+                            "response": {"id": response_id},
+                            "persisted_item_id": opener,
+                        }
+                    ],
+                )
+            _publish_status(session.id, "idle", persist_live_status=False)
+        else:
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": f"response.{ending}",
+                        "response": {"id": response_id, "status": ending},
+                    }
+                ],
+            )
+        assert cache.get(session.id) is None
+    finally:
+        _relinquish_session_live_state(session.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo", [None, "not-an-id", "g" * 32, "a" * 33, 123])
+async def test_new_response_replaces_the_old_opener_without_inheriting_it(
+    db_uri: str, echo: Any
+) -> None:
+
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    opener = await _forward_user_input(store, session.id)
+    cache = getattr(common, "_session_response_opener_cache", {})
+    try:
+        await _deliver_runner_events(
+            store,
+            session.id,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_first"},
+                    "persisted_item_id": opener,
+                }
+            ],
+        )
+        assert cache.get(session.id) == ("resp_first", opener)
+        await _forward_user_input(store, session.id, stable_id=opener)
+        await _deliver_runner_events(
+            store,
+            session.id,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_next"},
+                    "persisted_item_id": echo,
+                },
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_next"},
+                    "persisted_item_id": opener,
+                },
+            ],
+        )
+        assert cache.get(session.id) == ("resp_next", None)
+    finally:
+        _relinquish_session_live_state(session.id)
+
+
+@pytest.mark.asyncio
+async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> None:
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    try:
+        ids = [await _forward_user_input(store, session.id) for _ in range(17)]
+        forwarded = getattr(common, "_session_forwarded_input_ids", {}).get(session.id)
+        assert forwarded is not None and list(forwarded) == ids[-16:]
+        for response_id, item_id, expected in (
+            ("resp_evicted", ids[0], None),
+            ("resp_accepted", ids[-1], ids[-1]),
+            ("resp_consumed", ids[-1], None),
+        ):
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": item_id,
+                    }
+                ],
+            )
+            assert common._session_response_opener_cache.get(session.id) == (response_id, expected)
+    finally:
+        _relinquish_session_live_state(session.id)
