@@ -149,10 +149,9 @@ if args[:1] == ["api"] and commit_lookup and not on_branch():
     answer([])
 if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
     answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
-# The merge methods the classic page's Merge offers, read once a PR's overview shows.
-merge_fields = "viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"
-if args[:2] == ["repo", "view"] and args[-2:] == ["--json", merge_fields]:
-    answer({"viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True,
+# The merge methods Merge offers, read once a PR's overview shows; squash is the default.
+if args[:2] == ["repo", "view"] and "viewerDefaultMergeMethod" in args[-1]:
+    answer({"viewerDefaultMergeMethod": "SQUASH", "mergeCommitAllowed": True,
             "squashMergeAllowed": True, "rebaseMergeAllowed": True})
 # A slow GitHub keeps the PR's files and patch back, though its overview answers at once.
 slow_changes = state.get("slow_changes", False)
@@ -160,10 +159,7 @@ if args[:2] == ["pr", "diff"] and number in args:
     if slow_changes:
         time.sleep(20)
     finish(0, text=revision["patch"])
-# The merge dialog's methods, and the merge, which keeps its flags for the test to read.
-if args[:2] == ["repo", "view"] and "viewerDefaultMergeMethod" in args[-1]:
-    answer({"viewerDefaultMergeMethod": "SQUASH", "mergeCommitAllowed": True,
-            "squashMergeAllowed": True, "rebaseMergeAllowed": True})
+# The merge, which keeps its flags for the test to read.
 if args[:2] == ["pr", "merge"] and number in args:
     state.setdefault("merges", []).append(args[args.index(number) + 1:])
     state_file.write_text(json.dumps(state))
