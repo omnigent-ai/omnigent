@@ -78,7 +78,7 @@ export function FactoryProjectMemory({
     >
       <h2 className="text-lg font-medium">Memory</h2>
       <div className="grid min-h-0 flex-1 gap-4 md:grid-cols-[minmax(12rem,1fr)_minmax(0,2fr)]">
-        <div className="flex min-h-0 flex-col gap-3">
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
           {entries.isPending && (
             <p role="status" className="text-sm text-muted-foreground">
               Loading memories…
@@ -102,12 +102,15 @@ export function FactoryProjectMemory({
             <p className="text-sm text-muted-foreground">No memories yet</p>
           )}
           {paths.length > 0 && (
-            <FileTree
-              model={model}
-              aria-label="Memory entries"
-              className={WORKSPACE_FILE_TREE_CLASS}
-              style={FILE_TREE_THEME}
-            />
+            // The tree is virtualized, so it needs a height of its own, also when stacked.
+            <div className="flex min-h-64 flex-1 flex-col">
+              <FileTree
+                model={model}
+                aria-label="Memory entries"
+                className={WORKSPACE_FILE_TREE_CLASS}
+                style={FILE_TREE_THEME}
+              />
+            </div>
           )}
           {entries.hasNextPage && (
             <Button
