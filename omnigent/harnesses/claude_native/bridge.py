@@ -9314,7 +9314,7 @@ def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str
     """Run the session's own memory tools without a default prompt, except in plan mode.
 
     The hook's allow still yields to explicit ask and deny rules and to another hook's ask.
-    ``memory_search`` runs unprompted only in Don't Ask, as before.
+    ``memory_search`` runs unprompted only in Don't Ask.
     """
     mode = payload.get("permission_mode")
     if mode not in _UNPROMPTED_MEMORY_MODES or payload.get("hook_event_name") != "PreToolUse":
