@@ -1215,7 +1215,15 @@ async def test_no_more_than_the_in_flight_bound_of_checks_run_at_once(store, db_
     await _drain(scheduler)
 
     assert len(scheduler._trigger_checks) == TRIGGER_CHECK_MAX_IN_FLIGHT
+    # The task over the bound gets its normal run at once: delivered, recorded for
+    # its due occurrence, and its schedule advanced.
     fire.assert_awaited_once()
+    checked = {key[1] for key in scheduler._trigger_checks}
+    [overflow] = [task for task in tasks if task.id not in checked]
+    assert fire.await_args.args[0].id == overflow.id
+    [run] = _occurrence_runs(store, overflow.id)
+    assert run.scheduled_at == overflow.next_run_at
+    assert store.get(overflow.id).next_run_at > overflow.next_run_at
     await scheduler.stop()
 
 
@@ -2982,6 +2990,13 @@ async def test_flag_off_polls_without_asking_the_check_and_adds_no_database_work
 
     lookup.assert_not_awaited()
     assert len(with_check_off) == len(without_check)
+    # The flag-off poll is the ordinary one: delivered once, with its run recorded
+    # for the due occurrence and the schedule moved past it.
+    off_scheduler._on_fire.assert_awaited_once()
+    assert off_scheduler._on_fire.await_args.args[0].id == task.id
+    [run] = _occurrence_runs(store, task.id)
+    assert run.scheduled_at == task.next_run_at
+    assert store.get(task.id).next_run_at > task.next_run_at
 
 
 async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
