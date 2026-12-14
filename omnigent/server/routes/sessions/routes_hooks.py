@@ -269,6 +269,31 @@ def _create_route_decision_id(
     return None
 
 
+# Extras that already carry a Claude prompt's whole ``tool_input`` in a tool-specific shape.
+_CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS = frozenset(
+    {"ask_user_question", "exit_plan_mode", "file_edit"}
+)
+
+
+def _claude_native_whole_tool_input(
+    extras: dict[str, Any],
+    tool_input: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """
+    The ``tool_input`` extra for a gated Claude call no structured extra describes.
+
+    ``content_preview`` stops at 1024 characters, so without it a consumer could only show
+    a long call cut off.
+
+    :param extras: The extras already chosen for this prompt, e.g. ``{"tool_name": "Bash"}``.
+    :param tool_input: The PermissionRequest ``tool_input``, e.g. ``{"command": "ls"}``.
+    :returns: The whole input, or ``None`` when it is empty or a structured extra carries it.
+    """
+    if not tool_input or extras.keys() & _CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS:
+        return None
+    return tool_input
+
+
 def register_hooks_routes(
     router: APIRouter,
     *,
@@ -508,6 +533,10 @@ def register_hooks_routes(
             and tool_input
         ):
             extras["file_edit"] = {"tool_name": tool_name, "tool_input": tool_input}
+        if is_claude:
+            whole_tool_input = _claude_native_whole_tool_input(extras, tool_input)
+            if whole_tool_input is not None:
+                extras["tool_input"] = whole_tool_input
         asking_name = native_agent.display_name if native_agent is not None else hook_label
         asking_vendor = (
             _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)

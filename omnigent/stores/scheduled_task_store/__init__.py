@@ -711,6 +711,29 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
+    def get_in_flight_run_for_conversation(
+        self, conversation_id: str, *, running_since: int
+    ) -> ScheduledTaskRun | None:
+        """
+        Return the conversation's ``starting`` or ``running`` run, or ``None``.
+
+        A ``starting`` run is held until recovery settles it. A ``running`` run is held when
+        it began after *running_since*, the stale-run cutoff, which bounds both statuses.
+        """
+        ...
+
+    @abstractmethod
+    def list_failed_runs(
+        self, scheduled_task_id: str, *, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """
+        Return up to *limit* of a task's ``failed`` runs, most recent first.
+
+        The limit bounds the read, so counting a task's failed attempts never loads its history.
+        """
+        ...
+
+    @abstractmethod
     def get_running_run_by_conversation(self, conversation_id: str) -> ScheduledTaskRun | None:
         """
         Return the ``running`` run for a conversation, or ``None``.

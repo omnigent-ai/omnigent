@@ -236,6 +236,7 @@ import {
   setConversationPinned,
   useRenameConversation,
   useAutomationsEnabled,
+  type ProjectSummary,
 } from "@/hooks/useConversations";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
@@ -834,6 +835,9 @@ export function computeShiftSelectRange(
 /** Stable empty array for the pinned-conversations fallback (referential
     equality keeps dependent memos from re-firing while the query loads). */
 const EMPTY_CONVERSATIONS: Conversation[] = [];
+// Stable while hosts and projects load: a fresh [] would re-render every row.
+const EMPTY_HOSTS: Host[] = [];
+const EMPTY_PROJECTS: ProjectSummary[] = [];
 
 /**
  * One-time migration of localStorage pins to server-side labels.
@@ -2832,7 +2836,7 @@ function ConversationList({
   const serverInfo = useServerInfo();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
   // owner so ordinary rows do not each create their own polling observer.
-  const { data: hosts = [], isLoading: hostsLoading } = useHosts({ includeSandbox: true });
+  const { data: hosts = EMPTY_HOSTS, isLoading: hostsLoading } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map(hosts.map((host) => [host.host_id, host] as const)),
     [hosts],
@@ -3031,7 +3035,7 @@ function ConversationList({
 
   // Project folders ({ id, name }) for grouping sessions — first-class id
   // and/or the legacy omni_project label, unioned server-side.
-  const { data: projects = [] } = useProjects();
+  const { data: projects = EMPTY_PROJECTS } = useProjects();
   const sharedProjects = useSidebarSharedProjects(
     multiUser && (ownerFilter === "shared" || ownerFilter === "all"),
   );

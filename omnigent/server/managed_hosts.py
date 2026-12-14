@@ -683,6 +683,7 @@ class ManagedLaunch:
     # cancels the launch binds the session to it instead of failing the launch.
     # Cleared when the launch starts tearing that host down.
     handoff_host: tuple[str, str] | None = None
+    started_sandbox_id: str | None = None
 
 
 @dataclass(eq=False)
@@ -4606,6 +4607,7 @@ async def _relaunch_managed_host(
                 repos=repos,
                 agent_name=agent_name,
                 on_stage=on_stage,
+                launch_state=launch_state,
                 keep_host_on_failure=True,
                 expected_host=host,
                 recovery_token=recovery_token,
@@ -4858,6 +4860,8 @@ async def _register_and_start_host(
     # persisted, so a failed write still terminates the real sandbox rather than
     # the reserved id the provider never heard of.
     cleanup_sandbox_id = sandbox_id
+    if launch_state is not None:
+        launch_state.started_sandbox_id = sandbox_id
     try:
         if keep_host_on_failure:
             record = await asyncio.to_thread(
@@ -4909,6 +4913,8 @@ async def _register_and_start_host(
         started_id = getattr(launcher, "started_sandbox_id", None)
         if started_id is not None and started_id != sandbox_id:
             cleanup_sandbox_id = started_id
+            if launch_state is not None:
+                launch_state.started_sandbox_id = started_id
             updated = await asyncio.to_thread(
                 host_store.update_sandbox_id,
                 host_id,

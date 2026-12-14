@@ -19,12 +19,14 @@ import asyncio
 import copy
 from typing import Any, cast
 
+import httpx
 import pytest
-from mcp.types import ElicitRequestFormParams
+from mcp.types import ElicitRequestFormParams, ErrorData
 
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_manager import RunnerMcpManager
 from omnigent.tools._elicitation_schema import build_accept_content_from_schema
+from omnigent.util import http_retry
 
 ELICIT_ID = "elicit_env_choice"
 SESSION = "conv_mcp_elicit"
@@ -162,6 +164,8 @@ class _StubServerClient:
 
     async def post(self, url: str, json: Any = None, timeout: float = 30.0) -> Any:
         class _Resp:
+            status_code = 200
+
             @staticmethod
             def raise_for_status() -> None:
                 return None
@@ -206,6 +210,55 @@ async def test_the_server_receives_the_option_the_person_picked() -> None:
     assert result.content == {"answer": "prod"}
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_a_rate_limited_question_waits_out_the_limit(persistent, monkeypatch) -> None:
+    """A 429 means the server didn't take the question: wait it out, never auto-decline."""
+    clock = {"now": 0.0}
+    pauses: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock["now"])
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+    posts: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        if persistent or len(posts) == 1:
+            return httpx.Response(429, headers={"Retry-After": "2"})
+        return httpx.Response(200, json={"elicitation_id": ELICIT_ID})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        manager = RunnerMcpManager(server_client=client)
+        callback = manager._build_elicitation_callback()
+        params = ElicitRequestFormParams(
+            message="Which environment?", requestedSchema=cast(Any, ENV_SCHEMA)
+        )
+        task = asyncio.ensure_future(callback(SESSION, params))
+        if not persistent:
+            for _ in range(500):
+                if ELICIT_ID in pending_approvals._pending:
+                    break
+                await asyncio.sleep(0.001)
+            pending_approvals.resolve(ELICIT_ID, True, {"answer": "prod"})
+        result = await task
+
+    assert pauses and pauses[0] >= 2
+    if persistent:
+        assert isinstance(result, ErrorData)
+        assert "rate limited" in result.message
+        assert ELICIT_ID not in pending_approvals._pending
+        assert clock["now"] <= 60
+    else:
+        assert len(posts) == 2
+        assert result.action == "accept"
+        assert result.content == {"answer": "prod"}
+
+
 async def test_reconnect_republishes_the_same_question_with_a_fresh_id() -> None:
     """A restart recreates presentation state without replaying the MCP tool."""
 
@@ -219,6 +272,8 @@ async def test_reconnect_republishes_the_same_question_with_a_fresh_id() -> None
             elicitation_id = f"elicit_generation_{len(self.bodies)}"
 
             class _Resp:
+                status_code = 200
+
                 @staticmethod
                 def raise_for_status() -> None:
                     return None
