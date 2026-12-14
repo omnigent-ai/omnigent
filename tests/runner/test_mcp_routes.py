@@ -1586,9 +1586,9 @@ async def test_a_plugin_restriction_matches_the_canonical_identity(
 ) -> None:
     # A plugin server's canonical identity is plugin:<plugin>:<server>: a denial
     # for the plugin form excludes it, while the bare form never does.
-    from tests.host.test_mcp_inventory import _install_plugin
+    from tests._helpers.claude_plugins import install_claude_plugin
 
-    _install_plugin(harness_home, "tools@local", {"github": harness_stub.entry()})
+    install_claude_plugin(harness_home, "tools@local", {"github": harness_stub.entry()})
     settings = harness_home / ".claude" / "settings.json"
     settings.write_text(
         json.dumps(

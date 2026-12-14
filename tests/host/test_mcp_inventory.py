@@ -15,6 +15,7 @@ from omnigent.host.mcp_inventory import (
     read_auth_status_overlay,
 )
 from omnigent.spec.skill_sources import _plugin_asset_id
+from tests._helpers.claude_plugins import install_claude_plugin
 
 _SECRET = "sk-live-secret-token"
 
@@ -772,23 +773,10 @@ def test_a_claude_session_refuses_an_unreadable_project_layer(home, tmp_path) ->
         )
 
 
-def _install_plugin(home: Path, key: str, servers: dict[str, object]) -> Path:
-    """Install one plugin whose manifest declares *servers*, under an isolated home."""
-    name = key.split("@", 1)[0]
-    install = home / ".claude" / "plugins" / name
-    (install / ".claude-plugin").mkdir(parents=True)
-    (install / ".claude-plugin" / "plugin.json").write_text(json.dumps({"mcpServers": servers}))
-    plugins = home / ".claude" / "plugins"
-    (plugins / "installed_plugins.json").write_text(
-        json.dumps({"plugins": {key: [{"scope": "user", "installPath": str(install)}]}})
-    )
-    return install
-
-
 def test_a_claude_session_applies_project_plugin_settings(home, tmp_path) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    _install_plugin(home, "tools@local", {"github": _stdio()})
+    install_claude_plugin(home, "tools@local", {"github": _stdio()})
     (home / ".claude" / "settings.json").write_text(
         json.dumps({"enabledPlugins": {"tools@local": True}})
     )

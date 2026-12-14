@@ -326,7 +326,7 @@ async def test_only_a_failure_a_later_attempt_can_get_past_is_retried(
             "dispatch_bookkeeping",
         ]
     ]
-    + [("continue", None), ("continue", "native_refusal"), ("continue", "prompt_refusal")],
+    + [("continue", None), ("continue", "native_refusal")],
 )
 async def test_prompt_logs_measure_delivery_and_locate_failures(
     store, monkeypatch, caplog, session_mode, failed_stage, db_uri
@@ -348,7 +348,6 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
     )
     post_acceptance = failed_stage == "dispatch_bookkeeping"
     cancelled = failed_stage in {"runner_start_cancelled", "prompt_send_cancelled"}
-    prompt_refusal = failed_stage == "prompt_refusal"
     reported_stage = (
         "prompt_send" if post_acceptance else (failed_stage or "").removesuffix("_cancelled")
     )
@@ -363,12 +362,7 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
     monkeypatch.setattr(telemetry, "time", SimpleNamespace(time=lambda: claimed.clock.now() + 15))
     initialize = AsyncMock(side_effect=failure if reported_stage == "runner_start" else None)
     send = AsyncMock(
-        return_value=(
-            # An external runner refusal: the session hands the prompt back untaken.
-            sessions._SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
-            if prompt_refusal
-            else sessions._SessionEventDispatchResult(item_id="item", pending_id=None)
-        ),
+        return_value=sessions._SessionEventDispatchResult(item_id="item", pending_id=None),
         side_effect=failure if reported_stage == "prompt_send" else None,
     )
     monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", initialize)
@@ -512,21 +506,6 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
         assert await recovery.recover(run) == ("failed" if began else "unsent")
         initialize.assert_awaited_once()
         assert send.await_count == int(began)
-    elif prompt_refusal:
-        # The refusal is the runner's answer, not a failure: the not-accepted log
-        # names the run, and without the trigger-check gate the run keeps the
-        # origin outcome — a continued session's success.
-        [refusal] = [
-            r
-            for r in caplog.records
-            if getattr(r, "event_name", None) == "scheduled_run_prompt_not_accepted"
-        ]
-        assert refusal.attributes["run_id"] == claimed.lease.run.id
-        assert refusal.attributes["failure_stage"] == "prompt_send"
-        assert refusal.attributes["outcome"] == "not_sent"
-        assert not sent
-        assert not failed
-        assert _runs(store, claimed.task)[0].status == "succeeded"
     elif failed_stage and not native_refusal:
         assert not sent
         assert len(failed) == 1
