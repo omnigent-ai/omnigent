@@ -1779,6 +1779,10 @@ class AcpExecutor(Executor):
             self._active_model = current
         return current
 
+    def _rejected_model_fails_turn(self) -> bool:
+        """Whether a rejected model selection fails the turn, not the current model."""
+        return bool(self._config.available_models) or self._extension.strict_model_selection
+
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
 
@@ -1817,7 +1821,7 @@ class AcpExecutor(Executor):
             return
         # Before the first config update, the RPC response determines support.
         if self._config_option_ids and self._model_config_option_id is None:
-            if available:
+            if self._rejected_model_fails_turn():
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
                 )
@@ -1838,7 +1842,7 @@ class AcpExecutor(Executor):
             },
         )
         if "error" in response:
-            if available:
+            if self._rejected_model_fails_turn():
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -1865,7 +1869,7 @@ class AcpExecutor(Executor):
         )
         if echoed_model is None:
             self._active_model = model
-        elif available and echoed_model != model:
+        elif self._rejected_model_fails_turn() and echoed_model != model:
             raise _AcpModelSwitchError(
                 f"ACP agent selected {echoed_model!r} instead of requested model {model!r}."
             )
@@ -1914,7 +1918,7 @@ class AcpExecutor(Executor):
             _AGENT_METHOD_SET_MODEL, {"sessionId": session_id, "modelId": model}
         )
         if "error" in response:
-            if self._config.available_models:
+            if self._rejected_model_fails_turn():
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -2009,7 +2013,7 @@ class AcpExecutor(Executor):
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
-            if self._config.available_models:
+            if self._rejected_model_fails_turn():
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.
                     self._active_model = None

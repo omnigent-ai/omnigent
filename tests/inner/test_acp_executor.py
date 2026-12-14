@@ -38,6 +38,7 @@ from omnigent.inner.acp_executor import (
     _resolve_cwd,
     _unattended_auth_method_id,
 )
+from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     ExecutorConfig,
@@ -2814,12 +2815,27 @@ async def test_model_override_allowed_within_curated_list() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["rpc-error", "no-option", "different-echo", "timeout"])
+@pytest.mark.parametrize("gate", ["curated-list", "strict-extension"])
 async def test_curated_model_failure_stops_before_prompt_and_remains_retryable(
-    failure: str,
+    failure: str, gate: str
 ) -> None:
-    """An unsuccessful selection must never send the turn on the previous model."""
+    """An unsuccessful selection must never send the turn on the previous model.
+
+    Both gates that make a rejected selection fail the turn share this path: a
+    curated ``available_models`` list, and an extension with
+    ``strict_model_selection`` (agy, which has no curated list).
+    """
     ex = AcpExecutor(
-        AcpAgentConfig(command="x", available_models=("model-a", "model-b"), omnigent_mcp=False)
+        AcpAgentConfig(
+            command="x",
+            available_models=("model-a", "model-b") if gate == "curated-list" else (),
+            omnigent_mcp=False,
+        ),
+        extension=(
+            AcpExtension(name="strict", strict_model_selection=True)
+            if gate == "strict-extension"
+            else NO_ACP_EXTENSION
+        ),
     )
     ex._proc = type("P", (), {"returncode": None})()  # type: ignore[assignment]
     ex._reader_task = Mock(spec=asyncio.Task)
