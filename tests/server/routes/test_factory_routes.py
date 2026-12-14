@@ -258,7 +258,7 @@ async def test_shared_projects_past_the_first_page_are_reachable(
     ).json()
     assert rest["next_cursor"] is None
     assert sorted(first + [entry["id"] for entry in rest["data"]]) == sorted(shared)
-    # Guards shared owner identity; missed because listings checked only access levels.
+    # Shared listings preserve owner identity and access levels.
     assert {
         (entry["permission_level"], entry.get("owner_id"))
         for entry in listing["shared_projects"] + rest["data"]

@@ -1896,6 +1896,7 @@ function SidebarImpl({
                   componentId="sidebar.new_chat"
                   aria-keyshortcuts={newSessionAriaShortcut()}
                   onClick={(e) => {
+                    exitSelectionMode();
                     // Snap back only from a view that hides the new session; "all" shows it.
                     if (
                       activeTab === "shared" ||
