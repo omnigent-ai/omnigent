@@ -86,7 +86,9 @@ def test_refresh_reloads_a_large_html_preview(
     expect(load_id).not_to_be_empty()
     first_load = load_id.inner_text()
     refresh.click()
-    expect(load_id).not_to_have_text(first_load, timeout=15_000)
+    # Only a reloaded frame shows a new, nonempty value.
+    reloaded = re.compile(rf"^(?!{re.escape(first_load)}$)0\.\d+")
+    expect(load_id).to_have_text(reloaded, timeout=15_000)
     expect(preview.get_by_role("heading", name="Build report v2")).to_be_visible()
 
 

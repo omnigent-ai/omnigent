@@ -25,12 +25,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import {
-  QueryClient,
-  QueryClientProvider,
-  useQuery,
-  type UseQueryResult,
-} from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
@@ -38,6 +33,8 @@ import { copyText } from "@/lib/clipboard";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
+import type * as FileContentModule from "@/hooks/useFileContent";
+import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { isFilePositionPending } from "./filePositionState";
 import { pendingWorkItems } from "@/lib/pendingWork";
 import { registerFindSurface } from "@/lib/findRouting";
@@ -195,7 +192,9 @@ vi.mock("@/hooks/useFileDiff", () => ({
   useFileDiff: vi.fn(() => ({ data: { before: "old", after: "new" } })),
 }));
 
-vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
+vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof WorkspaceChangedFilesModule>()),
+  useWorkspaceServeable: vi.fn(() => true),
   useWorkspaceChangedFiles: vi.fn(() => ({
     data: {
       available: true,
@@ -3591,7 +3590,10 @@ describe("FileViewer video files", () => {
 });
 
 describe("FileViewer content refresh", () => {
-  afterEach(() => vi.mocked(useFileContent).mockReset());
+  afterEach(() => {
+    vi.mocked(useFileContent).mockReset();
+    vi.unstubAllGlobals();
+  });
 
   it.each([
     { name: "open in the active viewport", open: true, visible: true },
@@ -3623,44 +3625,64 @@ describe("FileViewer content refresh", () => {
     rerender(viewerTree({ open: true, path: "notes.md" }));
     expect(screen.queryByText(/Couldn't refresh this file/)).toBeNull();
   });
-  /** Serve `files` through a real query whose reads the test can hold, then answer or fail once. */
-  function serveFiles(files: Record<string, string>) {
+  /**
+   * Serve `files` through the production `useFileContent` over a stubbed REST transport.
+   * Reads can be held, then answered or failed once with an HTTP status.
+   */
+  async function serveFiles(files: Record<string, string>) {
+    const { FILE_CONTENT_POLL_MAX_BYTES, useFileContent: productionUseFileContent } =
+      await vi.importActual<typeof FileContentModule>("@/hooks/useFileContent");
+    vi.mocked(useFileContent).mockImplementation(productionUseFileContent);
     const reads: string[] = [];
-    const waiting: (() => void)[] = [];
+    const waiting: { path: string; resolve: () => void }[] = [];
     let holding = false;
-    let failure: string | null = null;
-    function useServedFile(_conversationId: string, path: string | null) {
-      return useQuery({
-        queryKey: ["served-file", path],
-        enabled: path !== null,
-        queryFn: async () => {
-          reads.push(path ?? "");
-          if (holding) {
-            await new Promise<void>((resolve) => {
-              waiting.push(resolve);
-            });
-          }
-          if (failure !== null) {
-            const message = failure;
-            failure = null;
-            throw new Error(message);
-          }
-          return { content: files[path ?? ""], path: path ?? "", encoding: "utf-8" as const };
-        },
-      });
-    }
-    vi.mocked(useFileContent).mockImplementation(useServedFile as unknown as typeof useFileContent);
+    let failure: { status: number; statusText: string } | null = null;
+    const fileRoute = /^\/v1\/sessions\/conv_1\/resources\/environments\/[^/]+\/filesystem\/(.+)$/;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(
+          input instanceof Request ? input.url : String(input),
+          "http://localhost",
+        );
+        const path = decodeURIComponent(fileRoute.exec(url.pathname)?.[1] ?? "");
+        if (!(path in files)) throw new Error(`unexpected request ${url.pathname}`);
+        reads.push(path);
+        if (holding) {
+          await new Promise<void>((resolve) => {
+            waiting.push({ path, resolve });
+          });
+        }
+        if (failure !== null) {
+          const failed = failure;
+          failure = null;
+          return new Response(null, failed);
+        }
+        // Too large for the viewer's poll, so only Refresh file re-reads it.
+        const body = {
+          object: "session.environment.filesystem.file_content",
+          path,
+          content_type: "text/plain",
+          encoding: "utf-8",
+          content: files[path],
+          bytes: FILE_CONTENT_POLL_MAX_BYTES + 1,
+        };
+        return new Response(JSON.stringify(body), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
     return {
       files,
       reads,
       hold: () => {
         holding = true;
       },
-      answer: (errorMessage: string | null = null) =>
+      answer: (failed: { status: number; statusText: string } | null = null) =>
         act(async () => {
           holding = false;
-          failure = errorMessage;
-          waiting.splice(0).forEach((resolve) => resolve());
+          failure = failed;
+          waiting.splice(0).forEach((read) => read.resolve());
         }),
     };
   }
@@ -3670,7 +3692,7 @@ describe("FileViewer content refresh", () => {
 
   it("re-reads the file on Refresh file and shows the new contents", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
-    const served = serveFiles({ "notes.md": "# v1" });
+    const served = await serveFiles({ "notes.md": "# v1" });
     renderViewer({ open: true, path: "notes.md" });
     await waitFor(() => expect(shownContent()).toHaveTextContent("# v1"));
 
@@ -3681,7 +3703,7 @@ describe("FileViewer content refresh", () => {
     const pending = screen.getByRole("button", { name: "Refreshing file" });
     expect(pending).toBeDisabled();
     fireEvent.click(pending);
-    expect(served.reads).toEqual(["notes.md", "notes.md"]);
+    await waitFor(() => expect(served.reads).toEqual(["notes.md", "notes.md"]));
     expect(shownContent()).toHaveTextContent("# v1");
 
     await served.answer();
@@ -3693,13 +3715,13 @@ describe("FileViewer content refresh", () => {
 
   it("keeps the last contents when a refresh fails and can be retried", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
-    const served = serveFiles({ "notes.md": "# v1" });
+    const served = await serveFiles({ "notes.md": "# v1" });
     renderViewer({ open: true, path: "notes.md" });
     await waitFor(() => expect(shownContent()).toHaveTextContent("# v1"));
 
     served.hold();
     fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
-    await served.answer("503 Service Unavailable");
+    await served.answer({ status: 503, statusText: "Service Unavailable" });
     expect(await screen.findByText(/Couldn't refresh this file/)).toHaveTextContent(
       "Couldn't refresh this file (503 Service Unavailable). Showing the last loaded version.",
     );
@@ -3713,10 +3735,15 @@ describe("FileViewer content refresh", () => {
 
   it("reloads an unchanged HTML preview, but not another file opened mid-refresh", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
-    // Identical files: the refresh's result for the newly opened one matches the old content.
-    const served = serveFiles({ "page.html": "<p>same</p>", "other.html": "<p>same</p>" });
+    // Identical files, with other.html already cached: a refresh that resolves after the
+    // switch reports other.html's matching content.
+    const served = await serveFiles({ "page.html": "<p>same</p>", "other.html": "<p>same</p>" });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const { rerender } = renderViewer({ open: true, path: "page.html", queryClient });
+    const otherQuery = ["file-content", "conv_1", "other.html"];
+    const { rerender } = renderViewer({ open: true, path: "other.html", queryClient });
+    await waitFor(() => expect(queryClient.getQueryData(otherQuery)).toBeDefined());
+    rerender(viewerTree({ open: true, path: "page.html", queryClient }));
+    await waitFor(() => expect(served.reads).toEqual(["other.html", "page.html"]));
     await waitFor(() => expect(shownContent()).toHaveTextContent("<p>same</p>"));
 
     fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
@@ -3724,10 +3751,10 @@ describe("FileViewer content refresh", () => {
 
     served.hold();
     fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
+    await waitFor(() => expect(served.reads).toHaveLength(4));
     rerender(viewerTree({ open: true, path: "other.html", queryClient }));
     await served.answer();
     await waitFor(() => expect(screen.getByRole("button", { name: "Refresh file" })).toBeEnabled());
-    expect(served.reads).toContain("other.html");
     expect(reloadTokenOf()).toBe("1");
   });
 });
