@@ -1339,10 +1339,9 @@ function FileViewerBody({
     markdownSourceFallback = fileQuery.data
       ? isMarkdownTooLargeForRichView(lang, fileContent)
       : undefined;
+    // Truncated Markdown stays read-only: the rich view within its limit, Source above it.
     markdownPreviewFallback =
-      !!fileQuery.data &&
-      lang === "markdown" &&
-      (!!fileQuery.data.truncated || isMarkdownTooLargeForPreview(lang, fileContent));
+      !!fileQuery.data && lang === "markdown" && isMarkdownTooLargeForPreview(lang, fileContent);
     setMarkdownRouting({
       conversationId,
       path,
@@ -1824,7 +1823,6 @@ function FileViewerBody({
     // Source. Large Markdown has no rich editor: Edit opens editable source for
     // this visit. Leaving the editable surface guards its unsaved edits.
     const largeMarkdown = !!markdownSourceFallback;
-    const editableMode = largeMarkdown ? "source" : "editor";
     const switchTo = (mode: PreviewableViewMode) => {
       // Re-selecting the active mode must not pop a discard dialog for nothing.
       if (mode === viewMode) return;
@@ -1845,7 +1843,12 @@ function FileViewerBody({
           setPreviewableViewMode(mode);
         }
       };
-      if (viewMode === editableMode) {
+      // Markdown's rich editor and its source view both hold unsaved edits, so leaving either guards them.
+      const holdsEdits =
+        lang === "markdown"
+          ? viewMode === "editor" || viewMode === "source"
+          : viewMode === "editor";
+      if (holdsEdits) {
         guardDirty(apply);
       } else {
         apply();

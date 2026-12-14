@@ -53,18 +53,30 @@ export const MONACO_SPLIT_BREAKPOINT = 900;
  */
 export const SPLIT_DIFF_MIN_WIDTH = 920;
 
-export const MAX_RICH_MARKDOWN_BYTES = 256 * 1024;
+/**
+ * Largest Markdown the rich editor opens. Measured in a browser with the content-visibility
+ * speed-up: at 1 MB the editor opens in about 3.9 s including app boot (about 1.5 s for a
+ * 35-byte file), typing costs about 35 ms per keystroke, and one window resize freezes it for
+ * about 0.8 s. At 2 MB typing reaches about 70 ms per keystroke and open about 6.4 s, so
+ * larger files open in Source.
+ */
+export const MAX_RICH_MARKDOWN_BYTES = 1024 * 1024;
 
+/**
+ * Largest Markdown the rendered preview opens. Above this size Preview has no advantage over
+ * Source: opening and resizing are about the same at 3 MB and 5 MB, and Source is faster on
+ * an unloaded machine.
+ */
 export const MAX_PREVIEW_MARKDOWN_BYTES = 1024 * 1024;
 
-/** Large Markdown skips the rich editor, whose load and resize cost grow with the document. */
+/** Markdown above the rich-editor ceiling is large: it opens in Preview, or in Source above the preview ceiling. */
 export function isMarkdownTooLargeForRichView(lang: string, content: string): boolean {
   return (
     lang === "markdown" && new TextEncoder().encode(content).byteLength > MAX_RICH_MARKDOWN_BYTES
   );
 }
 
-/** Very large Markdown opens straight in source; the rendered preview still parses it all. */
+/** Markdown above the preview ceiling has no Preview option and opens in Source. */
 export function isMarkdownTooLargeForPreview(lang: string, content: string): boolean {
   return (
     lang === "markdown" && new TextEncoder().encode(content).byteLength > MAX_PREVIEW_MARKDOWN_BYTES
@@ -151,8 +163,8 @@ export type PreviewableViewMode = "editor" | "preview" | "source";
 
 /**
  * Resolve the surface a file opens on. Markdown opens in the rich editor on every
- * visit, and a mode picked during the visit applies only to it. Large Markdown opens
- * in Preview and edits in source; HTML and notebooks have no rich editor, so "editor" means Preview.
+ * visit, and a mode picked during the visit applies only to it. Markdown above the rich
+ * ceiling opens in Preview where Preview is available and otherwise in source; HTML and notebooks have no rich editor, so "editor" means Preview.
  */
 export function resolveFileViewMode({
   isPreviewable,
