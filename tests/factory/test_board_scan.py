@@ -563,6 +563,7 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
         ("live-role-acts", True, 2, 0, 0),
         ("no-live-role", False, 0, 1, 0),
         ("router-assignee", False, 1, 1, 0),
+        ("late-first-scan", False, 1, 1, 1),
     ],
 )
 async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
@@ -579,12 +580,19 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
         role = board.role(project, "Engineer", running=case != "no-live-role")
     assert role is not None
     ticket = _ticket(board, project, role)
-    clock.now += 1801
+    # The late row's first scan is 61 minutes after the ticket went quiet: its reminder must
+    # start the clock for the follow-up, so a rescan a minute later sends nothing.
+    clock.now += 3660 if case == "late-first-scan" else 1801
     await board.worker._board_scan.maybe_scan(leased=False)
     clock.now += 181
     await board.worker.run_pass()
     if role_acts:
         board.comment(project, ticket["id"], "Investigating the import", by=role.active_session_id)
+    if case == "late-first-scan":
+        clock.now += 60
+        await board.worker._board_scan.maybe_scan(leased=False)
+        await board.worker.run_pass()
+        assert _turns_to(board, lead, "has not acted") == []
     clock.now += 1801
     board.worker = _worker(board, clock)
     await board.worker._board_scan.maybe_scan(leased=False)

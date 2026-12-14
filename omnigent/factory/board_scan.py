@@ -465,16 +465,22 @@ class BoardScan:
                     minutes = positive_minutes(minutes, rules.default_minutes)
                     age = self._clock() - genuine.created_at
                     # Which key the first reminder used says whether a live role got it.
-                    role_reminded = any(event.id == role_id for event in events)
-                    reminded = role_reminded or any(event.id == digest_id for event in events)
+                    first_reminder = next((event for event in events if event.id == role_id), None)
+                    reminded = first_reminder is not None or any(
+                        event.id == digest_id for event in events
+                    )
                     if (
                         age < minutes * 60
                         or any(event.id == follow_up_id for event in events)
                         or attempts >= 10
                     ):
                         continue
-                    # The router follow-up needs a live role's reminder and a silent threshold.
-                    if reminded and (not role_reminded or age < 2 * minutes * 60):
+                    # The router follow-up needs a live role's reminder and a silent threshold
+                    # after that reminder, not after the genuine activity.
+                    if reminded and (
+                        first_reminder is None
+                        or self._clock() - first_reminder.created_at < minutes * 60
+                    ):
                         continue
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
                         return
@@ -799,7 +805,9 @@ class BoardScan:
         """*role_id*'s live session, while it still works as that role here."""
         if not role_id or role_id in roles.retired or role_id not in roles.names:
             return None
-        session = self._runtime.project_session(project, roles.sessions.get(role_id))
+        session = self._runtime.project_session(
+            project, roles.sessions.get(role_id), label_keys=(PROJECT_IDENTITY_LABEL_KEY,)
+        )
         if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role_id:
             return None
         return session
