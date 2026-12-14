@@ -213,6 +213,8 @@ _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
 _CHILD_LABEL_HYDRATE_BATCH_SIZE = 100
+# Primary-key IN lists stay well under MySQL's 200-value range-optimizer dive limit.
+_RUNNER_LIVENESS_BATCH_SIZE = 100
 # Runners show agents only the first 200 characters of an error body; this fits.
 FAMILY_FULL_MESSAGE = (
     f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
@@ -2048,6 +2050,43 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             ).one_or_none()
         return (row.runner_id, row.runner_last_seen) if row is not None else None
+
+    def get_runner_liveness_many(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, tuple[str | None, int | None]]:
+        """Read a batch of sessions' bound runners and heartbeats, 100 ids per query.
+
+        A subclass that overrides :meth:`get_runner_liveness` alone (to map
+        ids, say) keeps the per-id default, so the batch never skips its
+        override; one that overrides both gets the bulk query from ``super()``.
+        """
+        if (
+            getattr(self.get_runner_liveness, "__func__", None)
+            is not SqlAlchemyConversationStore.get_runner_liveness
+            and getattr(self.get_runner_liveness_many, "__func__", None)
+            is SqlAlchemyConversationStore.get_runner_liveness_many
+        ):
+            return super().get_runner_liveness_many(conversation_ids)
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        found: dict[str, tuple[str | None, int | None]] = {}
+        if not unique_ids:
+            return found
+        with self._session("get_runner_liveness_many") as session:
+            for start in range(0, len(unique_ids), _RUNNER_LIVENESS_BATCH_SIZE):
+                rows = session.execute(
+                    select(
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.runner_id,
+                        SqlConversationMetadata.runner_last_seen,
+                    ).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(
+                            unique_ids[start : start + _RUNNER_LIVENESS_BATCH_SIZE]
+                        ),
+                    )
+                ).all()
+                found.update({row.id: (row.runner_id, row.runner_last_seen) for row in rows})
+        return found
 
     def get_session_connectivity(
         self, conversation_ids: list[str]

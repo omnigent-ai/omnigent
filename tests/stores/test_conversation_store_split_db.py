@@ -562,6 +562,82 @@ def test_get_runner_liveness_reads_only_metadata(
         event.remove(store._conv_engine, "before_cursor_execute", unavailable)
 
 
+def test_get_runner_liveness_many_matches_single_reads_in_few_queries(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """The batch read returns each session's single read, 100 ids per metadata query."""
+    from sqlalchemy import event
+
+    from omnigent.db.db_models import workspace_scope
+
+    bound = [store.create_conversation(runner_id="runner_a") for _ in range(230)]
+    other = store.create_conversation(runner_id="runner_b")
+    unbound = store.create_conversation()
+    store.touch_runner_liveness(["runner_a"], 1_000_000)
+    ids = [c.id for c in (*bound, other, unbound)]
+    missing = "0" * 32
+    selects: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    def unavailable(*_args: Any) -> None:
+        raise ConnectionError("conversation database unavailable")
+
+    event.listen(store._engine, "before_cursor_execute", record)
+    event.listen(store._conv_engine, "before_cursor_execute", unavailable)
+    try:
+        found = store.get_runner_liveness_many([*ids, missing, ids[0]])
+        batch_selects = len(selects)
+        assert found == {
+            conversation_id: store.get_runner_liveness(conversation_id) for conversation_id in ids
+        }
+        assert found[other.id] == ("runner_b", None)
+        assert found[unbound.id] == (None, None)
+        assert missing not in found
+        # 233 distinct ids: three 100-id chunks, not one query per session.
+        assert batch_selects == 3
+        assert store.get_runner_liveness_many([]) == {}
+        with workspace_scope(42):
+            assert store.get_runner_liveness_many(ids) == {}
+    finally:
+        event.remove(store._engine, "before_cursor_execute", record)
+        event.remove(store._conv_engine, "before_cursor_execute", unavailable)
+
+
+def test_get_runner_liveness_many_keeps_a_subclass_single_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store that overrides only the single read gets it per id, never the raw query."""
+    conversation = store.create_conversation(runner_id="runner_a")
+    reads: list[str] = []
+
+    class _MappedIds(SqlAlchemyConversationStore):
+        def get_runner_liveness(self, conversation_id: str) -> Any:
+            reads.append(conversation_id)
+            return super().get_runner_liveness(conversation_id.removeprefix("ext-"))
+
+    class _MappedIdsWithBatch(_MappedIds):
+        def get_runner_liveness_many(self, conversation_ids: Any) -> Any:
+            found = super().get_runner_liveness_many(
+                [c.removeprefix("ext-") for c in conversation_ids]
+            )
+            return {f"ext-{c}": value for c, value in found.items()}
+
+    monkeypatch.setattr(store, "__class__", _MappedIds)
+    assert store.get_runner_liveness_many([f"ext-{conversation.id}"]) == {
+        f"ext-{conversation.id}": ("runner_a", None)
+    }
+    assert reads == [f"ext-{conversation.id}"]
+    reads.clear()
+    monkeypatch.setattr(store, "__class__", _MappedIdsWithBatch)
+    assert store.get_runner_liveness_many([f"ext-{conversation.id}"]) == {
+        f"ext-{conversation.id}": ("runner_a", None)
+    }
+    assert reads == []
+
+
 def test_list_conversations_by_runner_id(store: SqlAlchemyConversationStore) -> None:
     a = store.create_conversation(title="a", runner_id="runner_x")
     store.create_conversation(title="b", runner_id="runner_y")

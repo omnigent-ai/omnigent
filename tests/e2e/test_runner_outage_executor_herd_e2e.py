@@ -1,0 +1,264 @@
+"""E2E: a runner outage does not flood the server's thread pool with per-session reads.
+
+When a runner drops, every session the server relays through it checks its stored
+runner binding at the loss, waits out the same disconnect grace, and checks it again
+as the grace expires. Each check was its own ``asyncio.to_thread`` store read, so a
+runner with about 1k sessions queued 1-2k jobs on the default executor at once, and
+every unrelated request that needs a thread (such as the sidebar's
+``GET /health?session_id=...`` online-dot check) waited behind them.
+
+The server, runner and model client are real; the model endpoint is the e2e mock. The
+test binds 1,000 sessions to one runner and waits until all their relays are
+connected. Then it kills the runner, waits out the real disconnect grace and checks:
+
+* every session logs exactly one outcome warning, ``idle_no_failure`` (unchanged);
+* the server's default executor never queues a job for more than 250 ms while the
+  relays handle the outage. A thin wrapper around ``asyncio.to_thread``, installed
+  before the server starts, records when each job was submitted and when a worker
+  started it.
+
+The user-visible latency of ``GET /health?session_id=...`` during the outage is printed.
+
+Run:
+    uv run --no-sync pytest tests/e2e/test_runner_outage_executor_herd_e2e.py -v -s
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tempfile
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import httpx
+import pytest
+import yaml
+
+from tests._helpers.loop_responsiveness import ResponsivenessProbe, rest_probe
+from tests._helpers.server_runner import ServerRunner, server_runner
+from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
+from tests.e2e.conftest import set_fallback_mock_llm
+
+pytestmark = [
+    pytest.mark.posix_only,
+    pytest.mark.min_server_version("0.26.0"),
+    # 1,000 binds, then the real 90 s disconnect grace.
+    pytest.mark.timeout(900),
+]
+
+_REPO = Path(__file__).resolve().parents[2]
+_SESSIONS = 1000
+_MAX_QUEUE_DELAY_S = 0.25
+_READY = re.compile(r"Relay: runner stream ready for session=([0-9a-f]{32})")
+_OUTCOME = re.compile(r"Relay: runner transport lost for session=([0-9a-f]{32}) \(([a-z_]+)\)")
+
+# Starts the real server CLI after wrapping asyncio.to_thread to log, per job, the wall
+# time it was submitted, the wall time a worker started it and the function's name.
+_EXECUTOR_PROBE_BOOTSTRAP = r"""
+import asyncio, asyncio.threads, json, os, threading, time
+
+_log_path = os.environ["EXECUTOR_PROBE_LOG"]
+_pending = []
+_lock = threading.Lock()
+_to_thread = asyncio.to_thread
+
+
+async def _timed_to_thread(func, /, *args, **kwargs):
+    submitted = time.time()
+    name = getattr(func, "__qualname__", type(func).__name__)
+
+    def run():
+        started = time.time()
+        with _lock:
+            _pending.append((submitted, started, name))
+        return func(*args, **kwargs)
+
+    return await _to_thread(run)
+
+
+def _flush():
+    with open(_log_path, "a", encoding="utf-8") as out:
+        while True:
+            time.sleep(0.25)
+            with _lock:
+                batch = _pending[:]
+                del _pending[:]
+            for submitted, started, name in batch:
+                out.write(json.dumps([submitted, started, name]) + "\n")
+            out.flush()
+
+
+asyncio.to_thread = _timed_to_thread
+asyncio.threads.to_thread = _timed_to_thread
+threading.Thread(target=_flush, name="executor-probe-flush", daemon=True).start()
+
+from omnigent.cli import main
+
+main()
+"""
+
+
+def _server_log(stack: ServerRunner) -> str:
+    """The server's own rolling process logs, in name order."""
+    logs = sorted((stack.server_home / ".omnigent" / "logs").rglob("*.log"))
+    return "".join(path.read_text(errors="replace") for path in logs)
+
+
+def _wait_for(
+    stack: ServerRunner, pattern: re.Pattern[str], ids: set[str], timeout_s: float
+) -> str:
+    """Wait until *pattern* has matched every session in *ids*; return the log read last."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        log = _server_log(stack)
+        seen = {match.group(1) for match in pattern.finditer(log)}
+        if ids <= seen:
+            return log
+        if time.monotonic() > deadline:
+            raise AssertionError(
+                f"{len(ids - seen)} of {len(ids)} sessions never logged {pattern.pattern!r}"
+            )
+        time.sleep(1.0)
+
+
+def _executor_jobs(path: Path, start: float, end: float) -> list[tuple[float, float, str]]:
+    """Executor jobs submitted between wall times *start* and *end*."""
+    jobs = []
+    for line in path.read_text().splitlines():
+        submitted, started, name = json.loads(line)
+        if start <= submitted <= end:
+            jobs.append((submitted, started, name))
+    return jobs
+
+
+def test_a_runner_outage_does_not_queue_the_thread_pool_behind_per_session_reads(
+    tmp_path: Path, isolated_mock_llm_server_url: str
+) -> None:
+    mock_url = isolated_mock_llm_server_url
+    set_fallback_mock_llm(mock_url, key="default", text="Done.")
+    executor_log = tmp_path / "executor-jobs.jsonl"
+    executor_log.touch()
+    runner_tmp = tempfile.mkdtemp(prefix="outage-herd-", dir="/tmp")
+    try:
+        with server_runner(
+            tmp_path / "stack",
+            server_cwd=_REPO,
+            server_bootstrap=_EXECUTOR_PROBE_BOOTSTRAP,
+            server_env={"EXECUTOR_PROBE_LOG": str(executor_log)},
+        ) as stack:
+            stack.start_runner(cwd=_REPO, env={"TMPDIR": runner_tmp})
+            spec = {
+                "name": f"outage-{uuid.uuid4().hex[:8]}",
+                "prompt": "Answer the user.",
+                "executor": {
+                    "harness": "openai-agents",
+                    "model": "gpt-4o",
+                    "auth": {
+                        "type": "api_key",
+                        "api_key": "mock-key",
+                        "base_url": f"{mock_url}/v1",
+                    },
+                },
+                "skills_filter": "none",
+            }
+            with httpx.Client(base_url=stack.base_url, timeout=120.0, trust_env=False) as client:
+                created = post_session_bundle(
+                    client.post,
+                    "/v1/sessions",
+                    bundle_files({"agent.yaml": yaml.safe_dump(spec).encode()}),
+                )
+                created.raise_for_status()
+                first = created.json()["session_id"]
+                agent_id = client.get(f"/v1/sessions/{first}").json()["agent_id"]
+                # An unrelated session the sidebar keeps checking during the outage.
+                bystander = client.post("/v1/sessions", json={"agent_id": agent_id})
+                bystander.raise_for_status()
+                bystander_id = str(bystander.json()["id"])
+
+                def bound_session(index: int) -> str:
+                    with httpx.Client(
+                        base_url=stack.base_url, timeout=120.0, trust_env=False
+                    ) as own:
+                        if index == 0:
+                            session_id = first
+                        else:
+                            response = own.post("/v1/sessions", json={"agent_id": agent_id})
+                            response.raise_for_status()
+                            session_id = str(response.json()["id"])
+                        # Binding starts the session's relay and waits for its stream.
+                        bind_session_runner(own.patch, "", session_id, stack.runner_id)
+                        return session_id
+
+                with ThreadPoolExecutor(8) as pool:
+                    session_ids = set(pool.map(bound_session, range(_SESSIONS)))
+            assert len(session_ids) == _SESSIONS
+            _wait_for(stack, _READY, session_ids, timeout_s=300.0)
+
+            with (
+                rest_probe(
+                    stack.base_url, "/health", params={"session_id": bystander_id}
+                ) as health_call,
+                ResponsivenessProbe(health_call, interval_s=0.05, name="health") as health,
+            ):
+                health.wait_for_samples(5)
+                assert stack.runner is not None
+                outage_start = time.time()
+                stack.runner.kill()
+                stack.runner.wait(timeout=30)
+                lost_at = ResponsivenessProbe.mark()
+                log = _wait_for(stack, _OUTCOME, session_ids, timeout_s=90.0 + 180.0)
+                outage_end = time.time()
+                window = health.window(
+                    lost_at, ResponsivenessProbe.mark(), label="GET /health?session_id"
+                )
+            # Let the probe's flush thread write the last jobs.
+            time.sleep(1.0)
+            jobs = _executor_jobs(executor_log, outage_start, outage_end)
+    finally:
+        shutil.rmtree(runner_tmp, ignore_errors=True)
+
+    outcomes = [match.groups() for match in _OUTCOME.finditer(log)]
+    per_session = dict.fromkeys(session_ids, 0)
+    for session_id, _decision in outcomes:
+        if session_id in per_session:
+            per_session[session_id] += 1
+    delays = sorted(started - submitted for submitted, started, _name in jobs)
+    by_name: dict[str, int] = {}
+    for _submitted, _started, name in jobs:
+        by_name[name] = by_name.get(name, 0) + 1
+    slowest = max(jobs, key=lambda job: job[1] - job[0]) if jobs else None
+    print(
+        json.dumps(
+            {
+                "label": "runner outage executor herd",
+                "scenario": f"runner outage with {_SESSIONS} relayed sessions",
+                "decisions": sorted({decision for _, decision in outcomes}),
+                "executor_jobs": len(jobs),
+                "executor_jobs_by_function": dict(
+                    sorted(by_name.items(), key=lambda item: -item[1])[:6]
+                ),
+                "executor_queue_delay_max_s": round(delays[-1], 3) if delays else None,
+                "executor_queue_delay_p99_s": (
+                    round(delays[int(0.99 * (len(delays) - 1))], 3) if delays else None
+                ),
+                "executor_jobs_queued_over_250ms": sum(d > _MAX_QUEUE_DELAY_S for d in delays),
+                "slowest_job": slowest[2] if slowest else None,
+                "health_session": window.as_dict(),
+            }
+        )
+    )
+    # Positive evidence: every relayed session reported the outage, once, unchanged.
+    assert all(count == 1 for count in per_session.values()), {
+        session_id: count for session_id, count in per_session.items() if count != 1
+    }
+    assert {decision for _, decision in outcomes} == {"idle_no_failure"}
+    assert delays, "the executor probe recorded no jobs during the outage"
+    assert delays[-1] <= _MAX_QUEUE_DELAY_S, (
+        f"a thread-pool job waited {delays[-1]:.2f}s for a worker while {_SESSIONS} relays "
+        f"handled one runner outage ({sum(d > _MAX_QUEUE_DELAY_S for d in delays)} jobs "
+        f"waited over {_MAX_QUEUE_DELAY_S}s; jobs by function: {by_name})"
+    )

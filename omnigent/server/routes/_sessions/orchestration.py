@@ -11022,6 +11022,117 @@ async def _runner_disconnect_requires_failure(
     return decision in ("failed_mid_turn", "failed_before_start")
 
 
+class _LivenessReadFailed:
+    """A coalesced liveness read's error, re-raised to each waiting session."""
+
+    __slots__ = ("error", "traceback")
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.traceback = error.__traceback__
+
+
+class _LivenessReads:
+    """One store's runner-liveness reads waiting to share a store call on one loop."""
+
+    __slots__ = ("drain", "key", "loop", "store", "waiting")
+
+    def __init__(
+        self,
+        store: ConversationStore,
+        loop: asyncio.AbstractEventLoop,
+        key: tuple[int, int],
+    ) -> None:
+        self.store = store
+        self.loop = loop
+        self.key = key
+        self.waiting: dict[str, list[asyncio.Future[Any]]] = {}
+        self.drain: asyncio.Task[None] | None = None
+
+
+# Waiting liveness reads, keyed by ``(id(store), workspace id)``: a shared read runs in
+# its first request's context, so only reads of one workspace share it. An entry
+# lives while its drain runs.
+_liveness_reads: dict[tuple[int, int], _LivenessReads] = {}
+
+
+async def _drain_liveness_reads(reads: _LivenessReads) -> None:
+    """Serve *reads* in batches: one store call per batch, the next batch queued meanwhile."""
+    batch: dict[str, list[asyncio.Future[Any]]] = {}
+    try:
+        # Relays woken by the same runner loss join before the first read.
+        await asyncio.sleep(0)
+        while reads.waiting:
+            batch, reads.waiting = reads.waiting, {}
+            session_ids = list(batch)
+            outcome: Mapping[str, Any] | _LivenessReadFailed
+            try:
+                if len(session_ids) == 1:
+                    # A lone read keeps the store's single-row lookup.
+                    single = await asyncio.to_thread(
+                        reads.store.get_runner_liveness, session_ids[0]
+                    )
+                    outcome = {session_ids[0]: single}
+                else:
+                    outcome = await asyncio.to_thread(
+                        reads.store.get_runner_liveness_many, session_ids
+                    )
+            except Exception as exc:  # noqa: BLE001 — each waiter reports it as its own read
+                outcome = _LivenessReadFailed(exc)
+            for session_id, futures in batch.items():
+                result = (
+                    outcome
+                    if isinstance(outcome, _LivenessReadFailed)
+                    else outcome.get(session_id)
+                )
+                for future in futures:
+                    if not future.done():
+                        future.set_result(result)
+            batch = {}
+    finally:
+        if _liveness_reads.get(reads.key) is reads:
+            del _liveness_reads[reads.key]
+        # Only a cancelled drain (loop shutdown) leaves waiters unresolved.
+        for futures in (*batch.values(), *reads.waiting.values()):
+            for future in futures:
+                future.cancel()
+
+
+async def _read_runner_liveness(
+    conversation_store: ConversationStore, session_id: str
+) -> tuple[str | None, int | None] | None:
+    """
+    Read one session's runner binding, sharing the store call with concurrent reads.
+
+    When a runner drops, every session relayed through it checks its binding
+    in the same loop pass, at the loss and again when the grace expires. One
+    executor job per session queued 1-2k jobs per outage ahead of every other
+    request's thread. Reads that arrive together, or while a read is in
+    flight, share the next :meth:`ConversationStore.get_runner_liveness_many`
+    call instead. Each read still starts after its request, so a session sees
+    its binding as of that moment.
+
+    :param conversation_store: Store used to read runner metadata.
+    :param session_id: Session/conversation identifier.
+    :returns: Same as :meth:`ConversationStore.get_runner_liveness`.
+    :raises Exception: The store's error, re-raised to each session that shared the read.
+    """
+    loop = asyncio.get_running_loop()
+    key = (id(conversation_store), current_workspace_id())
+    reads = _liveness_reads.get(key)
+    if reads is None or reads.loop is not loop:
+        reads = _liveness_reads[key] = _LivenessReads(conversation_store, loop, key)
+    future: asyncio.Future[Any] = loop.create_future()
+    reads.waiting.setdefault(session_id, []).append(future)
+    if reads.drain is None:
+        reads.drain = loop.create_task(_drain_liveness_reads(reads))
+    result = await future
+    if isinstance(result, _LivenessReadFailed):
+        # Reset the shared traceback so each session's warning logs the original.
+        raise result.error.with_traceback(result.traceback)
+    return cast("tuple[str | None, int | None] | None", result)
+
+
 async def _relay_runner_live_elsewhere(
     session_id: str,
     conversation_store: ConversationStore,
@@ -11040,7 +11151,7 @@ async def _relay_runner_live_elsewhere(
         another replica; ``False`` when unbound, unreadable, or not.
     """
     try:
-        liveness = await asyncio.to_thread(conversation_store.get_runner_liveness, session_id)
+        liveness = await _read_runner_liveness(conversation_store, session_id)
     except Exception:  # noqa: BLE001 — fall through to the mid-turn check instead
         _logger.warning(
             "Relay: runner liveness lookup failed for session=%s",
@@ -11085,7 +11196,7 @@ async def _relay_session_rebound(
     if runner_id is None:
         return False
     try:
-        liveness = await asyncio.to_thread(conversation_store.get_runner_liveness, session_id)
+        liveness = await _read_runner_liveness(conversation_store, session_id)
     except Exception:  # noqa: BLE001 — fall through to the mid-turn check instead
         _logger.warning(
             "Relay: runner binding lookup failed for session=%s",

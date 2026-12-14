@@ -1,0 +1,219 @@
+"""Relays that lose one runner share their runner-liveness reads.
+
+When a runner drops, every session relayed through it checks its stored binding
+at the loss and again when the disconnect grace expires. These tests drive the two
+relay checks (:func:`_relay_session_rebound` and :func:`_relay_runner_live_elsewhere`)
+against a real SQLite store and pin that concurrent checks share one store call,
+with each session's answer, and each lookup failure, unchanged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.server import session_live_state
+from omnigent.server.routes._sessions import orchestration
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+_LOGGER = "omnigent.server.routes._sessions.orchestration"
+
+
+@pytest.fixture()
+def store(tmp_path: Path) -> SqlAlchemyConversationStore:
+    return SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'omnigent.db'}")
+
+
+class _CountingBatch:
+    """Wrap the store's batch read to record each call's ids."""
+
+    def __init__(self, store: SqlAlchemyConversationStore) -> None:
+        self.calls: list[list[str]] = []
+        self._read = store.get_runner_liveness_many
+        self.gate: threading.Event | None = None
+        self.started = threading.Event()
+
+    def __call__(self, conversation_ids: Any) -> Any:
+        self.calls.append(list(conversation_ids))
+        self.started.set()
+        if self.gate is not None:
+            assert self.gate.wait(10)
+        return self._read(conversation_ids)
+
+
+def _bind_sessions(store: SqlAlchemyConversationStore) -> tuple[list[str], str]:
+    """Sessions in each binding state the relay checks tell apart, plus a missing id."""
+    on_a = [store.create_conversation(runner_id="runner_a").id for _ in range(30)]
+    on_b = [store.create_conversation(runner_id="runner_b").id for _ in range(10)]
+    unbound = [store.create_conversation().id for _ in range(5)]
+    return [*on_a, *on_b, *unbound], "f" * 32
+
+
+@pytest.mark.asyncio
+async def test_concurrent_relay_checks_share_one_read_with_unchanged_answers(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each session gets the answer its own read gave, from one batch call per check."""
+    session_ids, missing = _bind_sessions(store)
+    session_ids.append(missing)
+    # runner_a heartbeats from another replica; runner_b's stamp is unknown here.
+    store.touch_runner_liveness(["runner_a"], int(time.time()))
+    monkeypatch.setattr(session_live_state, "last_liveness_stamp", lambda _runner_id: 1)
+
+    # One at a time, every read is a lone single-row lookup: the old per-session answers.
+    sequential_rebound = [
+        await orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids
+    ]
+    sequential_live = [
+        await orchestration._relay_runner_live_elsewhere(sid, store) for sid in session_ids
+    ]
+    assert sequential_rebound.count(True) == 10
+    assert sequential_live.count(True) == 30
+
+    batch = _CountingBatch(store)
+    monkeypatch.setattr(store, "get_runner_liveness_many", batch)
+    rebound = await asyncio.gather(
+        *(orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids)
+    )
+    live = await asyncio.gather(
+        *(orchestration._relay_runner_live_elsewhere(sid, store) for sid in session_ids)
+    )
+
+    assert list(rebound) == sequential_rebound
+    assert list(live) == sequential_live
+    assert [sorted(call) for call in batch.calls] == [sorted(session_ids)] * 2
+    assert orchestration._liveness_reads == {}
+
+
+@pytest.mark.asyncio
+async def test_reads_requested_during_a_read_share_the_next_one_and_see_later_state(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read in flight answers only the requests made before it started."""
+    first = store.create_conversation(runner_id="runner_a").id
+    later = [store.create_conversation(runner_id="runner_a").id for _ in range(5)]
+    batch = _CountingBatch(store)
+    batch.gate = threading.Event()
+    monkeypatch.setattr(store, "get_runner_liveness_many", batch)
+    single_reads: list[str] = []
+    read_one = store.get_runner_liveness
+
+    def gated_single(conversation_id: str) -> Any:
+        # Read, then hold the result until the test releases it.
+        single_reads.append(conversation_id)
+        liveness = read_one(conversation_id)
+        batch.started.set()
+        assert batch.gate is not None and batch.gate.wait(10)
+        return liveness
+
+    monkeypatch.setattr(store, "get_runner_liveness", gated_single)
+
+    first_check = asyncio.ensure_future(
+        orchestration._relay_session_rebound(first, store, "runner_a")
+    )
+    assert await asyncio.to_thread(batch.started.wait, 10)
+    later_checks = [
+        asyncio.ensure_future(orchestration._relay_session_rebound(sid, store, "runner_a"))
+        for sid in [*later, first]
+    ]
+    await asyncio.sleep(0.05)
+    # Every session moves to runner_b after the first read started, before the second.
+    for sid in [first, *later]:
+        store.replace_runner_id(sid, "runner_b")
+    batch.started.clear()
+    batch.gate.set()
+
+    assert await first_check is False
+    assert await asyncio.gather(*later_checks) == [True] * 6
+    # A lone request keeps the single-row read; the six queued meanwhile share one batch.
+    assert single_reads == [first]
+    assert [sorted(call) for call in batch.calls] == [sorted([*later, first])]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_shared_read_fails_each_check_like_its_own_read(
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every session logs its own lookup failure with the original, unaccumulated traceback."""
+    session_ids = [store.create_conversation(runner_id="runner_a").id for _ in range(20)]
+
+    def unavailable(conversation_ids: Any) -> Any:
+        raise ConnectionError("metadata database unavailable")
+
+    monkeypatch.setattr(store, "get_runner_liveness_many", unavailable)
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        rebound = await asyncio.gather(
+            *(orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids)
+        )
+        live = await asyncio.gather(
+            *(orchestration._relay_runner_live_elsewhere(sid, store) for sid in session_ids)
+        )
+
+    assert rebound == [False] * 20
+    assert live == [False] * 20
+    binding = [r for r in caplog.records if "runner binding lookup failed" in r.getMessage()]
+    liveness = [r for r in caplog.records if "runner liveness lookup failed" in r.getMessage()]
+    assert sorted(r.session_id for r in binding) == sorted(session_ids)
+    assert sorted(r.session_id for r in liveness) == sorted(session_ids)
+    depths = set()
+    for record in [*binding, *liveness]:
+        assert record.exc_info is not None
+        error = record.exc_info[1]
+        assert isinstance(error, ConnectionError)
+        depths.add(len(traceback.extract_tb(record.exc_info[2])))
+    # Re-raising the shared error must not grow its traceback per session.
+    assert len(depths) <= 2, depths
+
+
+@pytest.mark.asyncio
+async def test_reads_of_different_workspaces_never_share_a_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared read runs in one workspace's scope, so each workspace gets its own."""
+    session_ids = [store.create_conversation(runner_id="runner_a").id for _ in range(3)]
+    batch = _CountingBatch(store)
+    monkeypatch.setattr(store, "get_runner_liveness_many", batch)
+
+    async def check(workspace_id: int, session_id: str) -> bool:
+        with workspace_scope(workspace_id):
+            return await orchestration._relay_session_rebound(session_id, store, "runner_b")
+
+    default_ws = await asyncio.gather(
+        *(check(0, sid) for sid in session_ids), *(check(42, sid) for sid in session_ids)
+    )
+
+    # The rows live in workspace 0; workspace 42 sees none of them.
+    assert default_ws == [True] * 3 + [False] * 3
+    assert [sorted(call) for call in batch.calls] == [sorted(session_ids)] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_check_leaves_the_shared_read_to_the_others(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_ids = [store.create_conversation(runner_id="runner_b").id for _ in range(4)]
+    batch = _CountingBatch(store)
+    batch.gate = threading.Event()
+    monkeypatch.setattr(store, "get_runner_liveness_many", batch)
+    checks = [
+        asyncio.ensure_future(orchestration._relay_session_rebound(sid, store, "runner_a"))
+        for sid in session_ids
+    ]
+    assert await asyncio.to_thread(batch.started.wait, 10)
+    checks[0].cancel()
+    batch.gate.set()
+
+    assert await asyncio.gather(*checks[1:]) == [True] * 3
+    with pytest.raises(asyncio.CancelledError):
+        await checks[0]
+    assert len(batch.calls) == 1

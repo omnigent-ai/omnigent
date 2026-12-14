@@ -22,6 +22,7 @@ CONVERSATION_READS = frozenset(
         "find_conversation_by_external_session_id",
         "get_runner_ids",
         "get_runner_liveness",
+        "get_runner_liveness_many",
         "get_session_connectivity",
         "get_session_activity",
         "get_conversations",

@@ -1036,6 +1036,30 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_runner_liveness_many(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, tuple[str | None, int | None]]:
+        """Return :meth:`get_runner_liveness` for a batch of sessions.
+
+        Lets the sessions of one lost runner share a read instead of
+        taking an executor thread each. This default issues one
+        :meth:`get_runner_liveness` per id, so a store that maps ids or
+        reads elsewhere keeps its semantics; stores override it with one
+        query.
+
+        :param conversation_ids: Session/conversation IDs to look up,
+            e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
+            read once.
+        :returns: Mapping ``conversation_id -> (runner_id,
+            runner_last_seen)``; ids without a metadata row are omitted.
+        """
+        found: dict[str, tuple[str | None, int | None]] = {}
+        for conversation_id in dict.fromkeys(conversation_ids):
+            liveness = self.get_runner_liveness(conversation_id)
+            if liveness is not None:
+                found[conversation_id] = liveness
+        return found
+
     @abstractmethod
     def get_session_connectivity(
         self, conversation_ids: list[str]
