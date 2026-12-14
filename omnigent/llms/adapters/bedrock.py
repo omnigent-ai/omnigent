@@ -515,11 +515,13 @@ async def _stream_converse(
     model = kwargs["modelId"]
     response = await asyncio.to_thread(client.converse_stream, **kwargs)
     stream = response.get("stream", [])
+    tool_blocks_without_input: set[int] = set()
 
     for event in stream:
         if "contentBlockStart" in event:
             block = event["contentBlockStart"]
             if tool_use := block.get("start", {}).get("toolUse"):
+                tool_blocks_without_input.add(block["contentBlockIndex"])
                 yield _stream_tool_chunk(
                     model,
                     block["contentBlockIndex"],
@@ -536,11 +538,21 @@ async def _stream_converse(
                 yield _stream_text_chunk(model, text)
             elif tool_use := delta.get("toolUse"):
                 if input_fragment := tool_use.get("input"):
+                    tool_blocks_without_input.discard(block["contentBlockIndex"])
                     yield _stream_tool_chunk(
                         model,
                         block["contentBlockIndex"],
                         {"function": {"arguments": input_fragment}},
                     )
+        elif "contentBlockStop" in event:
+            block_index = event["contentBlockStop"]["contentBlockIndex"]
+            if block_index in tool_blocks_without_input:
+                tool_blocks_without_input.discard(block_index)
+                yield _stream_tool_chunk(
+                    model,
+                    block_index,
+                    {"function": {"arguments": "{}"}},
+                )
         elif "messageStop" in event:
             # Bedrock always includes stopReason in messageStop;
             # fail loud if missing.

@@ -502,6 +502,58 @@ async def test_stream_converse_preserves_tool_calls() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "input_deltas",
+    [
+        pytest.param([], id="no-input-delta"),
+        pytest.param(
+            [
+                {
+                    "contentBlockDelta": {
+                        "contentBlockIndex": 0,
+                        "delta": {"toolUse": {"input": ""}},
+                    }
+                }
+            ],
+            id="empty-input-delta",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_stream_converse_zero_argument_tool_gets_empty_object(
+    input_deltas: list[dict[str, object]],
+) -> None:
+    """A streamed tool call without input gets {} arguments."""
+    events = [
+        {
+            "contentBlockStart": {
+                "contentBlockIndex": 0,
+                "start": {"toolUse": {"toolUseId": "call_now", "name": "current_time"}},
+            }
+        },
+        *input_deltas,
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"messageStop": {"stopReason": "tool_use"}},
+    ]
+
+    class FakeBedrockClient:
+        def converse_stream(self, **kwargs: object) -> dict[str, object]:
+            return {"stream": events}
+
+    stream = _stream_converse(FakeBedrockClient(), {"modelId": "example-model"})
+    responses = [
+        event async for event in chat_stream_to_response_events(stream, model="example-model")
+    ]
+    completed = responses[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    tool_calls = [
+        output for output in completed.response.output if isinstance(output, FunctionCallOutput)
+    ]
+    assert [(call.call_id, call.name, call.arguments) for call in tool_calls] == [
+        ("call_now", "current_time", "{}")
+    ]
+
+
 # ── None content becomes empty blocks ────────────────────
 
 
