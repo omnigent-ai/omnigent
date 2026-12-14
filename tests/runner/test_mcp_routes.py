@@ -1802,8 +1802,11 @@ async def test_a_runner_only_secret_never_reaches_a_codex_transport(
         bridge_dir_for_bridge_id,
         codex_home_for_bridge_dir,
     )
+    from tests._helpers.mcp_disabled_servers import isolate_codex_system_layers
     from tests.runner.harness_mcp_stub import StubMcpServer, write_stub_script
 
+    # The machine's system Codex layers must not add servers to this listing.
+    isolate_codex_system_layers(monkeypatch, tmp_path / "codex-system")
     stub = StubMcpServer(tmp_path, "codex-secret-observer", write_stub_script(tmp_path))
     token_observed = tmp_path / "codex-secret-token"
     marker_observed = tmp_path / "codex-secret-marker"

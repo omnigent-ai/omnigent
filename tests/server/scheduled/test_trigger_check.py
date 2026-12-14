@@ -1261,9 +1261,12 @@ def test_a_malformed_seen_label_counts_as_empty() -> None:
         assert seen_keys(value, accepted, GITHUB_FP) == frozenset(), value
     naive = f"{GITHUB_FP} 2030-01-01T12:00:00"
     assert seen_keys(naive, accepted, GITHUB_FP) == frozenset()  # naive time is malformed
-    # An acceptance that is not a label, or names no count, is no evidence either.
-    assert seen_keys(None, format_accepted(GITHUB_FP, "run-1", NOW, 0), GITHUB_FP) == frozenset()
-    assert seen_keys(None, "run-1 123 4", GITHUB_FP) == frozenset()
+    # Against a valid seen state that a valid acceptance covers, an acceptance
+    # that is not a label, or names no count, is no evidence either.
+    valid = format_seen(NOW, [ITEM_A], GITHUB_FP)
+    assert seen_keys(valid, accepted, GITHUB_FP) == frozenset({item_key_hash(ITEM_A)})
+    assert seen_keys(valid, format_accepted(GITHUB_FP, "run-1", NOW, 0), GITHUB_FP) == frozenset()
+    assert seen_keys(valid, "run-1 123 4", GITHUB_FP) == frozenset()
 
 
 def test_seen_keys_count_only_once_their_accepted_polls_are_counted() -> None:
