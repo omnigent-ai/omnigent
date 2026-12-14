@@ -1163,10 +1163,16 @@ function AppShellImpl() {
     [activeConv?.labels, activeSession?.labels],
   );
   const structurallyReadOnly = readOnlyReasonForSessionLabels(activeSession, activeConv) !== null;
+  // The hotkey answers the chat store's session; off the chat that this route checks (Inbox,
+  // say), the store still holds the last chat's prompt.
+  const chatIsRouteSession = useChatStore((s) => s.conversationId === serverConversationId);
   // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Disable the
   // global handler for sessions whose structure or permission level makes
   // approval resolution unavailable.
-  useApproveHotkey(undefined, structurallyReadOnly || !isEditorLevel(permissionLevel));
+  useApproveHotkey(
+    undefined,
+    !chatIsRouteSession || structurallyReadOnly || !isEditorLevel(permissionLevel),
+  );
   const terminalFirst = sessionLabels["omnigent.ui"] === "terminal";
   const {
     terminals,

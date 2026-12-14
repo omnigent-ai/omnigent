@@ -180,6 +180,8 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => {
     ...actual,
     forkSession: vi.fn(),
     getSessionSlim: vi.fn(actual.getSessionSlim),
+    // The approval POST; the store's own submission logic runs for real.
+    approve: vi.fn(),
   };
 });
 
@@ -438,7 +440,7 @@ const useHostsMock = vi.mocked(useHosts);
 
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { Agent } from "@/hooks/useAgents";
-import { forkSession, getSessionSlim } from "@/lib/sessionsApi";
+import { approve, forkSession, getSessionSlim } from "@/lib/sessionsApi";
 import type { AnyBlock } from "@/lib/blocks";
 import type { Session, SessionStatus } from "@/lib/types";
 import type { Conversation } from "@/hooks/useConversations";
@@ -8682,27 +8684,34 @@ describe("desktop recent-session switcher", () => {
 });
 
 describe("AppShell approve hotkey", () => {
-  it.each([
-    ["an editor's session", true, {}, 4],
-    ["a Claude Code sub-agent", false, { "omnigent.wrapper": "claude-code-native-ui-subagent" }, 4],
-    ["a closed sub-agent", false, { "omnigent.closed": "true" }, 4],
-    ["a read-only grant", false, {}, 1],
-  ])("Ctrl+Enter in %s answers the pending approval: %s", (_case, answers, labels, level) => {
-    // WHY: the shell decides whether the hotkey may answer the open session's prompt.
-    const { submitApproval: originalSubmitApproval } = useChatStore.getState();
-    const submitApproval = vi.fn();
+  const sessions: Record<string, Session> = {
+    conv_hotkey: sessionSnapshot({ id: "conv_hotkey" }),
+    conv_claude_child: sessionSnapshot({
+      id: "conv_claude_child",
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    }),
+    conv_closed_child: sessionSnapshot({
+      id: "conv_closed_child",
+      labels: { "omnigent.closed": "true" },
+    }),
+    conv_read_grant: sessionSnapshot({ id: "conv_read_grant", permissionLevel: 1 }),
+  };
+
+  /** The chat store as a chat page leaves it: bound to the session, with its prompt pending. */
+  function openChatWithPendingPrompt(sessionId: string) {
+    vi.mocked(approve).mockClear();
     onTestFinished(() => {
-      useChatStore.setState({ blocks: [], submitApproval: originalSubmitApproval });
+      useChatStore.setState({ conversationId: null, blocks: [] });
     });
     mockConversations([]);
-    useSessionMock.mockReturnValue({
-      session: sessionSnapshot({ id: "conv_hotkey", labels, permissionLevel: level }),
+    useSessionMock.mockImplementation((id) => ({
+      session: (id && sessions[id]) || null,
       isLoading: false,
       error: null,
-    });
-    renderShell("/c/conv_hotkey");
+    }));
     act(() => {
       useChatStore.setState({
+        conversationId: sessionId,
         blocks: [
           {
             type: "elicitation",
@@ -8711,13 +8720,37 @@ describe("AppShell approve hotkey", () => {
             requestedSchema: {},
           },
         ] as unknown as AnyBlock[],
-        submitApproval,
       });
     });
+  }
+
+  it.each([
+    ["an editor's session", true, "conv_hotkey"],
+    ["a Claude Code sub-agent", false, "conv_claude_child"],
+    ["a closed sub-agent", false, "conv_closed_child"],
+    ["a read-only grant", false, "conv_read_grant"],
+  ])("Ctrl+Enter in %s answers the pending approval: %s", (_case, answers, sessionId) => {
+    // WHY: the shell decides whether the hotkey may answer the open session's prompt.
+    openChatWithPendingPrompt(sessionId);
+    renderShell(`/c/${sessionId}`);
 
     fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
 
-    if (answers) expect(submitApproval).toHaveBeenCalledWith("elic_hotkey", "accept");
-    else expect(submitApproval).not.toHaveBeenCalled();
+    if (answers)
+      expect(approve).toHaveBeenCalledWith(sessionId, "elic_hotkey", { action: "accept" });
+    else expect(approve).not.toHaveBeenCalled();
+  });
+
+  it("answers nothing on Inbox after leaving a read-only chat with a pending prompt", () => {
+    // WHY: the store keeps the left chat's prompt, and Inbox has no session to check it against.
+    openChatWithPendingPrompt("conv_claude_child");
+    renderShell("/c/conv_claude_child", undefined, { sessionNavTo: "/inbox" });
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("url-pathname")).toHaveTextContent("/inbox");
+
+    fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+
+    expect(approve).not.toHaveBeenCalled();
+    expect(useChatStore.getState().blocks).toMatchObject([{ status: "pending" }]);
   });
 });
