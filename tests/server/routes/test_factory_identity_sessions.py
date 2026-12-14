@@ -2784,7 +2784,7 @@ async def test_the_server_create_for_a_person_refuses_a_runners_request(client_f
 
 def _agent_in(
     db_uri: str,
-    project_id: str,
+    project_id: str | None,
     *,
     placed: bool = False,
     host_id: str | None = None,
@@ -4236,7 +4236,10 @@ async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips
         client, db_uri, factory_on=actor != "agent-factory-off"
     )
     target = SqlAlchemyConversationStore(db_uri).create_conversation(
-        title="Ordinary", agent_id=IDENTITY_AGENT_ID, project_id=project_id
+        title="Ordinary",
+        agent_id=IDENTITY_AGENT_ID,
+        project_id=project_id,
+        harness_override="codex-native",
     )
     SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
     headers = HEADERS if actor == "person" else _agent_in(db_uri, project_id)
@@ -4269,6 +4272,110 @@ async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips
         # The controls still save a raw skip flag, as they do today.
         saved = SqlAlchemyConversationStore(db_uri).get_conversation(target.id)
         assert saved is not None and saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+
+
+async def test_factory_agent_interprets_profile_arguments_for_the_targets_harness(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = _agent_in(db_uri, project_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    for harness, expected_status in ((None, 200), ("claude-native", 200), ("codex-native", 400)):
+        target = conversations.create_conversation(
+            agent_id=NATIVE_AGENT_ID, project_id=project_id, harness_override=harness
+        )
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+        response = await client.patch(
+            f"/v1/sessions/{target.id}",
+            json={"terminal_launch_args": ["-p", "hi"]},
+            headers=headers,
+        )
+        assert response.status_code == expected_status, response.text
+        saved = conversations.get_conversation(target.id)
+        assert saved is not None
+        assert saved.terminal_launch_args == (["-p", "hi"] if expected_status == 200 else None)
+
+
+async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
+    client_for: Any, db_uri: str
+) -> None:
+    from omnigent.host.frames import HostRunnerStatusFrame, decode_host_frame
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+    from tests.server.helpers import register_test_runner
+    from tests.server.integration.test_session_orchestration import (
+        _answer_workspace_and_launch,
+        _upload_native_worker,
+    )
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    agent_id = await _upload_native_worker(client)
+    expected_args = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    ancestors = []
+    parent_id = None
+    for _ in range(5):
+        parent = conversations.create_conversation(
+            agent_id=agent_id, parent_conversation_id=parent_id
+        )
+        ancestors.append(parent.id)
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, parent.id, LEVEL_OWNER)
+        parent_id = parent.id
+    app = client._transport.app
+    host_id = uuid.uuid4().hex
+    _register_online_host(app, host_id, ALICE)
+    connection = app.state.host_registry.get(host_id)
+
+    async def answer_host() -> None:
+        while True:
+            outgoing = await connection.outbound_queue.get()
+            assert outgoing is not None
+            frame = decode_host_frame(outgoing.data)
+            if isinstance(frame, HostRunnerStatusFrame):
+                register_test_runner(app, frame.runner_id, owner=ALICE)
+                connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
+            else:
+                _answer_workspace_and_launch(connection, outgoing.data)
+
+    headers = _agent_in(
+        db_uri,
+        None,
+        host_id=host_id,
+        agent_id=agent_id,
+        launch_args=expected_args,
+        parent_session_id=parent_id,
+    )
+    ancestor_reads = []
+
+    def record_ancestor_read(_conn, _cursor, statement, parameters, *_args):
+        if "FROM conversations" in statement and "conversations.id =" in statement:
+            ancestor_reads.extend(
+                bytes(value).hex()
+                for value in parameters
+                if isinstance(value, (bytes, memoryview)) and bytes(value).hex() in ancestors
+            )
+
+    engine = conversations._engine
+    sa.event.listen(engine, "before_cursor_execute", record_ancestor_read)
+    host = asyncio.create_task(answer_host())
+    try:
+        created = await client.post(
+            "/v1/sessions/orchestrated",
+            json={"agent_id": agent_id},
+            headers=headers,
+        )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_ancestor_read)
+        host.cancel()
+        await asyncio.gather(host, return_exceptions=True)
+    assert created.status_code == 201, created.text
+    worker = conversations.get_conversation(created.json()["id"])
+    assert worker is not None
+    assert worker.terminal_launch_args == expected_args
+    # Ownership and snapshot checks remain; inheritance reuses the scoped lineage.
+    assert len(ancestor_reads) == 23, ancestor_reads
 
 
 @pytest.mark.parametrize("native", [False, True])

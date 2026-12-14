@@ -425,7 +425,7 @@ def _project_levels(
     return project_session_levels(user_id, below)
 
 
-def _update_skips_approval(body: UpdateSessionRequest) -> bool:
+def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
     """Whether a session edit asks for a mode or launch args that skip approval, or turns
     on Codex's sandbox bypass."""
     from omnigent.server.scheduled.fire import launch_args_skip_approval
@@ -433,7 +433,7 @@ def _update_skips_approval(body: UpdateSessionRequest) -> bool:
     return (
         body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or launch_args_skip_approval(body.terminal_launch_args or [])
+        or launch_args_skip_approval(body.terminal_launch_args or [], harness=harness)
         or (body.labels or {}).get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
         or (body.labels or {}).get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
         in APPROVAL_SKIPPING_PERMISSION_MODES
@@ -464,12 +464,12 @@ async def _validate_factory_role_edit(
         from omnigent.factory.role_launch import require_role_launch_flags, role_permission_args
 
         require_role_launch_flags(body.terminal_launch_args)
-        if _update_skips_approval(body):
+        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
+        if _update_skips_approval(body, harness=harness):
             raise OmnigentError(
                 "A Factory role's session can't use a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
             )
-        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
         if body.permission_mode is not None or body.approval_mode is not None:
             role_permission_args(harness, body.permission_mode or body.approval_mode)
         labels = body.labels or {}
@@ -4794,7 +4794,14 @@ def register_core_routes(
         if (
             set_launch_args
             and agent_scope_enabled(request)
-            and await asyncio.to_thread(_update_skips_approval, body)
+            and await asyncio.to_thread(
+                lambda: _update_skips_approval(
+                    body,
+                    harness=_resolve_harness(
+                        pre_write_conv, agent_store=agent_store, agent_cache=agent_cache
+                    ),
+                )
+            )
             and await asyncio.to_thread(agent_home_factory_active, request)
         ):
             raise OmnigentError(

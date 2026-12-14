@@ -14888,7 +14888,7 @@ async def _create_session_from_existing_agent(
             if creator_project_id is None and factory is not None and factory.may_be_enabled():
                 # Create scoping usually resolved the calling agent's project already; reuse it.
                 scope = request.app.state.agent_session_scope
-                known = await asyncio.to_thread(scope.source, request)
+                known = await asyncio.to_thread(scope.source, request, include_unfiled=True)
                 found = dict(known.sessions) if known is not None else {}
                 if known is not None and known.unresolved:
                     resolved = False
@@ -14961,7 +14961,7 @@ async def _create_session_from_existing_agent(
 
         modes = {body.permission_mode, *automation_permission_labels.values()}
         modes |= set(creator_permission_labels.values())
-        if launch_args_skip_approval(validated_launch_args or []) or (
+        if launch_args_skip_approval(validated_launch_args or [], harness=selected_harness) or (
             modes & APPROVAL_SKIPPING_PERMISSION_MODES
         ):
             raise OmnigentError(

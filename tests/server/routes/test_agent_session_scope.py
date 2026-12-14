@@ -298,6 +298,50 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_its_sta
             await asyncio.gather(stream, return_exceptions=True)
 
 
+async def test_stream_rechecks_an_unfiled_agents_project_after_filing(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.runtime import session_stream
+    from tests._helpers.polling import poll_until_async
+    from tests.server.integration.test_sessions_permissions import _end_stream_via_close
+
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_id = alice["agent"][ORCHESTRATION_SOURCE_HEADER]
+    project_id = conversations.get_conversation(source_id).project_id
+    conversations.set_conversation_project(source_id, None)
+    parent_id = alice["other_session"]
+    stream = asyncio.create_task(
+        client.get(f"/v1/sessions/{parent_id}/stream", headers=alice["agent"])
+    )
+    try:
+        await poll_until_async(lambda: session_stream.has_subscribers(parent_id), timeout_s=5)
+        conversations.set_conversation_project(source_id, project_id)
+        for child_id in (alice["other_child"], alice["own_session"]):
+            session_stream.publish(
+                parent_id,
+                {
+                    "type": "session.child_session.updated",
+                    "conversation_id": parent_id,
+                    "child_session_id": child_id,
+                    "child": {"id": child_id, "title": "After filing", "status": "idle"},
+                },
+            )
+        response = await _end_stream_via_close(parent_id, stream)
+        assert response.status_code == 200, response.text
+        updates = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: {") and "After filing" in line
+        ]
+        assert [update["child_session_id"] for update in updates] == [alice["own_session"]]
+    finally:
+        stream.cancel()
+        await asyncio.gather(stream, return_exceptions=True)
+
+
 async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_scoped_too(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:

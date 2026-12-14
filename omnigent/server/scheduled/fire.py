@@ -1737,7 +1737,9 @@ _APPROVAL_SKIPPING_VALUE_OPTIONS = frozenset(
 )
 
 
-def _launch_args_approval_skipping_mode(launch_args: Sequence[str]) -> str | None:
+def _launch_args_approval_skipping_mode(
+    launch_args: Sequence[str], *, harness: str | None = None
+) -> str | None:
     """Check original arguments first, then permission options using equals spellings."""
     options = list(launch_args)
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
@@ -1756,7 +1758,13 @@ def _launch_args_approval_skipping_mode(launch_args: Sequence[str]) -> str | Non
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
-    if _codex_effective_policy_skips_approval(options):
+    from omnigent.harness_aliases import canonicalize_harness
+
+    # An unresolved harness keeps the conservative policy check.
+    if canonicalize_harness(harness) in (
+        None,
+        "codex-native",
+    ) and _codex_effective_policy_skips_approval(options):
         return "--ask-for-approval never"
     return None
 
@@ -1780,9 +1788,9 @@ def _codex_effective_policy_skips_approval(options: Sequence[str]) -> bool:
         return True
 
 
-def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
+def launch_args_skip_approval(launch_args: Sequence[str], *, harness: str | None = None) -> bool:
     """Whether *launch_args* start a native CLI without an approval gate."""
-    return _launch_args_approval_skipping_mode(launch_args) is not None
+    return _launch_args_approval_skipping_mode(launch_args, harness=harness) is not None
 
 
 def session_approval_skipping_mode(conv: Conversation) -> str | None:
@@ -1798,7 +1806,11 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
         return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
-    return _launch_args_approval_skipping_mode(getattr(conv, "terminal_launch_args", None) or ())
+    from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+    launch_args = getattr(conv, "terminal_launch_args", None) or ()
+    harness = _resolve_harness(conv) if launch_args else None
+    return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
 
 def _asks_for_approval(task: ScheduledTask) -> bool:

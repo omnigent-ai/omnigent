@@ -136,24 +136,37 @@ class AgentSessionScope:
         ]
 
     def source(
-        self, connection: HTTPConnection, cache: dict[str, Any] | None = None
+        self,
+        connection: HTTPConnection,
+        cache: dict[str, Any] | None = None,
+        *,
+        fresh: bool = False,
+        include_unfiled: bool = False,
     ) -> AgentSource | None:
         """Return origins; None means a human, Factory off, or verified unfiled origins.
 
-        An HTTP request keeps the answer, so its later checks don't resolve it again. A
-        WebSocket resolves it on every check, since its filing can change while it's open.
+        HTTP handlers reuse origins, including unfiled ones. Stream events request fresh
+        origins, as WebSockets do, since filing can change while a connection is open.
+        Set include_unfiled to retain verified origins that have no project.
         """
         if not agent_scope_enabled(connection):
             return None
-        keep = connection.scope.get("type") == "http"
+        keep = connection.scope.get("type") == "http" and not fresh
         if keep and _SOURCE_SCOPE_KEY in connection.scope:
-            return connection.scope[_SOURCE_SCOPE_KEY]
-        result = self._source(connection, {} if cache is None else cache)
-        if keep:
-            connection.scope[_SOURCE_SCOPE_KEY] = result
+            result = connection.scope[_SOURCE_SCOPE_KEY]
+        else:
+            result = self._source(connection, {} if cache is None else cache)
+            if keep:
+                connection.scope[_SOURCE_SCOPE_KEY] = result
+        if (
+            not include_unfiled
+            and result.sessions
+            and all(project is None for _, project in result.sessions)
+        ):
+            return None
         return result
 
-    def _source(self, connection: HTTPConnection, cache: dict[str, Any]) -> AgentSource | None:
+    def _source(self, connection: HTTPConnection, cache: dict[str, Any]) -> AgentSource:
         sessions = self._calling_sessions(connection, cache)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
@@ -163,8 +176,6 @@ class AgentSessionScope:
             filed.append(
                 (session.id, next((item.project_id for item in lineage if item.project_id), None))
             )
-        if filed and all(project is None for _, project in filed):
-            return None
         return AgentSource(tuple(filed))
 
     def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:
@@ -213,7 +224,12 @@ class AgentSessionScope:
         )
 
     def require(
-        self, connection: HTTPConnection, session_id: str, operation: SessionOperation = "change"
+        self,
+        connection: HTTPConnection,
+        session_id: str,
+        operation: SessionOperation = "change",
+        *,
+        fresh_source: bool = False,
     ) -> None:
         """Check a path or secondary session reference before any side effect."""
         if not agent_scope_enabled(connection):
@@ -222,7 +238,7 @@ class AgentSessionScope:
         target = self._get(session_id, cache)
         if target is not None and self._own_target(connection, target, cache):
             return
-        source = self.source(connection, cache)
+        source = self.source(connection, cache, fresh=fresh_source)
         if source is None:
             return
         if target is None:
@@ -541,13 +557,21 @@ async def visible_sessions(
 
 
 async def require_session_scope(
-    connection: Any, session_id: str, operation: SessionOperation = "change"
+    connection: Any,
+    session_id: str,
+    operation: SessionOperation = "change",
+    *,
+    fresh_source: bool = False,
 ) -> None:
     """Apply the same policy to session IDs that are not in a route's path."""
     if agent_scope_enabled(connection):
         connection = _scope_connection(connection)
         await asyncio.to_thread(
-            connection.app.state.agent_session_scope.require, connection, session_id, operation
+            connection.app.state.agent_session_scope.require,
+            connection,
+            session_id,
+            operation,
+            fresh_source=fresh_source,
         )
 
 

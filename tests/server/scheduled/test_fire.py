@@ -112,6 +112,7 @@ class _FakeConversation:
     parent_conversation_id: str | None = None
     root_conversation_id: str = ""
     terminal_launch_args: list[str] | None = None
+    harness_override: str | None = None
     title: str | None = None
     project_id: str | None = None
 
@@ -5088,7 +5089,9 @@ _SESSION_APPROVAL_SKIPPING_MODE_CASES: list[
 def test_session_approval_skipping_mode(
     labels: dict[str, str], launch_args: list[str] | None, expected: str | None
 ) -> None:
-    conv = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
+    conv = SimpleNamespace(
+        labels=labels, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+    )
 
     assert fire_mod.session_approval_skipping_mode(conv) == expected
 
@@ -5129,7 +5132,9 @@ def test_session_approval_skipping_mode_never_misses_main() -> None:
             for needle in fire_mod._APPROVAL_SKIPPING_LAUNCH_ARGS
         )
         if main_refuses:
-            conv = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
+            conv = SimpleNamespace(
+                labels={}, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+            )
             assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
 
 
@@ -6391,3 +6396,26 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+async def test_continuation_interprets_profile_arguments_for_the_sessions_harness(
+    db_uri: str,
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    task = _task(agent_id="a" * 32, permission_mode="auto", host_id=None, workspace=None)
+    for harness, expected_code in (
+        ("claude-native", None),
+        ("codex-native", fire_mod.UNATTENDED_PERMISSION_ERROR_CODE),
+    ):
+        session = conversations.create_conversation(
+            agent_id=task.agent_id,
+            harness_override=harness,
+            terminal_launch_args=["-p", "hi"],
+        )
+        saved = conversations.get_conversation(session.id)
+        problem = fire_mod.check_continued_session(
+            task, saved, host_store=None, permission_store=None
+        )
+        assert (problem[1] if problem else None) == expected_code
