@@ -6,6 +6,9 @@ answers that one read with 502 for longer than its quick retries last leaves
 should come back without a click. A client error (404) and a server bug (500)
 are the opposite case: the same request will fail again, so the page shouldn't
 keep sending it.
+
+The server runs with ``serving_capacity`` on, which ``transient_read_retries`` (riding
+out gateway errors) follows; a server without that flag ignores it.
 """
 
 from __future__ import annotations
@@ -21,18 +24,19 @@ import httpx
 import pytest
 from playwright.sync_api import Page, Route, expect
 
+from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
+from tests._helpers.live_server import isolated_local_server
+from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
+
 pytestmark = pytest.mark.min_server_version("0.23.0")
 
-# The deployment turns on riding out gateway errors (``transient_read_retries``)
-# in the features its ``/v1/info`` advertises; a build without the flag ignores it.
-_FLAG = "transient_read_retries"
 _LIST = "/v1/workflows"
 _LOAD_ERROR = "workflows-load-error"
 # Longer than the list's own retries last, so the page has given up before the lift.
 _OUTAGE_S = 50.0
 # The read budget's backoff cap is 30 s, jittered to at most 45 s; plus page time.
 _RECOVERS_WITHIN_S = 60.0
-# Long enough for the 1 s, 2 s and 4 s retries of the old schedule to have come.
+# Long enough for any 1 s, 2 s and 4 s retries to have fired.
 _QUIET_S = 12.0
 
 
@@ -61,13 +65,6 @@ class _Gateway:
         )
 
 
-def _advertise_flag(route: Route) -> None:
-    response = route.fetch()
-    info = response.json()
-    info["features"] = {**info.get("features", {}), _FLAG: True}
-    route.fulfill(response=response, json=info)
-
-
 def _wait_until(page: Page, done: Callable[[], bool], timeout_s: float) -> None:
     deadline = time.monotonic() + timeout_s
     while not done() and time.monotonic() < deadline:
@@ -75,11 +72,28 @@ def _wait_until(page: Page, done: Callable[[], bool], timeout_s: float) -> None:
         page.wait_for_timeout(100)
 
 
+@pytest.fixture(scope="module")
+def capacity_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """A dedicated server with ``serving_capacity`` and workflows on; yields its URL."""
+    with isolated_local_server(
+        tmp_path_factory.mktemp("capacity_server"),
+        env={
+            "OMNIGENT_FEATURES": "serving_capacity,workflows",
+            "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
+            "PYTHONPATH": server_pythonpath(_REPO_ROOT),
+        },
+        executable=server_executable(),
+        cwd=compat_server_cwd(),
+        health_timeout=180.0,
+    ) as base_url:
+        yield base_url
+
+
 @pytest.fixture
-def workflow_name(live_server: str) -> Iterator[str]:
+def workflow_name(capacity_server: str) -> Iterator[str]:
     """A saved workflow for the list to show; yields its name."""
     name = f"Nightly triage {uuid4().hex[:8]}"
-    with httpx.Client(base_url=live_server, timeout=10.0) as client:
+    with httpx.Client(base_url=capacity_server, timeout=10.0) as client:
         response = client.post(
             _LIST, json={"name": name, "description": "Triage new issues.", "steps": []}
         )
@@ -90,13 +104,14 @@ def workflow_name(live_server: str) -> Iterator[str]:
 
 
 def _open(page: Page, base_url: str, gateway: _Gateway) -> None:
-    page.route(re.compile(r"/v1/info(\?|$)"), _advertise_flag)
     page.route(re.compile(r"/v1/workflows(\?|$)"), gateway.handle)
     page.goto(f"{base_url}/workflows")
     _wait_until(page, lambda: len(gateway.failed) >= 1, timeout_s=60)
     assert gateway.failed, "the workflows list was never read"
 
 
+# The first release whose server has transient_read_retries; an older one leaves it off.
+@pytest.mark.min_server_version("0.26.0")
 @pytest.mark.parametrize(
     ("content_type", "body"),
     [
@@ -108,18 +123,18 @@ def _open(page: Page, base_url: str, gateway: _Gateway) -> None:
     ids=["ingress-502", "route-502"],
 )
 def test_list_recovers_by_itself_after_a_502_outage(
-    page: Page, live_server: str, workflow_name: str, content_type: str, body: str
+    page: Page, capacity_server: str, workflow_name: str, content_type: str, body: str
 ) -> None:
     """A list that gave up during a 502 outage loads by itself once the gateway answers.
 
     :param page: Playwright page fixture.
-    :param live_server: Base URL of the shared server.
+    :param capacity_server: Base URL of the dedicated server.
     :param workflow_name: A saved workflow the list shows once it loads.
     :param content_type: The 502's content type.
     :param body: The 502's body.
     """
     gateway = _Gateway(502, content_type, body)
-    _open(page, live_server, gateway)
+    _open(page, capacity_server, gateway)
     started = gateway.failed[0]
     # Within the read budget the page may still be retrying, or may have given up.
     _wait_until(page, lambda: time.monotonic() - started >= _OUTAGE_S, timeout_s=_OUTAGE_S + 5)
@@ -145,18 +160,18 @@ def test_list_recovers_by_itself_after_a_502_outage(
     ids=["404-never-retried", "500-retried-twice"],
 )
 def test_reads_that_cannot_succeed_are_not_repeated(
-    page: Page, live_server: str, status: int, expected_reads: int
+    page: Page, capacity_server: str, status: int, expected_reads: int
 ) -> None:
     """A 404 isn't retried and a 500 gets at most two retries; the page says it failed.
 
     :param page: Playwright page fixture.
-    :param live_server: Base URL of the shared server.
+    :param capacity_server: Base URL of the dedicated server.
     :param status: The status every read of the list gets.
     :param expected_reads: Reads of the list the page should make in all.
     """
     body = json.dumps({"detail": "Workflows are unavailable."})
     gateway = _Gateway(status, "application/json", body)
-    _open(page, live_server, gateway)
+    _open(page, capacity_server, gateway)
     expect(page.get_by_test_id(_LOAD_ERROR)).to_be_visible(timeout=30_000)
     _wait_until(page, lambda: time.monotonic() - gateway.failed[0] >= _QUIET_S, timeout_s=_QUIET_S)
     assert len(gateway.failed) == expected_reads, [t - gateway.failed[0] for t in gateway.failed]

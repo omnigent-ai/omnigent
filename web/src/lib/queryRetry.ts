@@ -51,7 +51,7 @@ export function readTransientReadRetriesFrom(enabled: () => boolean): void {
 function requestStatus(error: unknown): number | null {
   if (error instanceof ApiError) return error.status;
   if (!(error instanceof Error)) return null;
-  const statusLine = /^([1-5]\d\d)(?: |$)/.exec(error.message);
+  const statusLine = /^([45]\d\d)(?: |$)/.exec(error.message);
   return statusLine ? Number(statusLine[1]) : null;
 }
 
