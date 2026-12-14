@@ -494,6 +494,9 @@ async def _settle_then_drop(
 ) -> None:
     if work is not None:
         await asyncio.wait({work})
+        if not work.cancelled():
+            # The request awaiting the work was cancelled: its outcome is retrieved here.
+            work.exception()
     if watched is not None and space_id is not None and watched.holds_or_filling(space_id):
         await asyncio.to_thread(watched.drop_space, space_id)
 

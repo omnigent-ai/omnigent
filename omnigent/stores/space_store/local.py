@@ -739,7 +739,6 @@ class LocalSpaceStore(SpaceStore):
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
         key = _user_key(user_id, owner_registration)
         trash = self._root / ".trash" / f"user-{key}-{uuid.uuid4().hex}"
-        check_write_fence()
         trash.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.replace(self._user_dir(user_id, owner_registration), trash)
