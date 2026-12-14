@@ -13,7 +13,7 @@ import pytest
 
 from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
 from omnigent.server.scheduled.fire import ClaimedRunExecutor
-from omnigent.server.startup_inputs import session_inputs
+from omnigent.server.startup_inputs import STARTUP_LABEL, StartupInputContext, session_inputs
 from tests.server.helpers import register_test_runner
 from tests.server.test_factory_beta_slack_link import _features
 from tests.server.test_factory_beta_slack_link import make as make
@@ -128,6 +128,61 @@ async def test_recovery_survives_factory_off_after_binding_until_first_acceptanc
         binding["id"],
         {INITIALIZING_FIELD: watcher.id},
         claim_kind=slack_link.CLAIM_KIND,
+    )
+    assert _binding_payload(app, project, binding["id"])[INITIALIZING_FIELD] == watcher.id
+    assert not await initializing_first_start_retry(app.state, tasks.get(watcher.id))
+    assert not _binding_payload(app, project, binding["id"]).get(INITIALIZING_FIELD)
+
+
+@pytest.mark.asyncio
+async def test_first_acceptance_survives_watcher_lookup_failure(
+    make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
+    from omnigent.factory.slack_manager_fire import initializing_first_start_retry
+    from omnigent.server.routes import sessions
+    from tests.server.test_manager_first_start import _Launches
+
+    app, _client, project, binding, watcher, fake = await _first_start(make)
+    tasks = app.state.scheduled_task_store
+    conversations = app.state.factory.conversation_store
+    startup = session_inputs(app)
+    assert startup is not None
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    await _fire_on_sandbox(app, watcher, fake=fake, startup=startup)
+    bound = tasks.get(watcher.id)
+    [saved] = conversations.list_pending_inputs(bound.session_id)
+    assert _binding_payload(app, project, binding["id"])[INITIALIZING_FIELD] == watcher.id
+    original_get = tasks.get
+    lookup_calls: list[str] = []
+
+    def fail_once(task_id: str) -> Any:
+        lookup_calls.append(task_id)
+        if len(lookup_calls) == 1:
+            raise RuntimeError("watcher database unavailable")
+        return original_get(task_id)
+
+    async def accept(
+        context: StartupInputContext, session_id: str, _event: Any
+    ) -> dict[str, bool]:
+        assert await context.claim(conversations, session_id)
+        monkeypatch.setattr(tasks, "get", fail_once)
+        return {"queued": True}
+
+    monkeypatch.setattr(startup, "dispatch", accept)
+    await startup._deliver(app, bound.session_id, saved)
+    assert lookup_calls == [watcher.id]
+    assert conversations.get_conversation(bound.session_id).labels[STARTUP_LABEL] == "ready"
+    assert conversations.list_pending_inputs(bound.session_id) == []
+    [delivered] = conversations.list_items(bound.session_id).data
+    assert delivered.type == "message" and delivered.id == saved.id
+    assert await startup.snapshot(bound.session_id) == ([], [])
+    assert any(
+        record.name == "omnigent.server.startup_inputs"
+        and bound.session_id in record.getMessage()
+        and record.exc_info is not None
+        and "watcher database unavailable" in str(record.exc_info[1])
+        for record in caplog.records
     )
     assert _binding_payload(app, project, binding["id"])[INITIALIZING_FIELD] == watcher.id
     assert not await initializing_first_start_retry(app.state, tasks.get(watcher.id))

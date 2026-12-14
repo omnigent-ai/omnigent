@@ -1625,11 +1625,17 @@ class ManagedStartupInputs:
 
                     tasks = getattr(app.state, "scheduled_task_store", None)
                     if tasks is not None:
-                        watcher = await asyncio.to_thread(
-                            tasks.get, conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
-                        )
-                        if watcher is not None and watcher.session_id == session_id:
-                            await clear_manager_initializing(app.state, watcher)
+                        try:
+                            watcher = await asyncio.to_thread(
+                                tasks.get, conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+                            )
+                            if watcher is not None and watcher.session_id == session_id:
+                                await clear_manager_initializing(app.state, watcher)
+                        except Exception:
+                            _logger.exception(
+                                "Unable to clear manager initializing marker for session %s",
+                                session_id,
+                            )
                 if not response.get("pending_id") and not response.get("item_id"):
                     # Native overlays such as /btw have no transcript echo.
                     from omnigent.server.routes.sessions import (
