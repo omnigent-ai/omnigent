@@ -163,6 +163,9 @@ function locateEmoji(
   return tail !== -1 && tail + rest.length <= limit ? [cursor, tail + rest.length] : null;
 }
 
+// A GitHub alert's opening marker line, through the line break.
+const ALERT_MARKER_LINE = /^[ \t>]*\[![A-Za-z]+\][^\n]*\n/;
+
 // An opening code fence with its info string, through the line break.
 const FENCE_LINE = /^[ \t>]*(?:`{3,}|~{3,})[^\n]*\n/;
 
@@ -192,6 +195,12 @@ export function rehypeSourceOffsets() {
       if (parentRange && source && (parentTag === "code" || parentTag === "pre")) {
         const fence = FENCE_LINE.exec(source.slice(parentRange[0], parentRange[1]));
         if (fence) cursor = parentRange[0] + fence[0].length;
+      }
+      // An alert's body starts after its `[!NOTE]` marker line, whose text the
+      // body may repeat.
+      if (parentRange && source && parent.type === "element" && isAlert(parent as HastElement)) {
+        const marker = ALERT_MARKER_LINE.exec(source.slice(parentRange[0], parentRange[1]));
+        if (marker) cursor = parentRange[0] + marker[0].length;
       }
       // Unplaced text waiting for the next placed sibling to bound its range.
       let unplaced: { index: number; start: number }[] = [];

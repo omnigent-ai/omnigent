@@ -296,6 +296,26 @@ describe("commenting on a selection in the Markdown preview", () => {
     expect([anchor.start_index, anchor.end_index]).toEqual([8, 12]);
   });
 
+  it("anchors an alert body to the body, not a repeated marker", () => {
+    const content = "> [!NOTE]\n> NOTE\n";
+    const onSetActiveSelection = vi.fn();
+    renderPreview(content, { onSetActiveSelection });
+
+    selectRendered("NOTE", { last: true });
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+
+    const anchor = onSetActiveSelection.mock.calls[0][0] as ActiveSelection;
+    expect([anchor.start_index, anchor.end_index]).toEqual([12, 16]);
+  });
+
+  it("highlights an editor comment on an alert body that repeats its marker", () => {
+    const content = "> [!NOTE]\n> NOTE\n";
+    const saved = { ...comment("c1", content, "NOTE"), start_index: 12, end_index: 16 };
+    renderPreview(content, { comments: [saved] });
+
+    expect(painted.get("md-preview-comment")).toEqual(["NOTE"]);
+  });
+
   it("anchors text after an entity past the whole reference", () => {
     const content = "&amp;am\n";
     const onSetActiveSelection = vi.fn();
