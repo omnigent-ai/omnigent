@@ -2758,7 +2758,7 @@ def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write
             assert opened == [] and scanned == []
 
     assert snapshot["type"] == "snapshot"
-    assert "cursor" not in snapshot and "resync" not in snapshot
+    assert "cursor" not in snapshot and "resync" not in snapshot and "partial" not in snapshot
     assert snapshot["collections"]["cards"] == [{"id": first["id"], "version": first["version"]}]
     assert pushed["seq"] > snapshot["seq"]
     assert pushed["type"] == "changed" and pushed["scope"] == "shared"
@@ -2938,6 +2938,8 @@ def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
                             reconciled = socket.receive_json()
                             assert reconciled["type"] == "snapshot"
                             assert "cards" in reconciled["collections"]
+                            # It reconciles that collection only, and says so.
+                            assert reconciled["partial"] is True
                             return reconciled
 
                 narrow_reconciled = reconcile(narrow)
@@ -2964,13 +2966,25 @@ def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
                     break
 
 
-@pytest.mark.parametrize("provider", ["attested", "unattested"])
-def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+@pytest.mark.parametrize(
+    ("provider", "admitted"),
+    [
+        ("attested", "with-the-feature-off"),
+        ("unattested", "with-the-feature-off"),
+        ("unattested", "with-the-feature-on"),
+    ],
+)
+def test_a_socket_s_snapshot_waits_only_for_a_write_that_cannot_push_its_change(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    admitted: str,
 ) -> None:
-    # The write is admitted while the feature is off, so it carries no publisher: its change
-    # can never be pushed. The socket's snapshot must therefore wait for it to finish, on
-    # every provider: the wait is about writes, not about cache eligibility.
+    # A write admitted while the feature is off carries no publisher: its change can never be
+    # pushed, so the socket's snapshot waits for it to finish, on every provider. One admitted
+    # with the feature on pushes its commit, so the snapshot does not wait for it, even when the
+    # provider leaves it uncached: its change follows the snapshot.
     ownership = {
         "attested": None,
         "unattested": _Ownership(True, attested=False),
@@ -3000,7 +3014,9 @@ def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
         return real_link(source, target, *args, **kwargs)
 
     monkeypatch.setattr(os, "link", held_link)
-    with _one_loop_client(stores, tmp_path, features="spaces", ownership=ownership) as client:
+    publishing = admitted == "with-the-feature-on"
+    features = "spaces,space_owner_cache" if publishing else "spaces"
+    with _one_loop_client(stores, tmp_path, features=features, ownership=ownership) as client:
         space = _published_sync(client)
         record = _create(client, space, "Ship", "c1")
 
@@ -3019,30 +3035,54 @@ def test_a_socket_s_snapshot_waits_for_a_write_admitted_with_the_feature_off(
             )
 
         armed["on"] = True
-        threading.Thread(target=write).start()
-        # Admitted with the feature off and held right before its record commit.
+        writer = threading.Thread(target=write)
+        writer.start()
+        # Admitted, and held right before its record commit.
         assert entered.wait(10)
         client.app.state.feature_flags = on
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
-            resume_commit.set()
-            assert committed.wait(10)
-            # While the request is still held after its commit, no snapshot may arrive:
-            # the barrier waits for the request to end, not only its commit.
-            from tests._helpers.websocket import receive_json_before
+            if publishing:
+                from tests._helpers.websocket import receive_json_before
 
-            with pytest.raises(TimeoutError):
-                receive_json_before(socket, time.monotonic() + 0.5)
-            resume_after.set()
-            snapshot = socket.receive_json()
+                # The snapshot does not wait for the held write, and its change follows.
+                before = receive_json_before(socket, time.monotonic() + 10)
+                resume_commit.set()
+                resume_after.set()
+                pushed = receive_json_before(socket, time.monotonic() + 10)
+                while pushed["type"] == "heartbeat":
+                    pushed = receive_json_before(socket, time.monotonic() + 10)
+            else:
+                resume_commit.set()
+            if not publishing:
+                assert committed.wait(10)
+                # While the request is still held after its commit, no snapshot may arrive:
+                # the barrier waits for the request to end, not only its commit.
+                from tests._helpers.websocket import receive_json_before
+
+                with pytest.raises(TimeoutError):
+                    receive_json_before(socket, time.monotonic() + 0.5)
+                resume_after.set()
+                snapshot = socket.receive_json()
+        writer.join(10)
         written["response"].raise_for_status()
 
-    # The snapshot waited: it lists the version the write committed, not the one it replaced.
     replaced = written["response"].json()["result"]
     assert replaced["version"] != record["version"]
-    assert snapshot["collections"]["cards"] == [
-        {"id": record["id"], "version": replaced["version"]}
-    ]
+    if publishing:
+        assert before["type"] == "snapshot"
+        assert before["collections"]["cards"] == [
+            {"id": record["id"], "version": record["version"]}
+        ]
+        assert pushed["type"] == "changed"
+        assert pushed["changed"]["cards"] == [
+            {"id": record["id"], "version": replaced["version"], "deleted": False}
+        ]
+    else:
+        # The snapshot waited: it lists the version the write committed, not the one replaced.
+        assert snapshot["collections"]["cards"] == [
+            {"id": record["id"], "version": replaced["version"]}
+        ]
 
 
 def test_a_socket_disconnect_while_its_catch_up_is_queued_releases_the_reservation(

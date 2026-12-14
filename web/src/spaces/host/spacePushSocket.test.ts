@@ -71,7 +71,21 @@ describe("parseSpacePushFrame", () => {
       parseSpacePushFrame(
         JSON.stringify({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } }),
       ),
-    ).toEqual({ kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
+    ).toEqual({
+      kind: "snapshot",
+      collections: { cards: [{ id: "a", version: "1" }] },
+      partial: false,
+    });
+    // A reconciliation of one collection says so, so the others are left as they are.
+    expect(
+      parseSpacePushFrame(
+        JSON.stringify({
+          type: "snapshot",
+          collections: { cards: [{ id: "a", version: "1" }] },
+          partial: true,
+        }),
+      ),
+    ).toMatchObject({ kind: "snapshot", partial: true });
     expect(
       parseSpacePushFrame(
         JSON.stringify({
@@ -172,7 +186,7 @@ describe("SpacePushHub", () => {
     lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
     expect(log.live).toEqual([true]);
     expect(log.frames).toEqual([
-      { kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } },
+      { kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] }, partial: false },
     ]);
   });
 
@@ -240,6 +254,7 @@ describe("SpacePushHub", () => {
     expect(joined.frames.at(-1)).toEqual({
       kind: "snapshot",
       collections: { cards: [{ id: "a", version: "2" }] },
+      partial: false,
     });
     hidden?.release();
   });
@@ -269,7 +284,11 @@ describe("SpacePushHub", () => {
       collections: [{ name: "cards", limit: 50 }],
     });
     lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } });
-    const expected = { kind: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } };
+    const expected = {
+      kind: "snapshot",
+      collections: { cards: [{ id: "a", version: "2" }] },
+      partial: false,
+    };
     expect(first.frames.at(-1)).toEqual(expected);
     expect(second.frames.at(-1)).toEqual(expected);
     expect(first.live.at(-1)).toBe(true);
@@ -377,6 +396,7 @@ describe("SpacePushHub", () => {
     expect(log.frames.at(-1)).toEqual({
       kind: "snapshot",
       collections: { cards: [{ id: "a", version: "3" }] },
+      partial: false,
     });
     expect(log.live.at(-1)).toBe(true);
   });

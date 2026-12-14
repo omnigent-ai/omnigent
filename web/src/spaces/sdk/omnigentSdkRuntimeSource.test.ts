@@ -992,6 +992,31 @@ describe("omnigent SDK runtime", () => {
       expect(cardsSeen.at(-1)?.items.map((item) => item.version)).toEqual(["1"]);
     });
 
+    it("re-reads only the collections a partial snapshot names, and every watch on a full one", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch(() => undefined);
+      client.data.collection("notes").watch(() => undefined);
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const cardsReads = listsOf("cards").length;
+      const notesReads = listsOf("notes").length;
+
+      // The server reconciles only cards, which overflowed: notes is unchanged by this frame.
+      await pushEvent({
+        event: "space.snapshot",
+        collections: { cards: [{ id: "a", version: "2" }] },
+        partial: true,
+      });
+      expect(listsOf("cards")).toHaveLength(cardsReads + 1);
+      expect(listsOf("notes")).toHaveLength(notesReads);
+
+      // A full snapshot that leaves notes out still marks its watch out of date.
+      answerEveryList([{ id: "a", value: {}, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      await snapshotOf({ cards: [{ id: "a", version: "2" }] });
+      expect(listsOf("notes")).toHaveLength(notesReads + 1);
+    });
+
     it("recovers a change whose notice was lost during a disconnect through the reconnect snapshot", async () => {
       await pushEvent({ event: "space.push", live: true });
       const seen: OmnigentWatchSnapshot[] = [];

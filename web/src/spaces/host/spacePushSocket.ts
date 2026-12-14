@@ -25,7 +25,8 @@ export interface SpacePushRecord {
 export type SpacePushSnapshot = Record<string, SpacePushRecord[]>;
 
 export type SpacePushFrame =
-  | { kind: "snapshot"; collections: SpacePushSnapshot }
+  /** `partial`: the frame reconciles only the collections it names; the others are unchanged. */
+  | { kind: "snapshot"; collections: SpacePushSnapshot; partial?: boolean }
   | { kind: "changed"; scope: "shared" | "viewer"; changed: SpacePushChanges }
   | { kind: "revoked" }
   | { kind: "heartbeat" };
@@ -135,7 +136,9 @@ export function parseSpacePushFrame(data: unknown): SpacePushFrame | null {
       return { kind: "revoked" };
     case "snapshot": {
       const collections = parseSnapshot(value.collections);
-      return collections === null ? null : { kind: "snapshot", collections };
+      return collections === null
+        ? null
+        : { kind: "snapshot", collections, partial: value.partial === true };
     }
     case "changed": {
       const changed = parseChanges(value.changed);

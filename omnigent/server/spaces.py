@@ -2721,6 +2721,9 @@ def create_spaces_router(
                                 "seq": reload_frontier,
                                 "collections": answer,
                                 "errors": {},
+                                # Only the reconciled collection: the subscription's others
+                                # are unchanged by this frame.
+                                "partial": True,
                             }
                         )
                     )
