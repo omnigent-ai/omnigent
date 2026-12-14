@@ -1599,6 +1599,7 @@ def create_spaces_router(
                 on_gone=_space_gone,
                 on_access_lost=lambda space_id: _access_lost_elsewhere(request, space_id),
                 cached_space=app_id,
+                on_created=owner_cache.drop_space,
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.

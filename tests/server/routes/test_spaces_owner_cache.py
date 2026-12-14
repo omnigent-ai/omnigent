@@ -493,7 +493,6 @@ async def test_a_refusal_keeps_the_event_loop_running_while_another_thread_holds
 ) -> None:
     # A refusal for a space with cached entries drops them in a worker, which waits for the lock;
     # a refusal for a space with nothing cached answers without waiting for it at all.
-    caches = _record_owner_caches(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     async with httpx.AsyncClient(
@@ -517,7 +516,7 @@ async def test_a_refusal_keeps_the_event_loop_running_while_another_thread_holds
 
         ticking = asyncio.create_task(ticker())
         await asyncio.sleep(0.05)  # the ticker runs before the lock is taken
-        holder, release = _hold_lock(caches[-1])
+        holder, release = _hold_lock(_owner_cache_of(app))
         owner.answer = False
         started = time.monotonic()
         try:
@@ -705,10 +704,10 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
 async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    # The owner's agent reads her space through her private session, and a viewer through his
-    # grant on the space, until the owner has it cached. Then her grant on the session and his
-    # grant on the space are revoked: the next reads must be refused just as an owner without the
-    # cache refuses them. The cache keeps space data, never an authorization decision.
+    # The owner's agent reads her space through her private session until the owner has it
+    # cached. Then her grant on the session is revoked in the real session permission store: the
+    # next read must be refused just as an owner without the cache refuses it. The cache keeps
+    # space data, never an authorization decision.
     owner = _Ownership(True)
     owned_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
@@ -741,34 +740,13 @@ async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
             )
         assert warm.status_code == 200, warm.text
         assert warm.json()["result"]["value"] == {"title": "v1"}
-        shared = await owned.put(
-            f"/v1/spaces/{space['id']}/permissions",
-            json={"user_id": BOB, "level": 1},
-            headers=_as(ALICE),
-        )
-        assert shared.status_code == 200, shared.text
-        for _ in range(2):  # metadata and data, the second time from the owner's cache
-            viewer_metadata = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
-            viewer_read = await owned.post(
-                rpc, json=_rpc(space, "get", id=record_id), headers=_as(BOB)
-            )
-        assert viewer_metadata.status_code == 200, viewer_metadata.text
-        assert viewer_read.json()["result"]["value"] == {"title": "v1"}
 
         assert stores.permissions.revoke(ALICE, session.id) is True
-        revoked = await owned.delete(
-            f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
-        )
-        assert revoked.status_code == 204, revoked.text
         owned_after = await owned.post(
             rpc, json=_rpc(space, "get", id=record_id), headers=agent_headers
         )
         plain_after = await plain.post(
             rpc, json=_rpc(space, "get", id=record_id), headers=agent_headers
-        )
-        viewer_metadata_after = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
-        viewer_read_after = await owned.post(
-            rpc, json=_rpc(space, "get", id=record_id), headers=_as(BOB)
         )
         # The owner herself, outside any session, still reads her space.
         direct = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
@@ -777,23 +755,81 @@ async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
     assert owned_after.status_code in {403, 404}, owned_after.text
     assert owned_after.json()["error"]["code"] == plain_after.json()["error"]["code"]
     assert "result" not in owned_after.json()
-    for refused in (viewer_metadata_after, viewer_read_after):
+    assert direct.json()["result"]["value"] == {"title": "v1"}
+
+
+async def test_a_viewer_whose_space_access_ends_is_refused_at_once_with_a_warm_owner_cache(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    # A contract scenario for the access provider, not for persisted space grants: OSS keeps no
+    # space grants yet, so the test grant store supplies them. A viewer reads the space until the
+    # owner has its metadata and data cached; once the provider no longer grants him the space,
+    # his next reads are refused, while the owner still reads. The cache answers for space data,
+    # never for who may read it.
+    owner = _Ownership(True)
+    owned_app = _app(
+        stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=owned_app), base_url="http://test"
+    ) as owned:
+        space = await _published(owned)
+        rpc = f"/v1/spaces/{space['id']}/rpc"
+        created = await owned.post(
+            rpc,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record_id = created.json()["result"]["id"]
+        shared = await owned.put(
+            f"/v1/spaces/{space['id']}/permissions",
+            json={"user_id": BOB, "level": 1},
+            headers=_as(ALICE),
+        )
+        assert shared.status_code == 200, shared.text
+        for _ in range(2):  # metadata and data, the second time from the owner's cache
+            metadata = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
+            read = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(BOB))
+        assert metadata.status_code == 200, metadata.text
+        assert read.json()["result"]["value"] == {"title": "v1"}
+
+        revoked = await owned.delete(
+            f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+        )
+        assert revoked.status_code == 204, revoked.text
+        metadata_after = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
+        read_after = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(BOB))
+        direct = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
+
+    for refused in (metadata_after, read_after):
         assert refused.status_code in {403, 404}, refused.text
         assert "result" not in refused.json() and "v1" not in refused.text
     assert direct.json()["result"]["value"] == {"title": "v1"}
 
 
-def _record_owner_caches(monkeypatch: pytest.MonkeyPatch) -> list[SpaceCache]:
-    """Keep every SpaceCache an app builds, so a test can hold the router's real cache lock."""
-    created: list[SpaceCache] = []
-    real_init = SpaceCache.__init__
+def _owner_cache_of(app: Any) -> SpaceCache:
+    """The owner cache *app*'s spaces router built, found by inspecting its route gate's
+    closures: nothing is patched or called, so a test can hold that cache's real lock."""
+    from omnigent.server import spaces as spaces_routes
 
-    def recording_init(self, *args, **keywords):  # type: ignore[no-untyped-def]
-        real_init(self, *args, **keywords)
-        created.append(self)
-
-    monkeypatch.setattr(SpaceCache, "__init__", recording_init)
-    return created
+    [gate] = {
+        type(route)._owner_gate
+        for route in app.routes
+        if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
+        is not spaces_routes._no_owner_gate
+    }
+    seen: set[int] = set()
+    pending = [gate]
+    while pending:
+        function = pending.pop()
+        for cell in getattr(function, "__closure__", None) or ():
+            value = cell.cell_contents
+            if isinstance(value, SpaceCache):
+                return value
+            if callable(value) and id(value) not in seen:
+                seen.add(id(value))
+                pending.append(value)
+    raise AssertionError("the router built no owner cache")
 
 
 def _hold_lock(cache: SpaceCache) -> tuple[threading.Thread, threading.Event]:
@@ -914,14 +950,13 @@ async def test_the_event_loop_keeps_running_while_acquisition_work_waits_on_the_
     # The owner cache's lock is held by another thread, and an acquisition notified for a space
     # waits on it. A request for another space passes the gate on the event loop. The loop must
     # keep running meanwhile: it must not take a lock that a worker thread holds.
-    created = _record_owner_caches(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         space = await _published(client)
-        holder, release = _hold_lock(created[-1])  # the cache this app's router built
+        holder, release = _hold_lock(_owner_cache_of(app))
         notifier = threading.Thread(
             target=lambda: (owner.notify_lost(space["id"]), owner.notify_acquired(space["id"]))
         )
@@ -965,10 +1000,9 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
 
     # Only the router's clock moves; the write deadline keeps real time.
     offset = _shifted_clock(monkeypatch)
-    caches = _record_owner_caches(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    owner_cache = caches[0]
+    owner_cache = _owner_cache_of(app)
     # Both workers are blocked, so the catch-up queues; the write's own worker call runs after it.
     executor = ThreadPoolExecutor(max_workers=2)
     release_blocker = threading.Event()
@@ -1070,7 +1104,6 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
 ) -> None:
 
     offset = _shifted_clock(monkeypatch)
-    caches = _record_owner_caches(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
@@ -1100,7 +1133,7 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
 
         pool.submit = signalling_submit  # type: ignore[method-assign]
         asyncio.get_running_loop().set_default_executor(pool)
-        holder, release = _hold_lock(caches[-1])
+        holder, release = _hold_lock(_owner_cache_of(app))
         try:
             completing = asyncio.create_task(client.get(base, headers=_as(ALICE)))
             await poll_until_async(queued.is_set, timeout_s=10, interval_s=0.01)
@@ -2072,6 +2105,55 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
     assert ids[0] == ids[1]
     if readback is not None:
         assert readback.json()["result"]["value"] == {"title": "v1"}
+
+
+@pytest.mark.parametrize("made_by", ["copy", "template-use"])
+async def test_a_space_made_by_copy_or_template_reads_as_made_once_its_request_answers(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made_by: str
+) -> None:
+    # The new space is listed before its publication commits, so a read meanwhile can cache it
+    # unpublished. Once the request that makes it has answered, a read agrees with that answer
+    # at once, without waiting for the cached entry's max age.
+    real_link = os.link
+    armed = {"on": False}
+    holding, release = threading.Event(), threading.Event()
+
+    def held_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+        if armed["on"] and "/state/publication/current/" in str(target):
+            armed["on"] = False
+            holding.set()  # the new space's publication commit is held at the filesystem
+            release.wait(10)
+        real_link(source, target, *args, **keywords)
+
+    monkeypatch.setattr(os, "link", held_link)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        source = await _published(client, as_template=made_by == "template-use")
+        path = (
+            f"/v1/spaces/{source['id']}/copy"
+            if made_by == "copy"
+            else f"/v1/spaces/templates/{source['template_id']}/use"
+        )
+        listed = await client.get("/v1/spaces", headers=_as(ALICE))
+        before = {item["id"] for item in listed.json()["items"]}
+        armed["on"] = True
+        making = asyncio.create_task(client.post(path, json={}, headers=_as(ALICE)))
+        try:
+            assert await asyncio.to_thread(holding.wait, 10)
+            listed = await client.get("/v1/spaces", headers=_as(ALICE))
+            [made_id] = {item["id"] for item in listed.json()["items"]} - before
+            while_made = await client.get(f"/v1/spaces/{made_id}", headers=_as(ALICE))
+        finally:
+            release.set()
+        made = await making
+        after = await client.get(f"/v1/spaces/{made_id}", headers=_as(ALICE))
+
+    assert made.status_code == 201, made.text
+    assert while_made.json()["published_revision"] is None  # read, and cached, while made
+    assert made.json()["published_revision"] is not None
+    assert after.json()["published_revision"] == made.json()["published_revision"]
 
 
 async def test_requests_for_many_spaces_leave_no_ownership_state_behind(

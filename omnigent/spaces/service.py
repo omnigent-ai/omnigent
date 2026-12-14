@@ -844,6 +844,7 @@ class SpaceService:
         on_gone: Callable[[str], None] | None = None,
         on_access_lost: Callable[[str], None] | None = None,
         cached_space: str | None = None,
+        on_created: Callable[[str], None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -861,6 +862,9 @@ class SpaceService:
         :param cached_space: The one space *cache* serves, the one the request was admitted
             for; any other space this service reads is read from the store. ``None`` lets the
             cache serve every space, for a caller that owns them all.
+        :param on_created: Called with a space ID once this request has finished making it, or
+            removed it after a failure: a request that read the space while it was made may
+            have cached it half made, and that is dropped.
         """
         self.store = store
         self.access = access
@@ -872,6 +876,7 @@ class SpaceService:
         self._change_publisher = publish
         self._denied = denied
         self._cached_space = cached_space
+        self._on_created = on_created
         # Called with a space ID after this request repaired its settings, so any process
         # cache that holds the old settings drops them. Reads with no cache still repair.
         self._on_repair = on_repair
@@ -1312,7 +1317,15 @@ class SpaceService:
                 with contextlib.suppress(Exception):
                     self._forget_own(space.id)
             raise
+        finally:
+            self._made(space.id)
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
+
+    def _made(self, space_id: str) -> None:
+        """The space this request made is finished, or removed after a failure: drop whatever
+        another request cached of it while it was being made."""
+        if self._on_created is not None:
+            self._on_created(space_id)
 
     def _make_template(self, space: Space) -> None:
         """Save a new space's template mode under its lifecycle lock. Until then the space is
@@ -1694,6 +1707,9 @@ class SpaceService:
                 except Exception:  # noqa: BLE001 - logged; the original error is re-raised
                     _log.warning("could not delete a failed space copy", exc_info=True)
             raise
+        finally:
+            # Discoverable before it is published: a read meanwhile may have cached it half made.
+            self._made(copied.id)
 
     def _records_of(self, space: Space, collections: Iterable[str]) -> list[tuple[str, str, Any]]:
         """Every record of *collections*, read before anything is created.

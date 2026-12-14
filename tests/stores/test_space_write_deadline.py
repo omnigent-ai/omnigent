@@ -1,5 +1,4 @@
-"""A Space write stops before creating another file once its deadline has passed or its
-ownership has moved."""
+"""A Space write stops before its next file once its deadline passes or ownership moves."""
 
 from __future__ import annotations
 
