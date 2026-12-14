@@ -3946,7 +3946,7 @@ async def test_a_role_with_no_agent_refuses_a_mode_and_takes_inherit(
     assert inherited.status_code == 200, inherited.text
 
 
-@pytest.mark.parametrize("bundle", ["missing", "corrupt"])
+@pytest.mark.parametrize("bundle", ["missing", "corrupt", "truncated"])
 async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     client_for: Any, db_uri: str, tmp_path: Path, bundle: str
 ) -> None:
@@ -3959,6 +3959,22 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     if bundle == "corrupt":
         LocalArtifactStore(str(tmp_path / "artifacts")).put(
             f"{BROKEN_AGENT_ID}/bundle", b"this is not an archive"
+        )
+    if bundle == "truncated":
+        # A real archive cut mid-member: it opens, then fails while extracting.
+        import io
+        import random
+        import tarfile
+
+        buffer = io.BytesIO()
+        data = random.Random(0).randbytes(200_000)
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            member = tarfile.TarInfo("agent.yaml")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+        whole = buffer.getvalue()
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(
+            f"{BROKEN_AGENT_ID}/bundle", whole[: len(whole) // 2]
         )
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
