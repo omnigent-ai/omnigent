@@ -1399,6 +1399,33 @@ async def test_reminder_creates_a_one_time_task_that_continues_this_session() ->
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_frozen_now")
+async def test_reminder_title_names_the_task_and_heads_the_prompt() -> None:
+    client = _ReminderClient()
+    out = await execute_tool(
+        tool_name="sys_reminder_set",
+        arguments=json.dumps(
+            {
+                "message": "Check whether CI passed and report back.",
+                "title": "  Check   CI\non PR #12 ",
+                "delay_seconds": 2700,
+            }
+        ),
+        server_client=client,
+        conversation_id="conv_1",
+    )
+    _, _, body = client.calls[-1]
+    # The title is single line, whitespace-collapsed, and names the task; the
+    # prompt header carries it so the web can label the fired turn.
+    assert body["name"] == "Reminder: Check CI on PR #12"
+    assert body["prompt"] == (
+        "[Reminder: Check CI on PR #12 — set for 2026-11-10 23:01 UTC]\n"
+        "Check whether CI passed and report back."
+    )
+    assert json.loads(out)["title"] == "Check CI on PR #12"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_frozen_now")
 @pytest.mark.parametrize(
     "info",
     [
