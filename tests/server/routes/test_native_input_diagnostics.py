@@ -250,6 +250,7 @@ async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded
         ("completed", "accepted_missing_native_record", "completed_without_native_record"),
         ("cancelled", "interrupted_or_lifecycle", "response_cancelled"),
         ("incomplete", "interrupted_or_lifecycle", "response_incomplete"),
+        ("failed", "unknown", "response_failed"),
     ],
 )
 async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
@@ -332,7 +333,11 @@ async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
     assert record.attributes["lifecycle_response_id"] == "resp_missing"
     saved = {item.id: item for item in store.list_items(conv.id).data}
     assert saved[record.attributes["item_id"]].data.content[0]["text"] == "missing"
-    assert saved[record.attributes["error_item_id"]].data.code == "native_prompt_not_recorded"
+    error = saved[record.attributes["error_item_id"]].data
+    assert error.code == "native_prompt_not_recorded"
+    # A message whose own turn failed was not dropped in favour of the later one.
+    assert ("before accepting a later one" in error.message) is (outcome != "failed")
+    assert ("the turn that carried it failed" in error.message) is (outcome == "failed")
 
 
 @pytest.mark.parametrize("invalid_key", ["input_stable_id", "pending_id", "delivery_attempt_id"])
