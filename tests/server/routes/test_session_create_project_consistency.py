@@ -618,20 +618,10 @@ def _import_payload(external_session_id: str, **extra: object) -> dict[str, obje
     }
 
 
-def _seed_claude_import_agent(db_uri: str) -> None:
-    SqlAlchemyAgentStore(db_uri).create(
-        builtin_agent_id("claude-native-ui"),
-        name="claude-native-ui",
-        bundle_location="builtin://claude-native-ui",
-    )
-
-
 async def test_import_with_project_defaults_workspace_and_files_session(
     project_create_client: httpx.AsyncClient,
-    db_uri: str,
 ) -> None:
     """An import naming a project consumes the resolver's decisions for real."""
-    _seed_claude_import_agent(db_uri)
     project_id = await _project(project_create_client, {"workspace": "/work/import"})
     response = await project_create_client.post(
         "/v1/imports",
@@ -649,9 +639,7 @@ async def test_import_with_project_defaults_workspace_and_files_session(
 
 async def test_import_with_unowned_or_unknown_project_is_404(
     project_create_client: httpx.AsyncClient,
-    db_uri: str,
 ) -> None:
-    _seed_claude_import_agent(db_uri)
     bob_project = await _project(project_create_client, {"agent_id": CUSTOM_AGENT_ID}, user=BOB)
     for project_id in ("0" * 32, bob_project):
         response = await project_create_client.post(

@@ -1684,6 +1684,11 @@ async def test_delete_project(project_client: httpx.AsyncClient) -> None:
     assert second_delete.status_code == 404
 
 
+# Every sidebar row reports the mandate proposals waiting on the caller; these
+# projects have none.
+_NO_MANDATE_PROPOSALS = {"mandate_proposals_waiting": 0, "mandate_proposals_since": None}
+
+
 async def test_session_projects_unions_first_class_and_labels(
     project_client: httpx.AsyncClient,
     db_uri: str,
@@ -1711,6 +1716,7 @@ async def test_session_projects_unions_first_class_and_labels(
             "icon": None,
             "owner_user_id": both["owner_user_id"],
             "home_page": None,
+            **_NO_MANDATE_PROPOSALS,
         },
         {
             "id": empty["id"],
@@ -1718,8 +1724,16 @@ async def test_session_projects_unions_first_class_and_labels(
             "icon": None,
             "owner_user_id": empty["owner_user_id"],
             "home_page": None,
+            **_NO_MANDATE_PROPOSALS,
         },
-        {"id": None, "name": "Label Only", "icon": None, "owner_user_id": None, "home_page": None},
+        {
+            "id": None,
+            "name": "Label Only",
+            "icon": None,
+            "owner_user_id": None,
+            "home_page": None,
+            **_NO_MANDATE_PROPOSALS,
+        },
     ]
 
 
@@ -1747,6 +1761,7 @@ async def test_session_projects_surfaces_config_icon(
             "icon": "🔥",
             "owner_user_id": fire["owner_user_id"],
             "home_page": None,
+            **_NO_MANDATE_PROPOSALS,
         },
         {
             "id": plain["id"],
@@ -1754,6 +1769,7 @@ async def test_session_projects_surfaces_config_icon(
             "icon": None,
             "owner_user_id": plain["owner_user_id"],
             "home_page": None,
+            **_NO_MANDATE_PROPOSALS,
         },
     ]
 
