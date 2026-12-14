@@ -97,6 +97,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    OFFLINE_HOST_STOP = "offline_host_stop"
 
 
 class FeatureIntent(StrEnum):
@@ -252,6 +253,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.27.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.OFFLINE_HOST_STOP,
+        description=(
+            "Accept Stop on an idle session whose host and runner are both offline, instead of "
+            "answering 503; the runner isn't stopped and re-attaches idle when its host returns"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATION_DEFERRED_STARTS,

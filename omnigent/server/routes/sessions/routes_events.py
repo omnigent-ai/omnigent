@@ -1170,6 +1170,39 @@ def _legacy_side_chat_attachment(
     return len(texts) == 1 and side_chat_question_from_text(texts[0]) is not None
 
 
+# Sessions on a runner checked before a Stop that can't reach it is accepted; more keep the 503.
+_IDLE_STOP_SESSION_LIMIT = 50
+
+
+async def _runner_sessions_idle(conv: Conversation, conversation_store: ConversationStore) -> bool:
+    """Whether nothing on *conv*'s runner is under way, so an unreachable Stop has nothing to end.
+
+    Every session on the runner must have a known idle status with no approval pending. A
+    status that was never persisted counts as under way: persisting one is best effort, so a
+    turn can be running without it.
+
+    :param conv: The session being stopped, freshly read.
+    :param conversation_store: Store holding the runner's sessions.
+    :returns: ``True`` only when every session on the runner is known to be idle.
+    """
+    if conv.runner_id is None or conv.background_work_running:
+        return False
+    if (conv.pending_elicitation_count or 0) > 0:
+        return False
+    statuses = await asyncio.to_thread(
+        conversation_store.list_runner_session_statuses,
+        conv.runner_id,
+        limit=_IDLE_STOP_SESSION_LIMIT + 1,
+    )
+    if len(statuses) > _IDLE_STOP_SESSION_LIMIT:
+        return False
+    return all(
+        _session_status_cache.get(session_id, status) == "idle"
+        and pending_elicitations.count_for(session_id) == 0
+        for session_id, status in statuses
+    )
+
+
 def register_events_routes(
     router: APIRouter,
     *,
@@ -2784,6 +2817,7 @@ def register_events_routes(
                         "Couldn't release the session's resources. Please try again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     ) from exc
+            runner_left_running = False
             # Only the runner's owner stops it: the process serves every chat
             # bound to it, so a sub-agent riding an ancestor's runner leaves it up.
             if stop_conv is not None and stop_conv.host_id and stop_conv.runner_id and owns_runner:
@@ -2805,19 +2839,45 @@ def register_events_routes(
                         if stop_host_registry is not None
                         else None
                     )
-                    runner_status = (
-                        await _query_host_runner_status(
-                            host_conn, stop_host_registry, stop_conv.runner_id
+                    if (
+                        request.app.state.feature_flags.enabled(Feature.OFFLINE_HOST_STOP)
+                        and host_conn is None
+                        and stop_host_registry is not None
+                        and not stop_delivered
+                        and not require_confirmed_stop
+                        and await _runner_sessions_idle(stop_conv, conversation_store)
+                    ):
+                        # Neither the host nor the runner is connected, and nothing on the
+                        # runner is under way, so there's nothing to stop. The runner
+                        # re-attaches idle when its host returns.
+                        runner_left_running = True
+                        _logger.info(
+                            "Stop accepted for idle session %s while host %s is offline; "
+                            "runner %s wasn't reachable and wasn't stopped",
+                            session_id,
+                            stop_conv.host_id,
+                            stop_conv.runner_id,
+                            extra=debug_event(
+                                "stop_accepted_host_offline",
+                                session_id=session_id,
+                                runner_id=stop_conv.runner_id,
+                                host_id=stop_conv.host_id,
+                            ),
                         )
-                        if host_conn is not None and stop_host_registry is not None
-                        else None
-                    )
-                    if runner_status not in {"dead", "unknown"}:
-                        raise OmnigentError(
-                            "Couldn't confirm the session's runner stopped. Please try again.",
-                            code=ErrorCode.RUNNER_UNAVAILABLE,
+                    else:
+                        runner_status = (
+                            await _query_host_runner_status(
+                                host_conn, stop_host_registry, stop_conv.runner_id
+                            )
+                            if host_conn is not None and stop_host_registry is not None
+                            else None
                         )
-                    stop_confirmed = stop_delivered or runner_status == "dead"
+                        if runner_status not in {"dead", "unknown"}:
+                            raise OmnigentError(
+                                "Couldn't confirm the session's runner stopped. Please try again.",
+                                code=ErrorCode.RUNNER_UNAVAILABLE,
+                            )
+                        stop_confirmed = stop_delivered or runner_status == "dead"
             if require_confirmed_stop and conv.runner_id is not None and not stop_confirmed:
                 raise OmnigentError(
                     "Couldn't confirm the session's runner stopped; no replacement was created.",
@@ -2911,6 +2971,8 @@ def register_events_routes(
                 )
             except Exception:
                 pass
+            if runner_left_running:
+                return {"queued": False, "runner_stopped": False}
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
             # Deliver the verdict through the shared resolver: it

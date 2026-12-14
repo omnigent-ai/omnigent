@@ -1891,6 +1891,181 @@ async def test_stop_session_requires_confirmed_host_runner_exit(
         routes_events._interrupt_fenced_sessions.discard(session_id)
 
 
+async def _stop_with_host_offline(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    features: str,
+    status: str | None,
+    sibling_status: str | None = None,
+    waiting: str | None = None,
+) -> tuple[dict[str, str], httpx.Response, list[str]]:
+    """Stop a host-launched session after its host disconnects; no runner tunnel is connected.
+
+    :param features: ``OMNIGENT_FEATURES`` for the server; ``offline_host_stop`` follows
+        ``serving_capacity``.
+    :param status: The session's persisted status, or ``None`` to leave it unknown.
+    :param sibling_status: When set, a sub-agent on the same runner has this status.
+    :param waiting: ``"approval"`` leaves an approval pending; ``"background"`` reports
+        background work still running.
+    :returns: The session, the Stop response and the SQL statements Stop ran.
+    """
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes import sessions
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(
+        app.state, "feature_flags", resolve_feature_flags({"OMNIGENT_FEATURES": features})
+    )
+    comm = await _connect_host(app)
+    session = await _inline_launch_session(client, comm)
+    session_id = session["id"]
+    await comm.send_input({"type": "websocket.disconnect", "code": 1001})
+    await comm.wait(timeout=budget(5.0))
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.get_conversation(session_id).live_status is None
+    if status is not None:
+        store.set_session_live_status(session_id, status)
+    sessions._session_status_cache.pop(session_id, None)
+    if waiting == "approval":
+        store.set_pending_elicitation_count(session_id, 1)
+    elif waiting == "background":
+        store.set_background_work_running(session_id, True)
+    if sibling_status is not None:
+        sibling = store.create_conversation(kind="sub_agent", parent_conversation_id=session_id)
+        store.set_runner_id(sibling.id, session["runner_id"])
+        store.set_session_live_status(sibling.id, sibling_status)
+    with recorded_statements(db_uri) as statements:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "stop_session"}
+        )
+    return session, response, list(statements)
+
+
+# Stop's SQL while the host is offline, on SQLite (each read adds two connection PRAGMAs).
+# Off, it is exactly main's: Stop answers 503 before reading anything new.
+_OFFLINE_STOP_STATEMENTS = 27
+# On, Stop reads one page of the runner's sessions first.
+_RUNNER_SESSIONS_PAGE = 3
+# An accepted Stop then runs the end of every successful Stop: the connectivity and label reads.
+_SUCCESSFUL_STOP_TAIL = 6
+
+
+@pytest.mark.parametrize(
+    ("features", "status", "sibling_status", "waiting", "accepted"),
+    [
+        ("serving_capacity", "idle", None, None, True),
+        ("serving_capacity", None, None, None, False),
+        ("serving_capacity", "running", None, None, False),
+        ("serving_capacity", "failed", None, None, False),
+        ("serving_capacity", "idle", "running", None, False),
+        ("serving_capacity", "idle", "idle", None, True),
+        ("serving_capacity", "idle", None, "approval", False),
+        ("serving_capacity", "idle", None, "background", False),
+        ("", "idle", None, None, False),
+    ],
+    ids=[
+        "idle",
+        "unknown-status",
+        "running",
+        "failed",
+        "sibling-running",
+        "sibling-idle",
+        "approval-pending",
+        "background-work",
+        "off",
+    ],
+)
+async def test_stop_on_an_idle_session_succeeds_while_its_host_is_offline(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    status: str | None,
+    sibling_status: str | None,
+    waiting: str | None,
+    accepted: bool,
+) -> None:
+    """With neither the host nor the runner connected, Stop succeeds only if nothing is under way.
+
+    The answer says the runner wasn't stopped. A status that was never persisted might be a
+    turn under way, so it keeps the 503, as does any session on the runner that isn't idle.
+    """
+    from omnigent.server.routes.sessions import routes_events
+
+    session, response, statements = await _stop_with_host_offline(
+        client,
+        app,
+        db_uri,
+        monkeypatch,
+        features=features,
+        status=status,
+        sibling_status=sibling_status,
+        waiting=waiting,
+    )
+    try:
+        if accepted:
+            assert response.status_code == 202, response.text
+            assert response.json() == {"queued": False, "runner_stopped": False}
+        else:
+            assert response.status_code == 503, response.text
+            assert response.json()["error"]["code"] == "runner_unavailable"
+        expected = _OFFLINE_STOP_STATEMENTS
+        # A pending approval or background work on the session itself is seen without a read.
+        if features and waiting is None:
+            expected += _RUNNER_SESSIONS_PAGE + (_SUCCESSFUL_STOP_TAIL if accepted else 0)
+        assert len(statements) == expected, statements
+    finally:
+        routes_events._interrupt_fenced_sessions.discard(session["id"])
+
+
+async def test_stop_that_must_be_confirmed_keeps_its_503_while_the_host_is_offline(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement flow needs the old runner's exit, which an offline host can't confirm."""
+    from starlette.requests import Request
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(
+        app.state,
+        "feature_flags",
+        resolve_feature_flags({"OMNIGENT_FEATURES": "serving_capacity"}),
+    )
+    comm = await _connect_host(app)
+    session = await _inline_launch_session(client, comm)
+    session_id = session["id"]
+    await comm.send_input({"type": "websocket.disconnect", "code": 1001})
+    await comm.wait(timeout=budget(5.0))
+    SqlAlchemyConversationStore(db_uri).set_session_live_status(session_id, "idle")
+    sessions._session_status_cache.pop(session_id, None)
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "method": "POST",
+            "path": f"/v1/sessions/{session_id}/events",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    try:
+        with pytest.raises(OmnigentError) as raised:
+            await app.state.role_session_stop(request, session_id, "local-user")
+        assert raised.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    finally:
+        routes_events._interrupt_fenced_sessions.discard(session_id)
+
+
 async def test_stopped_host_session_writes_no_label_and_host_stays_online(
     client: httpx.AsyncClient,
     app: FastAPI,
