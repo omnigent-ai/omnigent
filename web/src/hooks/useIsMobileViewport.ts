@@ -40,6 +40,11 @@ export function isDesktopLayout(): boolean {
   return keepsDesktopLayout() || window.matchMedia(DESKTOP_VIEWPORT_QUERY).matches;
 }
 
+/** Whether a desktop workspace can reserve space for its persistent controls. */
+export function useDesktopLayout(): boolean {
+  return useSyncExternalStore(subscribe, isDesktopLayout, () => false);
+}
+
 /**
  * Set by a desktop window that is narrower than `md` by design, such as the floating New Agent
  * panel, so its components keep desktop behavior: inline controls and keyboard submit.

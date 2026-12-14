@@ -13,12 +13,13 @@ import {
 
 import { Tabs, TabsList } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
+import { WorkspacePanelHeaderSlot } from "@/shell/WorkspacePanelHeader";
 
 import { HIDDEN_LAYER } from "../hiddenLayer";
 import { TabStripScroller } from "../TabStripScroller";
 import type { TabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import type { TabId } from "../workspaceTabs/workspacePlace";
-import { TAB_GAP } from "../workspaceTabs/tabStripWidth";
+import { MAX_TAB_WIDTH, TAB_GAP } from "../workspaceTabs/tabStripWidth";
 import { StripDragContext, type StripDragOut, StripEntryDragKeyContext } from "./stripDrag";
 import { TAB_STRIP_MOTION, tabStripMotionStyle } from "./tabStripMotion";
 import { StripEntryMotionContext, useTabStripPresence } from "./useTabStripPresence";
@@ -65,6 +66,7 @@ export function WorkspaceSidebarFrame({
   tabs,
   placeholder,
   afterTabs,
+  headerActionsRef,
   trailing,
   banner,
   contentRef,
@@ -79,6 +81,8 @@ export function WorkspaceSidebarFrame({
   placeholder?: ReactNode;
   /** Right after the last tab, such as "+". */
   afterTabs?: ReactNode;
+  /** Where the selected tool can place its controls beside the resource tabs. */
+  headerActionsRef?: (host: HTMLDivElement | null) => void;
   /** At the strip's far end, such as the tab list or a close button. */
   trailing?: ReactNode;
   /** Between the strip and the content, such as a notice about the selected tab. */
@@ -95,11 +99,25 @@ export function WorkspaceSidebarFrame({
         aria-label="Workspace tabs"
         tabIndex={-1}
         {...stripWidth.pointerHandlers}
-        className="workspace-tab-strip flex shrink-0 items-center gap-1 overflow-x-hidden border-b border-border px-2 py-3"
+        className={cn(
+          "workspace-tab-strip flex shrink-0 items-center gap-1 overflow-x-hidden border-b border-border px-2",
+          headerActionsRef ? "h-12" : "py-3",
+        )}
       >
         {leading}
         {/* The tabs and "+" share this room; "+" follows the last tab until the strip overflows. */}
-        <div ref={stripWidth.areaRef} className="flex min-w-0 flex-1 items-center gap-1">
+        <div
+          ref={stripWidth.areaRef}
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-1",
+            headerActionsRef && tabs && tabs.entries.length > 0 && "min-w-12",
+          )}
+          style={
+            headerActionsRef && tabs
+              ? { maxWidth: tabs.entries.length * (MAX_TAB_WIDTH + TAB_GAP) }
+              : undefined
+          }
+        >
           {tabs === null ? (
             placeholder
           ) : (
@@ -131,6 +149,7 @@ export function WorkspaceSidebarFrame({
           )}
           {afterTabs}
         </div>
+        {headerActionsRef && <WorkspacePanelHeaderSlot hostRef={headerActionsRef} />}
         <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">{trailing}</div>
       </div>
       {banner}

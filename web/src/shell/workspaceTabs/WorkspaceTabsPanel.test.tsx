@@ -503,6 +503,149 @@ describe("the panel's placement", () => {
   });
 });
 
+describe("WorkspaceTabsPanel session tools", () => {
+  function toolHost() {
+    const host = document.createElement("div");
+    document.body.append(host);
+    onTestFinished(() => host.remove());
+    return host;
+  }
+
+  it.each([
+    {
+      label: "Files",
+      places: [
+        { kind: "files", path: "first.ts" },
+        { kind: "files", path: "selected.ts" },
+      ],
+    },
+    {
+      label: "Pull Requests",
+      places: [
+        { kind: "pull", url: "https://example.com/project/pull/1", view: "summary" },
+        { kind: "pull", url: "https://example.com/project/pull/2", view: "changes" },
+      ],
+    },
+    {
+      label: "Shell",
+      places: [
+        { kind: "terminal", key: "terminal:term_a" },
+        { kind: "terminal", key: "terminal:term_b" },
+      ],
+    },
+  ] as const)(
+    "returns to the selected $label resource without replacing its tab",
+    async ({ label, places }) => {
+      const conversationId = "conv_tools_reuse";
+      window.localStorage.setItem(
+        "omnigent:session-tool-strip",
+        JSON.stringify({ pinned: ["files", "github", "shell", "changes"], order: [] }),
+      );
+      const { store } = workspaceTabsSession(conversationId);
+      await store.open({ place: places[0] }, { opener: "user", disposition: "new" });
+      const result = await store.open({ place: places[1] }, { opener: "user", disposition: "new" });
+      if (!result.ok) throw new Error(`Could not open the second ${places[1].kind} tab`);
+      const { tabId } = result;
+      const host = toolHost();
+      renderPanels([
+        {
+          conversationId,
+          toolStripHost: host,
+          showGithubTab: true,
+          terminalKeys: ["terminal:term_a", "terminal:term_b"],
+        },
+      ]);
+      const strip = within(host);
+      const resource = store.findTab(tabId);
+      await userEvent.click(strip.getByRole("button", { name: "Diffs" }));
+      await waitFor(() => expect(store.selectedTab()?.place.kind).toBe("changes"));
+      const tabCount = store.tabs().length;
+
+      await userEvent.click(strip.getByRole("button", { name: label }));
+
+      expect(store.selectedTabId()).toBe(tabId);
+      expect(store.findTab(tabId)).toEqual(resource);
+      expect(store.tabs()).toHaveLength(tabCount);
+      expect(strip.getByRole("button", { name: label })).toHaveAttribute("aria-pressed", "true");
+      // Other tools stay reachable through the rail; this row holds only this tool's tabs.
+      expect(document.querySelectorAll("aside [data-workspace-tab-id]")).toHaveLength(2);
+    },
+  );
+
+  it("keeps the tool strip outside a collapsed inert panel and retains the header controls", async () => {
+    const conversationId = "conv_tools_collapsed";
+    const { store } = workspaceTabsSession(conversationId);
+    await store.open({ place: { kind: "files" } }, { opener: "user" });
+    const host = toolHost();
+    const props = {
+      conversationId,
+      toolStripHost: host,
+      onReveal: () => view.rerender([{ ...props, open: true, inert: false }]),
+      onHide: () => view.rerender([{ ...props, open: false, inert: true }]),
+    };
+    const view = renderPanels([{ ...props, open: false, inert: true }]);
+    const tools = within(host).getByRole("toolbar", { name: "Session tools" });
+    expect(tools.closest("aside")).toBeNull();
+    const files = within(host).getByRole("button", { name: "Files" });
+    expect(files).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(files);
+    expect(files).toHaveAttribute("aria-pressed", "true");
+    const workspacePanel = within(screen.getByRole("complementary", { name: "Workspace" }));
+    expect(workspacePanel.getByRole("button", { name: "Full screen" })).toBeInTheDocument();
+    await userEvent.click(workspacePanel.getByRole("button", { name: "Close right panel" }));
+    expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
+    expect(files).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(files);
+    await userEvent.click(files);
+    expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
+    expect(files).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it.each([false, true])(
+    "opens tab search from the palette with the wide strip set to %s",
+    async (wide) => {
+      wideStrip.wide = wide;
+      const conversationId = "conv_tool_header";
+      const { store } = workspaceTabsSession(conversationId);
+      await store.open({ place: { kind: "files" } }, { opener: "user" });
+      renderPanels([{ conversationId, toolStripHost: toolHost(), onHide: () => {} }]);
+      const toolbar = screen.getByRole("toolbar", { name: "Workspace tabs" });
+      const bar = within(toolbar);
+      expect(toolbar).toHaveClass("h-12");
+      expect(bar.getAllByText("Files")).toHaveLength(1);
+      expect(bar.queryByRole("button", { name: "New tab" })).toBeNull();
+      expect(bar.queryByRole("button", { name: "All tabs" })).toBeNull();
+      const close = bar.getByRole("button", { name: "Close right panel" });
+      expect(close.querySelector(".lucide-x")).toBeTruthy();
+      // With no "+" to make room for, the X stays in a narrow strip.
+      expect(close.className).not.toContain("@max-[240px]/rail:hidden");
+      expect(bar.getAllByRole("button").slice(-2)).toEqual([
+        bar.getByRole("button", { name: "Full screen" }),
+        close,
+      ]);
+      expect(toolbar.querySelector("[data-workspace-panel-header-actions]")).toBeInTheDocument();
+
+      await act(async () => {
+        await store.open(
+          { place: { kind: "files", path: "notes.md" } },
+          { opener: "user", disposition: "new" },
+        );
+      });
+      expect(bar.getByRole("heading", { name: "Files" })).toBeVisible();
+      expect(bar.getByRole("tab", { name: "notes.md", selected: true })).toBeVisible();
+
+      const search = listedPaletteCommands().find((command) =>
+        command.id.endsWith(":tab-action:search-tabs"),
+      );
+      expect(search).toBeDefined();
+      act(() => search!.run());
+      expect(await screen.findByRole("combobox", { name: "Search tabs" })).toHaveFocus();
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(toolbar).toHaveFocus());
+    },
+  );
+});
+
 describe("the strip's Close right panel button", () => {
   const close = () => screen.getByRole("button", { name: "Close right panel", hidden: true });
 
@@ -2807,24 +2950,36 @@ describe("a tab shown as a pane", () => {
     expect(stripWidthCounts.latest).toBe(before - 1);
   });
 
-  it("renders in its pane while shown there, and back in the strip once its pane goes", async () => {
-    const conversationId = "s-app-pane";
-    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
-    const session = workspaceTabsSession(conversationId);
-    await act(async () => {
-      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
-    });
-    const tabId = session.store.snapshot().selectedTabId!;
-    act(() => void openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY }));
-    const host = newHost();
-    act(() => setAppPaneHost(conversationId, tabId, host));
-    expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
-    expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeTruthy();
+  it.each([false, true])(
+    "returns a pane's tab to its tool with a persistent strip set to %s",
+    async (persistent) => {
+      const conversationId = "s-app-pane";
+      renderPanels([
+        {
+          conversationId,
+          appPaneAgentKey: AGENT_KEY,
+          toolStripHost: persistent ? newHost() : null,
+        },
+      ]);
+      const session = workspaceTabsSession(conversationId);
+      await act(async () => {
+        await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+      });
+      const tabId = session.store.snapshot().selectedTabId!;
+      act(() => void openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY }));
+      const host = newHost();
+      act(() => setAppPaneHost(conversationId, tabId, host));
+      expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
+      expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeTruthy();
 
-    act(() => setAppPaneHost(conversationId, tabId, null));
-    expect(screen.getByRole("tab", { name: /^Diffs/ })).toBeVisible();
-    expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeNull();
-  });
+      act(() => setAppPaneHost(conversationId, tabId, null));
+      if (persistent) {
+        await userEvent.click(screen.getByRole("button", { name: "Diffs" }));
+      }
+      expect(screen.getByRole("tab", { name: /^Diffs/ })).toBeVisible();
+      expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeNull();
+    },
+  );
 
   it("leaves a New tab behind when the sidebar's last tab becomes a pane, without the keyboard", async () => {
     const conversationId = "s-app-pane-last-tab";

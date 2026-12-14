@@ -41,7 +41,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
@@ -51,13 +50,8 @@ import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
 import {
   ArchiveRestoreIcon,
   AlertTriangleIcon,
-  BotIcon,
   DownloadIcon,
-  FileDiffIcon,
-  FilesIcon,
-  GitPullRequestIcon,
   KeyRoundIcon,
-  ListChecksIcon,
   Loader2Icon,
   LogOutIcon,
   EyeIcon,
@@ -67,7 +61,6 @@ import {
   MinusIcon,
   PanelRightCloseIcon,
   PanelRightIcon,
-  PinIcon,
   PlusIcon,
   SquareCheckIcon,
   SquareIcon,
@@ -141,14 +134,12 @@ import {
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
-  DEFAULT_WORKSPACE_TAB_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
   NESTED_AGENTS_PLACEMENT_ENTRY,
   UI_FONT_FAMILY_ENTRY,
   UI_FONT_SIZE_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
-  WORKSPACE_TABS_ENTRY,
 } from "@/pages/settings/search/catalog/appearance";
 import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
 import {
@@ -337,15 +328,9 @@ import {
 } from "@/lib/nestedAgentsPlacementPreferences";
 import {
   DEFAULT_WORKSPACE_TAB,
-  defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
-  readDefaultWorkspaceTab,
-  readPinnedWorkspaceTabs,
   resetPinnedWorkspaceTabs,
-  subscribeWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
-  writePinnedWorkspaceTabs,
-  type DefaultWorkspaceTab,
 } from "@/lib/workspaceTabPreferences";
 import { readDefaultBaseBranch, writeDefaultBaseBranch } from "@/lib/baseBranchPreferences";
 import { useAlwaysSteer, writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
@@ -632,30 +617,6 @@ const workspacePanelCards: {
   { value: "collapsed", label: "Collapsed", icon: PanelRightCloseIcon },
 ];
 
-const workspaceTabCards: {
-  value: DefaultWorkspaceTab;
-  label: string;
-  icon: ComponentType<{ className?: string }>;
-}[] = [
-  { value: "files", label: "Files", icon: FilesIcon },
-  { value: "changes", label: "Changes", icon: FileDiffIcon },
-  { value: "github", label: "Pull Requests", icon: GitPullRequestIcon },
-  { value: "subagents", label: "Agents", icon: BotIcon },
-  { value: "tasks", label: "Tasks", icon: ListChecksIcon },
-];
-
-/** Each tab's pin control, named on the Sidebar tabs row. */
-const WORKSPACE_TAB_PIN_PARTS: Record<
-  DefaultWorkspaceTab,
-  "pinFiles" | "pinChanges" | "pinPullRequests" | "pinAgents" | "pinTasks"
-> = {
-  files: "pinFiles",
-  changes: "pinChanges",
-  github: "pinPullRequests",
-  subagents: "pinAgents",
-  tasks: "pinTasks",
-};
-
 /** Inline icon and label for compact settings choices. */
 function iconButtonBody(Icon: ComponentType<{ className?: string }>, label: string) {
   return (
@@ -831,131 +792,6 @@ function WorkspacePanelDefaultControl() {
         </SettingsOwner>
       </ThemeSubsection>
     </SettingsItem>
-  );
-}
-
-/** Pinned pages and the first tab for sessions without a remembered selection. */
-function WorkspaceTabsControl() {
-  const [value, setValue] = useState(() => readDefaultWorkspaceTab());
-  // The tabs sidebar starts with nothing pinned, so Settings shows that layout's default.
-  const layout = useTabsSidebar() ? "tabs" : "classic";
-  const pinnedKey = useSyncExternalStore(subscribeWorkspaceTabPreferences, () =>
-    readPinnedWorkspaceTabs(layout).join(","),
-  );
-  const pinned = defaultWorkspaceTabs.filter((tab) => pinnedKey.split(",").includes(tab));
-  const labelId = settingsLabelId(DEFAULT_WORKSPACE_TAB_ENTRY);
-  const pinnedLabelId = settingsLabelId(WORKSPACE_TABS_ENTRY);
-  const pinnedCards = workspaceTabCards.filter((card) => pinned.includes(card.value));
-  const firstTab = pinnedCards.find((card) => card.value === value) ?? pinnedCards[0];
-  const previewTabs = firstTab
-    ? [firstTab, ...pinnedCards.filter((card) => card !== firstTab)]
-    : [];
-  const choose = useCallback((next: DefaultWorkspaceTab) => {
-    setValue(next);
-    writeDefaultWorkspaceTab(next);
-  }, []);
-  const togglePin = (tab: DefaultWorkspaceTab, checked: boolean) => {
-    const next = defaultWorkspaceTabs.filter((item) =>
-      item === tab ? checked : pinned.includes(item),
-    );
-    writePinnedWorkspaceTabs(next, layout);
-  };
-  return (
-    <div className="flex flex-col gap-4">
-      <SettingsItem entry={WORKSPACE_TABS_ENTRY}>
-        <ThemeSubsection
-          labelId={pinnedLabelId}
-          descriptionId={settingsDescriptionId(WORKSPACE_TABS_ENTRY)}
-          title="Sidebar tabs"
-          helper="Pin the pages you use most. Everything else stays in the + menu."
-        >
-          <div
-            role="img"
-            aria-label={`Sidebar preview: ${previewTabs.length ? `${previewTabs.map((tab) => tab.label).join(", ")} pinned` : "all pages in the + menu"}.`}
-            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2.5"
-          >
-            <span className="text-sm text-muted-foreground">Sidebar preview</span>
-            <div aria-hidden="true" className="flex shrink-0 items-center gap-1">
-              {previewTabs.map(({ value: tab, icon: Icon }) => (
-                <span
-                  key={tab}
-                  className={cn(
-                    "flex size-7 items-center justify-center rounded-md text-muted-foreground",
-                    tab === firstTab?.value && "bg-background text-foreground shadow-xs",
-                  )}
-                >
-                  <Icon className="size-4" />
-                </span>
-              ))}
-              {previewTabs.length > 0 && <span className="mx-1 h-4 w-px bg-border" />}
-              <span className="flex size-7 items-center justify-center text-muted-foreground">
-                <PlusIcon className="size-4" />
-              </span>
-            </div>
-          </div>
-          <div role="group" aria-labelledby={pinnedLabelId} className="divide-y divide-border">
-            {workspaceTabCards.map(({ value: tab, label, icon: Icon }) => {
-              const isPinned = pinned.includes(tab);
-              return (
-                <div key={tab} className="flex items-center gap-3 py-2.5">
-                  <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="flex-1 text-ui">{label}</span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    {...settingsControlProps(WORKSPACE_TABS_ENTRY, WORKSPACE_TAB_PIN_PARTS[tab])}
-                    aria-pressed={isPinned}
-                    title={`${isPinned ? "Unpin" : "Pin"} ${label}`}
-                    onClick={() => togglePin(tab, !isPinned)}
-                    className={cn(
-                      "min-w-24",
-                      isPinned
-                        ? "bg-primary/8 text-primary hover:bg-primary/12"
-                        : "text-muted-foreground",
-                    )}
-                    componentId={`settings.appearance.pin_workspace_${tab}`}
-                  >
-                    <PinIcon
-                      aria-hidden="true"
-                      className={cn("size-3.5", isPinned && "fill-current")}
-                    />
-                    {isPinned ? "Pinned" : "Pin"}
-                  </Button>
-                </div>
-              );
-            })}
-          </div>
-        </ThemeSubsection>
-      </SettingsItem>
-      {firstTab && (
-        <div className="border-t border-border pt-4">
-          <SettingsItem entry={DEFAULT_WORKSPACE_TAB_ENTRY}>
-            <ThemeSubsection
-              labelId={labelId}
-              descriptionId={settingsDescriptionId(DEFAULT_WORKSPACE_TAB_ENTRY)}
-              title="Default Workspace tab"
-              helper="Open this tab first, including in existing chats after reopening or refreshing. Later choices are remembered; file links still open their target."
-            >
-              <SettingsOwner entry={DEFAULT_WORKSPACE_TAB_ENTRY}>
-                <CardRadioGroup<DefaultWorkspaceTab>
-                  compact
-                  labelledBy={labelId}
-                  value={firstTab.value}
-                  onSelect={choose}
-                  className="flex flex-wrap gap-2"
-                  items={pinnedCards.map((card) => ({
-                    value: card.value,
-                    testId: `workspace-tab-default-${card.value}`,
-                    body: iconButtonBody(card.icon, card.label),
-                  }))}
-                />
-              </SettingsOwner>
-            </ThemeSubsection>
-          </SettingsItem>
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -1522,9 +1358,6 @@ function AppearanceSection() {
 
           <SettingsGroup title="Workspace" testId="settings-group-workspace">
             <WorkspacePanelDefaultControl />
-            <div className="mt-4 border-t border-border pt-4">
-              <WorkspaceTabsControl />
-            </div>
           </SettingsGroup>
 
           <SettingsGroup title="Sidebar" testId="settings-group-sidebar">
