@@ -614,8 +614,11 @@ def create_spaces_router(
     drain_until: list[float | None] = [None]
     # Set when a drain has ended but epoch zero is not yet observed; no new drain starts meanwhile.
     drain_completing: list[bool] = [False]
-    # The last attestation seen from the provider (see ``SpaceOwnership.writers_fenced``).
-    attested_seen: list[bool] = [False]
+    # The last attestation seen from the provider (see ``SpaceOwnership.writers_fenced``); None
+    # before the first.
+    attested_seen: list[bool | None] = [None]
+    # Set when attestation comes back: the next request drops everything cached before it.
+    attestation_returned: list[bool] = [False]
     # Acquisition state is owned by the event loop: no lock is shared with a worker thread. Other
     # threads only queue a change and wake the loop (see ``_post``).
     # One generation per acquisition: a catch-up retires only the one it started for.
@@ -668,10 +671,12 @@ def create_spaces_router(
             return 0
         attested = ownership.writers_fenced()
         if attested != attested_seen[0]:
+            withdrawn_before = attested_seen[0] is False
             attested_seen[0] = attested
             if attested:
                 # Attestation that was missing or withdrawn restarts the warm-up, as the flag does.
                 flag_on_since[0] = clock()
+                attestation_returned[0] = withdrawn_before
         if not attested:
             return None
         provided = ownership.cache_epoch()
@@ -727,6 +732,16 @@ def create_spaces_router(
         current = _effective_epoch(enabled)
         if current is None:
             return _uncached_decision(space_id)
+        if attestation_returned[0]:
+            # Unfenced writers may have run while attestation was missing, and the epoch need not
+            # change: nothing cached before it returned is served, whatever the warm-up's length.
+            attestation_returned[0] = False
+            return replace(
+                _uncached_decision(space_id),
+                drop=lambda _space_id: owner_cache.drop_all(),
+                watched=owner_cache,
+                warming=True,
+            )
         if current != owner_cache.epoch_value:
             if current == 0:
                 flag_on_since[0] = None

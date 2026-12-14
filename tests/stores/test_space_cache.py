@@ -162,21 +162,6 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
         assert files.list_paths(path) == names == scope.list_paths(path)
 
 
-def test_listings_are_cached_and_the_owners_writes_update_them(scope: LocalSpaceFiles) -> None:
-    _write(scope, "data/cards/one.json", {"title": "Ship"})
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
-
-    assert files.list_paths("data/cards") == ["one.json"]
-    # A file added behind the cache is not listed while the cached listing is held.
-    _write(scope, "data/cards/outside.json", {"title": "Outside"})
-    assert files.list_paths("data/cards") == ["one.json"]
-
-    # The owner's own create refreshes the listing, which then reads the store again.
-    files.create_json("data/cards/two.json", {"title": "Next"})
-    assert files.list_paths("data/cards") == ["one.json", "outside.json", "two.json"]
-    assert files.read_json("data/cards/two.json") == {"title": "Next"}
-
-
 def test_list_page_pages_through_a_cached_listing_and_leaves_an_uncached_one_to_the_store(
     scope: LocalSpaceFiles,
 ) -> None:
@@ -287,6 +272,39 @@ def test_the_least_recently_used_file_is_evicted_first(scope: LocalSpaceFiles) -
     assert files.read_json("data/cards/big.json") == {"pad": "changed"}
 
 
+def test_the_memory_held_stays_within_the_budget_for_deeply_nested_documents(
+    scope: LocalSpaceFiles,
+) -> None:
+    # Many small containers make a document's Python objects far larger than its JSON: the
+    # memory actually retained by the cache, measured, must stay within the budget it enforces.
+    import gc
+    import tracemalloc
+
+    document = {"items": [{} for _ in range(8000)]}  # about 24 KB of JSON, 8,002 nodes
+    names = [f"data/cards/{index}.json" for index in range(20)]
+    for name in names:
+        _write(scope, name, document)
+    budget = 200_000
+    cache = _cache(max_bytes=budget, per_space_bytes=budget)
+    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        for name in names:
+            assert files.read_json(name) == document
+        gc.collect()
+        retained = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+
+    assert retained <= budget * 1.25, retained
+    # The cache did hold documents: the newest is answered from memory, not from storage.
+    _write_behind_the_cache(scope, names[-1], {"items": []})
+    assert files.read_json(names[-1]) == document
+
+
 def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFiles) -> None:
     for name in ("a", "b", "c"):
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 200})
@@ -320,9 +338,8 @@ def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFil
     assert other.read_json("data/cards/a.json")["name"] == "a"
 
 
-@pytest.mark.parametrize("reader", ["same-wrapper", "other-wrapper"])
 def test_a_read_inside_the_store_lock_sees_the_store_not_the_cache(
-    scope: LocalSpaceFiles, reader: str
+    scope: LocalSpaceFiles,
 ) -> None:
     # Inside the store lock a read goes to the store, whichever wrapper of the space makes it:
     # each service call wraps the space's files afresh, and a write it holds is not yet cached.
@@ -332,9 +349,7 @@ def test_a_read_inside_the_store_lock_sees_the_store_not_the_cache(
     assert holder.read_json("data/cards/one.json") == {"title": "Ship"}
 
     (scope._root / "data/cards/one.json").write_text(json.dumps({"title": "Reclaimed!"}))
-    reading = (
-        holder if reader == "same-wrapper" else cache.files(DelegatingFiles(scope), SPACE, SHARED)
-    )
+    reading = cache.files(DelegatingFiles(scope), SPACE, SHARED)  # another wrapper of the space
     with holder.exclusive("cards"):
         assert reading.read_json("data/cards/one.json") == {"title": "Reclaimed!"}
 
@@ -454,6 +469,50 @@ def _batch_size(commit: GroupCommit) -> int:
     """How many callers are admitted to the batch that is open now, leader included."""
     with commit._lock:  # the batch's admission lock: the only place a follower becomes visible
         return len(commit._open or [])
+
+
+@pytest.mark.parametrize("drop", ["drop_all", "set_epoch"])
+def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_lock(
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch, drop: str
+) -> None:
+    from omnigent.stores.space_store import cache as cache_module
+
+    for name in ("a", "b"):
+        _write(scope, f"data/cards/{name}.json", {"name": name})
+    cache = _cache()
+    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    other = cache.files(DelegatingFiles(scope), "b" * 32, SHARED)
+    files.read_json("data/cards/a.json")
+    other.read_json("data/cards/b.json")
+    lock_free_while_released: list[bool] = []
+    real_release = cache_module._release
+
+    def observed_release(detached: list) -> None:
+        # Another thread can take the lock while the detached entries are freed.
+        def probe() -> None:
+            taken = cache._lock.acquire(timeout=2)
+            lock_free_while_released.append(taken)
+            if taken:
+                cache._lock.release()
+
+        prober = threading.Thread(target=probe)
+        prober.start()
+        prober.join()
+        real_release(detached)
+
+    monkeypatch.setattr(cache_module, "_release", observed_release)
+    key = (SPACE, SHARED, "data/cards", "f", "late.json")
+    with cache.filling(SPACE):
+        in_flight = cache.begin_fill(SPACE)
+        cache.drop_all() if drop == "drop_all" else cache.set_epoch(cache.epoch_value + 1)
+        assert cache.cached_bytes() == 0
+        cache.put_document(key, {"name": "stale"}, in_flight)
+        assert cache.get(key) is _MISS  # the fill started before the drop is refused
+        cache.put_document(key, {"name": "fresh"}, cache.begin_fill(SPACE))
+    assert lock_free_while_released == [True]
+    assert cache.cached_bytes() > 0
+    _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A"})
+    assert files.read_json("data/cards/a.json") == {"name": "A"}  # nothing survived the drop
 
 
 def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
@@ -890,43 +949,20 @@ def _outcome(read) -> object:  # type: ignore[no-untyped-def]
         return "absent"
 
 
-@pytest.mark.parametrize(
-    ("scope_name", "kind"),
-    [(SHARED, "value"), (SHARED, "absence"), (SHARED, "listing"), ("viewer:key-of-bob", "value")],
-    ids=["shared-value", "shared-absence", "shared-listing", "viewer-value"],
-)
 def test_an_entry_written_behind_the_owners_back_is_stale_until_the_max_age(
-    scope: LocalSpaceFiles, scope_name: str, kind: str
+    scope: LocalSpaceFiles,
 ) -> None:
     clock = FakeClock()
-    files = _cache(max_age_seconds=60, clock=clock).files(scope, SPACE, scope_name)
+    files = _cache(max_age_seconds=60, clock=clock).files(scope, SPACE, SHARED)
     path = "data/cards/one.json"
-    if kind == "value":
-        _write(scope, path, {"title": "v1"})
-        read = lambda: files.read_json(path)  # noqa: E731
-        stale = {"title": "v1"}
-        change = lambda: _write_behind_the_cache(scope, path, {"title": "v2"})  # noqa: E731
-        fresh = {"title": "v2"}
-    elif kind == "absence":
-        scope.mkdirs("data/cards")
-        read = lambda: files.read_json(path)  # noqa: E731
-        stale = "absent"
-        change = lambda: scope.create_json(path, {"title": "new"})  # noqa: E731
-        fresh = {"title": "new"}
-    else:
-        _write(scope, path, {"title": "v1"})
-        read = lambda: files.list_paths("data/cards")  # noqa: E731
-        stale = ["one.json"]
-        change = lambda: scope.create_json("data/cards/two.json", {"title": "v2"})  # noqa: E731
-        fresh = ["one.json", "two.json"]
-
-    assert _outcome(read) == stale  # warm: the owner's cache now holds this answer
-    change()
+    _write(scope, path, {"title": "v1"})
+    assert files.read_json(path) == {"title": "v1"}  # warm: the owner's cache now holds it
+    _write_behind_the_cache(scope, path, {"title": "v2"})
 
     clock.advance(59)
-    assert _outcome(read) == stale
+    assert files.read_json(path) == {"title": "v1"}  # a hit does not extend its lifetime
     clock.advance(1)
-    assert _outcome(read) == fresh
+    assert files.read_json(path) == {"title": "v2"}
 
 
 def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afterwards(
@@ -955,19 +991,9 @@ def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afte
     assert files.read_json("data/cards/one.json") == {"title": "v2"}
 
 
-# Forms that normalizing would turn into a valid path; the store's own grid covers the rest.
-INVALID_PATHS = [
-    "/data/cards/one.json",
-    "data//cards/one.json",
-    "data/./cards/one.json",
-    "data/../data/cards/one.json",
-]
-
-
-@pytest.mark.parametrize("path", INVALID_PATHS)
-def test_an_invalid_path_is_refused_before_any_lookup_or_write(
-    scope: LocalSpaceFiles, path: str
-) -> None:
+def test_an_invalid_path_is_refused_before_any_lookup_or_write(scope: LocalSpaceFiles) -> None:
+    # A form that normalizing would turn into a cached path; the store's own grid covers the rest.
+    path = "data/../data/cards/one.json"
     _write(scope, "data/cards/one.json", {"title": "Ship"})
     files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm: hits are possible

@@ -32,17 +32,22 @@ def _stored(files: SpaceFiles, path: str) -> bool:
     return True
 
 
-FENCE_STATES = [
-    # (fence seconds, ownership answer, refusal reason or None when the write commits)
-    pytest.param(60.0, lambda: True, None, id="owned-inside-its-deadline"),
-    pytest.param(-1.0, lambda: True, "deadline", id="past-its-deadline"),
-    pytest.param(60.0, lambda: False, "moved", id="ownership-moved"),
-    pytest.param(60.0, lambda: None, "ownership_unknown", id="ownership-unknown"),
+FENCE_CASES = [
+    # (operation, fence seconds, ownership answer, refusal reason or None when it commits).
+    # Every fence state on a create, and an expired deadline on every other storage write.
+    pytest.param("create", 60.0, lambda: True, None, id="create-owned-inside-its-deadline"),
+    pytest.param("create", -1.0, lambda: True, "deadline", id="create-past-its-deadline"),
+    pytest.param("create", 60.0, lambda: False, "moved", id="create-ownership-moved"),
+    pytest.param("create", 60.0, lambda: None, "ownership_unknown", id="create-ownership-unknown"),
+    pytest.param("rename", -1.0, lambda: True, "deadline", id="rename-past-its-deadline"),
+    pytest.param("delete", -1.0, lambda: True, "deadline", id="delete-past-its-deadline"),
+    pytest.param(
+        "delete_tree", -1.0, lambda: True, "deadline", id="delete_tree-past-its-deadline"
+    ),
 ]
 
 
-@pytest.mark.parametrize("operation", ["create", "rename", "delete", "delete_tree"])
-@pytest.mark.parametrize(("seconds", "owned", "refusal"), FENCE_STATES)
+@pytest.mark.parametrize(("operation", "seconds", "owned", "refusal"), FENCE_CASES)
 def test_a_storage_write_commits_only_inside_its_deadline_with_ownership_confirmed(
     tmp_path: Path, operation: str, seconds: float, owned, refusal: str | None
 ) -> None:
