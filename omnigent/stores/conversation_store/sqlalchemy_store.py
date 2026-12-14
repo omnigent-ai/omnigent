@@ -2343,6 +2343,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         many of them are archived; ``archived`` and the label probe (on the
         ``conversation_labels`` primary key) apply to the window's rows only.
 
+        Windows follow the index, which breaks creation-time ties by id. SQLite's
+        listing breaks them by insertion order, which no index serves, so there a
+        window's matches are put in listing order afterwards. Only matches created
+        in the same second that fall in different windows can come in another
+        order than the listing's.
+
         :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
         :param label_values: Accepted values per label key; keys with no values
             are ignored.
@@ -2361,7 +2367,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversation.id,
                 SqlConversation.archived,
                 SqlConversation.created_at,
-                self._tiebreaker_col.label("tiebreaker"),
+                self._tiebreaker_col.label("listing_tiebreaker"),
             ).where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.parent_conversation_id == parent_conversation_id,
@@ -2373,17 +2379,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                     after,
                     SqlConversation.created_at,
                     True,
-                    tiebreaker_col=self._tiebreaker_col,
+                    tiebreaker_col=cast(ColumnElement[Any], SqlConversation.id),
                     forward=True,
                 )
             # A derived table, since MySQL rejects LIMIT inside IN (subquery).
             window = (
-                window_stmt.order_by(desc(SqlConversation.created_at), desc(self._tiebreaker_col))
+                window_stmt.order_by(desc(SqlConversation.created_at), desc(SqlConversation.id))
                 .limit(_CHILD_LABEL_WINDOW + 1)
                 .subquery("child_window")
             )
-            # MySQL collations usually ignore case and trailing spaces. The key stays
-            # a plain comparison so the probe seeks the primary key.
+            # MySQL collations usually ignore case and trailing spaces. The plain key
+            # comparison stays beside the exact one so the probe seeks the primary key.
             exact: Callable[[Any], Any] = (
                 _mysql_byte_exact
                 if self._conv_engine.dialect.name == "mysql"
@@ -2398,6 +2404,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         *(
                             and_(
                                 SqlConversationLabel.key == key,
+                                exact(SqlConversationLabel.key) == exact(literal(key)),
                                 exact(SqlConversationLabel.value).in_(
                                     [exact(literal(value)) for value in values]
                                 ),
@@ -2412,15 +2419,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 select(
                     window.c.id,
                     case((and_(window.c.archived.is_(False), label_match), 1), else_=0),
-                ).order_by(desc(window.c.created_at), desc(window.c.tiebreaker))
+                    window.c.created_at,
+                    window.c.listing_tiebreaker,
+                ).order_by(desc(window.c.created_at), desc(window.c.id))
             ).all()
         has_more = len(rows) > _CHILD_LABEL_WINDOW
         rows = rows[:_CHILD_LABEL_WINDOW]
-        return (
-            [child_id for child_id, matched in rows if matched],
-            rows[-1][0] if rows else None,
-            has_more,
-        )
+        matches = sorted((row for row in rows if row[1]), key=lambda row: row[2:], reverse=True)
+        return [row[0] for row in matches], rows[-1][0] if rows else None, has_more
 
     def list_project_conversation_ids_page(
         self,

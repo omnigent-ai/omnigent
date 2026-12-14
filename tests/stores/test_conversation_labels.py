@@ -694,6 +694,8 @@ def _label_lookup_parent(
     add_child("other-case", {"native.id": "abc"})
     add_child("exact-space", {"native.id": "trail"})
     add_child("other-space", {"native.id": "trail "})
+    add_child("other-key-case", {"NATIVE.ID": "keyed"})
+    add_child("other-key-space", {"native.id ": "keyed"})
     add_child("elsewhere", {"native.id": "shared", "native.call": "call-3"}, other_parent.id)
     for name, value in (("archived-0", "shared"), ("archived-1", "only"), ("archived-2", "x")):
         add_child(name, {"native.id": value})
@@ -729,8 +731,18 @@ def _every_match(
         ({"native.id": [], "native.call": ["call-2"]}, ["agent-2"]),
         ({"native.id": ["AbC"]}, ["exact-case"]),
         ({"native.id": ["trail"]}, ["exact-space"]),
+        ({"native.id": ["keyed"]}, []),
     ],
-    ids=["duplicates", "archived", "miss", "two-keys", "empty-key", "case", "trailing-space"],
+    ids=[
+        "duplicates",
+        "archived",
+        "miss",
+        "two-keys",
+        "empty-key",
+        "case",
+        "trailing-space",
+        "key-case-and-space",
+    ],
 )
 def test_sub_agent_label_pages_match_the_child_listing(
     conversation_store: SqlAlchemyConversationStore,
@@ -777,8 +789,8 @@ def test_sub_agent_label_page_examines_one_window_whatever_it_matches(
 
     assert (first.data, first.last_id, first.has_more) == ([], ids["archived-0"], True)
     assert len([s for s in statements if s.startswith("SELECT")]) == 1
-    # The second window holds other-space, exact-space and other-case: no match either.
-    assert (second.data, second.last_id, second.has_more) == ([], ids["other-case"], True)
+    # The second window holds other-key-space, other-key-case and other-space: no match either.
+    assert (second.data, second.last_id, second.has_more) == ([], ids["other-space"], True)
     assert conversation_store.find_sub_agent_children_by_label_page(parent_id, {}) == PagedList()
 
 
@@ -819,3 +831,49 @@ def test_sub_agent_label_page_keeps_a_subclass_on_its_own_listing(db_uri: str) -
         OptsIn: ["hidden", "shown"],
         InheritsTheOptIn: ["shown"],
     }
+
+
+def test_sub_agent_label_windows_follow_the_index_through_equal_creation_times(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Children created in one second are windowed in index order, without sorting them."""
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: 1_000
+    )
+    parent = conversation_store.create_conversation()
+    children = [
+        conversation_store.create_conversation(
+            kind="sub_agent", title=f"c{i}", parent_conversation_id=parent.id, labels={"k": "v"}
+        )
+        for i in range(8)
+    ]
+    monkeypatch.setattr(_WINDOW, 3)
+    engine = conversation_store._conv_engine
+    windows: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "child_window" in statement:
+            windows.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        direct = _every_match(
+            conversation_store.find_sub_agent_children_by_label_page, parent.id, {"k": ["v"]}
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    # Every tied child is found exactly once, a window at a time.
+    assert sorted(child.id for child in direct) == sorted(child.id for child in children)
+    assert len(windows) == 3
+    if engine.dialect.name == "sqlite":
+        for statement, parameters in windows:
+            with engine.connect() as conn:
+                plan = [
+                    row[3]
+                    for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+                ]
+            assert any("idx_conversations_parent" in step for step in plan), plan
+            # A temp b-tree would mean reading and sorting the whole tied group.
+            assert not any("TEMP B-TREE" in step for step in plan), plan
