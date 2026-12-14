@@ -283,8 +283,12 @@ from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
+    BULK_UPDATE_SESSIONS_MAX_ITEMS,
     AutomaticSessionRenameRequest,
     AutomaticSessionRenameResponse,
+    BulkUpdateSessionItem,
+    BulkUpdateSessionsRequest,
+    BulkUpdateSessionsResponse,
     CreatedSessionResponse,
     PaginatedList,
     ProjectSessionCreateRequest,
@@ -320,6 +324,7 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import drop_disallowed_continuation_grants
+from omnigent.server.session_write_order import enqueue_session_writes
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -4632,13 +4637,107 @@ def register_core_routes(
         :raises OmnigentError: 400 if the runner is not
             registered; 404 if no session exists.
         """
-        # A live effort/model change must read the settings its predecessor confirmed
-        # or restored; otherwise a refusal can restore a value Codex never applied.
-        if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:
-            live_change = _live_settings_change(session_id)
-            async with live_change.lock:
-                return await _update_session(request, session_id, body, include_usage, live_change)
-        return await _update_session(request, session_id, body, include_usage)
+        # Take the session's write place before any await, so a later write to it
+        # (single or bulk) cannot commit first.
+        ticket = enqueue_session_writes([normalize_uuid(session_id) or session_id])
+        try:
+            await ticket.wait()
+            # A live effort/model change must read the settings its predecessor confirmed
+            # or restored; otherwise a refusal can restore a value Codex never applied.
+            if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:
+                live_change = _live_settings_change(session_id)
+                async with live_change.lock:
+                    return await _update_session(
+                        request, session_id, body, include_usage, live_change
+                    )
+            return await _update_session(request, session_id, body, include_usage)
+        finally:
+            ticket.release()
+
+    async def _bulk_update_session_one(
+        request: Request, item: BulkUpdateSessionItem
+    ) -> dict[str, Any]:
+        """Run one bulk item through the single PATCH's write path and report its outcome."""
+        fields = {key: getattr(item, key) for key in item.model_fields_set if key != "session_id"}
+        try:
+            await _write_session_update(request, item.session_id, UpdateSessionRequest(**fields))
+        except OmnigentError as exc:
+            return {
+                "session_id": item.session_id,
+                "status": exc.http_status,
+                "error": {"code": exc.code, "message": str(exc)},
+            }
+        except Exception:
+            _logger.exception("Bulk session update failed for %s", item.session_id)
+            return {
+                "session_id": item.session_id,
+                "status": 500,
+                "error": {"code": ErrorCode.INTERNAL_ERROR, "message": "Internal error"},
+            }
+        return {"session_id": item.session_id, "status": 200}
+
+    @router.post(
+        "/sessions/bulk-update",
+        response_model=None,
+        responses={200: {"model": BulkUpdateSessionsResponse}},
+    )
+    async def bulk_update_sessions(
+        request: Request,
+        body: BulkUpdateSessionsRequest,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Apply the same session PATCH to up to 100 sessions in one request.
+
+        Each item runs through the single PATCH's decide-and-write path, so access
+        decisions, guards, writes, deferred stops and events match a single PATCH on that
+        session. Items are processed in request order, each committing on its own. An
+        item's failure is reported on that item and does not stop the others.
+
+        The bulk route has no cross-item transaction and no cross-replica ordering. It
+        holds each session's place in the in-process write queue for the whole request.
+
+        :returns: One result per item, in request order. A success carries the committed
+            row's ``updated_at``, ``archived`` and ``project_id``. A failure carries the
+            status and error the single PATCH would have returned.
+        :raises OmnigentError: 400 for the whole request if it has more than
+            :data:`BULK_UPDATE_SESSIONS_MAX_ITEMS` items or repeats a session id.
+        """
+        if len(body.items) > BULK_UPDATE_SESSIONS_MAX_ITEMS:
+            raise OmnigentError(
+                f"bulk-update accepts at most {BULK_UPDATE_SESSIONS_MAX_ITEMS} items",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        keys = [normalize_uuid(item.session_id) or item.session_id for item in body.items]
+        if len(set(keys)) != len(keys):
+            raise OmnigentError(
+                "bulk-update lists a session more than once", code=ErrorCode.INVALID_INPUT
+            )
+        ticket = enqueue_session_writes(keys)
+        try:
+            await ticket.wait()
+            results = []
+            for item in body.items:
+                results.append(await _bulk_update_session_one(request, item))
+            committed = await asyncio.to_thread(
+                conversation_store.get_conversations,
+                [item.session_id for item in body.items],
+            )
+        finally:
+            ticket.release()
+        for result in results:
+            if result["status"] != 200:
+                continue
+            row = committed.get(result["session_id"])
+            if row is None:
+                result.update(
+                    status=404, error={"code": ErrorCode.NOT_FOUND, "message": "Session not found"}
+                )
+                continue
+            result.update(
+                updated_at=row.updated_at,
+                archived=row.archived,
+                project_id=row.project_id,
+            )
+        return {"results": results}
 
     async def _set_session_archived(
         request: Request,
@@ -4744,7 +4843,81 @@ def register_core_routes(
         suppress_recovery_turn: bool = False,
         acting_user_id: str | None = None,
     ) -> SessionResponse:
-        """Apply the PATCH that :func:`update_session` documents."""
+        """Apply the PATCH that :func:`update_session` documents, then build its snapshot."""
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
+        inherited_only = await _write_session_update(
+            request,
+            session_id,
+            body,
+            live_change,
+            suppress_recovery_turn=suppress_recovery_turn,
+            acting_user_id=acting_user_id,
+        )
+        if inherited_only:
+            # A runner confirmed inherited placement, so nothing was written.
+            access = await _require_access_and_level(
+                user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            )
+            snapshot = await _get_session_snapshot(
+                conversation_store,
+                session_id,
+                access.level,
+                agent_store,
+                agent_cache,
+                conversation=access.conversation,
+                liveness_lookup=liveness_lookup,
+                include_items=False,
+                include_live_status=False,
+                include_usage=include_usage,
+                runner_exit_reports=runner_exit_reports,
+                viewer_id=user_id,
+                request=request,
+            )
+            snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
+            return snapshot
+        # The writes are done, so the closing check and the snapshot read the committed row.
+        access = await _require_access_and_level(
+            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+        )
+        # PATCH callers consume only the snapshot's scalar fields (clients
+        # hydrate transcripts via GET /sessions/{id}/items), so skip the
+        # items read — it dominated this response's size and build time.
+        snapshot = await _get_session_snapshot(
+            conversation_store,
+            session_id,
+            access.level,
+            agent_store,
+            agent_cache,
+            conversation=access.conversation,
+            liveness_lookup=liveness_lookup,
+            include_items=False,
+            include_usage=include_usage,
+            runner_exit_reports=runner_exit_reports,
+            viewer_id=user_id,
+            request=request,
+        )
+        snapshot.side_chat_allowed = await side_chat_allowed(
+            user_id, session_id, access.conversation
+        )
+        return snapshot
+
+    async def _write_session_update(
+        request: Request,
+        session_id: str,
+        body: UpdateSessionRequest,
+        live_change: _LiveSettingsChange | None = None,
+        *,
+        suppress_recovery_turn: bool = False,
+        acting_user_id: str | None = None,
+    ) -> bool:
+        """Decide and write one session PATCH: every check, guard, write, stop and event.
+
+        This is the whole decide-and-write path of the single PATCH, moved here unchanged so
+        the bulk route can call it once per id with identical results. It returns ``True``
+        when a runner confirmed inherited placement and nothing was written, so the caller
+        reads the snapshot without writing. Otherwise it returns ``False`` after the writes
+        commit and the caller builds the response snapshot.
+        """
         began = live_change.position() if live_change is not None else 0
         user_id = acting_user_id or _get_user_id(request, auth_provider)
         if body.delete_worktree and body.archived is not True:
@@ -5156,26 +5329,7 @@ def register_core_routes(
                     "The session's runner changed. Reload and try again.", code=ErrorCode.CONFLICT
                 )
             # A runner confirms inherited placement; it never writes or initializes it.
-            access = await _require_access_and_level(
-                user_id, session_id, LEVEL_READ, permission_store, conversation_store
-            )
-            snapshot = await _get_session_snapshot(
-                conversation_store,
-                session_id,
-                access.level,
-                agent_store,
-                agent_cache,
-                conversation=access.conversation,
-                liveness_lookup=liveness_lookup,
-                include_items=False,
-                include_live_status=False,
-                include_usage=include_usage,
-                runner_exit_reports=runner_exit_reports,
-                viewer_id=user_id,
-                request=request,
-            )
-            snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
-            return snapshot
+            return True
         # Last check before the first write, so the validations above reject first.
         role_checked_family = (
             await _refuse_role_project_move(
@@ -5994,30 +6148,7 @@ def register_core_routes(
                     str(exc),
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        # PATCH callers consume only the snapshot's scalar fields (clients
-        # hydrate transcripts via GET /sessions/{id}/items), so skip the
-        # items read — it dominated this response's size and build time.
-        snapshot = await _get_session_snapshot(
-            conversation_store,
-            session_id,
-            access.level,
-            agent_store,
-            agent_cache,
-            conversation=access.conversation,
-            liveness_lookup=liveness_lookup,
-            include_items=False,
-            include_usage=include_usage,
-            runner_exit_reports=runner_exit_reports,
-            viewer_id=user_id,
-            request=request,
-        )
-        snapshot.side_chat_allowed = await side_chat_allowed(
-            user_id, session_id, access.conversation
-        )
-        return snapshot
+        return False
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────
 

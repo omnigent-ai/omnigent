@@ -2880,6 +2880,76 @@ class UpdateSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+BULK_UPDATE_SESSIONS_MAX_ITEMS = 100
+"""Most items one ``POST /v1/sessions/bulk-update`` request may carry."""
+
+
+class BulkUpdateSessionItem(BaseModel):
+    """
+    One session's update inside ``POST /v1/sessions/bulk-update``.
+
+    A strict subset of :class:`UpdateSessionRequest`, validated by the same rules. A field
+    that is present in the item is present in the update it becomes, so ``project_id``
+    omitted leaves membership unchanged, as on the single PATCH.
+
+    :param session_id: Session to update, e.g. ``"conv_abc123"``.
+    :param archived: ``True`` archives, ``False`` unarchives, ``None`` leaves unchanged.
+    :param delete_worktree: With ``archived=True``, also remove the session's worktree.
+        Without it the item is a 400.
+    :param project_id: File into a project (``""`` unfiles). Omitting it leaves membership
+        unchanged.
+    """
+
+    session_id: str
+    archived: bool | None = None
+    delete_worktree: bool = False
+    project_id: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+
+class BulkUpdateSessionsRequest(BaseModel):
+    """
+    Request body for ``POST /v1/sessions/bulk-update``.
+
+    :param items: One item per session, at most ``BULK_UPDATE_SESSIONS_MAX_ITEMS``. A
+        session id may appear once.
+    """
+
+    items: list[BulkUpdateSessionItem]
+    model_config = ConfigDict(extra="forbid")
+
+
+class BulkUpdateSessionResult(BaseModel):
+    """
+    One item's outcome in a bulk update, in request order.
+
+    :param session_id: The item's session id, as sent.
+    :param status: 200 on success. On failure, the status the single PATCH would return
+        for this session: 400, 403, 404 or 409, or another status for another error.
+    :param error: ``{"code", "message"}`` on failure, absent on success.
+    :param updated_at: Committed ``updated_at`` on success.
+    :param archived: Committed archived state on success.
+    :param project_id: Committed project id on success.
+    """
+
+    session_id: str
+    status: int
+    error: dict[str, str] | None = None
+    updated_at: int | None = None
+    archived: bool | None = None
+    project_id: str | None = None
+
+
+class BulkUpdateSessionsResponse(BaseModel):
+    """
+    Response body for ``POST /v1/sessions/bulk-update``: one result per item, in request order.
+
+    :param results: The per-item outcomes.
+    """
+
+    results: list[BulkUpdateSessionResult]
+
+
 class AutomaticSessionRenameRequest(BaseModel):
     """Proposed title for a framework or agent-initiated rename."""
 
