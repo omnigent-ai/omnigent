@@ -16,7 +16,7 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
@@ -11326,6 +11326,7 @@ async def _relay_runner_stream_once(
     # default (5s); ``write``/``pool`` are not rate-limiting here.
     _relay_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
     heartbeat_seen = False
+    text_chunks: AsyncGenerator[str, None] | None = None
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
         # status edges and input-only failures are handled below; an older runner
@@ -11348,7 +11349,8 @@ async def _relay_runner_stream_once(
                 ),
             )
             buffer = ""
-            async for chunk in resp.aiter_text():
+            text_chunks = cast(AsyncGenerator[str, None], resp.aiter_text())
+            async for chunk in text_chunks:
                 buffer += chunk
                 while "\n\n" in buffer:
                     frame, _, buffer = buffer.partition("\n\n")
@@ -12190,6 +12192,10 @@ async def _relay_runner_stream_once(
     except asyncio.CancelledError:
         raise
     finally:
+        # A ``[DONE]`` return leaves the httpx text generator suspended; asyncio
+        # would then finalize it from a background aclose task.
+        if text_chunks is not None:
+            await text_chunks.aclose()
         _logger.info(
             "Relay: task exiting for session=%s",
             session_id,

@@ -103,7 +103,9 @@ class _HeartbeatStreamResponse:
 
 
 @pytest.mark.asyncio
-async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
+async def test_runner_relay_ready_waits_for_runner_heartbeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """
     Omnigent relay readiness is set only after the runner stream heartbeat.
 
@@ -115,6 +117,18 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
     """
     from omnigent.server.routes import sessions as sessions_module
 
+    closed: list[bool] = []
+    original_aiter_text = httpx.Response.aiter_text
+
+    async def tracked_aiter_text(response, chunk_size=None):
+        try:
+            async for chunk in original_aiter_text(response, chunk_size):
+                yield chunk
+        finally:
+            closed.append(True)
+
+    # Observe the actual HTTP text generator while the real relay consumes it.
+    monkeypatch.setattr(httpx.Response, "aiter_text", tracked_aiter_text)
     sessions_module._runner_relay_tasks.clear()
     release = asyncio.Event()
     requests: list[httpx.Request] = []
@@ -167,6 +181,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
                 )
                 if handle is not None:
                     await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
+                    assert closed == [True]
                 sessions_module._runner_relay_tasks.clear()
 
     ready_row = next(row for row in rows if row["event_name"] == "runner_stream_ready")
