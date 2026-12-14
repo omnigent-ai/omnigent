@@ -253,13 +253,13 @@ class _OwnerDecision:
     # Ownership is unknown: reads go uncached, and writes are refused until it is known again.
     unknown: bool = False
     # For an uncached request: counts it until the release it returns is awaited.
-    track: Callable[[str], Callable[[], Awaitable[None]]] | None = None
+    track: Callable[[str], Callable[..., Awaitable[None]]] | None = None
     # The space was just acquired and is inside its grace period: served uncached.
     warming: bool = False
     # The grace period is over: the space's cache is reset and caught up before this request.
     catch_up: Callable[[str], Awaitable[bool]] | None = None
     # With catch_up: the tracker a request uses if the catch-up finds ownership has moved.
-    fallback_track: Callable[[str], Callable[[], Awaitable[None]]] | None = None
+    fallback_track: Callable[[str], Callable[..., Awaitable[None]]] | None = None
     # With catch_up: re-admits a request under the acquisition now held, as (generation, stamp);
     # the generation is None once the space is lost.
     fallback_generation: Callable[[str], tuple[int | None, int]] | None = None
@@ -332,6 +332,7 @@ class _SpaceRoute(APIRoute):
                             track=decision.fallback_track,
                             catch_up=None,
                         )
+                        _reserve(request, decision.track, space_id)
                 if decision.drop is not None and space_id is not None:
                     # Off the loop: the drop waits for the cache lock, which workers hold.
                     await asyncio.to_thread(decision.drop, space_id)
@@ -344,17 +345,13 @@ class _SpaceRoute(APIRoute):
                     )
                 request.state.space_owner_cache = cache_for_request
                 request.state.space_owner_unknown = decision.unknown
-                # An RPC's method is in its body, so its handler starts write tracking itself.
-                track = decision.track if space_id is not None else None
-                request.state.space_track = track
-                if track is not None and space_id is not None and _may_commit(request):
-                    request.state.space_release = track(space_id)
                 try:
                     response = await original(request)
                 finally:
                     # One shielded task: it waits for the worker, drops what the request may have
                     # left, and releases its count. Repeated cancellation cannot skip any of these.
                     release = getattr(request.state, "space_release", None)
+                    request.state.space_release = None  # handed to the finish below
                     work = getattr(request.state, "space_work", None)
                     admission = getattr(request.state, "space_admission", None)
                     request.state.space_admission = None  # handed to the finish below
@@ -385,11 +382,18 @@ class _SpaceRoute(APIRoute):
                     )
                 )
             finally:
-                # Refused or cancelled before the handler ran: no worker was started.
+                # Refused or cancelled before the handler ran: no worker was started, and what
+                # the admission reserved is released here.
+                release = getattr(request.state, "space_release", None)
                 admission = getattr(request.state, "space_admission", None)
-                if admission is not None:
-                    request.state.space_admission = None
-                    admission()
+                request.state.space_release = None
+                request.state.space_admission = None
+                try:
+                    if release is not None:
+                        await asyncio.shield(asyncio.ensure_future(release()))
+                finally:
+                    if admission is not None:
+                        admission()
             response.headers.update(_NO_STORE)
             return response
 
@@ -403,10 +407,27 @@ _WRITE_RPC_METHODS: frozenset[str] = frozenset(
 
 
 def _may_commit(request: Request) -> bool:
-    """Whether a routed request may write space storage, so it must hold the cache's barrier."""
+    """Whether a routed request may write space storage before its handler classifies it."""
     if request.method in {"GET", "HEAD"}:
         return False
     return not request.url.path.endswith(("/rpc", "/frame-errors"))
+
+
+def _may_write(request: Request) -> bool:
+    """Whether a routed request may write space storage, so it must hold the cache's barrier
+    from its admission: an RPC may, until its method shows it does not."""
+    if request.method in {"GET", "HEAD"}:
+        return False
+    return not request.url.path.endswith("/frame-errors")
+
+
+def _reserve(request: Request, track: Callable[[str], Any] | None, space_id: str | None) -> None:
+    """Count an uncached request that may write, in the step that admits it: no request
+    admitted after it, even while it awaits, is served or filled from the cache."""
+    if track is None or space_id is None or not _may_write(request):
+        return
+    if getattr(request.state, "space_release", None) is None:
+        request.state.space_release = track(space_id)
 
 
 async def _finish_request(
@@ -667,10 +688,11 @@ def create_spaces_router(
         what the request may have replaced, and cached serving may resume."""
         uncached_requests[space_id] = uncached_requests.get(space_id, 0) + 1
 
-        async def release() -> None:
+        async def release(dropping: bool = True) -> None:
+            """*dropping* False gives back the count of a request that wrote nothing."""
             try:
                 # Nothing to drop is the common case: no executor hop for it.
-                if owner_cache.holds_or_filling(space_id):
+                if dropping and owner_cache.holds_or_filling(space_id):
                     await asyncio.to_thread(owner_cache.drop_space, space_id)
             finally:
                 _uncount(space_id)
@@ -880,9 +902,11 @@ def create_spaces_router(
             if request.state.write_fenced and is_space_id(space_id):
                 request.state.space_admission = _admitted(space_id)
         # Counted even with the feature off: a write still running when the feature turns on must
-        # bar cached serving until it ends. The count is an in-memory dictionary entry.
+        # bar cached serving until it ends. The count is an in-memory dictionary entry, taken
+        # here, in the step that admits the request, before it awaits anything.
         if decision.cache is None and decision.routing_key is None and space_id:
-            return replace(decision, track=_track_uncached)
+            decision = replace(decision, track=_track_uncached)
+            _reserve(request, decision.track, space_id)
         return decision
 
     def _bind_loop() -> None:
@@ -1060,7 +1084,11 @@ def create_spaces_router(
 
     async def run(request: Request, operation: Callable[[SpaceService], Any]) -> Any:
         user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        cache: SpaceCache | None = getattr(request.state, "space_owner_cache", None)
+        # The one space the request was admitted for: its cache and fence are that space's.
+        app_id = request.path_params.get("app_id")
+        cache: SpaceCache | None = (
+            getattr(request.state, "space_owner_cache", None) if app_id is not None else None
+        )
 
         def call() -> Any:
             viewer = _viewer(user_id)
@@ -1084,11 +1112,11 @@ def create_spaces_router(
                 cache=cache,
                 on_repair=owner_cache.drop_space,
                 on_gone=owner_cache.drop_space,
+                cached_space=app_id,
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.
                 return operation(service)
-            app_id = request.path_params.get("app_id")
             admitted_at = getattr(request.state, "admitted_at", None)
             admitted_generation = getattr(request.state, "admitted_generation", None)
             admitted_stamp = getattr(request.state, "admitted_stamp", 0)
@@ -1109,6 +1137,7 @@ def create_spaces_router(
                     write_deadline_seconds,
                     still_owned if app_id is not None else None,
                     admitted_at=admitted_at,
+                    space_id=app_id,
                 ):
                     return operation(service)
             except WriteDeadlineExceeded as error:
@@ -1588,8 +1617,13 @@ def create_spaces_router(
         }:
             raise _ownership_unknown()
         params = body.get("params", {})
-        if method in _WRITE_RPC_METHODS and request.state.space_track is not None:
-            request.state.space_release = request.state.space_track(app_id)
+        if method not in _WRITE_RPC_METHODS:
+            # A read: the barrier it was admitted with, before its method was known, goes back
+            # now, with nothing to drop.
+            reservation = getattr(request.state, "space_release", None)
+            if reservation is not None:
+                request.state.space_release = None
+                await reservation(dropping=False)
         try:
             result = await run(
                 request,

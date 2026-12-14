@@ -1113,10 +1113,25 @@ async def test_a_grace_period_is_measured_from_the_notification_not_the_next_req
     assert cached.json()["result"]["value"] == {"title": "v1"}
 
 
-async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
+async def test_an_uncached_rpc_bars_cached_serving_only_until_its_body_shows_a_read(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # An RPC's method is in its body, so one admitted uncached holds the write barrier until
+    # its body arrives: before that it could still be a write. Once it shows a read, the barrier
+    # goes back and cached serving resumes, while that read is still running.
     offset = _shifted_clock(monkeypatch, process_wide=True)
+    real_open = io.open
+    hold = {"armed": False}
+    reading, finish_reading = threading.Event(), threading.Event()
+
+    def held_store_read(file: Any, *args: Any, **keywords: Any) -> Any:
+        if hold["armed"] and "/data/cards/" in str(file):
+            hold["armed"] = False
+            reading.set()
+            finish_reading.wait(10)
+        return real_open(file, *args, **keywords)
+
+    monkeypatch.setattr(io, "open", held_store_read)
     gate = asyncio.Event()
     owner = _Ownership(True)
     owner_app = _app(
@@ -1150,28 +1165,49 @@ async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
             )
         )
         await held.entered.wait()  # admitted, and waiting for its body
-        offset[0] += 46  # the grace period is over; the read in flight is still running
-        # Cached serving is not barred by that read: this read fills the owner's cache with v1.
-        await owned.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
-        await other.post(
-            base,
-            json=_rpc(
-                space,
-                "replace",
-                id=record["id"],
-                if_version=record["version"],
-                value={"title": "v2"},
-                operation_id="r2",
-            ),
-            headers=_as(ALICE),
-        )
-        cached = await owned.post(
-            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-        )
+        offset[0] += 46  # the grace period is over; the RPC in flight is still unclassified
+
+        async def get() -> dict:
+            read = await owned.post(
+                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+            )
+            return read.json()["result"]["value"]
+
+        async def written_elsewhere(title: str, version: str, operation: str) -> str:
+            replaced = await other.post(
+                base,
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version=version,
+                    value={"title": title},
+                    operation_id=operation,
+                ),
+                headers=_as(ALICE),
+            )
+            return replaced.json()["result"]["version"]
+
+        # Barred: a write behind the owner's back is read from the store.
+        await get()
+        v2 = await written_elsewhere("v2", record["version"], "r2")
+        while_barred = await get()
+        # Its body arrives and shows a read, which is then held at its store read.
+        hold["armed"] = True
         gate.set()
+        assert await asyncio.to_thread(reading.wait, 10)
+        try:
+            # Cached serving has resumed: a later write behind the owner's back is not seen
+            # until the owner's cache entry is dropped or expires.
+            await get()  # fills the cache with v2
+            await written_elsewhere("v3", v2, "r3")
+            cached = await get()
+        finally:
+            finish_reading.set()
         assert (await slow_read).status_code == 200
 
-    assert cached.json()["result"]["value"] == {"title": "v1"}
+    assert while_barred == {"title": "v2"}
+    assert cached == {"title": "v2"}
 
 
 async def test_a_warm_list_and_get_read_no_setup_or_data_files(
@@ -1576,6 +1612,91 @@ async def test_a_replica_that_never_saw_the_off_period_drops_its_cache_at_the_ne
 
     assert cached.json()["result"]["value"] == {"title": "v1"}
     assert fetched.json()["result"]["value"] == {"title": "v2"}
+
+
+async def test_a_request_for_one_space_reads_and_repairs_no_other_owner_s_space(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Replica A owns S and replica B owns T. A request A admits for S lists the session's spaces,
+    # T among them: A reads T from the store each time, so T's owner's rename is seen at once,
+    # and a repair T's settings need is left to T's owner rather than made under S's fence.
+    class _OwnsSome(_Ownership):
+        def __init__(self) -> None:
+            super().__init__(True)
+            self.owned: set[str] | None = None  # every space until the test assigns them
+
+        def owns(self, space_id: str) -> bool | None:
+            self.asked.append(space_id)
+            return self.owned is None or space_id in self.owned
+
+    real_replace, real_link = os.replace, os.link
+    failing = {"on": False}
+    written: list[str] = []
+
+    def replace(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+        if failing["on"] and os.fspath(target).endswith("/space.json"):
+            failing["on"] = False
+            raise OSError("synthetic failure writing the metadata")
+        written.append(os.fspath(target))
+        real_replace(source, target, *args, **keywords)
+
+    def link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+        written.append(os.fspath(target))
+        real_link(source, target, *args, **keywords)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "link", link)
+    a_owner, b_owner = _OwnsSome(), _OwnsSome()
+    app_a = _app(stores, tmp_path / "a", features="spaces,space_owner_cache", ownership=a_owner)
+    app_b = _app(stores, tmp_path / "b", features="spaces,space_owner_cache", ownership=b_owner)
+    session = spaces_routes_tests._own_session(stores, ALICE)
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_a), base_url="http://test") as a,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_b), base_url="http://test") as b,
+    ):
+        s_space, t_space = await _published(a), await _published(b)
+        a_owner.owned, b_owner.owned = {s_space["id"]}, {t_space["id"]}
+        link_t = await b.put(
+            f"/v1/spaces/{t_space['id']}/sessions/{session}",
+            json={"linked": True},
+            headers=_as(ALICE),
+        )
+        assert link_t.status_code == 200, link_t.text
+
+        async def names_through_s() -> dict[str, str]:
+            listed = await a.put(
+                f"/v1/spaces/{s_space['id']}/sessions/{session}",
+                json={"linked": True},
+                headers=_as(ALICE),
+            )
+            assert listed.status_code == 200, listed.text
+            return {item["id"]: item["name"] for item in listed.json()["items"]}
+
+        await names_through_s()  # a replica that cached T would now hold its name
+        renamed = await b.patch(
+            f"/v1/spaces/{t_space['id']}",
+            json={"name": "Renamed by T's owner"},
+            headers=_as(ALICE),
+        )
+        assert renamed.status_code == 200, renamed.text
+        after_rename = await names_through_s()
+
+        # T's owner's next rename writes its settings, then fails writing the metadata: T's
+        # settings now need the repair a read makes.
+        failing["on"] = True
+        with pytest.raises(OSError):
+            await b.patch(
+                f"/v1/spaces/{t_space['id']}", json={"name": "Half done"}, headers=_as(ALICE)
+            )
+        written.clear()
+        unrepaired = await names_through_s()
+        written_through_s = [path for path in written if t_space["id"] in path]
+        repaired_by_its_owner = await b.get(f"/v1/spaces/{t_space['id']}", headers=_as(ALICE))
+
+    assert after_rename[t_space["id"]] == "Renamed by T's owner"
+    assert unrepaired[t_space["id"]] == "Renamed by T's owner"  # the name T's metadata holds
+    assert written_through_s == []  # nothing of T was written under S's fence
+    assert repaired_by_its_owner.json()["name"] == "Renamed by T's owner"
 
 
 @pytest.mark.parametrize("repaired_by", ["owner", "other-replica"])
@@ -2053,6 +2174,72 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
     # A lasting entry per ID would retain tens of kilobytes more in either.
     assert distinct_over_http - one_over_http < 4096, (distinct_over_http, one_over_http)
     assert distinct_at_the_gate - one_at_the_gate < 4096, (distinct_at_the_gate, one_at_the_gate)
+
+
+async def test_a_write_admitted_uncached_bars_cached_serving_from_the_step_that_admits_it(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # V is admitted uncached in the space's grace; U, a second write, is admitted uncached
+    # because V is in flight. V then ends before U has run any step: U already counts, so a read
+    # admitted now is not served or filled from the cache while U may still write.
+    from starlette.requests import Request
+
+    from omnigent.server import spaces as spaces_routes
+
+    offset = _shifted_clock(monkeypatch, process_wide=True)
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+    [gate] = {
+        type(route)._owner_gate
+        for route in app.routes
+        if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
+        is not spaces_routes._no_owner_gate
+    }
+
+    def admitted(method: str) -> tuple[Request, Any]:
+        request = Request(
+            {
+                "type": "http",
+                "app": app,
+                "method": method,
+                "path": f"/v1/spaces/{space['id']}",
+                "headers": [],
+                "query_string": b"",
+                "path_params": {"app_id": space["id"]},
+            }
+        )
+        return request, gate(request, space["id"])
+
+    def end(request: Request) -> Awaitable[None] | None:
+        # As the route ends a request that ran no worker: its count, then its admission.
+        admission = getattr(request.state, "space_admission", None)
+        if admission is not None:
+            admission()
+        release = getattr(request.state, "space_release", None)
+        return release() if release is not None else None
+
+    owner.notify_acquired(space["id"])
+    v, v_decision = admitted("PATCH")
+    offset[0] += 46  # the grace is over
+    u, u_decision = admitted("PATCH")
+    ended_v = end(v)
+    assert ended_v is not None
+    await ended_v
+    r, r_decision = admitted("GET")
+    end(r)
+    ended_u = end(u)
+    assert ended_u is not None
+    await ended_u
+    after, after_decision = admitted("GET")
+    end(after)
+
+    assert v_decision.cache is None and u_decision.cache is None
+    assert r_decision.cache is None  # U counted from its admission, before any await of its own
+    assert after_decision.cache is not None  # with U ended, cached serving resumes
 
 
 async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence_closed(
