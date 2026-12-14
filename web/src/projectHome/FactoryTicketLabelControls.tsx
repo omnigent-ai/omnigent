@@ -272,20 +272,16 @@ export function TicketLabelEditor({
   const separator = text.indexOf(":");
   const key = (separator < 0 ? text : text.slice(0, separator)).trim();
   const value = separator < 0 ? "" : text.slice(separator + 1).trim();
+  // Match on the parsed "key: value" form, so "priority:soon" finds "priority: soon".
+  const typed = (separator < 0 ? key : `${key}: ${value}`).toLowerCase();
   const matching = labels.filter((label) =>
-    `${label.key}${label.value ? `: ${label.value}` : ""}`
-      .toLowerCase()
-      .includes(text.toLowerCase()),
+    `${label.key}${label.value ? `: ${label.value}` : ""}`.toLowerCase().includes(typed),
   );
   const canCreate =
     text.length > 0 && !labels.some((label) => label.key === key && label.value === value);
   // Adding a key that already has a label replaces it, so the Add item names that label.
   const sameKey = labels.find((label) => label.key === key);
-  const replaced = sameKey
-    ? sameKey.value
-      ? `${sameKey.key}: ${sameKey.value}`
-      : sameKey.key
-    : null;
+  const replaced = sameKey ? labelText(sameKey) : null;
   function add() {
     const found =
       labelProblem(labels, key) ??

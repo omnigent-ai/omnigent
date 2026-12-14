@@ -1490,10 +1490,18 @@ describe("Factory ticket label picker", () => {
     expect(
       screen.getByRole("option", { name: "Add “priority” (replaces priority: soon)" }),
     ).toBeInTheDocument();
+    // The same label typed without the space still matches it, and Enter removes it.
     await user.clear(search);
-    await user.click(screen.getByRole("option", { name: "priority: soon" }));
+    await user.type(search, "priority:soon");
+    expect(screen.getByRole("option", { name: "priority: soon" })).toBeInTheDocument();
+    await user.keyboard("{Enter}");
     await waitFor(() =>
       expect(screen.queryByRole("option", { name: "priority: soon" })).toBeNull(),
+    );
+    await user.clear(search);
+    await user.click(screen.getByRole("option", { name: `waiting: ${longValue}` }));
+    await waitFor(() =>
+      expect(screen.queryByRole("option", { name: `waiting: ${longValue}` })).toBeNull(),
     );
     // Text typed while a save is pending stays in the search box.
     await user.type(search, "owner: a{Enter}");
@@ -1509,6 +1517,7 @@ describe("Factory ticket label picker", () => {
       { add_labels: [{ key: "context", value: "first: second" }] },
       { remove_labels: ["context"] },
       { remove_labels: ["priority"] },
+      { remove_labels: ["waiting"] },
       { add_labels: [{ key: "owner", value: "a" }] },
     ]);
     await user.keyboard("{Escape}");
