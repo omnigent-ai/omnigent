@@ -2079,7 +2079,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         return run_write_transaction(self._session_immediate, "purge_deleted_task_page", write)
 
     def purge_deleted_tasks(
-        self, *, after: DeletedTaskCursor | None = None, limit: int = 100
+        self,
+        *,
+        after: DeletedTaskCursor | None = None,
+        limit: int = 100,
+        before_purge: Callable[[ScheduledTask], None] | None = None,
     ) -> DeletedTaskCursor | None:
         """Retry one page of interrupted deletions; retain unfinished runs for recovery."""
         if limit < 1:
@@ -2087,7 +2091,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         with self._session("discover_deleted_tasks") as session:
             columns = (SqlScheduledTask.workspace_id, SqlScheduledTask.id)
             stmt = (
-                select(*columns)
+                select(SqlScheduledTask)
                 .where(
                     SqlScheduledTask.state == encode_scheduled_task_state("deleted"),
                     SqlScheduledTask.next_run_at.is_(None),
@@ -2106,10 +2110,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 stmt = stmt.where(
                     self._cursor_after(columns, task_key, inclusive=after[2] is not None)
                 )
-            tasks = list(session.execute(stmt).tuples())
-        for workspace_id, task_id in tasks:
+            tasks = [_to_entity(row) for row in session.scalars(stmt)]
+        for task in tasks:
+            workspace_id, task_id = task.workspace_id, task.id
             try:
                 with workspace_scope(workspace_id):
+                    if before_purge is not None:
+                        before_purge(task)
                     run_cursor = (
                         after[2]
                         if after is not None and after[:2] == (workspace_id, task_id)
@@ -2127,7 +2134,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     task_id,
                     workspace_id,
                 )
-        return (tasks[-1][0], tasks[-1][1], None) if len(tasks) == limit else None
+        return (tasks[-1].workspace_id, tasks[-1].id, None) if len(tasks) == limit else None
 
     def get_default_timezone(self, user_id: str | None) -> str | None:
         """Read the user's recorded zone; an invalid stored value reads as unset."""

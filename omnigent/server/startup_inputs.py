@@ -1616,6 +1616,20 @@ class ManagedStartupInputs:
                 sent = True
                 log_prompt_sent(session_id, input_id=item.id, dispatch_id=dispatch_id)
                 start_fire_stage("post_delivery", session_id=session_id)
+                if (
+                    item.id == initial_input_id(session_id)
+                    and conv.labels.get(MANAGER_TARGET_LABEL)
+                    and factory_may_be_enabled(app.state.feature_flags)
+                ):
+                    from omnigent.factory.slack_manager_fire import clear_manager_initializing
+
+                    tasks = getattr(app.state, "scheduled_task_store", None)
+                    if tasks is not None:
+                        watcher = await asyncio.to_thread(
+                            tasks.get, conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+                        )
+                        if watcher is not None and watcher.session_id == session_id:
+                            await clear_manager_initializing(app.state, watcher)
                 if not response.get("pending_id") and not response.get("item_id"):
                     # Native overlays such as /btw have no transcript echo.
                     from omnigent.server.routes.sessions import (

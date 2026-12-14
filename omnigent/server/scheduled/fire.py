@@ -90,7 +90,6 @@ from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
     START_RETRY_ADVICE,
     clear_manager_checkpoint_after_send,
-    clear_manager_initializing,
     initializing_first_start_retry,
     manager_factory,
     manager_fire_problem,
@@ -1504,7 +1503,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
 
 def _first_prompt_failed(deps: FireDeps, conversation_id: str) -> bool:
     """Whether the session's first saved prompt was failed, so nothing in it ever ran."""
-    inputs = deps.conversation_store.list_pending_inputs(conversation_id)
+    inputs, _ = deps.conversation_store.list_pending_inputs_page(conversation_id, limit=1)
     return bool(inputs) and inputs[0].status == "failed"
 
 
@@ -3720,9 +3719,6 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                 await _fail_running_run(deps, conv.id, reason, "manager_unlinked")
                 # A failed launch also fails the saved prompt and a claimed run past its bind.
                 raise RuntimeError(reason)
-            else:
-                # Bound and running: the marked first start is usable, so it ends here.
-                await clear_manager_initializing(deps.app_state, task)
 
         return _start_managed_launch_task(
             conv.id,
@@ -3789,6 +3785,15 @@ async def _give_up_first_start(
     await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
     await record_first_start_failure(deps.app_state, task, reason)
     return True
+
+
+def cleanup_deleted_watcher(deps: FireDeps, task: ScheduledTask) -> None:
+    """Stop an orphaned sandbox during the existing deleted-task purge."""
+    if task.execution_target != "managed_sandbox":
+        return
+    factory = manager_factory(deps.app_state, task)
+    if factory is not None and factory.slack_manager_teardown is not None:
+        factory.slack_manager_teardown(task)
 
 
 async def terminate_watcher_sandbox(deps: FireDeps, task: ScheduledTask) -> bool:

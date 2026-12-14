@@ -606,6 +606,7 @@ class PersistentTaskScheduler:
         on_fire: ClaimedFire,
         on_expired: ReconcileStartup,
         *,
+        on_purge: Callable[[ScheduledTask], None] | None = None,
         owned_hosts: OwnedHosts = _owns_every_host,
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
@@ -640,6 +641,7 @@ class PersistentTaskScheduler:
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
+        self._on_purge = on_purge
         self._owned_hosts = owned_hosts
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
@@ -1256,7 +1258,10 @@ class PersistentTaskScheduler:
             )
         try:
             self._cleanup_cursor = await asyncio.to_thread(
-                self._store.purge_deleted_tasks, after=self._cleanup_cursor, limit=self._batch_size
+                self._store.purge_deleted_tasks,
+                after=self._cleanup_cursor,
+                limit=self._batch_size,
+                **({"before_purge": self._on_purge} if self._on_purge is not None else {}),
             )
         except Exception:
             _logger.exception(
