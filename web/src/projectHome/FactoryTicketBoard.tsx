@@ -250,6 +250,19 @@ function FactoryProjectHome({
     retry: false,
     staleTime: 30_000,
   });
+  // Settings say which owners this viewer may filter by, so they only count for the
+  // viewer they arrived for; a switched viewer refetches before anything is pruned.
+  const [eligibilityViewerId, setEligibilityViewerId] = useState(viewerId);
+  const settingsUpdatedAt = settings.dataUpdatedAt;
+  const refetchSettings = settings.refetch;
+  useEffect(() => {
+    if (settingsUpdatedAt) setEligibilityViewerId(viewerId);
+    // Only a new settings response re-tags the viewer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsUpdatedAt]);
+  useEffect(() => {
+    if (eligibilityViewerId !== viewerId) void refetchSettings();
+  }, [eligibilityViewerId, viewerId, refetchSettings]);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const replaceSearchParams = useReplaceSearchParams();
@@ -768,6 +781,7 @@ function FactoryProjectHome({
               projectId={projectId}
               projectName={projectName}
               viewerId={viewerId}
+              ownerEligibilityReady={eligibilityViewerId === viewerId}
               ownerCandidatesAvailable={
                 canManageShares(level) && settings.data.ticket_owner_handoffs === true
               }
@@ -1076,6 +1090,7 @@ export function FactoryTicketBoard({
   actionFiltersSupported = false,
   viewerId = null,
   ownerCandidatesAvailable = false,
+  ownerEligibilityReady = true,
   searchQuery,
   selectedTicketId,
   scrollPaused,
@@ -1094,6 +1109,7 @@ export function FactoryTicketBoard({
   actionFiltersSupported?: boolean;
   viewerId?: string | null;
   ownerCandidatesAvailable?: boolean;
+  ownerEligibilityReady?: boolean;
   betaViews: ReactNode;
   viewNavigation: ReactNode;
   homeOpen?: boolean;
@@ -1189,6 +1205,7 @@ export function FactoryTicketBoard({
   const actionsAvailable = actionFiltersSupported && viewerId !== null;
   // An owner the viewer can no longer filter by, or owners this server can't filter by, are dropped.
   const ownerLost =
+    ownerEligibilityReady &&
     actionsAvailable &&
     requested.owners.length > 0 &&
     ((groupingsReported && !ownerSupported) || !ownerAllowed);
@@ -1260,6 +1277,7 @@ export function FactoryTicketBoard({
   const requestedOwnersKey = requested.owners.join();
   const savedFilters = savedChoice;
   const savedOwnersLost =
+    ownerEligibilityReady &&
     actionsAvailable &&
     savedFilters.owners.some(
       (id) =>

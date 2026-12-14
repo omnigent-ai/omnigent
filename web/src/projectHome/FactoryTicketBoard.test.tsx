@@ -40,6 +40,11 @@ import { approvedText } from "./factoryTicketLabels";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { FactoryTicketBoard } from "./FactoryTicketBoard";
+import {
+  readSavedTicketFilters,
+  ticketFilterStorageKey,
+  writeSavedTicketFilters,
+} from "./factoryTicketFilters";
 import { useProjectToolsColumnStore } from "./FactoryProjectToolsRail";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
@@ -5581,8 +5586,12 @@ describe("Factory ticket filters across navigation", () => {
   /** Serves Payments (with its Lead) and Ledger, each with its own tickets and settings. */
   function serveProjects(options: { handoffs?: boolean; level?: number } = {}) {
     identity.owner = VIEWER;
-    const state = { handoffs: options.handoffs ?? false };
     const level = options.level ?? LEVEL_EDIT;
+    const state = {
+      handoffs: options.handoffs ?? false,
+      level,
+      settingsReady: null as Promise<void> | null,
+    };
     const projects = [
       { id: PROJECT_ID, name: "Payments", rows: PAYMENTS_ROWS },
       { id: LEDGER_ID, name: "Ledger", rows: LEDGER_ROWS },
@@ -5603,8 +5612,8 @@ describe("Factory ticket filters across navigation", () => {
             200,
             { id: project.id, name: project.name, config: { factory: { enabled: true } } },
           ];
-        if (rest === "/factory")
-          return [
+        if (rest === "/factory") {
+          const reply: Reply = [
             200,
             {
               project_id: project.id,
@@ -5617,7 +5626,7 @@ describe("Factory ticket filters across navigation", () => {
                 ],
                 initial_stage_id: "open",
               },
-              permission_level: level,
+              permission_level: state.level,
               max_concurrent_helpers: 10,
               ticket_filters: true,
               ticket_owner_handoffs: state.handoffs,
@@ -5625,6 +5634,8 @@ describe("Factory ticket filters across navigation", () => {
               ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
             },
           ];
+          return state.settingsReady ? state.settingsReady.then(() => reply) : reply;
+        }
         if (rest === "/identities")
           return roster(method, path) ?? [200, { ...list([]), router_identity_id: null }];
         if (rest === "/files" || rest === "/files/folders" || rest === "/read-state")
@@ -5844,31 +5855,50 @@ describe("Factory ticket filters across navigation", () => {
 
   it("does not restore another viewer's saved choice when the viewer switches on a bare arrival", async () => {
     const LEE = "lee@example.test";
-    serveProjects();
-    identity.owner = LEE;
-    renderHome(true);
-    await toggleFilter(/^Ticket action/, "Needs you");
-    await waitFor(() =>
-      expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
-    );
-    cleanup();
-
-    identity.owner = VIEWER;
-    renderHome(true);
+    // Guards saved owners across viewer permissions; missed because both viewers had the same permissions.
+    const state = serveProjects({ handoffs: true, level: LEVEL_READ });
+    const savedKey = ticketFilterStorageKey(PROJECT_ID, LEE);
+    writeSavedTicketFilters(savedKey, { owners: [SAM] });
+    const client = renderHome(true);
     await screen.findByRole("region", { name: "Board controls" });
     fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
     expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
     await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
-    const storedBefore = JSON.stringify(Object.entries(localStorage));
+    const cachedSettings = client.getQueryData<FactorySettings>(factoryKeys.settings(PROJECT_ID));
+    expect(cachedSettings?.permission_level).toBe(LEVEL_READ);
+    expect(readSavedTicketFilters(savedKey)).toEqual({ owners: [SAM] });
 
-    // Switch to a viewer with a saved choice, without navigating.
-    identity.owner = LEE;
-    for (const listener of identity.listeners) listener();
+    // Switch to the Manager with a saved choice, without navigating or replacing the client.
+    let releaseSettings = () => {};
+    state.level = LEVEL_MANAGE;
+    state.settingsReady = new Promise<void>((resolve) => {
+      releaseSettings = resolve;
+    });
+    act(() => {
+      identity.owner = LEE;
+      for (const listener of identity.listeners) listener();
+    });
     await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
     expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
-    expect(screen.getByTestId("location")).not.toHaveTextContent("needs=");
-    expect(JSON.stringify(Object.entries(localStorage))).toBe(storedBefore);
+    expect(screen.getByTestId("location")).not.toHaveTextContent("owner=");
+    expect(client.getQueryData(factoryKeys.settings(PROJECT_ID))).toBe(cachedSettings);
+    expect(readSavedTicketFilters(savedKey)).toEqual({ owners: [SAM] });
+
+    releaseSettings();
+    await waitFor(() =>
+      expect(
+        client.getQueryData<FactorySettings>(factoryKeys.settings(PROJECT_ID))?.permission_level,
+      ).toBe(LEVEL_MANAGE),
+    );
+    expect(readSavedTicketFilters(savedKey)).toEqual({ owners: [SAM] });
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await paymentsBoard().findByRole("link", { name: /Payments Sam quiet/ });
+    expect(paymentsBoard().queryByRole("link", { name: /Payments mine quiet/ })).toBeNull();
+    expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("owner=sam%40example.test");
   });
 
   it("starts another project clean and keeps the first project's filters for its return", async () => {
