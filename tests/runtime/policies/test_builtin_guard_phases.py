@@ -1,10 +1,11 @@
 """
-The built-in approval guards decide the same on every phase with ``on=[TOOL_CALL]``.
+The built-in approval guards decide the same on every phase with their declared selectors.
 
-``__ask_on_add_policy``, ``__ask_on_scheduled_task_change`` and
+``__ask_on_add_policy``, ``__ask_on_scheduled_task_change`` (both variants) and
 ``__check_scheduled_task_change`` used to self-select (``on=None``), so the engine
-dispatched them on every phase, and their callables ALLOWed everything but a tool
-call. They now declare ``Phase.TOOL_CALL``. This table runs each guard both ways
+dispatched them on every phase, and their callables ALLOWed everything but a call
+to the tools they review. They now declare ``Phase.TOOL_CALL`` for those tools only,
+so the engine skips them on every other call. This table runs each guard both ways
 through a real :class:`PolicyEngine` over every phase, with and without a matching
 tool call, and requires identical decisions.
 """
@@ -22,6 +23,7 @@ from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runtime.policies.builder import (
     _ASK_ON_ADD_POLICY_SPEC,
+    _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
     _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
     _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
 )
@@ -33,6 +35,7 @@ _GUARDS = [
     _ASK_ON_ADD_POLICY_SPEC,
     _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
     _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
+    _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
 ]
 
 _VALID_TASK = {
@@ -92,12 +95,29 @@ def _decision(result: PolicyResult) -> tuple[object, ...]:
     )
 
 
-@pytest.mark.parametrize("spec", _GUARDS, ids=[s.name for s in _GUARDS])
+@pytest.mark.parametrize(
+    "spec",
+    _GUARDS,
+    ids=[
+        "ask_on_add_policy",
+        "ask_on_scheduled_task_change",
+        "check_scheduled_task_change",
+        "ask_on_scheduled_task_change_except_reminders",
+    ],
+)
 async def test_guard_decides_the_same_on_every_phase(
     spec: FunctionPolicySpec, db_uri: str
 ) -> None:
-    """Self-selecting (as before) and TOOL_CALL-selected guards agree everywhere."""
-    assert spec.on == [PhaseSelector(Phase.TOOL_CALL)], spec.name
+    """Self-selecting (as before) and tool-selected guards agree everywhere."""
+    reviewed = (
+        {"sys_add_policy"}
+        if spec is _ASK_ON_ADD_POLICY_SPEC
+        else set(SCHEDULED_TASK_APPROVAL_TOOLS)
+    )
+    assert spec.on is not None, spec.name
+    assert sorted(spec.on, key=lambda selector: str(selector.tool_name)) == [
+        PhaseSelector(Phase.TOOL_CALL, tool) for tool in sorted(reviewed)
+    ], spec.name
     store = SqlAlchemyConversationStore(db_uri)
     before = _engine(dataclasses.replace(spec, on=None), store)
     after = _engine(spec, store)
@@ -119,9 +139,4 @@ async def test_guard_decides_the_same_on_every_phase(
     assert compared == len(list(Phase)) * len(_CALLS) * 3
     # The table isn't vacuous: each guard gates its tools' calls, reminders included.
     assert gated_on_tool_calls > 0, spec.name
-    expected = (
-        {"sys_add_policy"}
-        if spec is _ASK_ON_ADD_POLICY_SPEC
-        else set(SCHEDULED_TASK_APPROVAL_TOOLS)
-    )
-    assert expected <= gated_tools, (spec.name, sorted(expected - gated_tools))
+    assert reviewed <= gated_tools, (spec.name, sorted(reviewed - gated_tools))

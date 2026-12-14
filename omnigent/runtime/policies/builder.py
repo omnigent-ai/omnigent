@@ -84,17 +84,25 @@ _USER_PERIOD_COST_POLICY_PATH = "omnigent.policies.builtins.cost.user_period_cos
 # this handler — otherwise the subtree usage lookup is skipped.
 _SUBAGENT_COST_POLICY_PATH = "omnigent.policies.builtins.cost.subagent_cost_budget"
 
+# The approval guards below select only the tool calls they review, so the engine
+# skips them for every other call instead of dispatching each one's callable (a
+# worker-thread hop apiece) just to have it allow.
+
 # Hardcoded policy that always ASKs before sys_add_policy executes.
 # Injected unconditionally into every engine so agents cannot add
 # policies without user approval.
 _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
     name="__ask_on_add_policy",
-    # Its callable allows every event but a tool call.
-    on=[PhaseSelector(Phase.TOOL_CALL)],
+    on=[PhaseSelector(Phase.TOOL_CALL, "sys_add_policy")],
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.ask_on_add_policy",
         arguments=None,
     ),
+)
+
+# The tool calls the scheduled-task guards review; their callables allow every other event.
+_SCHEDULED_TASK_CHANGE_SELECTORS = tuple(
+    PhaseSelector(Phase.TOOL_CALL, tool) for tool in sorted(SCHEDULED_TASK_APPROVAL_TOOLS)
 )
 
 # Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS, except in a
@@ -102,8 +110,7 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 # Listing and deleting tasks stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
-    # Its callable allows every event but a tool call.
-    on=[PhaseSelector(Phase.TOOL_CALL)],
+    on=list(_SCHEDULED_TASK_CHANGE_SELECTORS),
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.ask_on_scheduled_task_change",
         arguments=None,
@@ -114,8 +121,7 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
 # are refused, and most valid ones run without the review.
 _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__check_scheduled_task_change",
-    # Its callable allows every event but a tool call.
-    on=[PhaseSelector(Phase.TOOL_CALL)],
+    on=list(_SCHEDULED_TASK_CHANGE_SELECTORS),
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.check_scheduled_task_change",
         arguments=None,
@@ -125,8 +131,7 @@ _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
 # Native Claude Code and Codex run a valid reminder without the review, like their timers.
 _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
-    # Its callable allows every event but a tool call.
-    on=[PhaseSelector(Phase.TOOL_CALL)],
+    on=list(_SCHEDULED_TASK_CHANGE_SELECTORS),
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.ask_on_scheduled_task_change_except_reminders",
         arguments=None,

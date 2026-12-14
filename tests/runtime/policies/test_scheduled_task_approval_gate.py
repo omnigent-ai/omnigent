@@ -7,6 +7,7 @@ allowed.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,54 @@ async def test_scheduled_task_mutation_asks_without_guardrails(
         )
     )
     assert result.action == expected, result.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "guards_run"),
+    [
+        ("Bash", {"command": "ls"}, []),
+        ("sys_scheduled_task_list", {}, []),
+        ("sys_add_policy", {"name": "shell_gate", "handler": "x.y"}, ["ask_on_add_policy"]),
+        (
+            "sys_reminder_set",
+            {"message": "Check CI on PR #12.", "delay_seconds": 2700},
+            ["ask_on_scheduled_task_change"],
+        ),
+    ],
+)
+async def test_the_approval_guards_run_only_on_the_tool_calls_they_review(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, object],
+    guards_run: list[str],
+) -> None:
+    """Another tool call skips the guards rather than dispatching each one to a worker thread."""
+    spec, conv = _no_guardrails_spec(tmp_path, conversation_store)
+    engine = build_policy_engine(
+        spec=spec,
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    dispatched: list[str] = []
+    to_thread = asyncio.to_thread
+
+    def counting_to_thread(func, /, *args, **kwargs):  # type: ignore[no-untyped-def]
+        dispatched.append(func.__name__)
+        return to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", counting_to_thread)
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={"name": tool_name, "arguments": arguments},
+            tool_name=tool_name,
+        )
+    )
+    assert dispatched == guards_run
+    assert result.action == (PolicyAction.ALLOW if not guards_run else PolicyAction.ASK)
 
 
 @pytest.mark.parametrize(
