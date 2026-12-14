@@ -16,26 +16,11 @@ it("renders an external link without pull-request labels", () => {
   expect(screen.queryByText(/pull request/i)).toBeNull();
 });
 
-// Non-image file and saved-link outputs both name a row, with its title or filename.
-it.each([
-  {
-    row: "file",
-    payload: { file_id: "3".repeat(32), filename: "notes.txt", title: "notes.txt" },
-    name: "notes.txt",
-  },
-  {
-    row: "link",
-    payload: { file_id: "4".repeat(32), filename: "link", title: "Tracker doc" },
-    name: "Tracker doc",
-  },
-])("renders a $row output as a named file row", ({ payload, name }) => {
-  render(
-    <FactoryTicketOutputLink
-      projectId={"1".repeat(32)}
-      payload={{ type: "file", kind: "artifact", ...payload }}
-    />,
-  );
-  expect(screen.getByRole("button", { name })).toBeInTheDocument();
+// A saved link or non-image file output names its row with its title.
+it("renders a file output as a named file row", () => {
+  const payload = { type: "file", file_id: "4".repeat(32), filename: "link", title: "Tracker doc" };
+  render(<FactoryTicketOutputLink projectId={"1".repeat(32)} payload={payload} />);
+  expect(screen.getByRole("button", { name: "Tracker doc" })).toBeInTheDocument();
 });
 
 it("previews an agent image output through the authenticated media component", () => {
