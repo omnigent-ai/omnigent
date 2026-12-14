@@ -1223,7 +1223,8 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "host_reports", ["dead", "unknown", "alive", "sign_in_pending", None, "dead-keeps-exiting"]
+    "host_reports",
+    ["dead", "unknown", "alive", "sign_in_pending", None, "dead-keeps-exiting", "off-slice"],
 )
 async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it_is_up(
     manager: Any, monkeypatch: pytest.MonkeyPatch, host_reports: str | None
@@ -1259,6 +1260,18 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
     monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", runner_client)
     monkeypatch.setattr(routes_events, "_query_host_runner_status", host_status)
     monkeypatch.setattr(routes_events, "ensure_runner_connected", person_path_start)
+    if host_reports == "off-slice":
+        from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+        from omnigent.server.routes import _host_launch
+
+        # A sharded deployment, and a sandbox host keyed by its own id, connected elsewhere.
+        monkeypatch.setattr(_host_launch, "_deployment_is_sharded", lambda: True)
+        managed = uuid.uuid4().hex
+        env.app.state.host_store.reserve_sandbox_host(
+            host_id=managed, name="lead-sandbox", user_id=ALICE, provider="example"
+        )
+        env.conversations.set_host_id(env.router, managed, workspace="/home/owner")
+        env.conversations.set_labels(env.router, {REQUESTED_HOST_ID_LABEL_KEY: managed})
     event = {"type": "session_message", "data": {"message": "Please investigate."}}
 
     async def poll() -> httpx.Response:
@@ -1266,6 +1279,11 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
 
     try:
         async with asyncio.timeout(10):
+            if host_reports == "off-slice":
+                response = await poll()
+                assert response.json()["error"]["code"] == "wrong_replica", response.text
+                assert not starts and routes_events._forward_starts.get(env.router) is None
+                return
             for _ in range(2):  # The watcher polls again while the Lead is still starting.
                 response = await poll()
                 assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE

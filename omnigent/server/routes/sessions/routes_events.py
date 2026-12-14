@@ -646,6 +646,8 @@ def _start_lead_for_forward(
                 unattended=True,
             )
             started = runner_client is not None
+        except WrongReplicaError:
+            return  # Another replica starts it; this one hasn't failed.
         except Exception:
             _logger.info(
                 "Could not start Lead session %s for a Slack request", conv.id, exc_info=True
@@ -4045,6 +4047,23 @@ def register_events_routes(
                 await _raise_if_runner_on_another_replica(
                     conv, request.app.state, conversation_store
                 )
+                from omnigent.server.routes._host_launch import _deployment_is_sharded
+                from omnigent.server.routes._sessions.orchestration import (
+                    _raise_if_managed_wake_misses_host_tunnel,
+                )
+
+                host_store = getattr(request.app.state, "host_store", None)
+                if (
+                    conv.host_id is not None
+                    and host_store is not None
+                    and _deployment_is_sharded()
+                ):
+                    # A start must run where the host's tunnel lands: re-address the forward first.
+                    host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+                    if host is not None:
+                        await _raise_if_managed_wake_misses_host_tunnel(
+                            conv=conv, host=host, request=request, app_state=request.app.state
+                        )
                 _start_lead_for_forward(
                     conv,
                     request.app.state,
