@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 from pathlib import Path
@@ -16,6 +17,8 @@ from tests.e2e.test_claude_native_permission_rate_limited_e2e import _claude_ses
 
 
 @pytest.mark.posix_only
+@pytest.mark.min_runner_version("0.26.0")
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires tmux")
 @pytest.mark.timeout(180)
 def test_concurrent_mcp_hooks_and_killed_wait(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

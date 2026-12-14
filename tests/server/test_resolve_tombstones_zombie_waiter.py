@@ -214,7 +214,9 @@ async def test_unfingerprinted_verdict_for_a_per_prompt_claude_id(
         assert (tomb is not None) is adopted
         if adopted:
             assert tomb.result == ElicitationResult(action="accept")
-        assert S._harness_pre_resolved_elicitations.get(eid) is None
+            assert S._harness_pre_resolved_elicitations.get(eid) is tomb
+        else:
+            assert S._harness_pre_resolved_elicitations.get(eid) is None
     finally:
         S._harness_pre_resolved_elicitations.pop(eid, None)
 
@@ -318,5 +320,45 @@ async def test_other_session_cannot_replace_claude_tombstone():
         )
         assert S._harness_pre_resolved_elicitations[eid].session_id == sid
         assert S._harness_pre_resolved_elicitations[eid].result.action == "decline"
+    finally:
+        S._harness_pre_resolved_elicitations.pop(eid, None)
+
+
+def test_claude_tombstone_survives_repeated_replay_without_refresh():
+    sid = "conv_repeated_claude"
+    eid = "elicit_claude_" + "a1" * 16
+    fingerprint = S._harness_elicitation_request_fingerprint(_params("Choose?"))
+    created = time.time() - 5
+    tombstone = S._PreResolvedHarnessElicitation(
+        session_id=sid,
+        created_at=created,
+        result=ElicitationResult(action="decline"),
+        request_fingerprint=fingerprint,
+    )
+    S._harness_pre_resolved_elicitations[eid] = tombstone
+    try:
+        for _ in range(3):
+            assert S._consume_pre_resolved_harness_elicitation(sid, eid, fingerprint) is tombstone
+            assert S._harness_pre_resolved_elicitations[eid].created_at == created
+        assert S._consume_pre_resolved_harness_elicitation("other", eid, fingerprint) is None
+        assert S._consume_pre_resolved_harness_elicitation(sid, eid, "different") is None
+    finally:
+        S._harness_pre_resolved_elicitations.pop(eid, None)
+
+
+def test_reused_non_claude_id_still_consumes_verdict_once():
+    sid = "conv_legacy"
+    eid = "elicit_codex_" + "a2" * 16
+    fingerprint = S._harness_elicitation_request_fingerprint(_params("Choose?"))
+    tombstone = S._PreResolvedHarnessElicitation(
+        session_id=sid,
+        created_at=time.time(),
+        result=ElicitationResult(action="decline"),
+        request_fingerprint=fingerprint,
+    )
+    S._harness_pre_resolved_elicitations[eid] = tombstone
+    try:
+        assert S._consume_pre_resolved_harness_elicitation(sid, eid, fingerprint) is tombstone
+        assert S._consume_pre_resolved_harness_elicitation(sid, eid, fingerprint) is None
     finally:
         S._harness_pre_resolved_elicitations.pop(eid, None)

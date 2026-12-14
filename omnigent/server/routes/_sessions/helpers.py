@@ -1268,7 +1268,7 @@ def _consume_pre_resolved_harness_elicitation(
     request_fingerprint: str | None = None,
 ) -> _PreResolvedHarnessElicitation | None:
     """
-    Consume a resolution that arrived before the hook wait registered.
+    Retrieve a resolution that arrived before the hook wait registered.
 
     :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
     :param elicitation_id: Harness elicitation id, e.g.
@@ -1284,7 +1284,10 @@ def _consume_pre_resolved_harness_elicitation(
         question that reused this id. Terminal-side tombstones
         (``result is None``) skip the check: adopting one only
         fail-asks, and their producer has no params to fingerprint.
-    :returns: The consumed tombstone when one matched this session
+    Claude's unique per-prompt ids retain a matching tombstone until expiry
+    so multiple lost replies recover the same verdict; other ids consume it.
+
+    :returns: The tombstone when one matched this session
         (its ``result`` carries the web verdict to honor, or ``None``
         for a terminal-side resolution), or ``None`` when nothing was
         pre-resolved.
@@ -1307,6 +1310,10 @@ def _consume_pre_resolved_harness_elicitation(
         # published — the safe cost is one re-ask, never a stale
         # approval gating a new question.
         return None
+    # A Claude hook mints a unique ID for each prompt. Keep its original
+    # verdict through multiple lost replies without extending its lifetime.
+    if _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id):
+        _harness_pre_resolved_elicitations[elicitation_id] = tombstone
     return tombstone
 
 

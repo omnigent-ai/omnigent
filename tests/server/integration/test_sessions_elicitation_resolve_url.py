@@ -1587,11 +1587,12 @@ async def test_claude_mcp_duplicate_late_verdict_does_not_replace_first(
         verdict["content"] = {"answer": "prod"}
     await client.post(f"/v1/sessions/{session_id}/elicitations/{eid}/resolve", json=verdict)
     assert (await first).json()["hookSpecificOutput"]["action"] == first_action
-    await client.post(
-        f"/v1/sessions/{session_id}/elicitations/{eid}/resolve", json={"action": late_action}
-    )
-    retry = await client.post(url, json=payload, timeout=5)
-    assert retry.json()["hookSpecificOutput"] == {"hookEventName": "Elicitation", **verdict}
+    for _ in range(2):
+        await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{eid}/resolve", json={"action": late_action}
+        )
+        retry = await client.post(url, json=payload, timeout=5)
+        assert retry.json()["hookSpecificOutput"] == {"hookEventName": "Elicitation", **verdict}
 
 
 async def test_two_claude_mcp_forms_keep_verdicts_separate(client: httpx.AsyncClient) -> None:
