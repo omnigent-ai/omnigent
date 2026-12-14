@@ -1555,3 +1555,92 @@ async def test_import_anchors_compactions_to_the_item_before_them(
     loaded = _load_initial_history(store, session_id)
     assert loaded.last_compaction_created_at is not None
     assert [item.id for item in loaded.items[-2:]] == [item.id for item in stored[-2:]]
+
+
+def _stream_test_app(
+    db_uri: str,
+    fake_stream: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[object, SqlAlchemyConversationStore]:
+    """A buffered/stream import app whose host stream is replaced by *fake_stream*."""
+    from fastapi import FastAPI
+
+    from omnigent.server.routes import imports as imports_module
+
+    _seed_claude_agent(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(imports_module, "_stream_local_sessions_from_host", fake_stream)
+    host_conn = SimpleNamespace(
+        host_id="host_0123456789abcdef0123456789abcdef", pending_import_local={}
+    )
+    host_registry = SimpleNamespace(get=lambda host_id: host_conn)
+    host_store = SimpleNamespace(get_host=lambda host_id: SimpleNamespace(user_id=None))
+    app = FastAPI()
+    app.include_router(
+        imports_module.create_imports_router(
+            conversation_store,
+            SqlAlchemyAgentStore(db_uri),
+            host_registry=host_registry,  # type: ignore[arg-type]
+            host_store=host_store,  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    return app, conversation_store
+
+
+def _streamed_claude_session(external_id: str, text: str) -> dict[str, object]:
+    return {
+        "external_session_id": external_id,
+        "workspace": "/repo/on/host",
+        "items": [
+            {
+                "type": "message",
+                "response_id": "claude:turn-1",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+            }
+        ],
+        "title": external_id,
+        "source": "claude",
+    }
+
+
+async def test_local_import_writes_external_session_id_last(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The external id is the dedupe key, so it is written only after the items and owner grant."""
+    import httpx
+
+    order: list[str] = []
+    original_append = SqlAlchemyConversationStore.append
+    original_set_external = SqlAlchemyConversationStore.set_external_session_id
+
+    def _recording_append(self: SqlAlchemyConversationStore, conversation_id: str, items: object):
+        order.append("append")
+        return original_append(self, conversation_id, items)  # type: ignore[arg-type]
+
+    def _recording_set_external(
+        self: SqlAlchemyConversationStore, conversation_id: str, external_session_id: str
+    ):
+        order.append("external_session_id")
+        return original_set_external(self, conversation_id, external_session_id)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "append", _recording_append)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "set_external_session_id", _recording_set_external
+    )
+
+    async def _fake_stream(**_kwargs: object):
+        yield _streamed_claude_session("claude-order", "a prompt")
+
+    app, _store = _stream_test_app(db_uri, _fake_stream, monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        resp = await c.post(
+            "/v1/imports/local",
+            json={"host_id": "host_0123456789abcdef0123456789abcdef", "source": "claude"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert order[-1] == "external_session_id"
+    assert order.index("append") < order.index("external_session_id")
