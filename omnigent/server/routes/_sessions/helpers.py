@@ -1395,6 +1395,31 @@ def _format_sse(event_type: str, data: dict[str, Any]) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
 
 
+def tunnel_is_local(conv: Conversation, host_registry: HostRegistry | None) -> bool:
+    """
+    Whether this replica holds the session's runner or host tunnel.
+
+    :param conv: The session, e.g. one listed by ``GET /v1/sessions``.
+    :param host_registry: This replica's host registry, or ``None``.
+    :returns: ``True`` when the session's runner is online here or its host is
+        registered here.
+    """
+    from omnigent.runtime import get_runner_router
+
+    routing = get_runner_router()
+    if (
+        conv.runner_id is not None
+        and routing is not None
+        and routing.runner_is_online(conv.runner_id)
+    ):
+        return True
+    return (
+        conv.host_id is not None
+        and host_registry is not None
+        and host_registry.get(conv.host_id) is not None
+    )
+
+
 def _permission_level_from_grants(
     user_id: str | None,
     grants: list[SessionPermission],

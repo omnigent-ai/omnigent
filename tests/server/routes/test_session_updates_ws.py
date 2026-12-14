@@ -139,6 +139,7 @@ def _seed_session(
     *,
     owner: str,
     title: str,
+    runner_id: str | None = None,
 ) -> str:
     """Create a session-shaped conversation (non-null ``agent_id``) owned
     by ``owner`` and return its id."""
@@ -152,7 +153,7 @@ def _seed_session(
             bundle_location="087b7cb7ac30abf4debfaa578d052ec6/bundle",
         )
     conv = conversation_store.create_conversation(
-        title=title, agent_id="087b7cb7ac30abf4debfaa578d052ec6"
+        title=title, agent_id="087b7cb7ac30abf4debfaa578d052ec6", runner_id=runner_id
     )
     permission_store.ensure_user(owner)
     permission_store.grant(owner, conv.id, LEVEL_OWNER)
@@ -990,9 +991,10 @@ def test_pull_requests_a_side_chat_reports_are_linked_to_its_editable_sources(
 
 
 def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
-    stores, liveness_state, comment_store, db_uri: str
+    stores, liveness_state, comment_store, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Never-imported sessions and stale open PRs are refreshed; fresh ones are not."""
+    """Never-imported sessions and stale open PRs are refreshed when this replica
+    holds their runner; fresh ones, and sessions whose runner is elsewhere, are not."""
     import time
 
     from omnigent.server.session_pull_requests import PullRequestRefresher
@@ -1024,9 +1026,17 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
         ),
         prefix="/v1",
     )
+
+    class _RunnerRouter:
+        def runner_is_online(self, runner_id: str) -> bool:
+            return runner_id == "runner-here"
+
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: _RunnerRouter())
     never_imported, fresh, stale = (
-        _seed_session(stores, owner=ALICE, title=title) for title in ("new", "fresh", "stale")
+        _seed_session(stores, owner=ALICE, title=title, runner_id="runner-here")
+        for title in ("new", "fresh", "stale")
     )
+    elsewhere = _seed_session(stores, owner=ALICE, title="elsewhere", runner_id="runner-away")
     url = "https://github.com/example/one/pull/42"
     report = PullRequestReport(
         url=url,
@@ -1052,6 +1062,7 @@ def test_listed_sessions_that_need_it_are_refreshed_in_the_background(
     items = {item["id"]: item for item in listed.json()["data"]}
     assert items[never_imported]["pull_requests_synced"] is False
     assert items[fresh]["pull_requests_synced"] is True
+    assert items[elsewhere]["pull_requests_synced"] is False
     assert sorted(spy.requested) == sorted([never_imported, stale])
 
 
