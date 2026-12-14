@@ -1171,7 +1171,14 @@ class DebugLogHandler(logging.Handler):
                     self._release_flushes()
             # Best-effort drain until close()'s deadline; an in-flight request
             # may delay drop accounting until after close() returns.
-            while remaining := self._collect_batch(0.0):
+            while True:
+                remaining = self._collect_batch(0.0)
+                if not remaining:
+                    if not self._flush_waiters:
+                        break  # the queue is empty
+                    # A flush marker, not the end of the queue: rows behind it still drain.
+                    self._release_flushes()
+                    continue
                 left = _remaining(self._drain_deadline)
                 if left is not None and left < _MIN_POST_BUDGET_S:
                     dropped += len(remaining)
@@ -1824,7 +1831,9 @@ def flush_debug_log_uploads(timeout: float = _SHUTDOWN_UPLOAD_WAIT_S) -> bool:
     daemon thread, so an upload still waiting or in flight at exit is lost. Call
     it after :func:`end_debug_log_linger` and after the shutdown's own logging,
     off the event loop. Returns quickly when nothing is queued. Returns whether
-    every live sink finished in time; never raises, and is a no-op without a sink.
+    every live sink finished in time: each row queued before the call was handed
+    to its sender (a sender that holds rows for a token retry may still hold
+    them). Never raises, and is a no-op without a sink.
     """
     deadline = time.monotonic() + max(timeout, 0.0)
     with _live_sinks_lock:

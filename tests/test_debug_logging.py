@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -2535,8 +2535,7 @@ def test_flushing_uploads_sends_a_row_still_waiting_for_its_batch() -> None:
     logger = _sink_logger("test.debug_logging.flush_lingering", sink)
     try:
         logger.info("row")
-        time.sleep(0.1)
-        assert recorder.messages() == []
+        assert recorder.messages() == []  # held: the linger is far longer than this test
         dl.end_debug_log_linger()
         assert dl.flush_debug_log_uploads(5.0) is True
         assert recorder.messages() == ["row"]
@@ -2579,6 +2578,50 @@ def test_flushing_uploads_with_nothing_queued_returns_at_once() -> None:
         assert time.monotonic() - started < 0.5
     finally:
         idle.close(timeout=5.0)
+
+
+def test_a_flush_marker_never_ends_the_shutdown_drain_early() -> None:
+    """Rows queued behind a pending flush still drain when close() stops the worker."""
+    entered, release = threading.Event(), threading.Event()
+    recorder = _Recorder()
+
+    def send(batch: list[dl.DebugLogRow]) -> None:
+        if not entered.is_set():
+            entered.set()
+            release.wait(timeout=10.0)
+        recorder(batch)
+
+    sink = dl.DebugLogHandler("server", send)
+    logger = _sink_logger("test.debug_logging.flush_then_close", sink)
+    flushed: list[bool] = []
+    try:
+        dl.end_debug_log_linger()
+        logger.info("in flight")
+        assert entered.wait(timeout=5.0)
+        flusher = threading.Thread(target=lambda: flushed.append(dl.flush_debug_log_uploads(10.0)))
+        flusher.start()
+        _wait_until(lambda: sink._queue.qsize() == 1)  # the flush marker
+        logger.info("behind the marker")
+        closer = threading.Thread(target=lambda: sink.close(timeout=10.0))
+        closer.start()
+        _wait_until(sink._stop.is_set)
+        release.set()
+        closer.join(timeout=10.0)
+        flusher.join(timeout=10.0)
+    finally:
+        release.set()
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert recorder.messages() == ["in flight", "behind the marker"]
+    assert flushed == [True]
+
+
+def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition never held"
+        time.sleep(0.01)
 
 
 class _WakeupTakesFreedSlotQueue(queue.Queue):  # type: ignore[type-arg]
