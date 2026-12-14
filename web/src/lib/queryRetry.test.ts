@@ -1,13 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError } from "./sessionsApi";
+import { ApiError } from "./apiError";
 import {
   APP_QUERY_DEFAULTS,
   isLastingRefusal,
   isRetryableRequestError,
+  isTransientRequestError,
   queryRetryDelay,
+  readTransientReadRetriesFrom,
+  shouldRetryQuery,
 } from "./queryRetry";
 import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
+
+const flag = { on: false };
+readTransientReadRetriesFrom(() => flag.on);
+
+/** How many times a query retries *error* before giving up. */
+function retries(error: unknown): number {
+  let count = 0;
+  while (count < 100 && shouldRetryQuery(count, error)) count += 1;
+  return count;
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -31,6 +44,79 @@ describe("isRetryableRequestError", () => {
   it("keeps retrying network failures and errors without a status", () => {
     expect(isRetryableRequestError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isRetryableRequestError(new Error("500 Internal Server Error"))).toBe(true);
+    expect(isRetryableRequestError(new Error("Unexpected token < in JSON"))).toBe(true);
+  });
+
+  it("reads the status from a bare status line", () => {
+    expect(isRetryableRequestError(new Error("404 Not Found"))).toBe(false);
+    expect(isRetryableRequestError(new Error("403 "))).toBe(false);
+    expect(isRetryableRequestError(new Error("502 Bad Gateway"))).toBe(true);
+  });
+});
+
+describe("isTransientRequestError", () => {
+  it("counts gateway errors, throttling, timeouts, wrong_replica and dropped connections", () => {
+    for (const status of [502, 503, 504, 408, 425, 429]) {
+      expect(isTransientRequestError(new ApiError("x", status, null))).toBe(true);
+      expect(isTransientRequestError(new Error(`${status} Something`))).toBe(true);
+    }
+    expect(isTransientRequestError(new ApiError("moved", 400, "wrong_replica"))).toBe(true);
+    expect(isTransientRequestError(new TypeError("Failed to fetch"))).toBe(true);
+  });
+
+  it("doesn't count server bugs, client errors or unknown failures", () => {
+    for (const status of [500, 501, 400, 403, 404]) {
+      expect(isTransientRequestError(new ApiError("x", status, null))).toBe(false);
+    }
+    expect(isTransientRequestError(new Error("Unexpected token < in JSON"))).toBe(false);
+  });
+});
+
+describe("shouldRetryQuery", () => {
+  afterEach(() => {
+    flag.on = false;
+  });
+
+  it("never retries a client error or a ban", () => {
+    expect(retries(new ApiError("missing", 404, null))).toBe(0);
+    expect(retries(new Error("404 Not Found"))).toBe(0);
+    expect(retries(new ApiError("Your access has been blocked.", 403, "user_blocked"))).toBe(0);
+  });
+
+  it("retries a 500 at most twice, flag or not", () => {
+    expect(retries(new ApiError("boom", 500, null))).toBe(2);
+    expect(retries(new Error("500 Internal Server Error"))).toBe(2);
+    flag.on = true;
+    expect(retries(new ApiError("boom", 500, null))).toBe(2);
+  });
+
+  it("retries a transient failure 3 times, or through the read budget with the flag on", () => {
+    const transient = [
+      new ApiError("x", 502, null),
+      new Error("503 "),
+      new TypeError("Failed to fetch"),
+    ];
+    for (const error of transient) expect(retries(error)).toBe(3);
+    flag.on = true;
+    for (const error of transient) expect(retries(error)).toBe(5);
+  });
+
+  it("keeps 3 retries for an error without a status", () => {
+    expect(retries(new Error("Unexpected token < in JSON"))).toBe(3);
+    flag.on = true;
+    expect(retries(new Error("Unexpected token < in JSON"))).toBe(3);
+  });
+
+  it("fits the budget retries' nominal waits in the 60 s read budget", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    flag.on = true;
+    const waits = Array.from({ length: retries(new Error("502 ")) }, (_, n) =>
+      queryRetryDelay(n, new Error("502 ")),
+    );
+    expect(waits.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(60_000);
+    expect(waits.reduce((a, b) => a + b, 0) + queryRetryDelay(waits.length, null)).toBeGreaterThan(
+      60_000,
+    );
   });
 });
 
@@ -103,8 +189,8 @@ describe("queryRetryDelay under a rate limit", () => {
 });
 
 describe("APP_QUERY_DEFAULTS", () => {
-  it("paces retries for every query in both app roots, without changing retry counts", () => {
+  it("paces and bounds retries for every query in both app roots", () => {
     expect(APP_QUERY_DEFAULTS.retryDelay).toBe(queryRetryDelay);
-    expect(APP_QUERY_DEFAULTS).not.toHaveProperty("retry");
+    expect(APP_QUERY_DEFAULTS.retry).toBe(shouldRetryQuery);
   });
 });
