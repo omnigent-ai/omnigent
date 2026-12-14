@@ -59,7 +59,7 @@ async def resources(session_id): ...
 
 async def other(client):
     await client.get("/internal/v1/turns")
-    await client.get("https://api.github.com/repos/v1/x")
+    await client.get("https://api.example.com/repos/v1/x")
     await client.get("/v1beta/models")
     await client.get(path)
 """
