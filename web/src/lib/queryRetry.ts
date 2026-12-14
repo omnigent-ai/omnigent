@@ -1,4 +1,5 @@
 import { ApiError, WRONG_REPLICA_CODE } from "@/lib/apiError";
+import { isNetworkFailure } from "@/lib/serverRestart";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
 
 // Pacing for automatic query retries. The delay doubles from 1 s up to 30 s and
@@ -17,23 +18,92 @@ export const RETRY_AFTER_JITTER = 0.25;
 const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429]);
 // Refusals the same request meets again: no session, no access, no such route.
 const LASTING_REFUSAL_STATUSES = new Set([401, 403, 404]);
+// A gateway's answer while the server is briefly away: a pod rolling, a proxy blip.
+const GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+/** Retries for a transient failure while `transient_read_retries` is off, as before it. */
+export const QUERY_QUICK_RETRIES = 3;
+/**
+ * Retries for a transient failure with `transient_read_retries` on: as many as the
+ * doubling schedule fits in the 60 s read budget (1 + 2 + 4 + 8 + 16 s).
+ */
+export const QUERY_READ_BUDGET_RETRIES = 5;
+/** Retries for a 500 or another server error: a real bug shouldn't be retried for a minute. */
+export const QUERY_SERVER_ERROR_RETRIES = 2;
+
+// Whether the server's info turns on `transient_read_retries`; read at each failure.
+// The server-info module sets it, since it already depends on this one.
+let transientReadRetries: () => boolean = () => false;
+
+/**
+ * Say where to read `transient_read_retries` from.
+ *
+ * @param enabled - Whether the flag is on right now.
+ */
+export function readTransientReadRetriesFrom(enabled: () => boolean): void {
+  transientReadRetries = enabled;
+}
+
+/**
+ * The HTTP status a failed request got, from an {@link ApiError} or from the bare
+ * status line (`${res.status} ${res.statusText}`) many reads throw.
+ */
+function requestStatus(error: unknown): number | null {
+  if (error instanceof ApiError) return error.status;
+  if (!(error instanceof Error)) return null;
+  const statusLine = /^([1-5]\d\d)(?: |$)/.exec(error.message);
+  return statusLine ? Number(statusLine[1]) : null;
+}
 
 /**
  * Whether repeating a failed request can succeed.
  *
  * @param error - The query's error.
  * @returns `false` for a client error the same request will hit again (bad
- *   input, missing session, no access); `true` for 5xx, throttling,
+ *   input, missing session, no access, a ban); `true` for 5xx, throttling,
  *   `wrong_replica`, network failures, and errors without a status.
  */
 export function isRetryableRequestError(error: unknown): boolean {
-  if (error instanceof ApiError) {
-    // A 400 `wrong_replica` is routing, not the request: it clears once Dicer
-    // finishes reassigning keys, e.g. while pods roll.
-    if (error.code === WRONG_REPLICA_CODE) return true;
-    return error.status >= 500 || RETRYABLE_CLIENT_STATUSES.has(error.status);
+  // A 400 `wrong_replica` is routing, not the request: it clears once Dicer
+  // finishes reassigning keys, e.g. while pods roll.
+  if (error instanceof ApiError && error.code === WRONG_REPLICA_CODE) return true;
+  const status = requestStatus(error);
+  return status === null || status >= 500 || RETRYABLE_CLIENT_STATUSES.has(status);
+}
+
+/**
+ * Whether a failure says the server is briefly unreachable or busy, not that the
+ * request is wrong: a gateway's 502, 503 or 504, a dropped connection, a request
+ * timeout, throttling, or `wrong_replica`. Such a read rides out the read budget.
+ */
+export function isTransientRequestError(error: unknown): boolean {
+  if (error instanceof ApiError && error.code === WRONG_REPLICA_CODE) return true;
+  const status = requestStatus(error);
+  if (status === null) return isNetworkFailure(error);
+  return GATEWAY_STATUSES.has(status) || RETRYABLE_CLIENT_STATUSES.has(status);
+}
+
+/**
+ * Whether a query retries after failure number `failureCount + 1`; the default
+ * `retry` for every query.
+ *
+ * - A client error (4xx other than 408, 425 and 429) or a ban: never.
+ * - A transient failure ({@link isTransientRequestError}): 3 times, or through the
+ *   60 s read budget with `transient_read_retries` on.
+ * - A 500 or another server error: twice.
+ * - An error without a status: 3 times, as before.
+ *
+ * @param failureCount - Failures so far, starting at 0.
+ * @param error - The latest failure.
+ */
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (!isRetryableRequestError(error)) return false;
+  if (isTransientRequestError(error)) {
+    const retries = transientReadRetries() ? QUERY_READ_BUDGET_RETRIES : QUERY_QUICK_RETRIES;
+    return failureCount < retries;
   }
-  return true;
+  if (requestStatus(error) !== null) return failureCount < QUERY_SERVER_ERROR_RETRIES;
+  return failureCount < QUERY_QUICK_RETRIES;
 }
 
 /**
@@ -78,5 +148,6 @@ function ownRetryDelay(failureCount: number, error: unknown): number {
 export const APP_QUERY_DEFAULTS = {
   staleTime: 30_000,
   refetchOnWindowFocus: false,
+  retry: shouldRetryQuery,
   retryDelay: queryRetryDelay,
 } as const;

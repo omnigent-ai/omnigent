@@ -96,6 +96,7 @@ class Feature(StrEnum):
     COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     GITHUB_READ_BUDGET = "github_read_budget"
     GITHUB_ETAG_READS = "github_etag_reads"
+    TRANSIENT_READ_RETRIES = "transient_read_retries"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -722,6 +723,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TRANSIENT_READ_RETRIES,
+        description=(
+            "Web reads ride out a gateway's 502, 503 or 504 and dropped connections through "
+            "the 60 s read budget, and reads that gave up load again once the server answers"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
     ),
 )
 

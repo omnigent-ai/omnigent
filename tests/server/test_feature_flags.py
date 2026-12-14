@@ -88,6 +88,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
         "github_read_budget": True,
+        "transient_read_retries": False,
     }
 
 

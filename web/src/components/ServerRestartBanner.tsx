@@ -8,12 +8,16 @@ import {
   SERVER_RESTART_EVENT,
   SERVER_RESTART_MESSAGE,
 } from "@/lib/serverRestart";
+import { startTransientReadRecovery } from "@/lib/transientReadRecovery";
 
 /** Show sustained restart failures, then refresh the app when the server returns. */
 export function ServerRestartBanner() {
   const queryClient = useQueryClient();
   const [restarting, setRestarting] = useState(false);
   const failureGeneration = useRef(0);
+
+  // A read that gave up while one route or replica was away loads again by itself.
+  useEffect(() => startTransientReadRecovery(queryClient), [queryClient]);
 
   useEffect(() => {
     let failuresInARow = 0;
