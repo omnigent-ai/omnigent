@@ -6994,6 +6994,19 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
         sandbox_config = getattr(request.app.state, "sandbox_config", None)
+        if (
+            not attach
+            and sandbox_config is not None
+            and sandbox_config.factory_allowed_providers is not None
+        ):
+            from omnigent.server.auth import RESERVED_USER_LOCAL
+
+            body.sandbox_provider = await asyncio.to_thread(
+                sandbox_config.factory_provider,
+                body.sandbox_provider,
+                user_id or RESERVED_USER_LOCAL,
+                conv.project_id,
+            )
         if attach:
             # The launch resolves the provider's default profile for a session
             # with none; a saved profile is immutable, so the provider must match it.

@@ -74,6 +74,8 @@ from tests.server.helpers import (
     register_test_runner,
 )
 from tests.server.helpers import websocket_scope as _websocket_scope
+from tests.server.integration._sandbox_profile_support import _OWNER, _Launcher, _ProviderLauncher
+from tests.server.integration._sandbox_profile_support import env as env
 
 pytestmark = pytest.mark.asyncio
 
@@ -1286,6 +1288,89 @@ async def _session_released_from_laptop(env: ManagedSessionEnv, *, agent_name: s
     release = await env.client.patch(f"/v1/sessions/{session_id}", json={"runner_id": ""})
     assert release.status_code == 200, release.text
     return session_id
+
+
+@pytest.mark.parametrize(
+    "allowed_profiles", [False, True], ids=["unprofiled-allowed", "profiled-refused"]
+)
+async def test_factory_move_resolves_provider_before_profile_admission(
+    env, db_uri, allowed_profiles
+):
+    # Guards Factory move admission; missed because provider selection followed capability checks.
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    def launcher(provider, profiles):
+        instance = (_ProviderLauncher if profiles else _Launcher)(
+            env.recording, env.hosts, owner=_OWNER
+        )
+        instance.provider = provider
+        return instance
+
+    deployment = replace(
+        env.app.state.sandbox_config,
+        factory_allowed_providers=("provider-a",),
+        configs=tuple(
+            replace(
+                env.app.state.sandbox_config.default,
+                provider=provider,
+                manages_profiles=profiles,
+                default_profile_id="build" if profiles else None,
+                launcher_factory=lambda provider=provider, profiles=profiles: launcher(
+                    provider, profiles
+                ),
+            )
+            for provider, profiles in (
+                ("provider-b", not allowed_profiles),
+                ("provider-a", allowed_profiles),
+            )
+        ),
+    )
+    env.app.state.sandbox_config = deployment
+    env.app.state.sandbox_profiles = SandboxProfileCatalog(
+        env.conversations, deployment, env.hosts
+    )
+    env.app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.FACTORY, Feature.SANDBOX_PROFILES})
+    )
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Move project", _OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=_OWNER, changes={"enabled": True}
+    )
+    response = await env.client.post(
+        "/v1/sessions", json={"agent_id": env.agent_id, "project_id": project_id}
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+    env.hosts.upsert_on_connect(_LAPTOP_HOST_ID, "Original host", _OWNER)
+    env.conversations.set_host_id(session_id, _LAPTOP_HOST_ID, "/workspace/previous", "topic")
+    before = env.conversations.get_conversation(session_id)
+    assert before.runner_id is None
+
+    response = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+
+    if allowed_profiles:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["message"] == (
+            "This sandbox provider uses sandbox profiles, so a session can't be "
+            "moved onto it. Fork the session onto it instead."
+        )
+        assert env.conversations.get_conversation(session_id) == before
+        assert env.app.state.managed_launches.get(session_id) is None
+        assert env.recording.allocations == []
+    else:
+        assert response.status_code == 202, response.text
+        launch = env.app.state.managed_launches.get(session_id)
+        if launch is not None:
+            await asyncio.wait_for(launch.settled.wait(), timeout=10)
+            assert launch.error is None, launch.error
+        moved = env.conversations.get_conversation(session_id)
+        assert moved.host_id != _LAPTOP_HOST_ID
+        assert env.hosts.get_host(moved.host_id).sandbox_provider == "provider-a"
+        assert env.recording.allocations == [None]
+    assert env.catalog.get_session_snapshot(session_id) is None
 
 
 async def test_session_moves_from_its_host_onto_a_new_managed_sandbox(
