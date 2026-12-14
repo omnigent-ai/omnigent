@@ -1944,9 +1944,14 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
 ) -> None:
     # The deadline runs from admission: a body that arrives after it refuses the write before any
     # file is created, even though ownership is confirmed.
-    from omnigent.server import spaces as spaces_routes
+    from omnigent.stores.space_store import deadline as deadline_module
 
-    monkeypatch.setattr(spaces_routes, "SPACE_WRITE_DEADLINE_SECONDS", 0.5)
+    real_monotonic = time.monotonic
+    late = [0.0]
+    # The write deadline's clock: moved past the deadline while the body is held.
+    monkeypatch.setattr(
+        deadline_module, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + late[0])
+    )
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
@@ -1977,7 +1982,7 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
             )
         )
         await held.entered.wait()
-        await asyncio.sleep(0.8)  # longer than the deadline, measured from admission
+        late[0] += 60  # past the deadline, measured from admission, before the body arrives
         gate.set()
         refused = await write
         readback = await client.post(
@@ -2193,7 +2198,7 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
         previous_handler = loop.get_exception_handler()
         loop.set_exception_handler(lambda _loop, context: unobserved.append(context))
         try:
-            await asyncio.to_thread(stalled.wait, 10)
+            await _reached(stalled, reading)  # the write is stalled in the store
             reading.cancel()
             await asyncio.sleep(0.05)
             reading.cancel()  # a second cancellation while the request settles

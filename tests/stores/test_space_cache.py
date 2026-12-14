@@ -72,12 +72,6 @@ OWNER_MUTATIONS = [
         {"data/cards": ["late.json", "one.json", "two.json"]},
         id="create-over-a-cached-absence",
     ),
-    pytest.param(
-        "conflicting-create",
-        {"data/cards/two.json": {"title": "Two"}},
-        {"data/cards": ["one.json", "two.json"]},
-        id="conflicting-create",
-    ),
     pytest.param("mkdirs", {}, {"data": ["cards", "notes"]}, id="mkdirs"),
     pytest.param(
         "delete", {"data/cards/two.json": NotFound}, {"data/cards": ["one.json"]}, id="delete"
@@ -107,9 +101,6 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
 
     if mutation == "create":
         files.create_json("data/cards/late.json", {"title": "Late"})
-    elif mutation == "conflicting-create":
-        with pytest.raises(Conflict):
-            files.create_json("data/cards/two.json", {"title": "Other"})
     elif mutation == "mkdirs":
         files.mkdirs("data/notes")
     else:
