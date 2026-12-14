@@ -171,6 +171,23 @@ def test_outage_traceback_record_forgets_runners_after_twice_the_grace(
     assert set(orchestration._runner_outage_traceback_at) == {"runner_a", "runner_c"}
 
 
+def test_outage_traceback_record_is_capped_oldest_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 90.0)
+    monkeypatch.setattr(orchestration, "_RUNNER_OUTAGE_TRACEBACK_MAX", 2)
+    due = orchestration._outage_traceback_due
+
+    assert due("runner_a", 0.0, 1.0)
+    assert due("runner_b", 1.0, 2.0)
+    # Re-logging runner_a makes runner_b the oldest, so the cap evicts it.
+    assert due("runner_a", 2.5, 3.0)
+    assert due("runner_c", 3.0, 4.0)
+    assert list(orchestration._runner_outage_traceback_at) == ["runner_a", "runner_c"]
+    # runner_a's outage is still remembered within the cap.
+    assert not due("runner_a", 2.6, 5.0)
+
+
 @pytest.mark.parametrize("caused", [False, True])
 def test_exception_attributes_match_a_traced_records_error_attributes(caused: bool) -> None:
     from omnigent.server.routes._sessions.orchestration import _RelayTransportLost

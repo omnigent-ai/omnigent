@@ -16,6 +16,7 @@ import re
 import secrets
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -10652,9 +10653,12 @@ class _RelayTransportLost(Exception):
 
 # When each runner's last outage traceback was logged (loop time). A runner that drops
 # wakes every session it relays at once, after the same grace; formatting a traceback
-# for each of them would block the loop for N times the cost of one.
+# for each of them would block the loop for N times the cost of one. Entries stay in
+# the order they were logged, oldest first, so pruning pops only expired entries from
+# the front, and the count is capped.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
-_runner_outage_traceback_at: dict[str, float] = {}
+_runner_outage_traceback_at: OrderedDict[str, float] = OrderedDict()
+_RUNNER_OUTAGE_TRACEBACK_MAX = 1024
 
 
 def _outage_traceback_due(runner_id: str | None, outage_started: float | None, now: float) -> bool:
@@ -10676,11 +10680,19 @@ def _outage_traceback_due(runner_id: str | None, outage_started: float | None, n
     logged_at = _runner_outage_traceback_at.get(runner_id)
     if logged_at is not None and logged_at >= outage_started:
         return False
-    # Forget runners whose last outage ended well past any session's grace.
+    # Forget runners whose last outage ended well past any session's grace. Loop time
+    # only grows, so the oldest entries are at the front.
     stale_before = now - 2 * RUNNER_DISCONNECT_GRACE_S
-    for stale in [rid for rid, at in _runner_outage_traceback_at.items() if at < stale_before]:
-        del _runner_outage_traceback_at[stale]
+    while _runner_outage_traceback_at:
+        oldest = next(iter(_runner_outage_traceback_at.values()))
+        if (
+            oldest >= stale_before
+            and len(_runner_outage_traceback_at) < _RUNNER_OUTAGE_TRACEBACK_MAX
+        ):
+            break
+        _runner_outage_traceback_at.popitem(last=False)
     _runner_outage_traceback_at[runner_id] = now
+    _runner_outage_traceback_at.move_to_end(runner_id)
     return True
 
 
