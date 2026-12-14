@@ -1824,6 +1824,10 @@ _AGY_PLUGIN_SUBCOMMANDS = frozenset(
 )
 # ``/btw <question>`` answers a side question outside the conversation, so runs no turn.
 _AGY_SIDE_QUESTION_COMMAND = "btw"
+# The key agy's running footer offers to stop the turn (``esc to cancel``).
+_AGY_CANCEL_KEY = "Escape"
+# How long a cancel key is given to bring back agy's idle footer.
+_INTERRUPT_VERIFY_TIMEOUT_S = 2.0
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -3390,6 +3394,50 @@ def send_interaction_keys_via_tui(
         )
     _pane_before_typing(bridge_dir, socket_path, tmux_target, interaction=True)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, *keys)
+
+
+def interrupt_turn_via_tui(
+    bridge_dir: Path, *, timeout_s: float = _INTERRUPT_VERIFY_TIMEOUT_S
+) -> bool | None:
+    """
+    Stop agy's running turn with its cancel key, and wait until agy shows it stopped.
+
+    The key is typed only into a running turn, and never into agy's trust menu or a
+    pane that could not be read. A menu such as a tool approval gets no key: the
+    interaction bridge answers it, and agy's turn stays parked on it meanwhile.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :param timeout_s: How long agy has to show its idle footer after the key.
+    :returns: ``None`` when no agy terminal is running; ``True`` once agy shows no
+        running turn, whether it stopped or was already idle; ``False`` when its turn
+        still runs after *timeout_s*, or a menu is up instead of agy's composer.
+    :raises RuntimeError: When the pane cannot be read, agy's trust menu is up, or
+        the key cannot be sent.
+    """
+    info = read_tmux_info(bridge_dir)
+    if info is None or not _session_alive(info["socket_path"], info["tmux_target"]):
+        return None
+    socket_path = info["socket_path"]
+    tmux_target = info["tmux_target"]
+    # Not _pane_before_typing: a menu over agy's input box means not stopped, not an error.
+    pane = _capture_pane(socket_path, tmux_target)
+    if pane is None:
+        raise RuntimeError(_UNREADABLE_BEFORE_TYPING)
+    _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
+    if not _agy_turn_running(pane):
+        return _agy_composer_ready(pane)
+    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_CANCEL_KEY)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        pane = _capture_pane(socket_path, tmux_target)
+        if pane is not None and not _agy_turn_running(pane):
+            return True
+        if time.monotonic() >= deadline:
+            _logger.warning(
+                "agy still showed a running turn %.1fs after its cancel key", timeout_s
+            )
+            return False
+        time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:

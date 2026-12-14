@@ -19,9 +19,9 @@ two parametrized methods driven by :data:`_UNIFORM_INTERRUPT` /
 ``POST /api/session/{id}/interrupt``) keep dedicated methods; claude stop is likewise
 special-cased and codex/pi alias stop to their interrupt handler.
 
-Coverage note: antigravity-native has no handler here and :meth:`interrupt` /
-:meth:`stop` return ``None`` for it, so the caller falls through to the
-in-process turn cancel. opencode-native interrupts through its server's
+Antigravity interrupts by pressing agy's cancel key, then returns ``None`` so the
+caller also cancels the in-process turn; its :meth:`stop` still falls through to
+that cancel alone. opencode-native interrupts through its server's
 ``POST /api/session/{id}/interrupt`` and aliases stop to interrupt.
 """
 
@@ -42,6 +42,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.native.orchestration import (
     _cancel_auto_forwarder_task,
     _claude_native_bridge_id_for_session,
+    _session_labels_for_runner_spawn,
 )
 from omnigent.runner.resource_registry import (
     _STATUS_EMITTING_TERMINAL_ROLES,
@@ -374,7 +375,7 @@ class NativeInterruptRunner:
 
         :returns: A response when this harness has an interrupt handler, else
             ``None`` so the caller falls through to the in-process turn cancel
-            (antigravity).
+            (antigravity, after its native stop).
         """
         agent = native_coding_agent_for_harness(harness_name)
         if agent is None:
@@ -386,6 +387,8 @@ class NativeInterruptRunner:
             return await self._codex_interrupt(conv_id)
         if key == "opencode":
             return await self._opencode_interrupt(conv_id)
+        if key == "antigravity":
+            return await self._antigravity_interrupt(conv_id)
         spec = _UNIFORM_INTERRUPT.get(key)
         if spec is None:
             return None
@@ -880,6 +883,55 @@ class NativeInterruptRunner:
             return None
         self._defer_parent_wake_after_native_interrupt(conv_id)
         return Response(status_code=204)
+
+    async def _antigravity_interrupt(self, conv_id: str) -> Response | None:
+        """
+        Stop agy's running turn with its cancel key, then hand the turn to the caller.
+
+        :param conv_id: Session whose turn to interrupt.
+        :returns: ``None`` once agy shows no running turn, or when this session's agy
+            is not attached, so the caller also cancels the in-process turn; a 503
+            when agy's turn did not stop or its terminal could not be read.
+        """
+        from omnigent.harnesses.antigravity_native.bridge import (
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            bridge_dir_for_bridge_id,
+            interrupt_turn_via_tui,
+            read_bridge_state,
+        )
+
+        labels = await _session_labels_for_runner_spawn(
+            server_client=self._server_client, session_id=conv_id
+        )
+        bridge_dir = bridge_dir_for_bridge_id(
+            labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
+        )
+        state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+        if state is None or state.session_id != conv_id:
+            # A bridge another session owns (or none yet) is not this session's to type into.
+            return None
+        try:
+            stopped = await asyncio.to_thread(interrupt_turn_via_tui, bridge_dir)
+        except RuntimeError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_interrupt_failed",
+                    "detail": self._client_safe_error_detail(
+                        exc, context="antigravity-native interrupt"
+                    ),
+                },
+            )
+        if stopped is False:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_interrupt_failed",
+                    "detail": "agy did not stop its turn; answer any pending prompt in agy, "
+                    "or stop it from the Terminal.",
+                },
+            )
+        return None
 
     async def _opencode_interrupt(self, conv_id: str) -> Response | None:
         from omnigent.harnesses.opencode_native.app_server import client_for_state
