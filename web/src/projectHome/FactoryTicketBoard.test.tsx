@@ -1548,6 +1548,12 @@ describe("Factory ticket label picker", () => {
     await within(panel).findByText("review-owner");
     await user.click(within(panel).getByRole("button", { name: "Add or remove labels" }));
     const search = await screen.findByPlaceholderText("Change or add labels…");
+    // A trailing colon, with or without a space, still finds the valueless label.
+    await user.type(search, "owner:");
+    expect(screen.getByRole("option", { name: "owner" })).toBeInTheDocument();
+    await user.type(search, " ");
+    expect(screen.getByRole("option", { name: "owner" })).toBeInTheDocument();
+    await user.clear(search);
     await user.type(search, "owner{Enter}");
     await waitFor(() =>
       expect(recorded.filter((request) => request.method === "PATCH").length).toBeGreaterThan(0),
@@ -8968,7 +8974,11 @@ describe("Factory board retained state", () => {
 
   it("truncates a long panel label and exposes its full text on keyboard focus", async () => {
     const label = { key: "context", value: "A long label value with details. ".repeat(12).trim() };
-    render(<TicketLabelChips labels={[label]} ask={null} viewerId={null} />);
+    // A card's chip, rendered inside the card's link, takes no focus and has no tooltip.
+    const card = render(<TicketLabelChips labels={[label]} ask={null} viewerId={null} />);
+    expect(card.container.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
+    card.unmount();
+    render(<TicketLabelChips labels={[label]} ask={null} viewerId={null} fullTextTooltips />);
     const text = screen.getByText(`${label.key}: ${label.value}`);
     expect(text).toHaveClass("min-w-0", "truncate");
     expect(text.closest('[data-slot="badge"]')).toHaveClass("max-w-full", "leading-none");

@@ -151,12 +151,15 @@ export function TicketLabelChips({
   ask,
   viewerId,
   compact = false,
+  fullTextTooltips = false,
   children,
 }: {
   labels: readonly TicketLabel[];
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
   compact?: boolean;
+  /** Only the ticket panel's chips take focus and show their full text, never a card's. */
+  fullTextTooltips?: boolean;
   children?: ReactNode;
 }) {
   return (
@@ -169,6 +172,8 @@ export function TicketLabelChips({
       {orderedLabels(labels).map((label) =>
         compact ? (
           <CompactLabel key={label.key} label={label} ask={ask} viewerId={viewerId} />
+        ) : !fullTextTooltips ? (
+          <LabelChip key={label.key} label={label} ask={ask} viewerId={viewerId} />
         ) : (
           <TooltipProvider key={label.key} delayDuration={0}>
             <Tooltip>
@@ -184,7 +189,10 @@ export function TicketLabelChips({
                   <LabelChip label={label} ask={ask} viewerId={viewerId} />
                 </span>
               </TooltipTrigger>
-              <TooltipContent className="max-w-72 whitespace-pre-wrap wrap-anywhere">
+              <TooltipContent
+                {...CARD_TOOLTIP_GUARDS}
+                className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+              >
                 {label.value ? `${label.key}: ${label.value}` : label.key}
               </TooltipContent>
             </Tooltip>
@@ -256,6 +264,15 @@ function CompactLabel({
 /** Add, replace or remove a ticket's labels (Editor); the server refuses what isn't theirs. */
 const ADD_LABEL_VALUE = "__add_label__";
 
+/** Typed picker text as a label: "key" or "key: value", split on the first colon. */
+function parseTypedLabel(text: string): { key: string; value: string } {
+  const separator = text.indexOf(":");
+  return {
+    key: (separator < 0 ? text : text.slice(0, separator)).trim(),
+    value: separator < 0 ? "" : text.slice(separator + 1).trim(),
+  };
+}
+
 export function TicketLabelEditor({
   labels,
   write,
@@ -269,11 +286,9 @@ export function TicketLabelEditor({
   const [selected, setSelected] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const text = search.trim();
-  const separator = text.indexOf(":");
-  const key = (separator < 0 ? text : text.slice(0, separator)).trim();
-  const value = separator < 0 ? "" : text.slice(separator + 1).trim();
+  const { key, value } = parseTypedLabel(text);
   // Match on the parsed "key: value" form, so "priority:soon" finds "priority: soon".
-  const typed = (separator < 0 ? key : `${key}: ${value}`).toLowerCase();
+  const typed = (value ? `${key}: ${value}` : key).toLowerCase();
   // An exact match comes first, so the list's first item is the label Enter toggles.
   const matching = labels
     .filter((label) =>
@@ -293,10 +308,8 @@ export function TicketLabelEditor({
   function highlightFor(next: string): string {
     const typedText = next.trim();
     if (!typedText) return "";
-    const at = typedText.indexOf(":");
-    const typedKey = (at < 0 ? typedText : typedText.slice(0, at)).trim();
-    const typedValue = at < 0 ? "" : typedText.slice(at + 1).trim();
-    const exact = labels.find((label) => label.key === typedKey && label.value === typedValue);
+    const parsed = parseTypedLabel(typedText);
+    const exact = labels.find((label) => label.key === parsed.key && label.value === parsed.value);
     return exact ? exact.key : ADD_LABEL_VALUE;
   }
   function add() {
