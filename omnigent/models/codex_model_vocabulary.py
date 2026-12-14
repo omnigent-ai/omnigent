@@ -169,12 +169,7 @@ def catalog_leaf_model_id(model: str) -> str:
     :param model: Any model id, catalog or codex spelling.
     :returns: The comparable leaf id, e.g. ``"glm-5-3"``.
     """
-    bare = model.strip().lower().removesuffix("[1m]")
-    for prefix in _CATALOG_PREFIXES:
-        if bare.startswith(prefix):
-            bare = bare[len(prefix) :]
-            break
-    return _strip_catalog_schema_prefix(bare).replace(".", "-")
+    return _strip_catalog_schema_prefix(bare_model_id(model)).replace(".", "-")
 
 
 def is_catalog_qualified(model: str) -> bool:
@@ -190,12 +185,7 @@ def is_catalog_qualified(model: str) -> bool:
     :returns: ``True`` for ``"my_catalog.default.glm-5-3"``, ``False`` for
         ``"system.ai.glm-5-3"`` and ``"glm-5-3"``.
     """
-    bare = model.strip().lower().removesuffix("[1m]")
-    for prefix in _CATALOG_PREFIXES:
-        if bare.startswith(prefix):
-            bare = bare[len(prefix) :]
-            break
-    return _split_catalog_schema_prefix(bare)[0] is not None
+    return _split_catalog_schema_prefix(bare_model_id(model))[0] is not None
 
 
 def codex_spawn_model(model: str) -> str | None:

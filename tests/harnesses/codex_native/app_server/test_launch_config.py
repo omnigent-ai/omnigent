@@ -550,13 +550,6 @@ def test_build_codex_native_server_bypass_emits_full_access_config(
     [
         pytest.param(None, "gpt-5.4-mini", id="default-launch"),
         pytest.param("gpt-5.5", "gpt-5.5", id="explicit-pick"),
-        # A workspace that serves the model under a full Unity Catalog name
-        # pins that spelling; translating it onto the route spelling would
-        # send the side-chat fork and every config reader to a different
-        # service than the one the profile resolved.
-        pytest.param(
-            "my_catalog.default.glm-5-2", "my_catalog.default.glm-5-2", id="custom-catalog-service"
-        ),
     ],
 )
 def test_build_codex_native_server_pins_profile_resolved_model(
@@ -606,6 +599,62 @@ def test_build_codex_native_server_pins_profile_resolved_model(
     )
 
     assert app_server.pinned_model == expected_pin
+
+
+def test_build_codex_native_server_pins_a_profile_resolved_custom_catalog_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A custom-catalog service stays itself from discovery to the launch pin.
+
+    A workspace that serves the model under a full Unity Catalog name
+    resolves the route-spelled pick onto that id through the real
+    materialization chain, and the pin keeps the resolved spelling:
+    translating it onto the route would send the side-chat fork and every
+    config reader to a different service than the one the profile resolved.
+    """
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server._find_codex_cli",
+        lambda: sys.executable,
+    )
+    # The materialization itself runs real; only the pieces that would need a
+    # live workspace are faked: the profile's host, its gateway config, and
+    # the workspace's model listing (the seam just above
+    # ``_resolve_databricks_codex_model``/``select_servable_model``, which
+    # both run for real on the faked ids).
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "_databricks_gateway_host",
+        lambda profile: "https://ws.example",
+    )
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "_databricks_codex_gateway",
+        lambda host, profile: ("https://gw.example", "auth-command", None, None),
+    )
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "_databricks_servable_codex_models",
+        lambda host, profile: codex_native_app_server.DatabricksCodexModelListing(
+            ids=("my_catalog.default.glm-5-2",)
+        ),
+    )
+
+    app_server = build_codex_native_server(
+        socket_path=tmp_path / "codex.sock",
+        codex_home=tmp_path / "codex-home",
+        cwd=tmp_path,
+        model="system.ai.glm-5-2",
+        profile="oss",
+        bridge_dir=tmp_path / "bridge",
+        ap_server_url=None,
+        ap_auth_headers={},
+    )
+
+    assert app_server.pinned_model == "my_catalog.default.glm-5-2"
 
 
 @pytest.mark.parametrize(

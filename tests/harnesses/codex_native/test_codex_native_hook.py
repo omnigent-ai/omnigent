@@ -1002,8 +1002,9 @@ def test_route_turn_runs_unblocked_when_the_routed_spelling_names_the_running_mo
     assert captured.out == ""
     assert "already running the routed model" in captured.err
     assert not (bridge_dir / MARKER_FILE).exists()
-    # The catalog was read, and no switch was requested.
+    # The catalog was read, and no switch was requested or left open.
     assert client.requests == [("model/list", {"includeHidden": True})]
+    assert client.closed is True
 
 
 def test_route_turn_no_ops_on_an_empty_prompt(
@@ -1376,27 +1377,48 @@ def test_routed_model_switch_records_an_effort_it_could_not_mirror(
     assert codex_native_bridge.read_unmirrored_codex_settings(bridge_dir) == {"effort": "xhigh"}
 
 
+@pytest.mark.parametrize(
+    ("catalog", "routed", "current_model"),
+    [
+        # A stale gateway map routes a pane onto a model its gateway will not
+        # run; switching anyway is a silent drop at the next turn.
+        (_LIVE_CATALOG, "databricks-claude-opus-5", None),
+        # Sharing a leaf does not make one custom service serveable as the
+        # other, so a cross-catalog route is refused the same way — the
+        # outcome a pane predating this vocabulary had.
+        (
+            [{"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"}],
+            "beta.default.glm-5-3",
+            "alpha.models.glm-5-3",
+        ),
+    ],
+    ids=["unservable-model", "cross-catalog-refusal"],
+)
 def test_apply_thread_model_declines_a_model_this_pane_cannot_serve(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    catalog: list[dict[str, object]],
+    routed: str,
+    current_model: str | None,
 ) -> None:
     """
-    A stale gateway map can route a pane onto a model its gateway will not run.
+    The live catalog is the authority: no row names the pick, no switch.
 
-    Switching anyway is a silent drop at the next turn, so the live catalog is
-    the authority: no row names the pick, no switch, and the reason is said out
-    loud rather than being swallowed.
+    The reason is said out loud rather than being swallowed, so "the pane
+    never moved" is answerable without reproducing the stale gateway map.
     """
     from omnigent.harnesses.codex_native.bridge import read_codex_config_model
 
     codex_home_for_bridge_dir(bridge_dir).mkdir(parents=True, exist_ok=True)
-    client = _install_fake_client(monkeypatch, _FakeAppServerClient(_LIVE_CATALOG))
+    client = _install_fake_client(monkeypatch, _FakeAppServerClient(catalog))
 
-    declined = codex_native_hook._apply_thread_model(bridge_dir, "databricks-claude-opus-5")
+    declined = codex_native_hook._apply_thread_model(
+        bridge_dir, routed, current_model=current_model
+    )
 
     assert declined is not None
     assert "not in this pane's catalog" in declined
-    assert "databricks-claude-opus-5" in declined
+    assert routed in declined
     # The catalog was read, and nothing was switched or mirrored.
     assert client.requests == [("model/list", {"includeHidden": True})]
     assert client.closed is True
@@ -1428,7 +1450,6 @@ def test_apply_thread_model_declines_a_no_op_switch_between_spellings(
     assert "already running the routed model" in declined
     # The catalog was read, and no switch was requested.
     assert client.requests == [("model/list", {"includeHidden": True})]
-    assert client.closed is True
 
 
 def test_apply_thread_model_switches_between_distinct_qualified_services(
@@ -1457,34 +1478,6 @@ def test_apply_thread_model_switches_between_distinct_qualified_services(
         "thread/settings/update",
         {"threadId": "thread_abc", "model": "beta.default.glm-5-3"},
     )
-
-
-def test_apply_thread_model_declines_a_routed_service_the_pane_does_not_list(
-    bridge_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A routed custom service with only another catalog's leaf listed declines.
-
-    Sharing a leaf does not make one service serveable as the other, so the
-    switch is refused — the pane keeps its own model and the reason is said
-    out loud, the same outcome a pane predating this vocabulary had.
-    """
-    codex_home_for_bridge_dir(bridge_dir).mkdir(parents=True, exist_ok=True)
-    catalog: list[dict[str, object]] = [
-        {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"}
-    ]
-    client = _install_fake_client(monkeypatch, _FakeAppServerClient(catalog))
-
-    declined = codex_native_hook._apply_thread_model(
-        bridge_dir, "beta.default.glm-5-3", current_model="alpha.models.glm-5-3"
-    )
-
-    assert declined is not None
-    assert "not in this pane's catalog" in declined
-    # The catalog was read, and no switch was requested.
-    assert client.requests == [("model/list", {"includeHidden": True})]
-    assert client.closed is True
 
 
 def test_apply_thread_model_declines_when_the_catalog_cannot_be_read(

@@ -401,6 +401,15 @@ def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
         row.get("isDefault")
         for row in mark_launch_default(list(reversed(rows)), "my_catalog.default.glm-5-3")
     ] == [True, None]
+    # An exact pin wins over an earlier row with the SAME folded key, which
+    # only the exact tier can tell apart.
+    same_key: list[dict[str, object]] = [
+        {"id": "databricks-glm-5-3", "model": "databricks-glm-5-3"},
+        {"id": "system.ai.glm-5-3", "model": "system.ai.glm-5-3"},
+    ]
+    assert [
+        row.get("isDefault") for row in mark_launch_default(same_key, "SYSTEM.AI.GLM-5-3")
+    ] == [None, True]
     # A route-spelled pin still marks the only row naming that model.
     leafed: list[dict[str, object]] = [
         {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}

@@ -108,7 +108,7 @@ def test_effort_uses_the_entry_spelled_like_the_running_model() -> None:
 
     The folded alias listed first carries a different ladder than the row the
     session actually runs on, so the exact spelling must pick the entry whose
-    capabilities apply.
+    capabilities apply — including an earlier entry with the SAME folded key.
     """
     catalog = [
         {
@@ -127,15 +127,45 @@ def test_effort_uses_the_entry_spelled_like_the_running_model() -> None:
         == "high"
     )
     assert app_server.clamp_codex_effort_for_model("xhigh", "system.ai.glm-5-3", catalog) == "low"
-    # A service no listed entry names borrows no other catalog's ladder.
+    # An exact match wins over an earlier entry with the SAME folded key but
+    # a different ladder.
+    same_key = [
+        {
+            "id": "databricks-glm-5-3",
+            "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
+        },
+        {
+            "id": "system.ai.glm-5-3",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": value} for value in ("low", "medium", "high")
+            ],
+        },
+    ]
+    assert app_server.clamp_codex_effort_for_model("xhigh", "SYSTEM.AI.GLM-5-3", same_key) == (
+        "high"
+    )
+    # A route-spelled pick against a custom-only catalog borrows that entry's
+    # ladder through the leaf fallback.
     custom_only = [
+        {
+            "id": "my_catalog.default.glm-5-3",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": value} for value in ("low", "medium", "high")
+            ],
+        }
+    ]
+    assert app_server.clamp_codex_effort_for_model("xhigh", "system.ai.glm-5-3", custom_only) == (
+        "high"
+    )
+    # A service no listed entry names borrows no other catalog's ladder.
+    other_catalog = [
         {
             "id": "alpha.models.glm-5-3",
             "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
         }
     ]
     assert (
-        app_server.clamp_codex_effort_for_model("ultra", "beta.default.glm-5-3", custom_only)
+        app_server.clamp_codex_effort_for_model("ultra", "beta.default.glm-5-3", other_catalog)
         == "ultra"
     )
 
