@@ -3204,7 +3204,11 @@ async def test_launch_persists_start_assigned_sandbox_id(db_uri: str) -> None:
     )
     config = _injected_config(fake)
 
-    result = await launch_managed_host(config=config, owner=_OWNER, host_store=host_store)
+    state = ManagedLaunch(settled=asyncio.Event())
+    result = await launch_managed_host(
+        config=config, owner=_OWNER, host_store=host_store, launch_state=state
+    )
+    assert state.started_sandbox_id == "microvm-real-1"
 
     host = host_store.get_host(result.host_id)
     assert host is not None
@@ -3298,9 +3302,13 @@ async def test_relaunch_terminates_real_sandbox_when_id_write_fails(
     monkeypatch.setattr(host_store, "update_sandbox_id", _failing_write)
     fake._started_sandbox_id = "microvm-gen-2"
 
+    state = ManagedLaunch(settled=asyncio.Event())
     with pytest.raises(HTTPException):
-        await relaunch_managed_host(host=host, host_store=host_store, config=config)
+        await relaunch_managed_host(
+            host=host, host_store=host_store, config=config, launch_state=state
+        )
 
+    assert state.started_sandbox_id == "microvm-gen-2"
     assert "microvm-gen-2" in fake.terminated
     kept = host_store.get_host(first.host_id)
     assert kept is not None

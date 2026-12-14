@@ -41,7 +41,7 @@ from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
     session_resource_view_to_dict,
 )
-from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
@@ -115,6 +115,7 @@ from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
     _attachment_disposition,
     _await_settled_managed_launch,
+    _clear_model_options_hold,
     _enforce_filesystem_attachment_policy,
     _file_content_etag,
     _filesystem_attachment_policy,
@@ -2188,6 +2189,9 @@ def register_resources_routes(
             body,
             conv,
         )
+        if is_native_bootstrap and status < 400:
+            # The native pane is up again, so its catalog is asked for at once.
+            _clear_model_options_hold(session_id)
         timings.mark("runner_launch")
         _logger.info(
             "Terminal create finished",
@@ -2202,11 +2206,18 @@ def register_resources_routes(
         )
         if status >= 400:
             error = payload.get("error", {})
-            # OmnigentError derives http_status from code; pass the runner's code, not a status.
-            raise OmnigentError(
-                error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
-                code=error.get("code", ErrorCode.INTERNAL_ERROR),
+            message = error.get(
+                "message", f"Terminal launch failed (runner returned HTTP {status})"
             )
+            code = error.get("code", ErrorCode.INTERNAL_ERROR)
+            if code == ErrorCode.RATE_LIMITED:
+                # Pass the limit's own wait on, so the 429 says when to retry.
+                hint = error.get("retry_after_s")
+                raise RateLimitedError(
+                    message, retry_after_s=hint if isinstance(hint, int | float) else None
+                )
+            # OmnigentError derives http_status from code; pass the runner's code, not a status.
+            raise OmnigentError(message, code=code)
         await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",

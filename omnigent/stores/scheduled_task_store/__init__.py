@@ -303,24 +303,6 @@ class ScheduledTaskStore(ABC):
         del owner_user_id, generation, check_generation, after, limit, exclude_agent_ids
         return [], None
 
-    def scan_tasks_page(
-        self,
-        *,
-        after: tuple[int, str] | None = None,
-        limit: int = 100,
-    ) -> builtins.list[tuple[int, str, str | None, str]]:
-        """Page every task row across every workspace, in primary-key batches.
-
-        A privileged retention backfill scan, like the reaper's host scan:
-        fixed-size batches walk the ``(workspace_id, id)`` primary-key index
-        with no other SQL predicate, so one query examines only the rows it
-        returns — every filter, including the continue-target and deleted
-        ones, is applied by the caller. Rows are ``(workspace_id, task_id,
-        session_id, state)``. Stores without this operation must fail closed:
-        the caller keeps every session.
-        """
-        raise NotImplementedError
-
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
     ) -> tuple[builtins.list[ScheduledTask], str | None]:
@@ -725,6 +707,29 @@ class ScheduledTaskStore(ABC):
         :param scheduled_task_id: The task whose run to look for.
         :param conversation_id: The conversation the run fired, e.g. ``"conv_1"``.
         :returns: ``True`` if such a run exists.
+        """
+        ...
+
+    @abstractmethod
+    def get_in_flight_run_for_conversation(
+        self, conversation_id: str, *, running_since: int
+    ) -> ScheduledTaskRun | None:
+        """
+        Return the conversation's ``starting`` or ``running`` run, or ``None``.
+
+        A ``starting`` run is held until recovery settles it. A ``running`` run is held when
+        it began after *running_since*, the stale-run cutoff, which bounds both statuses.
+        """
+        ...
+
+    @abstractmethod
+    def list_failed_runs(
+        self, scheduled_task_id: str, *, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """
+        Return up to *limit* of a task's ``failed`` runs, most recent first.
+
+        The limit bounds the read, so counting a task's failed attempts never loads its history.
         """
         ...
 

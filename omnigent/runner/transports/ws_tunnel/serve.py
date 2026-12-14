@@ -147,6 +147,9 @@ _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
 # Longest server hint honored, so a bad header can't park a runner for hours.
 _RATE_LIMIT_MAX_HINT_S = 120.0
+# While a turn is in flight and the server gives a hint, the backoff stops doubling here:
+# the server holds a turn for its lost runner only through a 90 s grace.
+_IN_TURN_RATE_LIMIT_CAP_S = 10.0
 _RUNNER_TUNNEL_CLOSE_TIMEOUT_S = 0.25
 _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
 # In-flight requests can own inference; preserve their existing keepalive tolerance.
@@ -172,6 +175,9 @@ _DEFAULT_TUNNEL_RENEWAL_S = 23 * 3600.0 + 50 * 60.0
 _TUNNEL_RENEWAL_RETRY_S = 60.0
 _TUNNEL_RENEWAL_REASON = "scheduled tunnel renewal"
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
+# Cap on the rejected-upgrade body quoted in logs: an edge or proxy
+# can answer with a multi-KB HTML page. Matches the host tunnel's cap.
+_REJECTION_BODY_MAX_CHARS = 300
 # Raised instead of the rejection above when the runner had no credential
 # to send, so the message names the local cause rather than the server.
 RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX = "runner tunnel has no credential available "
@@ -418,6 +424,7 @@ async def serve_tunnel(
     direct_attach_port: int | None = None,
     direct_attach_token: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    turn_in_flight: Callable[[], bool] | None = None,
 ) -> None:
     """Keep a runner WebSocket tunnel connected to a server.
 
@@ -470,6 +477,11 @@ async def serve_tunnel(
         active connection, just before the graceful drain begins. Used to
         enqueue the ``[DONE]`` sentinel onto every session stream so the
         awaited dispatch tasks actually complete.
+    :param turn_in_flight: Optional sync callback that reports whether a turn
+        is running on this runner. While one is, or *event_dispatcher* still
+        holds events for the server, a rate-limited redial that carries a
+        server hint backs off to at most ``_IN_TURN_RATE_LIMIT_CAP_S`` so the
+        runner is back before the server gives up on the turn.
     :returns: Returns when *shutdown_event* triggers a graceful shutdown;
         otherwise never returns during normal operation.
     """
@@ -740,6 +752,7 @@ async def serve_tunnel(
             else:
                 http_status = _websocket_http_status(exc)
                 if http_status is not None and http_status in _REFRESHABLE_HTTP_STATUSES:
+                    rejection_body = _websocket_rejection_body(exc)
                     http_auth_rejection_streak += 1
                     if (
                         not ever_connected
@@ -785,10 +798,11 @@ async def serve_tunnel(
                         _logger.warning(
                             "HTTP %d after a successful upgrade (%d in a row); sign-in "
                             "required if it persists: %s, or check VPN/network "
-                            "connectivity. Retrying, backing off to about every 5 minutes",
+                            "connectivity. Retrying, backing off to about every 5 minutes: %s",
                             http_status,
                             http_auth_rejection_streak,
                             _reauth_hint(server_url),
+                            rejection_body or "no response body",
                             extra={"session_id": runner_primary_session_id()},
                         )
                     else:
@@ -912,13 +926,22 @@ async def serve_tunnel(
             tunnel_auth_retry_delay_s(http_auth_rejection_streak) if auth_refused else None
         )
         rate_limited, hint_s = websocket_rate_limit_hint(disconnect_error)
+        backoff_s = rate_limit_delay_s
         if rate_limited:
             rate_limit_delay_s = min(
                 max(rate_limit_delay_s * 2, _RATE_LIMIT_BACKOFF_BASE_S),
                 _RATE_LIMIT_BACKOFF_CAP_S,
             )
             retry_reason = f"rate limited by the server ({retry_reason})"
-            jittered = rate_limit_delay_s * (1.0 + random.random()) / 2
+            in_turn = (turn_in_flight is not None and turn_in_flight()) or (
+                event_dispatcher is not None and event_dispatcher.has_pending
+            )
+            backoff_s = (
+                min(rate_limit_delay_s, _IN_TURN_RATE_LIMIT_CAP_S)
+                if in_turn and hint_s is not None
+                else rate_limit_delay_s
+            )
+            jittered = backoff_s * (1.0 + random.random()) / 2
             if hint_s is not None:
                 # The hint is a floor: a repeated short hint still backs off.
                 jittered = max(
@@ -952,7 +975,7 @@ async def serve_tunnel(
             "runner tunnel disconnected: %s; retrying in %.2fs (jittered from %.2fs)",
             retry_reason,
             jittered,
-            max(hint_s or 0.0, rate_limit_delay_s) if rate_limited else delay_s,
+            max(hint_s or 0.0, backoff_s) if rate_limited else delay_s,
             extra=debug_event(
                 "runner_tunnel_disconnected",
                 session_id=runner_primary_session_id(),
@@ -1145,6 +1168,22 @@ def _websocket_http_status(exc: BaseException) -> int | None:
     response = getattr(exc, "response", None)
     status_code = getattr(response, "status_code", None)
     return status_code if isinstance(status_code, int) else None
+
+
+def _websocket_rejection_body(exc: BaseException) -> str:
+    """Return a rejected upgrade's response body as one bounded line.
+
+    :param exc: Exception raised while opening the WebSocket.
+    :returns: The decoded body with whitespace collapsed, cut to
+        :data:`_REJECTION_BODY_MAX_CHARS`, or ``""`` when there is none.
+    """
+    raw_body = getattr(getattr(exc, "response", None), "body", None)
+    if not isinstance(raw_body, bytes | bytearray):
+        return ""
+    body = " ".join(raw_body.decode("utf-8", "replace").split())
+    if len(body) > _REJECTION_BODY_MAX_CHARS:
+        body = body[:_REJECTION_BODY_MAX_CHARS] + "…"
+    return body
 
 
 def _websocket_auth_redirect_url(exc: BaseException) -> str | None:
