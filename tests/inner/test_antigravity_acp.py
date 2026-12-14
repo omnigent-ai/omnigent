@@ -762,6 +762,25 @@ async def test_a_long_fork_fits_its_handoff_to_the_budget_and_keeps_the_new_mess
 
 
 @pytest.mark.asyncio
+async def test_an_oversized_first_request_is_cut_so_the_handoff_stays_in_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first request past its share of the budget is cut; its opening stays as written."""
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
+    transcript = _claude_fork_transcript("plain: summarize it")
+    first_request = "Name the repo.\n" + "x" * (2 * HANDOFF_BUDGET_BYTES)
+    transcript[0]["content"] = [{"type": "input_text", "text": first_request}]
+    executor, record = _wire_executor(tmp_path)
+    resource, message = await _run_fork(executor, record, transcript)
+
+    handoff = resource["resource"]["text"]
+    assert len(handoff.encode()) <= HANDOFF_BUDGET_BYTES
+    assert "## First request\n\nName the repo.\nxxx" in handoff
+    assert first_request not in handoff
+    assert message == {"type": "text", "text": "plain: summarize it"}
+
+
+@pytest.mark.asyncio
 async def test_other_acp_agents_keep_the_plain_transcript_without_tool_history(
     tmp_path: Path,
 ) -> None:

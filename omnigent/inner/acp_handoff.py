@@ -18,11 +18,12 @@ from omnigent.inner.acp_executor import AcpExecutor
 from omnigent.inner.executor import Message
 from omnigent.runtime.tool_output import cap_tool_output
 
-# The whole handoff, estimated at about 4 bytes per token. Only a first request near the
-# budget can push it over, since that request is always kept verbatim.
+# The whole handoff, estimated at about 4 bytes per token.
 HANDOFF_BUDGET_TOKENS = 16_000
 BYTES_PER_TOKEN = 4
 HANDOFF_BUDGET_BYTES = HANDOFF_BUDGET_TOKENS * BYTES_PER_TOKEN
+# The first request is kept verbatim up to this share of the budget, then clipped.
+_FIRST_REQUEST_BYTES = HANDOFF_BUDGET_BYTES // 4
 # Held for the index of left-out turns while turns are placed, plus section headings.
 _INDEX_RESERVE_BYTES = HANDOFF_BUDGET_BYTES // 8
 _SECTION_OVERHEAD_BYTES = 256
@@ -82,7 +83,7 @@ def render_handoff(prior: Sequence[Message], tool_names: frozenset[str] = frozen
             "tool returns the full transcript.",
         ]
     if first is not None and first.request is not None:
-        head += ["", "## First request", "", first.request]
+        head += ["", "## First request", "", _truncate(first.request, _FIRST_REQUEST_BYTES)]
     sections = ["\n".join(head)]
     room = HANDOFF_BUDGET_BYTES - _size(sections[0]) - _size(_CLOSING) - _SECTION_OVERHEAD_BYTES
 
@@ -264,6 +265,14 @@ def _clip(text: str, max_bytes: int) -> str:
     encoded = flat.encode("utf-8")
     if len(encoded) <= max_bytes:
         return flat
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip() + "…"
+
+
+def _truncate(text: str, max_bytes: int) -> str:
+    """*text* as written, cut to *max_bytes* UTF-8 with an ellipsis when cut."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
     return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip() + "…"
 
 

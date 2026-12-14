@@ -1682,11 +1682,17 @@ async def test_edits_ask_by_default_and_are_answered_under_accept_edits() -> Non
 
 
 def _bridged_stance_executor(mode: str) -> AcpExecutor:
-    """A stance executor whose ``omnigent`` relay serves a read tool and two that act."""
+    """A stance executor whose ``omnigent`` relay serves read, journal and acting tools."""
     ex = _stance_executor(mode)
     ex._mcp.session_new_servers = lambda **_: [{"name": "omnigent"}]  # type: ignore[method-assign]
     ex._omnigent_tools = [
-        {"name": name} for name in ("list_comments", "sys_terminal_send", "sys_session_create")
+        {"name": name}
+        for name in (
+            "list_comments",
+            "sys_journal_write_status",
+            "sys_terminal_send",
+            "sys_session_create",
+        )
     ]
     ex._session_mcp_servers()
     return ex
@@ -1709,13 +1715,14 @@ def _omnigent_call(tool: str) -> dict[str, object]:
     [
         _omnigent_call("list_comments"),
         {"name": "mcp_omnigent_list_comments", "title": "list_comments", "kind": "execute"},
+        _omnigent_call("sys_journal_write_status"),
     ],
-    ids=["generic-mcp-tool", "prefixed-alias"],
+    ids=["generic-mcp-tool", "prefixed-alias", "journal-write"],
 )
 async def test_omnigent_read_tools_are_answered_without_a_card(
     mode: str, tool_call: dict[str, object]
 ) -> None:
-    """Omnigent's read-only tools run unasked in each ask-style mode, in both shapes agy uses."""
+    """Omnigent's read-only and workflow-bookkeeping tools run unasked in each ask-style mode."""
     ex = _bridged_stance_executor(mode)
     ex._elicitation_handler = AsyncMock(return_value=False)
     assert await ex._decide_permission({"toolCall": tool_call}) == (True, None)
