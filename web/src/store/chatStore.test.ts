@@ -15554,7 +15554,14 @@ describe("chatStore — background cross-session flush", () => {
       .peek("conv_bg")!
       .getState()
       .blocks.filter((b) => b.type === "error");
-    expect(notices).toMatchObject([{ code: "host_offline", level: "info" }]);
+    expect(notices).toMatchObject([
+      {
+        code: "host_offline",
+        level: "info",
+        title: "Waiting for host",
+        message: "The host for this session is offline.",
+      },
+    ]);
 
     // Every later trigger before the recheck leaves it held: no requeue loop.
     for (let i = 0; i < 5; i += 1) {
@@ -15564,6 +15571,62 @@ describe("chatStore — background cross-session flush", () => {
       await tick();
     }
     expect(backgroundPosts()).toHaveLength(1);
+  });
+
+  it("sends a refused background send once its host is back, if seen offline during the POST", async () => {
+    vi.useFakeTimers();
+    let refuse: (() => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        if (refuse !== null) return defaultFetchHandler(input, init);
+        return new Promise<Response>((resolve) => {
+          refuse = () =>
+            resolve(
+              mockResponse(
+                {
+                  error: { code: "host_offline", message: "The host for this session is offline." },
+                },
+                { ok: false, status: 503 },
+              ),
+            );
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "one",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+        { queueId: "q_2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toHaveLength(1);
+
+    // The host drops while s1's POST is in flight, which then is refused.
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.getState().flushBackgroundQueues();
+    refuse!();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(useChatStore.getState().queuedMessages[0]?.waitingForHost).toBe(true);
+
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toEqual([
+      { stableId: "s1", hold: "on" },
+      { stableId: "s1", hold: "on" },
+    ]);
   });
 
   it("retries a refused background send on its own after the recheck, with no other flush", async () => {
