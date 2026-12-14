@@ -1,5 +1,5 @@
 import { ExternalLinkIcon, LinkIcon, MoreHorizontalIcon, UploadIcon } from "lucide-react";
-import { useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   useMutation,
   useQueryClient,
@@ -8,6 +8,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { factoryFileAccept } from "@/lib/attachments";
 import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
 import { formatBytes } from "@/shell/fileStatusUtils";
@@ -112,6 +113,110 @@ export function FilePages<T>({
         >
           Load more {label}
         </Button>
+      )}
+    </>
+  );
+}
+
+/** Automatically loads one page per scroll toward the end of the file list. */
+export function AutoFilePages<T>({
+  query,
+  label,
+  scrollRoot,
+  scopeKey,
+  accessLost = false,
+}: {
+  query: UseInfiniteQueryResult<InfiniteData<Page<T>>>;
+  label: string;
+  scrollRoot: RefObject<HTMLElement | null>;
+  scopeKey: string;
+  accessLost?: boolean;
+}) {
+  const budget = useRef<AutoLoadBudget>({ scope: scopeKey, count: 0 });
+  const [scrollEpoch, setScrollEpoch] = useState(0);
+  const [controlFocused, setControlFocused] = useState(false);
+  const [nonScrollable, setNonScrollable] = useState(false);
+  const paused = accessLost || query.isError;
+  const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLDivElement>({
+    hasMore: query.hasNextPage,
+    isFetching: query.isFetching,
+    fetchMore: query.fetchNextPage,
+    scrollRoot,
+    budget,
+    limit: 1,
+    scopeKey: `${scopeKey}:${scrollEpoch}`,
+    paused,
+  });
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || !query.hasNextPage || paused) return;
+    let previousScrollTop = root.scrollTop;
+    const resumeAutomaticLoading = () => {
+      const nextScrollTop = root.scrollTop;
+      const movedTowardEnd = nextScrollTop > previousScrollTop;
+      previousScrollTop = nextScrollTop;
+      if (!movedTowardEnd || budget.current.count === 0) return;
+      budget.current.count = 0;
+      setScrollEpoch((value) => value + 1);
+    };
+    root.addEventListener("scroll", resumeAutomaticLoading, { passive: true });
+    return () => root.removeEventListener("scroll", resumeAutomaticLoading);
+  }, [budget, paused, query.hasNextPage, scrollRoot]);
+  useLayoutEffect(() => {
+    const root = scrollRoot.current;
+    const measure = () =>
+      setNonScrollable(
+        !!root &&
+          !paused &&
+          !query.isFetching &&
+          query.hasNextPage &&
+          budget.current.count > 0 &&
+          root.scrollHeight <= root.clientHeight,
+      );
+    measure();
+    if (!root || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [budget, paused, query.data, query.hasNextPage, query.isFetching, scrollRoot]);
+  const actionAvailable = !accessLost && !query.isFetching && (query.isError || query.hasNextPage);
+  const showControl = controlFocused || (!accessLost && (query.isError || query.hasNextPage));
+  const activate = () => {
+    if (!actionAvailable) return;
+    if (query.isError && !query.isFetchNextPageError) {
+      void query.refetch();
+      return;
+    }
+    // A manual page must not be followed by another automatic page until the reader scrolls.
+    budget.current.count = 1;
+    load(false);
+  };
+  return (
+    <>
+      {query.isPending && <p role="status">Loading {label}…</p>}
+      {query.isError && <FileError error={query.error} />}
+      {query.isFetchingNextPage && <p role="status">Loading more {label}…</p>}
+      {query.hasNextPage && !paused && (
+        <div ref={sentinelRef} aria-hidden="true" className="h-px" />
+      )}
+      {showControl && (
+        <button
+          type="button"
+          className={`${(query.isError && !accessLost) || nonScrollable ? "underline underline-offset-2 " : "sr-only "}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+          aria-disabled={!actionAvailable}
+          aria-busy={query.isFetching}
+          onFocus={() => setControlFocused(true)}
+          onBlur={() => setControlFocused(false)}
+          onClick={activate}
+        >
+          {accessLost
+            ? "Files unavailable"
+            : !query.hasNextPage && !query.isError
+              ? `All ${label} loaded`
+              : query.isError
+                ? `Retry ${label}`
+                : `Load more ${label}`}
+        </button>
       )}
     </>
   );

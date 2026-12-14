@@ -14,6 +14,7 @@ import {
 import { useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { PROJECT_TOOL_PARAM } from "./projectHomeNavigation";
 import {
+  AutoFilePages,
   FileError,
   FilePages,
   ProjectFileList,
@@ -77,6 +78,7 @@ export function ProjectFilesView({
   };
   const heading = useRef<HTMLHeadingElement>(null);
   const panel = onClose !== undefined;
+  const scrollRoot = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (panel) heading.current?.focus();
   }, [panel]);
@@ -181,7 +183,7 @@ export function ProjectFilesView({
           Files are not available on this server.
         </p>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
+        <div ref={scrollRoot} className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
           <nav aria-label="Folder path" className="flex flex-wrap items-center gap-1 text-sm">
             <FolderIcon className="mr-1 size-4 text-muted-foreground" />
             <Button variant="ghost" size="sm" onClick={() => changeFolder("")}>
@@ -290,7 +292,14 @@ export function ProjectFilesView({
           {!files.isPending && !files.isError && visible.length === 0 && (
             <p className="text-sm text-muted-foreground">No files loaded in this folder.</p>
           )}
-          <FilePages query={files} label="files" />
+          <AutoFilePages
+            key={`${projectId}:${folder}`}
+            query={files}
+            label="files"
+            scrollRoot={scrollRoot}
+            scopeKey={`${projectId}:${folder}`}
+            accessLost={accessLost}
+          />
         </div>
       )}
       {fileDialog && !accessLost && !unsupported && (
