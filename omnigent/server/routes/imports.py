@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import secrets
+import shlex
 import threading
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from omnigent.cli_invocation import cli_invocation
 from omnigent.db.utils import builtin_agent_id, generate_item_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
@@ -201,6 +203,25 @@ class LocalImportResponse(BaseModel):
     sessions: list[ImportedSessionRef]
     # One entry per failed session (with a reason); its length equals ``failed``.
     failures: list[ImportFailureRef] = Field(default_factory=list)
+
+
+class _IncompleteImportError(OmnigentError):
+    """The import's own row exists without its external id, so that import never finished.
+
+    The external id is written last, so a crash or shutdown mid-import leaves
+    such a row. It is not counted as imported; ``--force`` replaces it.
+    """
+
+    def __init__(self, source: ImportSource, external_session_id: str) -> None:
+        command = (
+            f"{cli_invocation()} import --harness {source} "
+            f"--session {shlex.quote(external_session_id)} --force"
+        )
+        super().__init__(
+            f"This {source} session's earlier import did not finish. "
+            f"Run `{command}` to replace it.",
+            code=ErrorCode.CONFLICT,
+        )
 
 
 @dataclass
@@ -479,54 +500,38 @@ def create_imports_router(
         resolved_host_id = resolved_create.body.host_id
         title = (native_title or "").strip() or title_from_items(items)
         conversation_id = _import_conversation_id(source, external_session_id)
-
-        def _create() -> Conversation:
-            return conversation_store.create_conversation(
-                title=title,
-                agent_id=agent_id,
-                host_id=resolved_host_id,
-                workspace=workspace,
-                conversation_id=conversation_id,
-                project_id=resolved_create.project_id,
-            )
-
         # Set once the row exists, so a rollback knows what to delete.
         created: list[str] = []
 
-        def _already_imported() -> OmnigentError:
-            return OmnigentError(
-                "This source session has already been imported",
-                code=ErrorCode.CONFLICT,
-            )
-
         async def _write() -> None:
-            # A prior row under this same id (a forced replacement, or an incomplete
-            # import being repaired) is dropped first, keeping its host binding; any
-            # other prior row is dropped once this import has landed (below).
+            # A forced replacement under this same id drops the prior row first,
+            # keeping its host binding; any other prior row is dropped once this
+            # import has landed (below).
             if replace_conversation_id == conversation_id:
                 await conversation_store.delete_conversation(
                     conversation_id, preserve_host_binding=resolved_host_id
                 )
             try:
-                conversation = await asyncio.to_thread(_create)
+                conversation = await asyncio.to_thread(
+                    conversation_store.create_conversation,
+                    title=title,
+                    agent_id=agent_id,
+                    host_id=resolved_host_id,
+                    workspace=workspace,
+                    conversation_id=conversation_id,
+                    project_id=resolved_create.project_id,
+                )
             except ConversationAlreadyExistsError as exc:
-                # The id is taken by a finished import, or by one a crash or shutdown
-                # left incomplete, which is repaired rather than read as imported.
+                # Taken by a finished import, or by one that never got its external id.
                 existing = await asyncio.to_thread(
                     conversation_store.get_conversation, conversation_id
                 )
-                if existing is None or not await _is_incomplete_import(
-                    existing, source, external_session_id, user_id, len(items)
-                ):
-                    raise _already_imported() from exc
-                _logger.warning("Repairing an incomplete import %s", conversation_id)
-                await conversation_store.delete_conversation(
-                    conversation_id, preserve_host_binding=resolved_host_id
-                )
-                try:
-                    conversation = await asyncio.to_thread(_create)
-                except ConversationAlreadyExistsError as again:
-                    raise _already_imported() from again
+                if existing is not None and existing.external_session_id is None:
+                    raise _IncompleteImportError(source, external_session_id) from exc
+                raise OmnigentError(
+                    "This source session has already been imported",
+                    code=ErrorCode.CONFLICT,
+                ) from exc
             created.append(conversation.id)
             await asyncio.to_thread(
                 conversation_store.append, conversation.id, _anchor_compactions(items)
@@ -571,8 +576,8 @@ def create_imports_router(
             raise
         except BaseException:
             # A write cancelled itself (server shutdown) may still be writing in its
-            # thread, so its row is left for the next import to repair. A committed
-            # replacement under the same id is kept: its original is already gone.
+            # thread, so its row is left in place. A committed replacement under the
+            # same id is kept: its original is already gone.
             if (
                 created
                 and not write.cancelled()
@@ -583,57 +588,6 @@ def create_imports_router(
         if replace_conversation_id is not None and replace_conversation_id != created[0]:
             await conversation_store.delete_conversation(replace_conversation_id)
         return created[0], title
-
-    async def _is_incomplete_import(
-        conversation: Conversation,
-        source: ImportSource,
-        external_session_id: str,
-        user_id: str | None,
-        item_count: int,
-    ) -> bool:
-        """Whether this importer may replace an import that never finished writing.
-
-        Only the deterministic import id qualifies (a native run of the same
-        session has its own id). It either never got its external id (written
-        last) or holds no items (older servers wrote the external id first).
-        One with more items than this import brings was continued after the
-        crash, so it is kept. The id derives from the source session alone, so
-        another user importing the same external id lands on the same row: only
-        its owner may replace it.
-        """
-        if conversation.id != _import_conversation_id(source, external_session_id):
-            return False
-        if (conversation.next_position or 0) > item_count:
-            return False
-        if conversation.external_session_id == external_session_id:
-            page = await asyncio.to_thread(conversation_store.list_items, conversation.id, limit=1)
-            if page.data:
-                return False
-        return await _importer_owns_partial(conversation.id, user_id)
-
-    async def _importer_owns_partial(conversation_id: str, user_id: str | None) -> bool:
-        """Whether ``user_id`` may replace a half-written import row.
-
-        The owner check is the one ``--force`` replacement uses. A row that
-        never got its owner grant (the grant is written after the items)
-        belongs to nobody, so the importer may replace it. Auth off (no
-        permission store or user) is single-user, like the host check.
-        """
-        if permission_store is None or user_id is None:
-            return True
-        try:
-            await require_access(
-                user_id, conversation_id, LEVEL_OWNER, permission_store, conversation_store
-            )
-            return True
-        except OmnigentError:
-            pass
-        try:
-            return not await asyncio.to_thread(permission_store.has_any_grants, conversation_id)
-        except NotImplementedError:
-            # Stores whose ownership is fixed at create time (no grant rows)
-            # can't have an ownerless row; the owner check above is final.
-            return False
 
     @router.post(
         "/imports",
@@ -654,12 +608,6 @@ def create_imports_router(
         existing = await asyncio.to_thread(
             _find_existing_session, body.source, body.external_session_id
         )
-        replace_id: str | None = None
-        if existing is not None and await _is_incomplete_import(
-            existing, body.source, body.external_session_id, user_id, len(items)
-        ):
-            # A crash or shutdown left it half-written: import it again in its place.
-            replace_id, existing = existing.id, None
         if existing is not None:
             await require_session_scope(request, existing.id)
             await require_access(
@@ -670,13 +618,15 @@ def create_imports_router(
                 conversation_store,
             )
             if not body.force:
+                if existing.external_session_id is None:
+                    # Only the import's own id is found without the external id.
+                    raise _IncompleteImportError(body.source, body.external_session_id)
                 # Matches a prior import or a native run of the same session
                 # (both record the external id), so "exists", not "imported".
                 raise OmnigentError(
                     f"This {body.source} session already exists as {existing.id}",
                     code=ErrorCode.CONFLICT,
                 )
-            replace_id = existing.id
 
         project_explicit = "project_id" in body.model_fields_set
         if agent_scope_enabled(request):
@@ -698,7 +648,7 @@ def create_imports_router(
             project_explicit=project_explicit,
             host_id=body.host_id,
             archived=body.archived,
-            replace_conversation_id=replace_id,
+            replace_conversation_id=existing.id if existing is not None else None,
             request_headers=request.headers,
         )
 
@@ -820,13 +770,7 @@ def create_imports_router(
                     conversation_store.find_conversation_by_external_session_id,
                     external_session_id,
                 )
-                replace_id: str | None = None
-                if existing is not None and await _is_incomplete_import(
-                    existing, source, external_session_id, user_id, len(raw_items)
-                ):
-                    # Written by an older server (external id first) and never finished.
-                    replace_id = existing.id
-                elif existing is not None:
+                if existing is not None:
                     counts["already_imported"] += 1
                     continue
                 try:
@@ -844,9 +788,12 @@ def create_imports_router(
                         project_explicit=False,
                         host_id=body.host_id,
                         archived=session.get("archived") is True,
-                        replace_conversation_id=replace_id,
                         request_headers=request_headers,
                     )
+                except _IncompleteImportError as exc:
+                    # Not imported, so a failure that says how to replace it.
+                    _fail(external_session_id, source, exc.message)
+                    continue
                 except OmnigentError as exc:
                     # A create that lost the dedup race collides on the deterministic
                     # conversation id (CONFLICT). That's the same source session, so

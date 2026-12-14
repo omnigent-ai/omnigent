@@ -1,15 +1,14 @@
 """What an import leaves in the store when it fails, is cancelled, or is cut off.
 
 Every scenario runs on the real SQLite stores. The external session id, the
-dedupe key, is written last, so a row without it is incomplete:
+dedupe key, is written last, so a row without it is an import that never finished:
 
 - an exception or a cancelled request removes the row under the source lock,
   so a retry of the same session waits for the cleanup;
 - a write the server itself cancelled (shutdown) is left alone, because its
-  worker thread may still be writing, and the next import repairs the row, as
-  it does for a row a crash left behind;
-- a row that was continued after the crash, belongs to another user, is
-  complete, or is a native run of the session is never replaced.
+  worker thread may still be writing;
+- a row a crash or shutdown left is not counted as imported: importing it
+  again is a conflict that names ``--force``, which replaces it.
 """
 
 from __future__ import annotations
@@ -222,17 +221,30 @@ async def test_cancel_mid_write_leaves_nothing_and_a_retry_waits_for_the_cleanup
     assert _texts(store, kept.id) == ["b"]
 
 
-async def test_cancelled_host_save_leaves_nothing_and_the_rest_of_the_batch_imports(
+async def test_cancelled_host_save_leaves_nothing_and_a_retry_waits_for_the_cleanup(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gate = _Gate(SqlAlchemyConversationStore, "append", monkeypatch)
     app = _app(db_uri, sessions=[_host_session("ext-host", "a")], monkeypatch=monkeypatch)
-    task = asyncio.ensure_future(_local_import(app))
-    await gate.wait_entered()
-    await _cancel(task, then=gate.release.set)
+    async with _client(app) as http:
+        first = asyncio.ensure_future(
+            http.post("/v1/imports/local", json={"host_id": _HOST, "source": "claude"})
+        )
+        await gate.wait_entered()
+        retry = asyncio.ensure_future(http.post("/v1/imports", json=_body("ext-host", "b")))
+        first.cancel()
+        await asyncio.sleep(0.2)
+        # The host save holds the same source lock as /v1/imports until it is cleaned up.
+        assert not retry.done()
+        gate.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        response = await retry
+    assert response.status_code == 201, response.text
     store = SqlAlchemyConversationStore(db_uri)
-    assert store.get_conversation(_import_conversation_id("claude", "ext-host")) is None
-    assert store.find_conversation_by_external_session_id("ext-host") is None
+    kept = store.find_conversation_by_external_session_id("ext-host")
+    assert kept is not None and kept.id == response.json()["session_id"]
+    assert _texts(store, kept.id) == ["b"]
 
 
 # ── 3. Cancelled after the commit ────────────────────────────────────────────────
@@ -294,10 +306,10 @@ async def test_cancelled_replacement_of_a_native_session_keeps_the_native_row(
     assert store.get_conversation(_import_conversation_id("claude", "ext-native")) is None
 
 
-# ── 5. Shutdown cancels the write itself: the row is left, then repaired ─────────
+# ── 5. Shutdown cancels the write itself: the row is left alone ─────────────────
 
 
-async def test_write_cancelled_by_shutdown_is_left_for_the_next_import_to_repair(
+async def test_write_cancelled_by_shutdown_is_left_in_place(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gate = _Gate(SqlAlchemyConversationStore, "append", monkeypatch)
@@ -320,15 +332,14 @@ async def test_write_cancelled_by_shutdown_is_left_for_the_next_import_to_repair
         assert left is not None and left.external_session_id is None
         assert _texts(store, conversation_id) == ["a"]  # no item without its conversation
 
-        repaired = await http.post("/v1/imports", json=_body("ext-shutdown", "b"))
-    assert repaired.status_code == 201, repaired.text
-    assert repaired.json()["session_id"] == conversation_id
-    final = SqlAlchemyConversationStore(db_uri)
-    assert final.get_conversation(conversation_id).external_session_id == "ext-shutdown"  # type: ignore[union-attr]
-    assert _texts(final, conversation_id) == ["b"]
+        again = await http.post("/v1/imports", json=_body("ext-shutdown", "b"))
+    # Not repaired: the next import is the conflict for a row that never finished.
+    assert again.status_code == 409, again.text
+    assert "did not finish" in again.json()["error"]["message"]
+    assert _texts(SqlAlchemyConversationStore(db_uri), conversation_id) == ["a"]
 
 
-# ── 6. Rows a crash left behind are repaired by the next import ─────────────────
+# ── 6. A row a crash left is a conflict until --force replaces it ──────────────
 
 
 def _no_external_id(store: SqlAlchemyConversationStore, external: str) -> None:
@@ -338,16 +349,6 @@ def _no_external_id(store: SqlAlchemyConversationStore, external: str) -> None:
         conversation_id=_import_conversation_id("claude", external),
     )
     store.append(row.id, [_stored_item("partial")])
-
-
-def _external_id_but_no_items(store: SqlAlchemyConversationStore, external: str) -> None:
-    # Older servers wrote the external id first.
-    row = store.create_conversation(
-        agent_id=builtin_agent_id("claude-native-ui"),
-        title="partial",
-        conversation_id=_import_conversation_id("claude", external),
-    )
-    store.set_external_session_id(row.id, external)
 
 
 def _row_without_metadata(store: SqlAlchemyConversationStore, external: str) -> None:
@@ -371,60 +372,45 @@ def _row_without_metadata(store: SqlAlchemyConversationStore, external: str) -> 
 
 _CRASH_SHAPES: dict[str, Callable[[SqlAlchemyConversationStore, str], None]] = {
     "no-external-id": _no_external_id,
-    "external-id-but-no-items": _external_id_but_no_items,
     "row-without-metadata": _row_without_metadata,
 }
 
 
 @pytest.mark.parametrize("shape", list(_CRASH_SHAPES))
-@pytest.mark.parametrize("route", ["imports", "local"])
-async def test_a_row_a_crash_left_is_repaired_by_the_next_import(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, shape: str, route: str
+async def test_a_half_written_row_is_a_conflict_until_forced(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
     external = f"ext-crash-{shape}"
     conversation_id = _import_conversation_id("claude", external)
-    if route == "imports":
-        app = _app(db_uri)
-        _CRASH_SHAPES[shape](SqlAlchemyConversationStore(db_uri), external)
-        async with _client(app) as http:
-            response = await http.post("/v1/imports", json=_body(external, "fresh"))
-        assert response.status_code == 201, response.text
-        assert response.json()["session_id"] == conversation_id
-    else:
-        app = _app(db_uri, sessions=[_host_session(external, "fresh")], monkeypatch=monkeypatch)
-        _CRASH_SHAPES[shape](SqlAlchemyConversationStore(db_uri), external)
-        tally = await _local_import(app)
-        assert (tally["imported"], tally["already_imported"], tally["failed"]) == (1, 0, 0)
+    app = _app(db_uri, sessions=[_host_session(external, "fresh")], monkeypatch=monkeypatch)
     store = SqlAlchemyConversationStore(db_uri)
-    repaired = store.find_conversation_by_external_session_id(external)
-    assert repaired is not None and repaired.id == conversation_id
+    _CRASH_SHAPES[shape](store, external)
+    left = _texts(store, conversation_id)
+    hint = f"import --harness claude --session {external} --force"
+
+    # Not counted as imported: the host path reports it with the command that replaces it.
+    tally = await _local_import(app)
+    assert (tally["imported"], tally["already_imported"], tally["failed"]) == (0, 0, 1)
+    (failure,) = tally["failures"]
+    assert failure["external_session_id"] == external
+    assert "did not finish" in failure["reason"] and hint in failure["reason"]
+    async with _client(app) as http:
+        plain = await http.post("/v1/imports", json=_body(external, "fresh"))
+        assert plain.status_code == 409, plain.text
+        assert plain.json()["error"] == {"code": "conflict", "message": failure["reason"]}
+        assert _texts(store, conversation_id) == left
+        assert store.find_conversation_by_external_session_id(external) is None
+        forced = await http.post("/v1/imports", json=_body(external, "fresh", force=True))
+    assert forced.status_code == 201, forced.text
+    assert forced.json()["session_id"] == conversation_id
+    replaced = store.find_conversation_by_external_session_id(external)
+    assert replaced is not None and replaced.id == conversation_id
     assert _texts(store, conversation_id) == ["fresh"]
 
 
-# ── 7. A partial row that was continued after the crash is kept ─────────────────
-
-
-async def test_a_continued_partial_is_already_imported_until_forced(db_uri: str) -> None:
-    app = _app(db_uri)
-    store = SqlAlchemyConversationStore(db_uri)
-    _no_external_id(store, "ext-continued")
-    conversation_id = _import_conversation_id("claude", "ext-continued")
-    # The user went on in the half-imported session: more items than an import brings.
-    store.append(conversation_id, [_stored_item("continued 1"), _stored_item("continued 2")])
-    async with _client(app) as http:
-        plain = await http.post("/v1/imports", json=_body("ext-continued", "fresh"))
-        assert plain.status_code == 409, plain.text
-        assert plain.json()["error"]["code"] == "conflict"
-        assert _texts(store, conversation_id) == ["partial", "continued 1", "continued 2"]
-        forced = await http.post("/v1/imports", json=_body("ext-continued", "fresh", force=True))
-    assert forced.status_code == 201, forced.text
-    assert _texts(SqlAlchemyConversationStore(db_uri), conversation_id) == ["fresh"]
-
-
-# ── 8. Only the importer's own or an ownerless partial row is replaced ──────────
-
-
-async def test_another_users_partial_is_not_replaced(db_uri: str) -> None:
+async def test_another_users_half_written_row_is_neither_disclosed_nor_replaced(
+    db_uri: str,
+) -> None:
     app = _app(db_uri, user_id=lambda _request: "bob@example.com")
     store = SqlAlchemyConversationStore(db_uri)
     _no_external_id(store, "ext-alice")
@@ -433,51 +419,13 @@ async def test_another_users_partial_is_not_replaced(db_uri: str) -> None:
     permissions.ensure_user("alice@example.com")
     permissions.grant("alice@example.com", conversation_id, LEVEL_OWNER)
     async with _client(app) as http:
-        response = await http.post("/v1/imports", json=_body("ext-alice", "bob's"))
-    assert response.status_code in (403, 404), response.text
+        plain = await http.post("/v1/imports", json=_body("ext-alice", "bob's"))
+        forced = await http.post("/v1/imports", json=_body("ext-alice", "bob's", force=True))
+    assert (plain.status_code, forced.status_code) == (404, 404), (plain.text, forced.text)
     assert _texts(store, conversation_id) == ["partial"]
 
 
-@pytest.mark.parametrize("owner", [None, "bob@example.com"], ids=["ownerless", "own"])
-async def test_an_ownerless_or_own_partial_is_replaced(db_uri: str, owner: str | None) -> None:
-    app = _app(db_uri, user_id=lambda _request: "bob@example.com")
-    store = SqlAlchemyConversationStore(db_uri)
-    _no_external_id(store, "ext-mine")
-    conversation_id = _import_conversation_id("claude", "ext-mine")
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    if owner is not None:
-        permissions.ensure_user(owner)
-        permissions.grant(owner, conversation_id, LEVEL_OWNER)
-    async with _client(app) as http:
-        response = await http.post("/v1/imports", json=_body("ext-mine", "bob's"))
-    assert response.status_code == 201, response.text
-    assert _texts(store, conversation_id) == ["bob's"]
-    assert permissions.check_access("bob@example.com", conversation_id, LEVEL_OWNER)
-
-
-# ── 9. A complete import and a native run are never repaired ────────────────────
-
-
-async def test_a_complete_import_and_a_native_session_stay_duplicates(db_uri: str) -> None:
-    app = _app(db_uri)
-    store = SqlAlchemyConversationStore(db_uri)
-    native = store.create_conversation(agent_id=builtin_agent_id("claude-native-ui"), title="n")
-    store.append(native.id, [_stored_item("native")])
-    store.set_external_session_id(native.id, "ext-native-dup")
-    async with _client(app) as http:
-        first = await http.post("/v1/imports", json=_body("ext-complete", "a"))
-        again = await http.post("/v1/imports", json=_body("ext-complete", "b"))
-        native_again = await http.post("/v1/imports", json=_body("ext-native-dup", "b"))
-    assert first.status_code == 201
-    assert again.status_code == 409
-    assert first.json()["session_id"] in again.json()["error"]["message"]
-    assert _texts(store, first.json()["session_id"]) == ["a"]
-    assert native_again.status_code == 409
-    assert native.id in native_again.json()["error"]["message"]
-    assert _texts(store, native.id) == ["native"]
-
-
-# ── 10. An exception mid-write rolls back, under any store's ids ────────────────
+# ── 7. An exception mid-write rolls back, under any store's ids ────────────────
 
 
 class _StoreAssignedIds(SqlAlchemyConversationStore):
