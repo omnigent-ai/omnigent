@@ -1223,15 +1223,15 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "host_reports", [None, "dead", "alive", "sign_in_pending", "dead-keeps-exiting"]
+    "host_reports", ["dead", "unknown", "alive", "sign_in_pending", None, "dead-keeps-exiting"]
 )
 async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it_is_up(
     manager: Any, monkeypatch: pytest.MonkeyPatch, host_reports: str | None
 ) -> None:
     """A forward to a Lead whose runner isn't connected starts it the way a person's message
     would, in the background, once across polls, and is delivered once it's up. A runner its
-    host reports alive or signing in is left to come up on its own, and one that keeps exiting
-    isn't relaunched on every poll."""
+    host reports alive or signing in, or doesn't report on, is left to come up on its own, and
+    one that keeps exiting isn't relaunched on every poll."""
     from omnigent.server.routes.sessions import routes_events
 
     env, sent, starts = manager, [], []
@@ -1249,7 +1249,8 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
 
     async def person_path_start(**kwargs: Any) -> tuple[None, Any]:
         # The person-message recovery ladder has its own tests; here it brings the runner up.
-        starts.append(kwargs["unattended"])
+        # Unattended, so launches back off, and on the forward's route, so a wake keeps it.
+        starts.append((kwargs["unattended"], kwargs["request"] is not None))
         started.set()
         if host_reports != "dead-keeps-exiting":
             await up.wait()
@@ -1275,15 +1276,15 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
                     await asyncio.sleep(0.01)
                 for _ in range(2):
                     assert (await poll()).status_code == 409
-                assert starts == [True], "one relaunch, not one per poll"
+                assert len(starts) == 1, "one relaunch, not one per poll"
                 return
-            if host_reports in ("alive", "sign_in_pending"):
+            if host_reports in ("alive", "sign_in_pending", None):
                 while routes_events._forward_starts.get(env.router) is not None:
                     await asyncio.sleep(0.01)
                 assert not starts, "a runner that's coming is never replaced"
                 return
             await started.wait()
-            assert starts == [True], "one unattended start, joined by the later poll"
+            assert starts == [(True, True)], "one start, joined by the later poll"
             assert not env.conversations.list_pending_inputs(env.router) and not sent
             up.set()
             while routes_events._forward_starts.get(env.router) is not None:

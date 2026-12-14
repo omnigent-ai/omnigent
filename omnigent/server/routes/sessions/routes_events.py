@@ -607,10 +607,12 @@ def _start_lead_for_forward(
     app_state: Any,
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
+    request: Request,
 ) -> None:
     """Start a Lead without a connected runner the way a person's message would, in the
     background, or leave a start already running. The forward is refused meanwhile, so
-    the watcher's next poll delivers it once the Lead is up."""
+    the watcher's next poll delivers it once the Lead is up. *request* keeps the wake on
+    the route the forward came by."""
     running = _forward_starts.get(conv.id)
     if running is not None and not running.done():
         return
@@ -629,9 +631,10 @@ def _start_lead_for_forward(
                 else None
             )
             if host_registry is not None and host_conn is not None and conv.runner_id is not None:
-                # A runner its host reports alive or signing in is coming: never replace it.
+                # Relaunch only a runner its host says is gone. One that's alive, signing in,
+                # or not reported on may still be coming, and is never replaced.
                 status = await _query_host_runner_status(host_conn, host_registry, conv.runner_id)
-                if status in ("alive", "sign_in_pending"):
+                if status not in ("dead", "unknown"):
                     return
             runner_client, _ = await ensure_runner_connected(
                 session_id=conv.id,
@@ -639,6 +642,7 @@ def _start_lead_for_forward(
                 app_state=app_state,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
+                request=request,
                 unattended=True,
             )
             started = runner_client is not None
@@ -4041,7 +4045,13 @@ def register_events_routes(
                 await _raise_if_runner_on_another_replica(
                     conv, request.app.state, conversation_store
                 )
-                _start_lead_for_forward(conv, request.app.state, conversation_store, runner_router)
+                _start_lead_for_forward(
+                    conv,
+                    request.app.state,
+                    conversation_store,
+                    runner_router,
+                    cast(Request, request),
+                )
                 await refuse_forwarding_unavailable()
             # A connected Lead this server hasn't set up since restarting is set up below.
         start_fire_stage("runner_start", session_id=session_id)
