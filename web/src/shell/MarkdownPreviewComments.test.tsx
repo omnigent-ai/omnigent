@@ -195,8 +195,8 @@ describe("commenting on a selection in the Markdown preview", () => {
     ["text after an emoji shortcode", "Ship it :rocket: now\n", "now", "now", "now"],
     ["indented code in a quote", "> ```\n> a\n>  b\n> ```\n", "a\n b", "a\n b", "a\n>  b"],
     ["a fenced body repeating its language", "```echo\necho\n```\n", "echo", "echo", "echo"],
-    ["adjacent emoji", "Done :rocket::fire: ok\n", "\u{1F525} ok", "\u{1F525} ok", ":fire: ok"],
-    ["adjacent emoji before the first", "Done :rocket::fire:\n", "\u{1F680}", "\u{1F680}", ":rocket:"],
+    ["adjacent emoji", "Done :rocket::fire: ok\n", "\u{1F525} ok", ":fire: ok", ":fire: ok"],
+    ["adjacent emoji before the first", "Done :rocket::fire:\n", "\u{1F680}", ":rocket:", ":rocket:"],
     ["a quote's continuation line", "> alpha\n> beta\n", "pha\nbe", "pha\nbe", "pha\n> be"],
     [
       "two paragraphs",
@@ -241,7 +241,7 @@ describe("commenting on a selection in the Markdown preview", () => {
     ["a named entity alone", "Made &copy; here\n", "©", "©", "&copy;"],
     ["an entity in inline code", "Write `&amp;` here\n", "&amp;", "&amp;", "&amp;"],
     ["an escaped entity", "Write &amp;amp; here\n", "&amp;", "&amp;", "&amp;amp;"],
-    ["an emoji", "Ship it :rocket: now\n", "🚀", "🚀", ":rocket:"],
+    ["an emoji", "Ship it :rocket: now\n", "🚀", ":rocket:", ":rocket:"],
     [
       "a deeply indented continuation line",
       `- item one\n${" ".repeat(30)}continues here\n`,

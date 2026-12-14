@@ -489,6 +489,28 @@ export interface PreviewSourceSelection {
   anchor_content: string;
 }
 
+// The editor keeps an emoji shortcode as written, so the quote of a rendered
+// glyph is its shortcode, which is what the editor matches the comment against.
+function quoteOf(piece: { span: SourceSpan; from: number; to: number }, source: string): string {
+  const { alignment, text } = piece.span;
+  if (!alignment) return text.data.slice(piece.from, piece.to);
+  let quote = "";
+  for (let index = piece.from; index < piece.to; ) {
+    const start = alignment.starts[index];
+    const end = alignment.ends[index];
+    let next = index + 1;
+    while (next < piece.to && alignment.starts[next] === start && alignment.ends[next] === end) {
+      next += 1;
+    }
+    const raw = source.slice(start, end);
+    SHORTCODE_PATTERN.lastIndex = 0;
+    const isShortcode = SHORTCODE_PATTERN.exec(raw)?.[0] === raw && end - start > 1;
+    quote += isShortcode ? raw : text.data.slice(index, next);
+    index = next;
+  }
+  return quote;
+}
+
 /**
  * Raw-source anchor for a selection in the rendered preview, or null when it
  * covers no mapped text. Leading and trailing whitespace is dropped, and text
@@ -544,7 +566,7 @@ export function previewSelectionToSource(
   let anchor_content = "";
   pieces.forEach((piece, index) => {
     if (index > 0 && piece.span.block !== pieces[index - 1].span.block) anchor_content += "\n";
-    anchor_content += piece.span.text.data.slice(piece.from, piece.to);
+    anchor_content += quoteOf(piece, source);
   });
   return {
     start_index: firstAlignment.starts[first.from],
