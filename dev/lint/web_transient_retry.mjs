@@ -126,18 +126,20 @@ function bindsName(name, text) {
 }
 
 /**
- * The object literal a `const` name holds, looked up through the enclosing
- * scopes. A name bound some other way (a parameter, a let, a loop variable, a
- * function) is left unresolved.
+ * How a name is bound at a use site, looked up through the enclosing scopes:
+ * `undefined` when nothing in scope declares it (an import, or a global);
+ * otherwise `{ init }`, with the object literal when it's a `const` holding one.
+ * With `local`, the file's top-level statements aren't searched.
  */
-function constObject(identifier) {
+function bindingOf(identifier, local = false) {
   const text = identifier.text;
   for (let scope = identifier.parent; scope; scope = scope.parent) {
+    if (local && ts.isSourceFile(scope)) return undefined;
     if (
       ts.isFunctionLike(scope) &&
       scope.parameters?.some((parameter) => bindsName(parameter.name, text))
     )
-      return undefined;
+      return {};
     const loop =
       (ts.isForStatement(scope) ||
         ts.isForOfStatement(scope) ||
@@ -148,13 +150,13 @@ function constObject(identifier) {
       ts.isVariableDeclarationList(loop) &&
       loop.declarations.some((declaration) => bindsName(declaration.name, text))
     )
-      return undefined;
+      return {};
     if (
       ts.isCatchClause(scope) &&
       scope.variableDeclaration &&
       bindsName(scope.variableDeclaration.name, text)
     )
-      return undefined;
+      return {};
     for (const statement of scope.statements ?? []) {
       if (ts.isVariableStatement(statement)) {
         const declaration = statement.declarationList.declarations.find(
@@ -165,8 +167,8 @@ function constObject(identifier) {
           ts.isIdentifier(declaration.name) &&
           declaration.initializer &&
           ts.isObjectLiteralExpression(declaration.initializer)
-          ? declaration.initializer
-          : undefined;
+          ? { init: declaration.initializer }
+          : {};
       }
       if (
         (ts.isFunctionDeclaration(statement) ||
@@ -174,11 +176,14 @@ function constObject(identifier) {
           ts.isEnumDeclaration(statement)) &&
         statement.name?.text === text
       )
-        return undefined;
+        return {};
     }
   }
   return undefined;
 }
+
+/** The object literal a `const` name holds at a use site; anything else is unresolved. */
+const constObject = (identifier) => bindingOf(identifier)?.init;
 
 /** The literal strings an expression can be, or undefined when it isn't only literals. */
 function literals(node) {
@@ -248,11 +253,14 @@ export function analyzeSource(filename, source) {
   }
   const helperOf = (node) => {
     if (!node) return undefined;
-    if (ts.isIdentifier(node)) return imported.get(node.text);
+    // A parameter or local of the same name shadows the import.
+    if (ts.isIdentifier(node))
+      return bindingOf(node, true) ? undefined : imported.get(node.text);
     if (
       ts.isPropertyAccessExpression(node) &&
       ts.isIdentifier(node.expression) &&
-      namespaces.has(node.expression.text)
+      namespaces.has(node.expression.text) &&
+      !bindingOf(node.expression, true)
     )
       return {
         module: namespaces.get(node.expression.text),

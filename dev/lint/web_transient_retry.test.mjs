@@ -30,6 +30,10 @@ for (const [name, source] of Object.entries({
   "mutation options that send once": `${QUERY}mutationOptions({ mutationFn, retry: false }); mutationOptions({ mutationFn, retry: 0 });`,
   "options from a const in a sibling scope": `${IDENTITY}function draftInit() { const init = { method: "POST" }; return init; }
     function send(url, init) { return authenticatedFetch(url, init); }`,
+  "a parameter that shadows a canonical import": `${QUERY}import { queryRetryDelay } from "@/lib/queryRetry";
+    function makeOptions(authenticatedFetch) { return authenticatedFetch(u, { method: "POST" }); }`,
+  "a local that shadows a namespace import": `import * as identity from "@/lib/identity";
+    function send() { const identity = other; return identity.authenticatedFetch(u, { method: "POST" }); }`,
   "options from a parameter that shadows a const": `${IDENTITY}const init = { method: "POST" };
     function send(init) { return authenticatedFetch(u, init); }`,
   "a retry key outside TanStack": `const options = { retry: 3 }; other({ retry: false });`,
@@ -101,6 +105,11 @@ for (const [name, source, expected] of [
       { kind: "query", line: 3 },
       { kind: "query", line: 4 },
     ],
+  ],
+  [
+    "a retryDelay from a parameter that shadows the shared helper",
+    `${QUERY}import { queryRetryDelay } from "@/lib/queryRetry";\nfunction makeOptions(queryRetryDelay) {\n  return useQuery({ queryKey, queryFn, retryDelay: queryRetryDelay });\n}`,
+    [{ kind: "query", line: 4 }],
   ],
   [
     "a client typed through a type-only import",
