@@ -14022,8 +14022,22 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
     """Whether *project_id* is a project with Factory active, as the Factory routes check it."""
     if factory is None or project_id is None or not factory.may_be_enabled():
         return False
-    project = factory.project(project_id)
+    project = factory.project(project_id, refresh_gate=False)
     return project is not None and factory.project_active(project)
+
+
+def agent_home_factory_active(request: Request) -> bool:
+    """Whether the request's agent is filed, directly or through its parents, in a project
+    with Factory active; an origin that names no verified session counts as filed."""
+    source = request.app.state.agent_session_scope.source(request)
+    if source is None:
+        return False
+    factory = getattr(request.app.state, "factory", None)
+    return (
+        source.unresolved
+        or not source.sessions
+        or any(_factory_project_active(factory, project_id) for _, project_id in source.sessions)
+    )
 
 
 def _creator_permission_launch_options(
@@ -14963,16 +14977,37 @@ async def _create_session_from_existing_agent(
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
             # A creator's mode is refused to a child only in a Factory project, as roles are.
+            # A creator filed only through its parent counts as in that parent's project.
+            resolved, creator_project_id = True, created_by.project_id
+            if creator_project_id is None and factory is not None and factory.may_be_enabled():
+                # Create scoping usually resolved the calling agent's project already; reuse it.
+                scope = request.app.state.agent_session_scope
+                known = await asyncio.to_thread(scope.source, request, include_unfiled=True)
+                found = dict(known.sessions) if known is not None else {}
+                if known is not None and known.unresolved:
+                    resolved = False
+                elif created_by.id in found:
+                    creator_project_id = found[created_by.id]
+                else:
+                    resolved, creator_project_id = await asyncio.to_thread(
+                        scope.filed_project, created_by.id, loaded=created_by
+                    )
             if (
-                factory_admission
+                resolved
+                and factory_admission
                 and factory_active is not None
                 and launch_project is not None
-                and created_by.project_id == launch_project.id
+                and creator_project_id == launch_project.id
             ):
+                # The launch already checked this project's Factory activity; reuse it.
                 inherits_factory_mode = factory_active
             else:
-                inherits_factory_mode = await asyncio.to_thread(
-                    _factory_project_active, factory, created_by.project_id
+                inherits_factory_mode = (
+                    factory is not None and factory.may_be_enabled()
+                    if not resolved
+                    else await asyncio.to_thread(
+                        _factory_project_active, factory, creator_project_id
+                    )
                 )
 
     # A person's own top-level Smart Routing session starts in the routed harness's
@@ -15020,7 +15055,7 @@ async def _create_session_from_existing_agent(
 
         modes = {body.permission_mode, *automation_permission_labels.values()}
         modes |= set(creator_permission_labels.values())
-        if launch_args_skip_approval(validated_launch_args or []) or (
+        if launch_args_skip_approval(validated_launch_args or [], harness=selected_harness) or (
             modes & APPROVAL_SKIPPING_PERMISSION_MODES
         ):
             raise OmnigentError(

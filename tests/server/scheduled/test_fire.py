@@ -112,6 +112,7 @@ class _FakeConversation:
     parent_conversation_id: str | None = None
     root_conversation_id: str = ""
     terminal_launch_args: list[str] | None = None
+    harness_override: str | None = None
     title: str | None = None
     project_id: str | None = None
 
@@ -5088,7 +5089,9 @@ _SESSION_APPROVAL_SKIPPING_MODE_CASES: list[
 def test_session_approval_skipping_mode(
     labels: dict[str, str], launch_args: list[str] | None, expected: str | None
 ) -> None:
-    conv = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
+    conv = SimpleNamespace(
+        labels=labels, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+    )
 
     assert fire_mod.session_approval_skipping_mode(conv) == expected
 
@@ -5099,7 +5102,16 @@ def test_session_approval_skipping_mode(
         (["--permission-mode=bypassPermissions"], True),
         (["--permission-mode=dontAsk"], True),
         (["--ask-for-approval=never"], True),
-        (["-a", "never"], False),
+        (["-a", "never"], True),
+        # Codex's own reading: legacy Full Access, typed flags winning, and TOML comments.
+        (["-c", 'default_permissions=":danger-full-access"'], True),
+        (["-a", "never", "-c", 'approval_policy="on-request"'], True),
+        (["-c", 'approval_policy="never" # note'], True),
+        (["-a", "on-request"], False),
+        # Config too deeply nested for the parser counts as skipping, instead of raising.
+        (["-c", "network.example=" + "[" * 500 + "0" + "]" * 500], True),
+        # A file profile's policy is only known at launch, so it counts as skipping.
+        (["--profile", "open"], True),
         (["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"], True),
         (["--permission-mode=auto"], False),
         (["--append-system-prompt=--dangerously-skip-permissions"], False),
@@ -5120,7 +5132,9 @@ def test_session_approval_skipping_mode_never_misses_main() -> None:
             for needle in fire_mod._APPROVAL_SKIPPING_LAUNCH_ARGS
         )
         if main_refuses:
-            conv = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
+            conv = SimpleNamespace(
+                labels={}, terminal_launch_args=launch_args, harness_override=None, agent_id=None
+            )
             assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
 
 
@@ -6382,3 +6396,26 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+async def test_continuation_interprets_profile_arguments_for_the_sessions_harness(
+    db_uri: str,
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    task = _task(agent_id="a" * 32, permission_mode="auto", host_id=None, workspace=None)
+    for harness, expected_code in (
+        ("claude-native", None),
+        ("codex-native", fire_mod.UNATTENDED_PERMISSION_ERROR_CODE),
+    ):
+        session = conversations.create_conversation(
+            agent_id=task.agent_id,
+            harness_override=harness,
+            terminal_launch_args=["-p", "hi"],
+        )
+        saved = conversations.get_conversation(session.id)
+        problem = fire_mod.check_continued_session(
+            task, saved, host_store=None, permission_store=None
+        )
+        assert (problem[1] if problem else None) == expected_code
