@@ -4078,6 +4078,7 @@ class ClaudeSDKExecutor(Executor):
                 message=payload["message"],
                 requestedSchema=payload.get("requested_schema"),
                 url=payload.get("url"),
+                policy_name="claude_sdk_mcp_elicitation" if payload.get("mode") == "url" else None,
             )
             async with asyncio.timeout(self._ASK_QUESTION_HOOK_TIMEOUT_S):
                 result = await handler(f"elicit_{uuid.uuid4().hex}", params)

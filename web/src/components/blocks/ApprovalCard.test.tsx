@@ -879,18 +879,26 @@ describe("ApprovalCard — Codex MCP persistence choices", () => {
 });
 
 describe("ApprovalCard — Claude MCP URL consent", () => {
-  it.each([
-    ["Allow link", "accept"],
-    ["Decline", "decline"],
-    ["Cancel", "cancel"],
-  ])("sends %s as %s without opening the URL", (label, action) => {
+  it.each(
+    [
+      ["Allow link", "accept"],
+      ["Decline", "decline"],
+      ["Cancel", "cancel"],
+    ].flatMap(([label, action]) =>
+      ["claude_native_mcp_elicitation", "claude_sdk_mcp_elicitation"].map((policyName) => [
+        label,
+        action,
+        policyName,
+      ]),
+    ),
+  )("sends %s as %s without opening the URL for %s", (label, action, policyName) => {
     const submit = vi.fn();
     render(
       <ApprovalCard
         elicitationId="elic_url"
         message="Authorize the fixture"
         phase="mcp_elicitation"
-        policyName="claude_native_mcp_elicitation"
+        policyName={policyName}
         contentPreview=""
         requestedSchema={{}}
         url="https://example.com/authorize"

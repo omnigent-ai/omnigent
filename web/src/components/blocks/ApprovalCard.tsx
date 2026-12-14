@@ -34,6 +34,7 @@
 
 import type { ApprovalSendFailure } from "@/lib/approvalSendFailure";
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
+import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
 import {
   type ComponentProps,
   createContext,
@@ -646,7 +647,7 @@ export function ApprovalCard({
   // external MCP server, etc.) — show a link. Our own /approve/...
   // paths are handled inline with approve/reject buttons.
   const isExternalUrl = typeof url === "string" && url.length > 0 && !url.startsWith("/approve/");
-  const isClaudeMcpUrl = isExternalUrl && policyName === "claude_native_mcp_elicitation";
+  const isClaudeMcpUrl = isExternalUrl && isClaudeMcpUrlConsent(policyName, url);
   // What the header's "· <tag>" slot shows. Native bridges stamp a synthetic
   // `policy_name` (provenance, not a policy anyone wrote), so name the product
   // that asked — and show nothing when the stamp names no vendor. A real policy

@@ -22,6 +22,7 @@
 // prompt that mounted moments earlier.
 
 import { useEffect } from "react";
+import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
 import { create } from "zustand";
 
 import { schemaFields } from "@/components/blocks/ElicitationSchemaForm";
@@ -101,7 +102,7 @@ export function approveHotkeyTarget(blocks: readonly AnyBlock[]): string | null 
     if (block.nativeDelivery && block.nativeDelivery.state !== "ready") return null;
     const takesAPlainVerdict =
       !block.askUserQuestion &&
-      !(block.policyName === "claude_native_mcp_elicitation" && block.url) &&
+      !isClaudeMcpUrlConsent(block.policyName, block.url) &&
       schemaFields(block.requestedSchema).length === 0;
     return takesAPlainVerdict ? block.elicitationId : null;
   }
