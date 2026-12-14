@@ -296,11 +296,6 @@ _EXPECTED_CLOSE_FILE = "expected_close"
 # that tmux reports as a killed session came from outside Omnigent.
 _OMNIGENT_KILL_FILE = "omnigent_kill"
 _PERMISSION_HOOK_FILE = "permission_hook.json"
-#: Claude Code names of the tools that run without a default prompt.
-UNPROMPTED_CLAUDE_TOOLS: frozenset[str] = frozenset(
-    f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS
-)
-UNPROMPTED_PERMISSION_MATCHER = f"^mcp__omnigent__({'|'.join(UNPROMPTED_OMNIGENT_TOOLS)})$"
 _CONTEXT_FILE = "context.json"
 # The cost a cold resume seeded into the next Claude process; see ResumeCostBaseline.
 _RESUME_COST_BASELINE_FILE = "resume_cost_baseline.json"
@@ -2691,8 +2686,8 @@ def build_hook_settings(
         :data:`sys.executable`.
     :param ap_server_url: Omnigent server base URL the ``PermissionRequest``
         command hook should POST to, e.g. ``"http://127.0.0.1:8787"``.
-        When ``None``, the hook only matches :data:`UNPROMPTED_CLAUDE_TOOLS`
-        and Claude falls back to its built-in TUI permission prompt otherwise.
+        When ``None``, no ``PermissionRequest`` hook is registered and
+        Claude falls back to its built-in TUI permission prompt.
     :param ap_auth_headers: Headers to send with the
         ``PermissionRequest`` command hook, e.g.
         ``{"Authorization": "Bearer <token>"}``. Stored in the
@@ -2859,30 +2854,6 @@ def build_hook_settings(
     hooks["PostToolUse"].append({"hooks": [observer_hook]})
     if turn_routing:
         hooks["UserPromptSubmit"].append({"hooks": [_claude_route_turn_hook(bridge_dir, python)]})
-    permission_hook: _JsonObject = {
-        "type": "command",
-        "command": _python_hook_command(
-            [
-                python,
-                "-I",
-                "-m",
-                "omnigent.harnesses.claude_native.hook",
-                "permission-request",
-                "--bridge-dir",
-                str(bridge_dir),
-            ]
-        ),
-        # A day, in lockstep with the subprocess and server budgets: Claude's ~60s default
-        # would kill the hook before the person answers, putting the prompt back in the
-        # TUI and flipping the web card to "Resolved elsewhere".
-        "timeout": 86400,
-    }
-    if not ap_server_url:
-        # Without a server only plan mode's prompt for these tools is answered; the
-        # hook leaves every other prompt to Claude's terminal.
-        hooks["PermissionRequest"] = [
-            {"matcher": UNPROMPTED_PERMISSION_MATCHER, "hooks": [permission_hook]}
-        ]
     if ap_server_url:
         _write_json_file(
             bridge_dir / _PERMISSION_HOOK_FILE,
@@ -2900,6 +2871,27 @@ def build_hook_settings(
         # current active session from bridge.json for every permission
         # request, so approvals follow `/clear` rotations without
         # restarting Claude.
+        permission_command_parts = [
+            python,
+            "-I",
+            "-m",
+            "omnigent.harnesses.claude_native.hook",
+            "permission-request",
+            "--bridge-dir",
+            str(bridge_dir),
+        ]
+        permission_hook: _JsonObject = {
+            "type": "command",
+            "command": _python_hook_command(permission_command_parts),
+            # Wait up to a day for the verdict. Claude Code's default
+            # command-hook timeout (~60s) would otherwise kill the hook
+            # subprocess long before the user answers, putting the
+            # prompt back in the TUI and flipping the web card to
+            # "Resolved elsewhere". A day is effectively wait-forever
+            # for an interactive permission prompt; it stays in lockstep
+            # with the subprocess/AP-side budgets so none caps first.
+            "timeout": 86400,
+        }
         hooks["PermissionRequest"] = [{"hooks": [permission_hook]}]
 
         # Policy-gate native Claude Code tools, not just relay/MCP tools.
@@ -3033,6 +3025,7 @@ def build_hook_settings(
         )
     )
     # Unattended wakes call these; explicit ask/deny rules and Omnigent policies still apply.
+    # Plan mode still asks: its prompt reaches hooks looking just like an explicit ask.
     allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
     if permissions:
@@ -3215,8 +3208,8 @@ def augment_claude_args(
         modules. ``None`` uses :data:`sys.executable`.
     :param ap_server_url: Omnigent server base URL passed through to
         :func:`build_hook_settings` so the ``PermissionRequest``
-        command hook forwards prompts to it. ``None`` leaves every prompt
-        but plan mode's for :data:`UNPROMPTED_CLAUDE_TOOLS` to Claude's TUI.
+        command hook is registered. ``None`` omits the hook and
+        Claude falls back to its built-in TUI prompt.
     :param ap_auth_headers: Auth headers for the
         ``PermissionRequest`` command hook. Passed through to
         :func:`build_hook_settings`.

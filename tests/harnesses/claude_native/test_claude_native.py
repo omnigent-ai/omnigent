@@ -175,8 +175,6 @@ def test_claude_terminal_request_pins_launch_cwd(tmp_path, monkeypatch) -> None:
     settings = _load_invocation_settings(args)
     assert sorted(settings["hooks"]) == [
         "MessageDisplay",
-        # Without a server URL it answers plan mode's prompt for the unprompted tools.
-        "PermissionRequest",
         "PostToolUse",
         "PreCompact",
         "SessionEnd",

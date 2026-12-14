@@ -3,9 +3,11 @@
 A real server and runner, Claude Code in tmux, the Omnigent MCP relay and Claude's
 permission hooks run unchanged; only the model is scripted. Each session calls every
 journal, timer and reminder tool once in one Claude permission mode, and must get each
-call's own result with no approval card. Controls: a tool outside those families still
-prompts, an explicit ``permissions.ask`` rule in user or managed settings still prompts,
-and an explicit ``permissions.deny`` rule still refuses.
+call's own result with no approval card. Plan mode asks on purpose: its prompt reaches
+Omnigent's hook exactly like one an explicit ask raised. Controls: a tool outside those
+families still prompts; an explicit ``permissions.ask`` rule or ``PreToolUse`` hook
+``ask`` in user or managed settings still prompts, and runs the tool once approved; and
+an explicit ``permissions.deny`` rule still refuses.
 
 The runner sees test-owned ``/etc`` Claude and Codex config (see
 ``tests/_helpers/system_config.py``), so a machine's managed settings neither leak in
@@ -76,7 +78,23 @@ _PREFIX = "mcp__omnigent__"
 _NEIGHBOUR_CALL = ("sys_session_rename", {"title": "Renamed by the control"})
 _ASKED = "sys_journal_write_note"
 _DENIED = "sys_journal_write_status"
-_EXPLICIT_RULES = {"permissions": {"ask": [_PREFIX + _ASKED], "deny": [_PREFIX + _DENIED]}}
+_HOOK_ASKED = "sys_journal_write_plan"
+_HOOK_ASK_OUTPUT = json.dumps(
+    {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
+)
+_EXPLICIT_RULES = {
+    "permissions": {"ask": [_PREFIX + _ASKED], "deny": [_PREFIX + _DENIED]},
+    "hooks": {
+        "PreToolUse": [
+            {
+                "matcher": _PREFIX + _HOOK_ASKED,
+                "hooks": [{"type": "command", "command": f"printf '%s' '{_HOOK_ASK_OUTPUT}'"}],
+            }
+        ]
+    },
+}
+# Every mode but plan, whose prompt Omnigent leaves to the person.
+_UNPROMPTED_MODES = [mode for mode in PERMISSION_LAUNCH_ARGS["claude-native"] if mode != "plan"]
 
 
 class _ClaudeStack:
@@ -272,7 +290,7 @@ def _prompted_for(run: ToolRun, tool: str) -> bool:
     return "Do you want to proceed" in run.pane and any(tool in why for why in run.blocked_on)
 
 
-@pytest.mark.parametrize("mode", list(PERMISSION_LAUNCH_ARGS["claude-native"]))
+@pytest.mark.parametrize("mode", _UNPROMPTED_MODES)
 def test_family_tools_run_without_a_prompt(
     stacks: Callable[[str], _ClaudeStack], mode: str
 ) -> None:
@@ -280,6 +298,21 @@ def test_family_tools_run_without_a_prompt(
     print(run.report())
     assert_family_ran(run, mode)
     assert "Do you want to proceed" not in run.pane, f"{mode}: Claude's dialog is open"
+
+
+def test_plan_mode_asks_for_a_family_tool_on_purpose(
+    stacks: Callable[[str], _ClaudeStack],
+) -> None:
+    """Plan mode's prompt is left to the person, and approving it runs the tool."""
+    reminder = next(call for call in FAMILY_CALLS if call[0] == "sys_reminder_set")
+    run = stacks("plain").run("plan", (reminder,), approve=True)
+    print(run.report())
+    assert _prompted_for(run, "sys_reminder_set"), run.report()
+    assert all(result is None for result in run.results.values()), run.report()
+    approved: ToolRun = run.extra["approved"]
+    [after] = approved.results.values()
+    assert after is not None, f"the approved reminder never returned\n{approved.report()}"
+    assert '"scheduled_task_id": "' in after, approved.report()
 
 
 def test_a_tool_outside_the_families_still_prompts(
@@ -318,3 +351,23 @@ def test_explicit_rules_still_apply(
     assert after is not None, f"the approved call never returned\n{approved.report()}"
     assert not after.startswith("is_error=True"), approved.report()
     assert NOTE_BODY in approved.journal, f"the approved note is missing\n{approved.report()}"
+
+
+@pytest.mark.parametrize("profile", ["user-rules", "managed-rules"])
+@pytest.mark.parametrize("mode", ["default", "plan"])
+def test_explicit_hook_asks_still_apply(
+    stacks: Callable[[str], _ClaudeStack], profile: str, mode: str
+) -> None:
+    """A ``PreToolUse`` hook's ask still prompts, and approving it runs the tool."""
+    asked = next(call for call in FAMILY_CALLS if call[0] == _HOOK_ASKED)
+    run = stacks(profile).run(mode, (asked,), approve=True)
+    report = run.report()
+    print(report)
+    assert _prompted_for(run, _HOOK_ASKED), f"the hook's ask did not prompt\n{report}"
+    assert all(result is None for result in run.results.values()), report
+    assert "Unprompted tools" not in run.journal, f"the plan was written unapproved\n{report}"
+    approved: ToolRun = run.extra["approved"]
+    [after] = approved.results.values()
+    assert after is not None, f"the approved call never returned\n{approved.report()}"
+    assert not after.startswith("is_error=True"), approved.report()
+    assert "Unprompted tools" in approved.journal, approved.report()

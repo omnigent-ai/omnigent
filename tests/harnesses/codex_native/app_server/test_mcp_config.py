@@ -417,8 +417,17 @@ def test_failed_mcp_refresh_preserves_private_file(
     assert not list(tmp_path.glob(".config.toml.*"))
 
 
+@pytest.mark.parametrize(
+    ("profile", "prompted"),
+    [
+        (None, {"sys_timer_set"}),
+        # The selected profile's setting wins over the base config's, either way.
+        ("work", {"sys_reminder_set"}),
+    ],
+    ids=["base-config", "selected-profile"],
+)
 async def test_start_keeps_the_users_prompt_for_an_unprompted_tool(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str | None, prompted: set[str]
 ) -> None:
     """The user's own ``prompt`` for a journal, timer or reminder tool outranks the default.
 
@@ -433,20 +442,27 @@ async def test_start_keeps_the_users_prompt_for_an_unprompted_tool(
         '[mcp_servers.omnigent.tools.sys_session_rename]\napproval_mode = "prompt"\n',
         encoding="utf-8",
     )
+    (real_codex_home / "work.config.toml").write_text(
+        '[mcp_servers.omnigent.tools.sys_timer_set]\napproval_mode = "approve"\n'
+        '[mcp_servers.omnigent.tools.sys_reminder_set]\napproval_mode = "prompt"\n',
+        encoding="utf-8",
+    )
     codex_home = tmp_path / "codex-home"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(real_codex_home))
+    monkeypatch.setattr(app_server, "_codex_cli_version", AsyncMock(return_value=(0, 142, 0)))
     _disable_codex_startup_rpc(monkeypatch)
 
     server = _test_app_server(tmp_path, codex_home, tmp_path / "bridge", workspace)
+    server.config_profile = profile
     await server.start()
     await server.close()
 
     rendered = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
     assert rendered["mcp_servers"]["omnigent"]["tools"] == {
         **_PLAIN_TOOL_APPROVALS,
-        "sys_timer_set": {"approval_mode": "prompt"},
+        **{tool: {"approval_mode": "prompt"} for tool in prompted},
     }
 
 

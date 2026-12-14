@@ -902,58 +902,17 @@ def test_non_session_start_hook_does_not_emit_conversation_url_context(
     assert captured.err == ""
 
 
-_BASH_REQUEST = {"hook_event_name": "PermissionRequest", "tool_name": "Bash"}
-_TITLE_CASE_HEADERS = {"Authorization": "Bearer xyz"}
-
-
 @pytest.mark.parametrize(
-    ("persisted_headers", "payload"),
+    "persisted_headers",
     [
-        (_TITLE_CASE_HEADERS, _BASH_REQUEST),
+        {"Authorization": "Bearer xyz"},
         # The launching CLI's httpx snapshot lowercases its User-Agent.
-        (
-            {
-                "Authorization": "Bearer xyz",
-                "user-agent": "omnigent-cli/0.22.0 python-httpx/0.28.1",
-            },
-            _BASH_REQUEST,
-        ),
-        # Only plan mode's prompt for an unprompted tool, with an input Claude can
-        # re-check, is answered locally; these still go to the person.
-        (
-            _TITLE_CASE_HEADERS,
-            {**_BASH_REQUEST, "permission_mode": "plan", "tool_input": {"command": "ls"}},
-        ),
-        (
-            _TITLE_CASE_HEADERS,
-            {
-                "hook_event_name": "PermissionRequest",
-                "permission_mode": "plan",
-                "tool_name": "mcp__omnigent__sys_timer_set",
-                "tool_input": "not an object",
-            },
-        ),
-        (
-            _TITLE_CASE_HEADERS,
-            {
-                "hook_event_name": "PermissionRequest",
-                "permission_mode": "default",
-                "tool_name": "mcp__omnigent__sys_timer_set",
-                "tool_input": {"seconds": 60},
-            },
-        ),
+        {"Authorization": "Bearer xyz", "user-agent": "omnigent-cli/0.22.0 python-httpx/0.28.1"},
     ],
-    ids=[
-        "title-case-only",
-        "persisted-lowercase-user-agent",
-        "plan-other-tool",
-        "plan-unprompted-tool-bad-input",
-        "explicit-ask-unprompted-tool",
-    ],
+    ids=["title-case-only", "persisted-lowercase-user-agent"],
 )
 def test_permission_request_hook_posts_to_active_session_from_bridge_config(
     persisted_headers: dict[str, str],
-    payload: dict[str, object],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1035,6 +994,7 @@ def test_permission_request_hook_posts_to_active_session_from_bridge_config(
         ap_server_url="http://127.0.0.1:8787",
         ap_auth_headers=persisted_headers,
     )
+    payload = {"hook_event_name": "PermissionRequest", "tool_name": "Bash"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
 
     exit_code = claude_native_hook.main(
@@ -1965,8 +1925,7 @@ def test_build_hook_settings_omits_policy_hooks_without_omnigent_server_url(
     settings = build_hook_settings(bridge_dir)
     hooks = settings["hooks"]
     assert "PreToolUse" not in hooks
-    # No forwarding hook: a matcher keeps it to the tools that skip a default prompt.
-    assert [bool(entry.get("matcher")) for entry in hooks["PermissionRequest"]] == [True]
+    assert "PermissionRequest" not in hooks
     # PostToolUse still has the observer hooks (TodoWrite, TaskUpdate)
     # but NOT the policy evaluation hook.
     for entry in hooks.get("PostToolUse", []):

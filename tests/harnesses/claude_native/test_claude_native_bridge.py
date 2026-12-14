@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import queue
-import re
 import shlex
 import shutil
 import socket
@@ -5094,7 +5093,10 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
 # changes get Omnigent's human review, and a workflow run's journal, timer and reminder
 # calls happen unattended.
-_UNPROMPTED_ALLOW_RULES = (
+_OMNIGENT_ALLOW_RULES = (
+    "mcp__omnigent__sys_session_compact",
+    "mcp__omnigent__sys_scheduled_task_create",
+    "mcp__omnigent__sys_scheduled_task_update",
     "mcp__omnigent__sys_journal_read",
     "mcp__omnigent__sys_journal_write_plan",
     "mcp__omnigent__sys_journal_write_status",
@@ -5102,12 +5104,6 @@ _UNPROMPTED_ALLOW_RULES = (
     "mcp__omnigent__sys_timer_set",
     "mcp__omnigent__sys_timer_cancel",
     "mcp__omnigent__sys_reminder_set",
-)
-_OMNIGENT_ALLOW_RULES = (
-    "mcp__omnigent__sys_session_compact",
-    "mcp__omnigent__sys_scheduled_task_create",
-    "mcp__omnigent__sys_scheduled_task_update",
-    *_UNPROMPTED_ALLOW_RULES,
 )
 
 
@@ -5692,57 +5688,26 @@ def test_augment_claude_args_injects_plugin_dir_for_bundle_with_skills(
     assert "--mcp-config" in args
 
 
-def test_augment_claude_args_limits_permission_hook_without_omnigent_server(
+def test_augment_claude_args_omits_permission_hook_without_omnigent_server(
     tmp_path: Path,
 ) -> None:
     """
-    Without an Omnigent server URL the ``PermissionRequest`` hook runs only for the
-    tools that skip a default prompt, and the hook it runs answers by itself.
+    No ``PermissionRequest`` hook is registered when the wrapper has
+    no Omnigent server URL to point Claude at.
 
-    Plan mode's prompt for those tools is allowed with the input unchanged, so Claude
-    re-checks its ask and deny rules; any other prompt stays in Claude's own TUI.
+    This guards the default path: a call site that forgets to plumb
+    the Omnigent server URL must NOT silently fall through to Claude's TUI
+    prompt for every tool — but it also must not register an HTTP hook
+    against an undefined URL. The expected behaviour is "no hook at
+    all", which means Claude uses its built-in permission flow.
     """
-    args = augment_claude_args((), bridge_dir=tmp_path, python_executable=sys.executable)
+    args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+    )
     settings = _load_invocation_settings(args)
-    [entry] = settings["hooks"]["PermissionRequest"]
-    matcher = re.compile(entry["matcher"])
-    for tool in _UNPROMPTED_ALLOW_RULES:
-        assert matcher.search(tool), tool
-    for tool in (
-        "mcp__omnigent__sys_session_rename",
-        "mcp__omnigent__sys_scheduled_task_create",
-        "mcp__omnigent__sys_journal_read_more",
-        "mcp__other__sys_timer_set",
-        "Bash",
-    ):
-        assert not matcher.search(tool), tool
-
-    def run_hook(payload: dict[str, object]) -> str:
-        result = subprocess.run(
-            entry["hooks"][0]["command"],
-            shell=True,
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        return result.stdout
-
-    tool_input = {"seconds": 60, "note": "check back"}
-    request = {
-        "hook_event_name": "PermissionRequest",
-        "tool_name": "mcp__omnigent__sys_timer_set",
-        "tool_input": tool_input,
-    }
-    assert json.loads(run_hook({**request, "permission_mode": "plan"})) == {
-        "hookSpecificOutput": {
-            "hookEventName": "PermissionRequest",
-            "decision": {"behavior": "allow", "updatedInput": tool_input},
-        }
-    }
-    # In other modes the allow rule already ran the tool, so a prompt is an explicit ask.
-    assert run_hook({**request, "permission_mode": "default"}) == ""
+    assert "PermissionRequest" not in settings["hooks"]
 
 
 def test_augment_claude_args_registers_permission_command_hook(
