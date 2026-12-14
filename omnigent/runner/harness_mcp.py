@@ -105,7 +105,9 @@ def _codex_launch_env_overrides(codex_home: Path | None) -> tuple[dict[str, str]
     try:
         import tomllib
 
-        config = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+        from omnigent.spec.skill_sources import read_config_text
+
+        config = tomllib.loads(read_config_text(codex_home / "config.toml"))
     except (OSError, UnicodeDecodeError, ValueError):
         # The server listing declines separately on an unreadable config; the
         # overrides here only add what a readable one can prove.
@@ -412,9 +414,11 @@ def _admitted_by_allowlist(
 
 def _read_json_if_parseable(path: Path) -> dict[str, Any] | None:
     """One settings file, or ``None`` when absent or unreadable."""
+    from omnigent.spec.skill_sources import read_config_text
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(read_config_text(path))
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 

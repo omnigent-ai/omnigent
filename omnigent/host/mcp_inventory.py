@@ -28,6 +28,7 @@ from omnigent.spec.skill_sources import (
     _plugin_asset_id,
     _plugin_install_paths,
     _read_json,
+    read_config_text,
 )
 
 _logger = logging.getLogger(__name__)
@@ -236,10 +237,8 @@ def _claude_servers(
             skipped = None
         install_paths = _plugin_install_paths(ctx, _enabled_plugin_keys(ctx), skipped)
         if skipped:
-            # An enabled plugin whose installation cannot be resolved or
-            # accessed could hold any server; a listing that silently omitted it
-            # could certify "nothing new" over a thinner set. The host
-            # inventory UI keeps its best-effort behaviour.
+            # A session listing refuses an unresolvable enabled plugin; the host UI
+            # stays best-effort.
             raise ValueError(
                 "an enabled plugin's installation cannot be resolved: "
                 + ", ".join(sorted(skipped))
@@ -361,7 +360,7 @@ def _codex_servers_in(config: Mapping[str, object]) -> list[ConfiguredMcpServer]
 def _read_codex_home_config(path: Path, label: str) -> Mapping[str, object] | None:
     """One Codex ``config.toml``; ``None`` when missing, unreadable, or unparsable."""
     try:
-        config = tomllib.loads(path.read_text(encoding="utf-8"))
+        config = tomllib.loads(read_config_text(path))
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):

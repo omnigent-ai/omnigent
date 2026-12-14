@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -525,14 +526,16 @@ def test_a_managed_config_lists_only_the_servers_claude_code_loads(
     assert discover_mcp_servers() == []
 
     managed.write_text(json.dumps({"mcpServers": {"linear": _stdio()}}))
-    read_text = Path.read_text
+    from omnigent.spec import skill_sources
+
+    read_config_text = skill_sources.read_config_text
 
     def deny_managed(path: Path, *args: object, **kwargs: object) -> str:
         if path == managed:
             raise PermissionError(13, "Permission denied", str(path))
-        return read_text(path, *args, **kwargs)
+        return read_config_text(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", deny_managed)
+    monkeypatch.setattr(skill_sources, "read_config_text", deny_managed)
     assert discover_mcp_servers() == []
 
 
@@ -771,6 +774,44 @@ def test_a_claude_session_refuses_an_unreadable_project_layer(home, tmp_path) ->
         mcp_inventory.session_configured_mcp_servers(
             "claude-native", project, claude_launch_env={"HOME": str(home)}
         )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+async def test_a_project_layer_that_is_a_fifo_is_refused_without_blocking(home, tmp_path) -> None:
+    # A FIFO with no writer would block a plain read forever and hold the worker
+    # thread; the bounded reader opens it without waiting and refuses it as an
+    # unreadable layer, so the listing declines promptly.
+    project = tmp_path / "project"
+    project.mkdir()
+    os.mkfifo(project / ".mcp.json")
+
+    with pytest.raises(ValueError, match="unreadable harness MCP layer"):
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                mcp_inventory.session_configured_mcp_servers,
+                "claude-native",
+                project,
+                claude_launch_env={"HOME": str(home)},
+            ),
+            timeout=10,
+        )
+
+
+def test_the_config_reader_reads_only_bounded_regular_files(tmp_path) -> None:
+    from omnigent.spec.skill_sources import read_config_text
+
+    regular = tmp_path / "settings.json"
+    regular.write_text('{"a": 1}')
+    assert read_config_text(regular) == '{"a": 1}'
+    with pytest.raises(OSError, match="larger than"):
+        read_config_text(regular, max_bytes=4)
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.json"
+        os.mkfifo(fifo)
+        with pytest.raises(OSError, match="not a regular file"):
+            read_config_text(fifo)
+    with pytest.raises(FileNotFoundError):
+        read_config_text(tmp_path / "absent.json")
 
 
 def test_a_claude_session_applies_project_plugin_settings(home, tmp_path) -> None:
