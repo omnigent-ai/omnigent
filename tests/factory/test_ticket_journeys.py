@@ -2708,3 +2708,53 @@ async def test_pinned_result_read_grid(
             board.project, actor_user_id=ALICE, changes={"enabled": False}
         )
         await call("GET", ticket + "/final-result", status=404)
+
+
+async def test_repeated_board_pages_do_not_rescan_long_card_statements(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards that polling a 50-card board doesn't re-scan its long card reads on every page."""
+    from omnigent.db import utils as db_utils
+    from omnigent.factory.ticket_store import EventActor
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.test_project_access_provider import AGENT_ID, _seed_session
+
+    _seed_session(db_uri, ALICE)
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for _ in range(50):
+        ticket = board.factory.tickets.create_ticket(
+            board.project,
+            title="Polled card",
+            description="",
+            stage_id="in_progress",
+            actor=EventActor(user_id=ALICE),
+            labels=[{"key": "needs-human"}],
+            events=[("ask", {"reason": "question", "responders": [BOB]})],
+        )
+        session = sessions.create_conversation(agent_id=AGENT_ID, project_id=board.project)
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+        board.factory.tickets.link_session(board.project, ticket.id, session.id)
+
+    classify = db_utils._classify_read_only_statement
+    long_scans: list[int] = []
+
+    def counting_classify(statement: str) -> bool:
+        if len(statement) > db_utils._MAX_CACHED_STATEMENT_LENGTH:
+            long_scans.append(len(statement))
+        return classify(statement)
+
+    monkeypatch.setattr(db_utils, "_classify_read_only_statement", counting_classify)
+    first = await board.request("GET", "?limit=50")
+    assert len(first["data"]) == 50
+    # The first page runs the long card reads (asks, totals and ids, 17-28 KB each).
+    assert len(long_scans) >= 3
+    long_scans.clear()
+    for _ in range(3):
+        listed = await board.request("GET", "?limit=50")
+        assert [row["id"] for row in listed["data"]] == [row["id"] for row in first["data"]]
+        assert all(row["ask"]["responders"] == [BOB] for row in listed["data"])
+    # Repeat pages reuse each compiled statement's classification instead of scanning again.
+    assert long_scans == []
