@@ -31,12 +31,9 @@
   "omnigent/resume_dispatch.py": 2,
   "omnigent/runner/acp_model_options.py": 1,
   "omnigent/runner/acp_subagent_sessions.py": 3,
-  "omnigent/runner/app.py": 12,
-  "omnigent/runner/background_titles/sdk.py": 2,
+  "omnigent/runner/app.py": 7,
   "omnigent/runner/chrome_browser_agent_routing.py": 1,
   "omnigent/runner/journal_tools.py": 1,
-  "omnigent/runner/live_mcp_routes.py": 2,
-  "omnigent/runner/mcp_routes.py": 1,
   "omnigent/runner/memory_guidance.py": 1,
   "omnigent/runner/native/interrupt.py": 1,
   "omnigent/runner/native/orchestration.py": 17,
@@ -47,6 +44,5 @@
   "omnigent/runner/sign_in_watch.py": 1,
   "omnigent/runner/tool_dispatch.py": 27,
   "omnigent/runner/turn_routing.py": 2,
-  "omnigent/runtime/compaction.py": 1,
   "omnigent/smart_routing_cli.py": 1
 }

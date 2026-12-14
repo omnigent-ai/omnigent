@@ -168,6 +168,33 @@ async def run(base_url, session_ids):
     assert _flagged_with_factories(source) == []
 
 
+def test_calls_to_a_harness_subprocess_or_the_runner_are_not_server_calls() -> None:
+    source = """\
+async def interrupt(process_manager, conv_id):
+    harness_client = await process_manager.get_client(conv_id, "any")
+    await harness_client.post(f"/v1/sessions/{conv_id}/events", json={})
+
+    async def finish():
+        async with harness_client.stream("POST", f"/v1/sessions/{conv_id}/events") as r:
+            return r
+
+
+async def status(process_manager, session_id):
+    client = await _running_harness_client(process_manager, session_id)
+    return await client.get(f"/v1/sessions/{session_id}/mcp-status")
+
+
+async def summarize(runner_client, payload):
+    return await runner_client.post("/v1/summarize", json=payload)
+
+
+async def to_server(server_client, process_manager, conv_id):
+    harness_client = await process_manager.get_client(conv_id, "any")
+    await server_client.post(f"/v1/sessions/{conv_id}/events", json={})
+"""
+    assert _flagged(source) == [21]
+
+
 def test_a_helper_also_called_from_a_plain_client_stays_flagged() -> None:
     source = """\
 async def post_events(client, session_id):

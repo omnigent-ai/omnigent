@@ -21,9 +21,11 @@ by one of those, or sits inside a function passed to a canonical helper. The rul
 modules, not function names, so a new entry point added to them counts at once.
 
 Not scanned: server-side packages, which call runners rather than the server; route
-decorators; and the Python SDK's calls on its own client, which sends through the
-transport its caller supplies (the CLI installs ``RateLimitRetryTransport``). In the SDK,
-only module-level ``httpx`` calls, which bypass that transport, are flagged.
+decorators; the runner's calls to its harness subprocesses or to itself (clients from
+``process_manager.get_client`` and ``runner_client``), whose ``/v1`` routes aren't the
+server's; and the Python SDK's calls on its own client, which sends through the transport
+its caller supplies (the CLI installs ``RateLimitRetryTransport``). In the SDK, only
+module-level ``httpx`` calls, which bypass that transport, are flagged.
 
 Calls that predate the rule are grandfathered per file in
 ``server_call_retry_baseline.json``. A file may not exceed its count, and a file below its
@@ -76,6 +78,10 @@ URL_KEYWORDS = frozenset({"url", "uri"})
 _SERVER_ROUTE = re.compile(r"(?:^|\{\})/v1(?:/|$)")
 # Files that cannot name a retrying factory skip parsing in the pre-pass.
 _MENTIONS_CANONICAL = re.compile(r"http_retry|sdk_rate_limit|server_rejection")
+# Clients for the runner's harness subprocesses, or the runner itself, whose ``/v1`` routes
+# are not the server's: ``await process_manager.get_client(...)`` and the like.
+_LOCAL_CLIENT_FACTORIES = frozenset({"get_client", "_running_harness_client"})
+_LOCAL_CLIENT_NAMES = frozenset({"runner_client"})
 _REASON = re.compile(r"custom-lint:\s*disable(?:-next)?=[a-z0-9,\s-]*\bserver-call-retry\b(.*)")
 
 
@@ -176,6 +182,44 @@ def _is_server_call(call: ast.Call) -> bool:
         return False
     texts = (_url_text(argument) for argument in _url_arguments(call, verb))
     return any(text is not None and _SERVER_ROUTE.search(text) for text in texts)
+
+
+def _local_clients(functions: tuple[ast.AST, ...]) -> set[str]:
+    """Names in *functions* bound to a harness or runner client rather than a server client."""
+    local = set(_LOCAL_CLIENT_NAMES)
+    for node in (sub for function in functions for sub in ast.walk(function)):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            pairs = [(i.optional_vars, i.context_expr) for i in node.items if i.optional_vars]
+            local.update(
+                target.id
+                for target, expr in pairs
+                if isinstance(target, ast.Name) and _calls_local_factory(expr)
+            )
+            continue
+        else:
+            continue
+        if _calls_local_factory(value):
+            local.update(target.id for target in targets if isinstance(target, ast.Name))
+    return local
+
+
+def _calls_local_factory(node: ast.AST) -> bool:
+    return any(
+        isinstance(sub, ast.Call) and _call_verb(sub) in _LOCAL_CLIENT_FACTORIES
+        for sub in ast.walk(node)
+    )
+
+
+def _to_local_client(call: ast.Call, functions: tuple[ast.AST, ...]) -> bool:
+    """Whether *call* is sent on a harness or runner client, e.g. ``harness_client.post``.
+
+    The client may be bound in any enclosing function, as closures use their parent's.
+    """
+    if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
+        return False
+    return call.func.value.id in _local_clients(functions)
 
 
 def _passed_to_canonical(tree: ast.AST, names: set[str], modules: set[str]) -> set[str]:
@@ -369,6 +413,8 @@ def unretried_server_calls(
             continue  # The SDK's own client sends through its caller's transport.
         if any(function.name in covered for function in functions):
             continue
+        if _to_local_client(call, functions):
+            continue  # A runner-to-harness or runner-local route, not the server's.
         if RULE_NAME in disabled.get(call.lineno, ()):
             continue
         lines.add(call.lineno)
