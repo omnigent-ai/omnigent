@@ -388,29 +388,29 @@ _EMAIL_QUIRK_CASES = [
     "a@b.c|m",
     "a@b.||",
     "x@a.|a|a|a",
-    "éa.b@x.co",
-    "éa@x.co",
+    "éa.b@x.example",
+    "éa@x.example",
     "ßalice@example.com",
-    "_x@y.zz",
-    "a@b.cc1",
-    "a@b.cc_",
-    "a@b.ccé",
+    "_x@y.example",
+    "a@b.example1",
+    "a@b.example_",
+    "a@b.exampleé",
     "a@b.c",
-    "a@@b.co",
-    "a@b@c.co",
-    "a.b.c@d.e.f.gh",
-    "-.-@-.-.ab",
-    "%+@x.ab",
-    "..@..ab",
+    "a@@b.example",
+    "a@b@c.example",
+    "a.b.c@d.e.f.example",
+    "-.-@-.-.example",
+    "%+@x.example",
+    "..@..example",
     "a@b.cd@e.fg",
     "a-a@a.a-a-a@a.aa",
     "user@sub.domain.example",
     "a@" * 50,
-    "a-" * 200 + "@x.co",
+    "a-" * 200 + "@x.example",
     "trailing at@",
-    "@leading.com",
-    "a\n@b.co",
-    "a@b.co\nc@d.ef",
+    "@leading.example",
+    "a\n@b.example",
+    "a@b.example\nc@d.example",
 ]
 
 
@@ -451,7 +451,7 @@ def test_email_matcher_matches_reference_regex_on_corpus() -> None:
 
 def test_email_reason_quotes_the_same_text_as_before() -> None:
     """The DENY reason quotes the first 20 characters of the reference regex's match."""
-    text = "notes: éa.b-c@example.com and more"
+    text = "notes: éa.b-c.long-name@example.com and more"  # match is over 20 chars
     expected = _REFERENCE_EMAIL.search(text)
     assert expected is not None
     result = deny_pii_in_llm_request(pii_types=["email"])(
@@ -477,3 +477,15 @@ def test_email_scan_of_long_token_runs_stays_fast() -> None:
     cpu_s = time.thread_time() - started
     assert result == {"result": "ALLOW"}
     assert cpu_s < 1.0, f"email scan of 100 KB took {cpu_s:.2f} s of CPU"
+
+
+def test_email_after_a_long_token_run_is_still_denied() -> None:
+    """An address after 100 KB of dash-joined tokens is found: the scan isn't truncated."""
+    text = "-".join(["abc123"] * 14_630) + " contact alice@example.com"
+    result = deny_pii_in_llm_request(pii_types=["email"])(
+        llm_request_event(system_prompt_preview=text)
+    )
+    assert result == {
+        "result": "DENY",
+        "reason": "PII detected (Email Address): 'alice@example.com...'",
+    }
