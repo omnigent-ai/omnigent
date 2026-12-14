@@ -331,11 +331,10 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Pre-approve session self-management and the unattended journal, timer and reminder
-# tools. Automation mutations still require Omnigent's server-side human approval.
+#: Pre-approve self-compaction and the unprompted Omnigent tools. Automation creates and
+# updates still require Omnigent's server-side human approval.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
     "sys_session_compact",
-    "sys_session_rename",
     "sys_scheduled_task_create",
     "sys_scheduled_task_update",
     *UNPROMPTED_OMNIGENT_TOOLS,
@@ -363,11 +362,12 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
 
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
         which also needs the cross-harness redirect toolkit.
-    :returns: Tool names, in the order their approval tables are written.
+    :returns: Tool names, each once, in the order their approval tables are written.
     """
     if not routed_spawns:
         return _FRAMEWORK_APPROVED_TOOLS
-    return (*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)
+    # Codex rejects a config that defines one tool's table twice.
+    return tuple(dict.fromkeys((*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)))
 
 
 def _user_prompted_tools(mcp_servers: _JsonObject) -> frozenset[str]:
@@ -5423,10 +5423,13 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
     return [f"{key}={value}" for key, value in windows.items()]
 
 
+_OMNIGENT_TOOL_APPROVAL_KEY = re.compile(r"mcp_servers\.omnigent\.tools\.([a-z_]+)\.approval_mode")
+
+
 def codex_mcp_tool_approval_overrides(
     terminal_launch_args: Sequence[str] | None,
 ) -> list[str]:
-    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` tools.
+    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` and unprompted tools.
 
     These ``mcp_servers.omnigent.tools.<tool>.approval_mode`` assignments must
     also reach the app-server that runs web-chat turns. Other MCP servers,
@@ -5440,7 +5443,8 @@ def codex_mcp_tool_approval_overrides(
         # Codex applies overrides in order: a later key or parent-table assignment wins.
         for tracked_key in [tracked for tracked in modes if tracked.startswith(f"{key}.")]:
             del modes[tracked_key]
-        if re.fullmatch(r"mcp_servers\.omnigent\.tools\.sys_[a-z_]+\.approval_mode", key):
+        match = _OMNIGENT_TOOL_APPROVAL_KEY.fullmatch(key)
+        if match and (match[1].startswith("sys_") or match[1] in UNPROMPTED_OMNIGENT_TOOLS):
             modes[key] = _codex_config_string(raw_value)
     # Only explicit grants and prompts are carried; Codex rejects "deny" at startup.
     return [

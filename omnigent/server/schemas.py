@@ -6728,6 +6728,7 @@ class SharedProjectObject(ProjectObject):
 
     shared: Literal[True] = True
     permission_level: int
+    owner_id: str | None = None
 
 
 class ProjectList(BaseModel):

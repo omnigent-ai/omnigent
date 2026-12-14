@@ -842,35 +842,18 @@ async def test_indented_list_mentions_reach_the_named_role(board: _Board) -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("router_name", "overlapping_role"),
-    [
-        ("Product Manager", None),
-        ("PM-2.1+beta", None),
-        ("Ops `Lead`", None),
-        # The default router is the Lead; "Lead Wake" is a longer name that starts with it.
-        ("Lead", "Lead Wake"),
-    ],
-    ids=["spaced", "punctuated", "backtick", "lead-overlap"],
-)
-async def test_wake_comment_reaches_a_custom_router_by_name(
-    board: _Board, router_name: str, overlapping_role: str | None
-) -> None:
-    """A Wake comment reaches its router by name, and a backtick name never does."""
+async def test_wake_comment_reaches_a_custom_router_by_name(board: _Board) -> None:
+    """A Wake comment reaches a custom router by name; the name grid is in test_mentions."""
     from omnigent.factory.assignees import identity_assignee
     from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
-    if router_name == "Lead":
-        router_session = board.lead(project)
-    else:
-        router = board.role(project, router_name)
-        router_session = router.active_session_id
-        board.factory.settings.update(
-            project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
-        )
-    if overlapping_role is not None:
-        board.role(project, overlapping_role)
+    router_name = "Product Manager"
+    router = board.role(project, router_name)
+    router_session = router.active_session_id
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
     builder = board.role(project, "Builder")
     # The card's Wake text: the router's name alone on its line, then the note.
     wake = (
@@ -889,14 +872,9 @@ async def test_wake_comment_reaches_a_custom_router_by_name(
 
     await board.worker.run_pass()
 
-    if "`" in router_name:
-        # The mention resolves to no role, so the assignee gets the comment and it awaits them.
-        assert board.sent.to() == [builder.active_session_id]
-        assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
-    else:
-        assert board.sent.to() == [router_session]
-        assert MENTIONED in board.sent.turns[0].text
-        assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert board.sent.to() == [router_session]
+    assert MENTIONED in board.sent.turns[0].text
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio

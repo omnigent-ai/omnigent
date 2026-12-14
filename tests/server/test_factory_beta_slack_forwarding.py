@@ -1333,93 +1333,159 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "host_reports",
-    ["dead", "unknown", "alive", "sign_in_pending", None, "dead-keeps-exiting", "off-slice"],
+    "lead",
+    [
+        "exited",
+        "alive",
+        "sign_in_pending",
+        "no-answer",
+        "keeps-exiting",
+        "person-recovers",
+        "off-slice",
+        "off-slice-backing-off",
+    ],
 )
 async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it_is_up(
-    manager: Any, monkeypatch: pytest.MonkeyPatch, host_reports: str | None
+    manager: Any, monkeypatch: pytest.MonkeyPatch, lead: str
 ) -> None:
-    """A forward to a Lead whose runner isn't connected starts it the way a person's message
-    would, in the background, once across polls, and is delivered once it's up. A runner its
-    host reports alive or signing in, or doesn't report on, is left to come up on its own, and
-    one that keeps exiting isn't relaunched on every poll."""
+    """A forward to a Lead whose runner isn't connected starts it through the real recovery
+    a person's message uses, once across polls, and is delivered once it's up. A runner its
+    host reports alive or signing in, or doesn't report on, is left alone; one that keeps
+    exiting waits out a backoff, which a later recovery, by any route, clears."""
+    from omnigent.host.frames import (
+        HostLaunchRunnerFrame,
+        HostRunnerStatusFrame,
+        decode_host_frame,
+    )
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import sessions
     from omnigent.server.routes.sessions import routes_events
+    from tests.server.helpers import register_test_runner
+    from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
+    from tests.server.integration.test_sessions_permissions import _register_online_host
 
-    env, sent, starts = manager, [], []
+    env, sent, launches = manager, [], []
     ready = {"session_init_protocol_version": 2, "terminal_ready": True}
     runner = _fake_runner(monkeypatch, sent, {"/v1/sessions": httpx.Response(201, json=ready)})
-    env.conversations.update_conversation(env.router, harness_override="claude-native")
-    env.conversations.set_runner_id(env.router, "lead-runner")
-    started, up = asyncio.Event(), asyncio.Event()
+    tunnels = env.app.state.tunnel_registry
 
-    async def runner_client(*_: Any, **__: Any) -> httpx.AsyncClient | None:
-        return runner if up.is_set() else None
-
-    async def host_status(*_: Any) -> str | None:
-        return "dead" if host_reports == "dead-keeps-exiting" else host_reports
-
-    async def person_path_start(**kwargs: Any) -> tuple[None, Any]:
-        # The person-message recovery ladder has its own tests; here it brings the runner up.
-        # Unattended, so launches back off, and on the forward's route, so a wake keeps it.
-        starts.append((kwargs["unattended"], kwargs["request"] is not None))
-        started.set()
-        if host_reports != "dead-keeps-exiting":
-            await up.wait()
-        return None, kwargs["conv"]
+    # The runner answers over HTTP only once its tunnel is up; the rest of the lookup is real.
+    async def runner_client(session_id: str, *_: Any, **__: Any) -> httpx.AsyncClient | None:
+        runner_id = env.conversations.get_conversation(session_id).runner_id
+        return runner if runner_id is not None and tunnels.get(runner_id) is not None else None
 
     monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", runner_client)
-    monkeypatch.setattr(routes_events, "_query_host_runner_status", host_status)
-    monkeypatch.setattr(routes_events, "ensure_runner_connected", person_path_start)
-    if host_reports == "off-slice":
-        from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
-        from omnigent.server.routes import _host_launch
+    # A real host registry and an online host for the Lead, faked only at its frames.
+    registry = HostRegistry()
+    env.app.state.host_registry = registry
+    env.app.state.runner_router._host_registry = registry
+    host_id = uuid.uuid4().hex
+    _register_online_host(env.app, host_id, ALICE)
+    env.conversations.update_conversation(env.router, harness_override="claude-native")
+    env.conversations.set_host_id(env.router, host_id, workspace="/home/owner")
+    env.conversations.set_runner_id(env.router, "lead-runner")
+    status = {"exited": "dead", "keeps-exiting": "dead", "person-recovers": "dead"}.get(lead, lead)
+    runners_come_up = lead == "exited"
+    held: list[tuple[Any, str]] = []
 
-        # A sharded deployment, and a sandbox host keyed by its own id, connected elsewhere.
-        monkeypatch.setattr(_host_launch, "_deployment_is_sharded", lambda: True)
-        managed = uuid.uuid4().hex
-        env.app.state.host_store.reserve_sandbox_host(
-            host_id=managed, name="lead-sandbox", user_id=ALICE, provider="example"
-        )
-        env.conversations.set_host_id(env.router, managed, workspace="/home/owner")
-        env.conversations.set_labels(env.router, {REQUESTED_HOST_ID_LABEL_KEY: managed})
+    def answer(connection: Any, payload: str) -> None:
+        frame = decode_host_frame(payload)
+        if isinstance(frame, HostRunnerStatusFrame):
+            if status != "no-answer":
+                connection.pending_runner_status[frame.request_id].set_result({"status": status})
+            return
+        if isinstance(frame, HostLaunchRunnerFrame):
+            launches.append(frame)
+            if lead == "exited" and len(launches) == 1:
+                held.append((connection, payload))  # The host is slow to start the runner.
+                return
+            if runners_come_up:
+                register_test_runner(env.app, token_bound_runner_id(frame.binding_token))
+        _answer_workspace_and_launch(connection, payload)
+
+    monkeypatch.setattr(registry, "send_text", answer)
+    monkeypatch.setattr(sessions, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.05)
+    monkeypatch.setattr(sessions, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(sessions, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    clock = [1000.0]
+    monkeypatch.setattr(routes_events, "_forward_clock", lambda: clock[0])
     event = {"type": "session_message", "data": {"message": "Please investigate."}}
 
     async def poll() -> httpx.Response:
         return await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
 
+    async def settled() -> None:
+        while routes_events._forward_starts.get(env.router) is not None:
+            await asyncio.sleep(0.01)
+
+    def refused(response: httpx.Response) -> bool:
+        return response.json().get("error", {}).get("code") == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+
+    def delivered() -> int:
+        return sum("Please investigate." in json.dumps(body) for body in sent)
+
     try:
-        async with asyncio.timeout(10):
-            if host_reports == "off-slice":
+        async with asyncio.timeout(15):
+            if lead.startswith("off-slice"):
+                from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+                from omnigent.server.routes import _host_launch
+
+                # A sharded deployment, and a sandbox host keyed by its own id, connected
+                # elsewhere: a start must run there, so the forward is re-addressed.
+                monkeypatch.setattr(_host_launch, "_deployment_is_sharded", lambda: True)
+                managed = uuid.uuid4().hex
+                env.app.state.host_store.reserve_sandbox_host(
+                    host_id=managed, name="lead-sandbox", user_id=ALICE, provider="example"
+                )
+                env.conversations.set_host_id(env.router, managed, workspace="/home/owner")
+                env.conversations.set_labels(env.router, {REQUESTED_HOST_ID_LABEL_KEY: managed})
+                if lead == "off-slice-backing-off":
+                    # A start that's backing off needs no routing check: the refusal is plain.
+                    routes_events._forward_start_failures[env.router] = (1, clock[0] + 900)
                 response = await poll()
-                assert response.json()["error"]["code"] == "wrong_replica", response.text
-                assert not starts and routes_events._forward_starts.get(env.router) is None
+                code = response.json()["error"]["code"]
+                assert code == (
+                    "wrong_replica" if lead == "off-slice" else "factory_router_unavailable"
+                )
+                assert not launches
                 return
-            for _ in range(2):  # The watcher polls again while the Lead is still starting.
-                response = await poll()
-                assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
-                await asyncio.sleep(0)
-            if host_reports == "dead-keeps-exiting":
-                # The relaunched runner exited again: later polls wait out the backoff.
-                while routes_events._forward_starts.get(env.router) is not None:
-                    await asyncio.sleep(0.01)
-                for _ in range(2):
-                    assert (await poll()).status_code == 409
-                assert len(starts) == 1, "one relaunch, not one per poll"
-                return
-            if host_reports in ("alive", "sign_in_pending", None):
-                while routes_events._forward_starts.get(env.router) is not None:
-                    await asyncio.sleep(0.01)
-                assert not starts, "a runner that's coming is never replaced"
-                return
-            await started.wait()
-            assert starts == [(True, True)], "one start, joined by the later poll"
-            assert not env.conversations.list_pending_inputs(env.router) and not sent
-            up.set()
-            while routes_events._forward_starts.get(env.router) is not None:
+            for _ in range(2):  # The watcher polls again while the start is still running.
+                assert refused(await poll())
+            while lead == "exited" and not held:
                 await asyncio.sleep(0.01)
-            response = await poll()
-        assert response.is_success and "rejected" not in response.json(), response.text
-        assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
+            for connection, payload in held:
+                register_test_runner(
+                    env.app, token_bound_runner_id(decode_host_frame(payload).binding_token)
+                )
+                _answer_workspace_and_launch(connection, payload)
+            await settled()
+            if lead in ("alive", "sign_in_pending", "no-answer"):
+                assert refused(await poll()) and not launches, "a runner that's coming stays"
+                return
+            if lead == "exited":
+                assert len(launches) == 1 and not delivered()
+                assert (await poll()).is_success and delivered() == 1
+                assert routes_events._forward_start_failures.get(env.router) is None
+                return
+            # The relaunched runner never came up: the next polls wait out the backoff.
+            assert len(launches) == 1
+            assert routes_events._forward_start_failures.get(env.router) is not None
+            assert refused(await poll()) and len(launches) == 1, "no relaunch every poll"
+            if lead == "person-recovers":
+                # The Lead comes up some other way, here its runner connecting late: the forward
+                # is delivered and the record goes.
+                register_test_runner(
+                    env.app, env.conversations.get_conversation(env.router).runner_id
+                )
+            else:
+                # Past the backoff, the next start runs, and this time the runner comes up.
+                clock[0] += 3600
+                runners_come_up = True
+                assert refused(await poll())
+                await settled()
+                assert len(launches) == 2
+            assert (await poll()).is_success and delivered() == 1
+            assert routes_events._forward_start_failures.get(env.router) is None
     finally:
-        up.set()
         await runner.aclose()

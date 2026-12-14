@@ -288,9 +288,11 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_blocked_on_cache,
     _session_error_label_intake,
     _session_error_label_locks,
+    _session_forwarded_input_ids,
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
+    _session_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
@@ -1272,7 +1274,7 @@ def _consume_pre_resolved_harness_elicitation(
     request_fingerprint: str | None = None,
 ) -> _PreResolvedHarnessElicitation | None:
     """
-    Consume a resolution that arrived before the hook wait registered.
+    Retrieve a resolution that arrived before the hook wait registered.
 
     :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
     :param elicitation_id: Harness elicitation id, e.g.
@@ -1288,7 +1290,10 @@ def _consume_pre_resolved_harness_elicitation(
         question that reused this id. Terminal-side tombstones
         (``result is None``) skip the check: adopting one only
         fail-asks, and their producer has no params to fingerprint.
-    :returns: The consumed tombstone when one matched this session
+    Claude's unique per-prompt ids retain a matching tombstone until expiry
+    so multiple lost replies recover the same verdict; other ids consume it.
+
+    :returns: The tombstone when one matched this session
         (its ``result`` carries the web verdict to honor, or ``None``
         for a terminal-side resolution), or ``None`` when nothing was
         pre-resolved.
@@ -1311,6 +1316,10 @@ def _consume_pre_resolved_harness_elicitation(
         # published — the safe cost is one re-ask, never a stale
         # approval gating a new question.
         return None
+    # A Claude hook mints a unique ID for each prompt. Keep its original
+    # verdict through multiple lost replies without extending its lifetime.
+    if _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id):
+        _harness_pre_resolved_elicitations[elicitation_id] = tombstone
     return tombstone
 
 
@@ -2163,9 +2172,9 @@ def _pending_descendant_session_ids(
     Matches what listing ``conv``'s sub-agent tree would reach: every
     session on the path below ``conv`` must be a readable, unarchived
     ``sub_agent``. All candidates move up one level per batch read, so
-    the cost follows the deepest candidate's depth, not the tree size.
-    A session's root never changes, so candidates from another tree stop
-    after the first read.
+    database cost follows the deepest candidate's depth, not the tree size.
+    Shared ancestor paths are resolved once per call. A session's root never
+    changes, so candidates from another tree stop after the first read.
 
     :param conv_store: Store used to batch-read conversations.
     :param conv: Session whose descendants are wanted.
@@ -2196,18 +2205,27 @@ def _pending_descendant_session_ids(
                 next_ids.append(parent_id)
         frontier = list(dict.fromkeys(next_ids))
 
+    descendant_by_id: dict[str, bool] = {}
+
     def below_conv(session_id: str) -> bool:
         visited: set[str] = set()
         current: str | None = session_id
+        is_descendant = False
         while current is not None and current not in visited:
+            if current in descendant_by_id:
+                is_descendant = descendant_by_id[current]
+                break
             visited.add(current)
             node = known.get(current)
             if node is None or not on_visible_path(node):
-                return False
+                break
             if node.parent_conversation_id == conv.id:
-                return True
+                is_descendant = True
+                break
             current = node.parent_conversation_id
-        return False
+        for visited_id in visited:
+            descendant_by_id[visited_id] = is_descendant
+        return is_descendant
 
     return [session_id for session_id in dict.fromkeys(candidate_ids) if below_conv(session_id)]
 
@@ -4176,11 +4194,8 @@ def _find_claude_native_subagent_child(
     # existing child id.
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4210,11 +4225,8 @@ def _find_acp_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4754,11 +4766,8 @@ def _find_codex_native_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
@@ -5057,11 +5066,8 @@ def _find_devin_native_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
@@ -5816,6 +5822,8 @@ def _publish_status(
         # tracked in-flight response id rather than leaving it for the
         # snapshot to reopen a streaming bubble.
         _session_active_response_cache.pop(session_id, None)
+        _session_response_opener_cache.pop(session_id, None)
+        _session_forwarded_input_ids.pop(session_id, None)
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
@@ -5955,6 +5963,8 @@ def _publish_status(
             _session_active_response_cache[session_id] = response_id
     else:
         _session_active_response_cache.pop(session_id, None)
+        _session_response_opener_cache.pop(session_id, None)
+        _session_forwarded_input_ids.pop(session_id, None)
     # Keep the background-shell tally sticky alongside the status (see the
     # cache's declaration). A ``Stop`` hook reports an authoritative count
     # (``None`` is never sent by it): a positive count sets the tally, and

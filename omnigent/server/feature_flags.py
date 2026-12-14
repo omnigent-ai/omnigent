@@ -99,6 +99,7 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     PULL_REQUESTS_PAGE = "pull_requests_page"
+    TRANSIENT_ERROR_RETRIES = "transient_error_retries"
 
 
 class FeatureIntent(StrEnum):
@@ -683,6 +684,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Capture each checkout's uncommitted work as a commit in a host-private Git store, "
             "and serve the Diffs page's working-copy comparisons from it"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TRANSIENT_ERROR_RETRIES,
+        description=(
+            "In the CLI's and host's SDK client, also ride out 502, 503, 504, a reset or a read "
+            "timeout on reads and idempotent writes, within the 429 retry budget"
         ),
         owner="server",
         review_by_release="0.32.0",

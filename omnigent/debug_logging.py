@@ -30,7 +30,6 @@ import threading
 import time
 import traceback
 import urllib.parse
-import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
@@ -44,6 +43,7 @@ import httpx
 from omnigent.errors import ErrorPhase, OmnigentError, classify_exception
 from omnigent.process_logging import redact_log_text
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
+from omnigent.util.uuid import nonsecret_uuid4_hex
 from omnigent.version import VERSION
 
 CAPTURED_STACK_TRACE_FIELD = "captured_stack_trace"
@@ -743,7 +743,7 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
         "app_version": VERSION,
         "stack_trace": redact_log_text(stack_trace) if stack_trace is not None else None,
         "attributes": _attributes(record, source),
-        "log_id": uuid.uuid4().hex,
+        "log_id": nonsecret_uuid4_hex(),
         "user_id": getattr(record, "user_id", None) or current_user_id(),
         "workspace_id": _clean(getattr(record, "workspace_id", None)) or workspace_id,
         "app_name": _clean(getattr(record, "app_name", None)) or app_name,

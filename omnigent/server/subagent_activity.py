@@ -328,10 +328,12 @@ async def _record_claude_subagent_return(
     after: str | None = None
     while True:
         page = await asyncio.to_thread(
-            store.list_conversations,
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
+            store.find_sub_agent_children_by_label_page,
+            parent_id,
+            {
+                "omnigent.claude_native.subagent_id": list(task_ids),
+                "omnigent.claude_native.tool_use_id": list(call_ids),
+            },
             after=after,
         )
         for child in page.data:
