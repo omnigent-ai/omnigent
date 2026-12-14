@@ -65,6 +65,8 @@ def _usage_panel(page: Page) -> Locator:
     """Open the user-facing usage popover without toggling an already-open one."""
     panel = page.get_by_test_id("agent-info-panel")
     trigger = page.get_by_test_id("agent-info-trigger")
+    # The popover opens once the conversation has loaded.
+    expect(trigger).to_be_enabled()
     if trigger.get_attribute("aria-expanded") != "true":
         trigger.focus()
         trigger.press("Enter")

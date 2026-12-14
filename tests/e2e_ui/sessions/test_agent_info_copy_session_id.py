@@ -12,7 +12,7 @@ import uuid
 
 import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 
 # The header only mounts once the session binds and hydrates, so the
@@ -64,3 +64,50 @@ def test_agent_info_copies_session_id(
 
     copied = page.evaluate("navigator.clipboard.readText()")
     assert copied == session_id
+
+
+def test_agent_info_opens_once_the_conversation_has_loaded(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """The info popover stays shut while the conversation loads, then opens as usual.
+
+    Failure mode this catches: the popover opens over "Loading conversation…" and
+    shows the session before the chat has it. Holding the transcript keeps the
+    page in that state for as long as the test needs.
+
+    :param page: Playwright page fixture (fresh context per test).
+    :param seeded_session: ``(base_url, session_id)`` for a pre-created
+        runner-bound session.
+    """
+    base_url, session_id = seeded_session
+    transcript_url = f"**/v1/sessions/{session_id}/items*"
+    held_transcript: list[Route] = []
+
+    def hold(route: Route) -> None:
+        held_transcript.append(route)
+
+    page.route(transcript_url, hold)
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(page.get_by_text("Loading conversation…")).to_be_visible()
+    trigger = page.get_by_test_id("agent-info-trigger")
+    panel = page.get_by_test_id("agent-info-panel")
+
+    # The tooltip shows only while the popover is shut, once the hover has registered.
+    trigger.hover()
+    expect(page.get_by_role("tooltip")).to_have_text("Agent tools & policies")
+    expect(panel).to_have_count(0)
+    # The trigger reports itself unavailable, so a plain click would wait for it.
+    trigger.click(force=True)
+    expect(trigger).to_have_attribute("aria-expanded", "false")
+    expect(panel).to_have_count(0)
+    assert held_transcript, "the transcript request was not held"
+
+    for route in held_transcript:
+        route.continue_()
+    page.unroute(transcript_url)
+    expect(page.get_by_role("textbox", name="Message the agent")).to_be_visible()
+    page.mouse.move(0, 0)
+    trigger.hover()
+    expect(panel).to_be_visible()
+    expect(page.get_by_test_id("agent-info-session-id")).to_have_text(session_id)
