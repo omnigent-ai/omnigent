@@ -2229,8 +2229,9 @@ async def test_a_revoked_fire_identity_is_refused_before_any_runner_call(
     ],
 )
 async def test_a_pending_check_is_never_read_for_a_changed_trigger(
-    store, monkeypatch, no_adapters, change
+    store, monkeypatch, no_adapters, change, caplog
 ) -> None:
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
     release = asyncio.Event()
     calls: list[str] = []
 
@@ -2297,8 +2298,14 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(
         assert calls == [SESSION_ID, expected_second]
         assert store.get(task.id).next_run_at == task.next_run_at
     else:
-        # An uncertifiable prompt polls at once: the pending answer is
-        # discarded, no second check starts, and the due occurrence fires.
+        # An uncertifiable prompt polls at once, for its own reason: the pending
+        # answer is discarded, no second check starts, and the due occurrence fires.
+        reasons = [
+            record.attributes["reason"]
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "scheduled_trigger_check_inconclusive"
+        ]
+        assert expected_reason in reasons
         assert len(fired) == 1
         assert calls == [SESSION_ID]
         # Through the following passes the trigger polls at its normal cadence:
@@ -4286,16 +4293,15 @@ async def test_a_late_check_write_never_overwrites_its_successor(
     store.update(task_id, last_run_at=NOW - 60)
     check_b = _build_trigger_check_real(deps)
     assert await check_b(store.get(task_id), NOW + 60) is False
+    state_keys = (since_key, seen_key, accepted_key)
+    successor = conversation_store.get_conversation(conversation_id, label_keys=state_keys).labels
+    parsed = parse_seen(successor[seen_key], fingerprint)
+    assert parsed is not None and parsed[1] == {item_key_hash(ITEM_A)}
     release.set()
     assert await asyncio.to_thread(late_write_done.wait, 10)
     assert order == ["successor", "cancelled-check"]
-    saved = conversation_store.get_conversation(
-        conversation_id, label_keys=(since_key, seen_key)
-    ).labels
-    parsed = parse_seen(saved[seen_key], fingerprint)
-    assert parsed is not None and parsed[1] == {item_key_hash(ITEM_A)}, (
-        "the successor's write stands whatever the late one did"
-    )
+    saved = conversation_store.get_conversation(conversation_id, label_keys=state_keys).labels
+    assert saved == successor, "the late since write changed nothing the successor wrote"
 
 
 async def test_an_edited_trigger_anchors_only_on_its_own_acceptance(

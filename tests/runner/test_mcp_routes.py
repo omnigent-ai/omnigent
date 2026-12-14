@@ -2057,9 +2057,12 @@ async def test_an_exhausted_walk_never_certifies_one_visible_candidate(
                 continue
         return count
 
-    deadline = time.time() + 5
+    deadline = time.time() + 10
     while time.time() < deadline and children_seen() < 2:
         time.sleep(0.05)
+    # Both candidates exist before the budget is cut, so the decline below comes
+    # from the exhausted walk, not from a child that has not started yet.
+    assert children_seen() == 2, "both Claude-named children started"
 
     monkeypatch.setattr(mcp_routes, "_PROCFS_WALK_MAX_READS", 1)
     try:
