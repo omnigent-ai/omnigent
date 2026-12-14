@@ -708,7 +708,8 @@ def register_agent_routes(
                 from omnigent.server.registry_gateway import registry_tools
                 from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
 
-                data = json.loads(bytes(response.body))
+                # A large MCP tool catalog makes this parse slow; keep it off the loop.
+                data = await asyncio.to_thread(json.loads, bytes(response.body))
                 if "error" in data:
                     return response
                 conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
