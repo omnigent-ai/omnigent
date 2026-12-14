@@ -42,6 +42,28 @@ factory_app = beta_make
 _TASK_TIMEOUT_S = 10.0
 
 
+def _omit_from_shared_status_read(
+    monkeypatch: pytest.MonkeyPatch, store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Leave *session_id* out of the disconnect's first shared status read.
+
+    The decision then reads the full conversation, where these tests inject the
+    lookup outcome they pin.
+    """
+    read = store.get_session_activity
+    omitted = False
+
+    def first_read_omits(conversation_ids: list[str]) -> Any:
+        nonlocal omitted
+        found = read(conversation_ids)
+        if session_id in found and not omitted:
+            omitted = True
+            found.pop(session_id)
+        return found
+
+    monkeypatch.setattr(store, "get_session_activity", first_read_omits)
+
+
 class _HeartbeatStreamResponse:
     """
     Async context manager that mimics ``httpx.AsyncClient.stream``.
@@ -2594,6 +2616,7 @@ async def test_relay_disconnect_status_after_adoption(
         if later_lookup not in {"missing", "error"}:
             store.set_session_live_status(child.id, later_lookup)
         monkeypatch.setattr(store, "get_conversation", disconnect_lookup)
+        _omit_from_shared_status_read(monkeypatch, store, child.id)
 
         with capture_debug_rows("server") as rows:
             gate.set()
@@ -2715,6 +2738,7 @@ async def test_relay_adoption_snapshot_lifetime(
             assert handle.status_snapshot is not None
             assert handle.status_snapshot.live_status == "idle"
         monkeypatch.setattr(store, "get_conversation", missing_disconnect_lookup)
+        _omit_from_shared_status_read(monkeypatch, store, conv.id)
         gate.set()
         await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
         assert lookup_attempted
@@ -2776,6 +2800,21 @@ async def test_disconnect_uses_status_arriving_during_lookup(
         return conv
 
     monkeypatch.setattr(store, "get_conversation", delayed_get)
+    get_session_activity = store.get_session_activity
+
+    def delayed_activity(conversation_ids: list[str]) -> Any:
+        # The shared status read is the disconnect's first lookup: hold it the same way.
+        found = get_session_activity(conversation_ids)
+        if child.id in conversation_ids and not release_read.is_set():
+            loop.call_soon_threadsafe(read_started.set)
+            assert release_read.wait(_TASK_TIMEOUT_S)
+            if lookup_result == "error":
+                raise RuntimeError("status lookup unavailable")
+            if lookup_result == "missing":
+                found.pop(child.id, None)
+        return found
+
+    monkeypatch.setattr(store, "get_session_activity", delayed_activity)
     gate = asyncio.Event()
     gate.set()
     # Only the runner transport is scripted; the relay and persistence are real.
@@ -2831,8 +2870,10 @@ async def test_disconnect_uses_status_arriving_during_lookup(
         )
         if lookup_result == "found":
             assert decision["attributes"]["persisted_session_status"] == persisted_status
-            assert decision["attributes"]["parent_session_id"] == parent.id
-            assert decision["attributes"]["session_kind"] == "sub_agent"
+            # A shared status read carries no kind or parent; the sweep's snapshot does.
+            if failure_path == "sweep" or decision["attributes"]["status_read"] == "full":
+                assert decision["attributes"]["parent_session_id"] == parent.id
+                assert decision["attributes"]["session_kind"] == "sub_agent"
     finally:
         release_read.set()
         if task is not None and not task.done():

@@ -5416,6 +5416,13 @@ async def _mark_runner_sessions_offline_once(
 ) -> list[Conversation]:
     """Reconcile each session once and return the ones blocked by metadata errors."""
     retry: list[Conversation] = []
+    # One shared status read for this pass's cold sessions, not one read per session.
+    # It is newer than the sweep's snapshot, and the cache is still checked first.
+    prefetched: _SharedStatuses | None = None
+    if not fail_idle_top_level:
+        cold = [conv.id for conv in convs if _session_status_cache.get(conv.id) is None]
+        if cold:
+            prefetched = await _shared_session_statuses(conversation_store, cold)
     for conv in convs:
         handle = _runner_relay_tasks.get(conv.id)
         stopped_runner_id = _intentional_stop_sessions.get(conv.id)
@@ -5483,6 +5490,7 @@ async def _mark_runner_sessions_offline_once(
             snapshot=conv,
             fail_idle_top_level=fail_idle_top_level,
             error_code=error.code,
+            prefetched=prefetched,
         ):
             continue
         recovery = None
@@ -10861,6 +10869,153 @@ def _note_runner_idle_shutdown(runner_id: str, convs: Sequence[Conversation] = (
     return marked
 
 
+class _SharedStatuses:
+    """The outcome of a shared status read, for each session it was asked about."""
+
+    __slots__ = ("failed", "found", "requested")
+
+    def __init__(
+        self,
+        requested: frozenset[str],
+        found: Mapping[str, SessionActivity],
+        failed: frozenset[str] = frozenset(),
+    ) -> None:
+        self.requested = requested
+        self.found = found
+        self.failed = failed
+
+    def lookup(self, session_id: str) -> tuple[str, SessionActivity | None]:
+        """``("found", row)``, ``("missing", None)`` or ``("error", None)`` for one session."""
+        row = self.found.get(session_id)
+        if row is not None:
+            return "found", row
+        return ("error" if session_id in self.failed else "missing"), None
+
+
+class _SessionActivityReads:
+    """One store's session-activity reads waiting to share store calls on one loop."""
+
+    __slots__ = ("drain", "key", "loop", "store", "waiting")
+
+    def __init__(
+        self,
+        store: ConversationStore,
+        loop: asyncio.AbstractEventLoop,
+        key: tuple[object, int],
+    ) -> None:
+        self.store = store
+        self.loop = loop
+        self.key = key
+        self.waiting: list[tuple[list[str], asyncio.Future[_SharedStatuses]]] = []
+        self.drain: asyncio.Task[None] | None = None
+
+
+# Waiting activity reads, keyed by ``(store.read_sharing_key, workspace id)``: a shared
+# read runs in its first request's context, so only reads of one workspace share it.
+# An entry lives while its drain runs.
+# custom-lint: disable-next=workspace-scoped-cache -- the key already holds the workspace id
+_session_activity_reads: dict[tuple[object, int], _SessionActivityReads] = {}
+# Most ids per store call, so a large runner's read stays an indexed lookup.
+_SESSION_ACTIVITY_READ_CHUNK = 200
+
+
+def _read_session_activity_chunks(
+    store: ConversationStore, session_ids: list[str]
+) -> _SharedStatuses:
+    """
+    Read *session_ids*' activity in chunks, on an executor thread.
+
+    :param store: Store to read from.
+    :param session_ids: Distinct session ids.
+    :returns: Each found id's :class:`SessionActivity`, and the ids of any chunk
+        whose read failed, which fall back to their own reads.
+    """
+    found: dict[str, SessionActivity] = {}
+    failed: set[str] = set()
+    for start in range(0, len(session_ids), _SESSION_ACTIVITY_READ_CHUNK):
+        chunk = session_ids[start : start + _SESSION_ACTIVITY_READ_CHUNK]
+        try:
+            found.update(store.get_session_activity(chunk))
+        except Exception:  # noqa: BLE001 — these sessions fall back to their own reads
+            failed.update(chunk)
+            _logger.warning(
+                "Runner disconnect: shared live-status read failed for %d session(s)",
+                len(chunk),
+                exc_info=True,
+            )
+    return _SharedStatuses(frozenset(session_ids), found, frozenset(failed))
+
+
+async def _drain_session_activity_reads(reads: _SessionActivityReads) -> None:
+    """Serve *reads* in batches: one executor job per batch, the next batch queued meanwhile."""
+    batch: list[tuple[list[str], asyncio.Future[_SharedStatuses]]] = []
+    try:
+        # Relays woken by the same runner loss join before the first read.
+        await asyncio.sleep(0)
+        while reads.waiting:
+            batch, reads.waiting = reads.waiting, []
+            session_ids = list(dict.fromkeys(sid for wanted, _ in batch for sid in wanted))
+            try:
+                statuses = await asyncio.to_thread(
+                    _read_session_activity_chunks, reads.store, session_ids
+                )
+            except Exception:  # noqa: BLE001 — e.g. no worker thread could start
+                _logger.warning(
+                    "Runner disconnect: shared live-status read failed for %d session(s)",
+                    len(session_ids),
+                    exc_info=True,
+                )
+                requested = frozenset(session_ids)
+                statuses = _SharedStatuses(requested, {}, requested)
+            for _wanted, future in batch:
+                if not future.done():
+                    future.set_result(statuses)
+            batch = []
+    finally:
+        if _session_activity_reads.get(reads.key) is reads:
+            del _session_activity_reads[reads.key]
+        # A cancelled drain (loop shutdown) leaves each waiter to its own read.
+        for wanted, future in (*batch, *reads.waiting):
+            if not future.done():
+                future.set_result(_SharedStatuses(frozenset(wanted), {}, frozenset(wanted)))
+
+
+async def _shared_session_statuses(
+    conversation_store: ConversationStore, session_ids: list[str]
+) -> _SharedStatuses:
+    """
+    Read sessions' live status, sharing the store call with concurrent reads.
+
+    When a runner drops, every session relayed through it decides at grace
+    expiry whether the loss interrupted a turn, and the offline sweep decides
+    again for each bound session. A session whose status this replica never
+    cached (one adopted when its runner reconnected) needs the saved status; one
+    :meth:`ConversationStore.get_conversation` job per session queued hundreds
+    of executor jobs per outage ahead of every other request's thread. Reads that
+    arrive together, or while a read is in flight, share the next
+    :meth:`ConversationStore.get_session_activity` call instead, which reads no
+    content or labels. Each read still starts after its request.
+
+    The key is the store's :attr:`ConversationStore.read_sharing_key`, not the
+    store object, so callers holding different proxies of one store share reads.
+
+    :param conversation_store: Store used to read session metadata.
+    :param session_ids: Sessions to read.
+    :returns: The read's outcome for each of *session_ids*.
+    """
+    loop = asyncio.get_running_loop()
+    sharing_key = getattr(conversation_store, "read_sharing_key", None)
+    key = (id(conversation_store) if sharing_key is None else sharing_key, current_workspace_id())
+    reads = _session_activity_reads.get(key)
+    if reads is None or reads.loop is not loop:
+        reads = _session_activity_reads[key] = _SessionActivityReads(conversation_store, loop, key)
+    future: asyncio.Future[_SharedStatuses] = loop.create_future()
+    reads.waiting.append((session_ids, future))
+    if reads.drain is None:
+        reads.drain = loop.create_task(_drain_session_activity_reads(reads))
+    return await future
+
+
 async def _runner_disconnect_requires_failure(
     session_id: str,
     conversation_store: ConversationStore,
@@ -10869,12 +11024,20 @@ async def _runner_disconnect_requires_failure(
     snapshot: Conversation | None = None,
     fail_idle_top_level: bool = False,
     error_code: str = "runner_disconnected",
+    prefetched: _SharedStatuses | None = None,
 ) -> bool:
     """Decide whether runner loss interrupted work, recording the state used.
 
     Local turn edges are newer than asynchronous persistence. A cold cache
     needs a fresh row: an offline sweep's snapshot may predate a child's idle
     observation. Recheck the cache after the read, even when the read fails.
+
+    The fresh row comes from a shared metadata read
+    (:func:`_shared_session_statuses`, or the sweep's *prefetched* read of its
+    sessions). A known status that is not mid-turn settles the decision, since
+    it needs no other field. A mid-turn, unknown or missing status, and the
+    ``fail_idle_top_level`` decision, which also reads labels, read the full
+    conversation as before.
 
     If the read is unavailable, use the sweep or relay's adoption snapshot.
     Without any known state, preserve the session: a failed read does not
@@ -10889,8 +11052,28 @@ async def _runner_disconnect_requires_failure(
     """
     cached = _session_status_cache.get(session_id)
     persisted: Conversation | None = None
+    shared: SessionActivity | None = None
     lookup = "not_needed"
-    if cached is None:
+    status_read: str | None = None
+    statuses: _SharedStatuses | None = None
+    row: SessionActivity | None = None
+    if prefetched is not None and session_id in prefetched.requested:
+        # The sweep read this session's status, uncached then, for its whole pass.
+        statuses = prefetched
+    elif cached is None and not fail_idle_top_level:
+        statuses = await _shared_session_statuses(conversation_store, [session_id])
+    if statuses is not None:
+        lookup, row = statuses.lookup(session_id)
+        status_read = "shared"
+        if (
+            row is not None
+            and row.live_status is not None
+            and row.live_status not in _MID_TURN_STATUSES
+        ):
+            shared = row
+        cached = _session_status_cache.get(session_id)
+    if cached is None and shared is None:
+        status_read = "full"
         try:
             persisted = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             lookup = "found" if persisted is not None else "missing"
@@ -10912,6 +11095,8 @@ async def _runner_disconnect_requires_failure(
         live, source = cached, "cache"
     elif persisted is not None:
         live, source = persisted.live_status, "persisted"
+    elif shared is not None:
+        live, source = shared.live_status, "persisted"
     elif fallback is not None:
         live = fallback.live_status
         source = "snapshot" if snapshot is not None else "relay_snapshot"
@@ -10919,7 +11104,12 @@ async def _runner_disconnect_requires_failure(
         live, source = None, "unknown"
 
     conv = persisted if persisted is not None else fallback
-    runner_id = handle.runner_id if handle is not None else conv.runner_id if conv else None
+    if handle is not None:
+        runner_id = handle.runner_id
+    elif shared is not None:
+        runner_id = shared.runner_id
+    else:
+        runner_id = conv.runner_id if conv else None
     if (
         snapshot is not None
         and snapshot.runner_id is not None
@@ -10999,9 +11189,17 @@ async def _runner_disconnect_requires_failure(
             cached_session_status=cached,
             # The cache retains positive counts only; absence is not an observed zero.
             cached_background_task_count=_session_background_task_count_cache.get(session_id),
-            persisted_session_status=persisted.live_status if persisted is not None else None,
+            persisted_session_status=(
+                persisted.live_status
+                if persisted is not None
+                else row.live_status
+                if row is not None
+                else None
+            ),
             snapshot_session_status=fallback.live_status if fallback is not None else None,
             status_lookup=lookup,
+            # Which read supplied a cold cache's status: a shared metadata read or the full row.
+            status_read=status_read,
             session_kind=conv.kind if conv is not None else None,
             parent_session_id=conv.parent_conversation_id if conv is not None else None,
             runner_id=runner_id,

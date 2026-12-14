@@ -1,0 +1,240 @@
+"""Runner-disconnect decisions share the saved-status reads of uncached sessions.
+
+When a runner drops, each session relayed through it decides at grace expiry
+whether the loss interrupted a turn, and the offline sweep decides again for each
+session bound to it. A session whose status this replica never cached needs its
+saved status. These tests drive :func:`_runner_disconnect_requires_failure` and the
+sweep's pass against a real SQLite store and pin that the uncached sessions share
+metadata reads instead of reading each full conversation, with every decision
+unchanged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _session_status_cache
+from omnigent.server.schemas import ErrorDetail
+from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+_RELAY = "runner_disconnected_mid_turn"
+
+
+@pytest.fixture()
+def store(tmp_path: Path) -> SqlAlchemyConversationStore:
+    return SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'omnigent.db'}")
+
+
+class _Counted:
+    """Wrap one store method to record each call's argument."""
+
+    def __init__(self, read: Any) -> None:
+        self.calls: list[Any] = []
+        self._read = read
+        self.error: Exception | None = None
+
+    def __call__(self, arg: Any, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(list(arg) if isinstance(arg, list) else arg)
+        if self.error is not None:
+            raise self.error
+        return self._read(arg, *args, **kwargs)
+
+
+class _PerRelayProxy:
+    """A store proxy like the one each managed relay gets: it forwards every attribute."""
+
+    def __init__(self, inner: SqlAlchemyConversationStore) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _sessions(store: SqlAlchemyConversationStore, status: str | None, count: int) -> list[str]:
+    ids = [store.create_conversation(runner_id="runner_a").id for _ in range(count)]
+    if status is not None:
+        for sid in ids:
+            store.set_session_live_status(sid, status)
+    for sid in ids:
+        _session_status_cache.pop(sid, None)
+    return ids
+
+
+def _count(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_Counted, _Counted]:
+    activity = _Counted(store.get_session_activity)
+    full = _Counted(store.get_conversation)
+    monkeypatch.setattr(store, "get_session_activity", activity)
+    monkeypatch.setattr(store, "get_conversation", full)
+    return activity, full
+
+
+async def _decide(store: Any, session_ids: list[str]) -> list[bool]:
+    return list(
+        await asyncio.gather(
+            *(
+                orchestration._runner_disconnect_requires_failure(sid, store, origin=_RELAY)
+                for sid in session_ids
+            )
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_uncached_decisions_share_one_status_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Idle and failed sessions are decided from one shared read; others read as before."""
+    idle = _sessions(store, "idle", 40)
+    failed = _sessions(store, "failed", 5)
+    running = _sessions(store, "running", 3)
+    unset = _sessions(store, None, 4)
+    missing = ["f" * 32]
+    session_ids = [*idle, *failed, *running, *unset, *missing]
+
+    # The per-session decisions, one read at a time.
+    expected = [
+        await orchestration._runner_disconnect_requires_failure(sid, store, origin=_RELAY)
+        for sid in session_ids
+    ]
+    assert expected == [False] * 45 + [True] * 3 + [False] * 5
+
+    activity, full = _count(store, monkeypatch)
+    assert await _decide(store, session_ids) == expected
+    assert [sorted(call) for call in activity.calls] == [sorted(session_ids)]
+    # Only a mid-turn, unset or missing status still reads the full conversation.
+    assert sorted(full.calls) == sorted([*running, *unset, *missing])
+    assert orchestration._session_activity_reads == {}
+
+
+@pytest.mark.asyncio
+async def test_proxies_of_one_store_share_a_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each relay holding its own proxy of one store still shares the read."""
+    session_ids = _sessions(store, "idle", 20)
+    activity, full = _count(store, monkeypatch)
+    proxies = [cast(ConversationStore, _PerRelayProxy(store)) for _ in session_ids]
+    assert len({id(proxy) for proxy in proxies}) == len(proxies)
+    assert {proxy.read_sharing_key for proxy in proxies} == {store.read_sharing_key}
+
+    decisions = await asyncio.gather(
+        *(
+            orchestration._runner_disconnect_requires_failure(sid, proxy, origin=_RELAY)
+            for sid, proxy in zip(session_ids, proxies, strict=True)
+        )
+    )
+
+    assert list(decisions) == [False] * len(session_ids)
+    assert [sorted(call) for call in activity.calls] == [sorted(session_ids)]
+    assert full.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_shared_read_falls_back_to_each_sessions_own_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable shared read leaves every decision to the per-session read."""
+    idle = _sessions(store, "idle", 6)
+    running = _sessions(store, "running", 2)
+    activity, full = _count(store, monkeypatch)
+    activity.error = ConnectionError("metadata database unavailable")
+
+    assert await _decide(store, [*idle, *running]) == [False] * 6 + [True] * 2
+    assert len(activity.calls) == 1
+    assert sorted(full.calls) == sorted([*idle, *running])
+
+
+@pytest.mark.asyncio
+async def test_reads_of_different_workspaces_never_share_a_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared read runs in one workspace's scope, so each workspace gets its own."""
+    session_ids = _sessions(store, "idle", 3)
+    activity, _full = _count(store, monkeypatch)
+
+    async def decide(workspace_id: int, session_id: str) -> bool:
+        with workspace_scope(workspace_id):
+            return await orchestration._runner_disconnect_requires_failure(
+                session_id, store, origin=_RELAY
+            )
+
+    await asyncio.gather(
+        *(decide(0, sid) for sid in session_ids), *(decide(42, sid) for sid in session_ids)
+    )
+    assert len(activity.calls) == 2
+    assert all(sorted(call) == sorted(session_ids) for call in activity.calls)
+
+
+@pytest.mark.asyncio
+async def test_a_large_shared_read_stays_chunked_in_one_job(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A big runner's read is chunked into indexed lookups, all on one executor job."""
+    session_ids = _sessions(store, "idle", 450)
+    activity, full = _count(store, monkeypatch)
+    jobs: list[str] = []
+    to_thread = asyncio.to_thread
+
+    async def counting_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        jobs.append(getattr(func, "__name__", repr(func)))
+        return await to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(orchestration.asyncio, "to_thread", counting_to_thread)
+
+    assert await _decide(store, session_ids) == [False] * 450
+    assert [len(call) for call in activity.calls] == [200, 200, 50]
+    assert jobs == ["_read_session_activity_chunks"]
+    assert full.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_offline_sweep_reads_its_uncached_sessions_once(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sweep's serial pass prefetches its sessions' statuses in one shared read."""
+    idle = _sessions(store, "idle", 25)
+    convs = store.list_conversations_by_runner_id("runner_a")
+    assert sorted(conv.id for conv in convs) == sorted(idle)
+    activity, full = _count(store, monkeypatch)
+
+    retry = await orchestration._mark_runner_sessions_offline_once(
+        convs,
+        ErrorDetail(code="runner_disconnected", message="The runner went away."),
+        store,
+        fail_idle_top_level=False,
+        swept_at=int(time.time()),
+    )
+
+    assert retry == []
+    assert [sorted(call) for call in activity.calls] == [sorted(idle)]
+    assert full.calls == []
+    assert all(_session_status_cache.get(sid) is None for sid in idle)
+
+
+@pytest.mark.asyncio
+async def test_a_startup_failure_sweep_still_reads_each_conversation(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``fail_idle_top_level`` decides from labels too, so it keeps the full read."""
+    session_ids = _sessions(store, "idle", 3)
+    activity, full = _count(store, monkeypatch)
+
+    for sid in session_ids:
+        conv = store.get_conversation(sid)
+        assert conv is not None
+        await orchestration._runner_disconnect_requires_failure(
+            sid, store, origin="runner_offline_sweep", snapshot=conv, fail_idle_top_level=True
+        )
+
+    assert activity.calls == []
+    assert full.calls.count(session_ids[0]) == 2  # the test's own read, then the decision's
