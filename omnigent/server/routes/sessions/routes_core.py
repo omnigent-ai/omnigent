@@ -370,6 +370,9 @@ from omnigent.util.session_lifecycle import (
 from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
 from omnigent.version import VERSION
 
+# Fields the bulk route writes; only PATCHes that set one of them take the per-session queue.
+_BULK_ORDERED_FIELDS = frozenset({"archived", "delete_worktree", "project_id"})
+
 # Harnesses whose sessions offer ``/rewind``.
 _REWIND_HARNESSES = frozenset({"claude-sdk", "claude-native"})
 
@@ -4637,11 +4640,16 @@ def register_core_routes(
         :raises OmnigentError: 400 if the runner is not
             registered; 404 if no session exists.
         """
-        # Take the session's write place before any await, so a later write to it
-        # (single or bulk) cannot commit first.
-        ticket = enqueue_session_writes([normalize_uuid(session_id) or session_id])
+        # Only the fields the bulk route writes need ordering against bulk writes. Any other
+        # PATCH skips the queue, so a runner's silent write-back can't wait behind it.
+        # Take the place before any await, so a later bulk write can't commit first.
+        ordered = body.model_fields_set & _BULK_ORDERED_FIELDS
+        ticket = (
+            enqueue_session_writes([normalize_uuid(session_id) or session_id]) if ordered else None
+        )
         try:
-            await ticket.wait()
+            if ticket is not None:
+                await ticket.wait()
             # A live effort/model change must read the settings its predecessor confirmed
             # or restored; otherwise a refusal can restore a value Codex never applied.
             if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:
@@ -4652,7 +4660,8 @@ def register_core_routes(
                     )
             return await _update_session(request, session_id, body, include_usage)
         finally:
-            ticket.release()
+            if ticket is not None:
+                ticket.release()
 
     async def _bulk_update_session_one(
         request: Request, item: BulkUpdateSessionItem
@@ -4692,8 +4701,10 @@ def register_core_routes(
         session. Items are processed in request order, each committing on its own. An
         item's failure is reported on that item and does not stop the others.
 
-        The bulk route has no cross-item transaction and no cross-replica ordering. It
-        holds each session's place in the in-process write queue for the whole request.
+        Partial success is possible. Each item commits on its own, so a request can
+        succeed on some items and fail on others, and each failure is reported on its
+        item. There is no transaction across items. Ordering holds only in-process: the
+        request takes each session's place in the write queue, and replicas are last-commit-wins.
 
         :returns: One result per item, in request order. A success carries the committed
             row's ``updated_at``, ``archived`` and ``project_id``. A failure carries the

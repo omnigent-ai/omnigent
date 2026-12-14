@@ -497,3 +497,28 @@ async def test_single_patch_racing_bulk_keeps_arrival_order(
     assert single_resp.status_code == 200, single_resp.text
     assert (await _get(auth_client, s1, user=OWNER))["archived"] is False
     assert (await _get(auth_client, s2, user=OWNER))["archived"] is True
+
+
+async def test_patch_without_bulk_fields_takes_no_queue_place(
+    auth_client: httpx.AsyncClient, arrivals: list[list[str]]
+) -> None:
+    """Only a PATCH that sets archived, delete_worktree or project_id joins the session queue.
+
+    A rename or other PATCH skips it, so a runner's silent write-back can't wait behind a
+    pending outer PATCH. An archive still joins it.
+    """
+    session_id = (await _create_session_as(auth_client, "", OWNER))["id"]
+    renamed = await auth_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"title": "renamed"},
+        headers={"X-Forwarded-Email": OWNER},
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert arrivals == []
+    archived = await auth_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"archived": True},
+        headers={"X-Forwarded-Email": OWNER},
+    )
+    assert archived.status_code == 200, archived.text
+    assert arrivals == [[session_id]]
