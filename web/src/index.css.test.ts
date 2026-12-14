@@ -899,6 +899,75 @@ describe("index.css table cell wrapping rule", () => {
   });
 });
 
+/* Regression test for the "tables squeeze into the narrow reading column" report.
+ *
+ * The transcript capped every message block at the chat column's width, so a
+ * wide Markdown table only used the column even when the pane had acres of
+ * space beside it. The wrapper now sizes to its table's content: tables
+ * narrower than the column keep today's full column width, wider ones grow
+ * only as far as they need, capped short of the pane's right edge.
+ * Asserted at the CSS level: jsdom does no layout, and the geometry only
+ * resolves in a real container-query engine (covered by the browser journeys).
+ */
+describe("index.css chat table breakout", () => {
+  // The @container-gated breakout rule: its innermost declaration block.
+  const breakoutRule = cssBlocks.find(
+    ([block]) =>
+      block.includes('.chat-markdown [data-streamdown="table-wrapper"]') && /width\s*:/.test(block),
+  )?.[0];
+
+  it("has the breakout rule this test exists to protect", () => {
+    expect(breakoutRule, "the table breakout rule is gone from index.css").toBeDefined();
+    // Content-aware sizing: the wrapper hugs its table's unwrapped width,
+    // never shrinks below the column, and never grows past the breakout cap.
+    expect(breakoutRule).toContain("width: max-content");
+    expect(breakoutRule).toContain("min-width: 100%");
+    expect(breakoutRule).toMatch(/max-width\s*:\s*calc\(100% \+ var\(--chat-table-breakout\)\)/);
+  });
+
+  it("only breaks out under the transcript pane's container, not on other markdown surfaces", () => {
+    // A markdown surface without the `chat` container must keep the
+    // column-bound table: without the gate, container units would fall back
+    // to the small viewport and could push tables past a narrow pane.
+    const before = cssSource.slice(0, cssSource.indexOf(breakoutRule!));
+    const opens = (before.match(/\{/g) ?? []).length;
+    const closes = (before.match(/\}/g) ?? []).length;
+    expect(opens - closes, "the breakout rule must sit inside @container chat").toBe(1);
+    expect(before.slice(before.lastIndexOf("@container"))).toMatch(
+      /@container chat \(min-width: 0px\) \{/,
+    );
+  });
+
+  it("caps the breakout short of the pane's right edge so the scroller never scrolls sideways", () => {
+    // The breakout budget is derived from the pane (100cqw) minus the column,
+    // and the constant inset must exceed the column's largest padding
+    // (1.75rem) plus the scroll gutter, or wide tables would clip or scroll.
+    expect(breakoutRule).toContain("max(");
+    expect(breakoutRule).toContain("100cqw");
+    expect(breakoutRule).toContain("var(--chat-column-width, 48rem)");
+    expect(breakoutRule).toContain("2.5rem");
+  });
+
+  it("keeps the chat column container-free so pane units resolve for chat content", () => {
+    // Container units resolve against the NEAREST container; if the column
+    // declared one again, 100cqw would measure the column and the breakout
+    // would silently compute to zero.
+    expect(cssSource).not.toContain("container: chat-column");
+    expect(cssSource).not.toContain("@container chat-column");
+  });
+
+  it("re-homes the 120ch prose bump behind the viewport step that reached it", () => {
+    // The old chat-column query could only match once --chat-column-width hit
+    // 64rem, which happens at the >=2561px step alone; the media gate keeps
+    // prose from widening on ordinary wide viewports.
+    const bump = cssSource.match(
+      /@media \(min-width: 2561px\) \{\s*@container chat[^{]*\{[\s\S]*?\n\s*\}\n\}/,
+    );
+    expect(bump, "the 120ch prose bump lost its viewport gate").not.toBeNull();
+    expect(bump![0]).toContain("--chat-prose-width: 120ch");
+  });
+});
+
 describe("index.css sidebar canvas", () => {
   const lightCanvasRule = indexCssSource.match(
     /:root:not\(\.dark\) \.conversations-sidebar \{[^}]*\}/,
