@@ -778,6 +778,8 @@ def test_citation_preserves_offline_markdown_draft_with_diff_preference(
 
     viewer.get_by_role("button", name=re.compile(r"^View mode")).click()
     page.get_by_role("menuitem", name="Edit", exact=True).click()
+    # Wait for the closing menu to return focus before editing the new buffer.
+    expect(viewer.get_by_role("button", name="View mode: Edit", exact=True)).to_be_focused()
     editor.fill("Draft after following a citation")
     expect(viewer.get_by_text("Runner offline — changes save", exact=False)).to_be_visible()
     page.get_by_role("button", name="Plain Markdown", exact=True).click()
