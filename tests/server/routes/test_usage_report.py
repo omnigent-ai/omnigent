@@ -376,14 +376,16 @@ def test_build_usage_report_json_is_unchanged_when_trees_reach_the_batched_read_
 ) -> None:
     """Trees at or past the batched read's row limit give the same report bytes.
 
-    With a small limit, some trees span the batched member reads and others reach
-    the limit, which the store leaves out for the route to read one at a time. The
-    report must not change either way. ``raising=False``: the limit is a no-op name
-    on stores that read every tree in one statement.
+    With small limits, the page's trees span several batched member reads and some
+    reach the row limit, which the store leaves out for the route to read one at a
+    time. The report must not change either way. ``raising=False``: the limits are
+    no-op names on stores that read every tree in one statement.
     """
     from omnigent.stores.conversation_store import sqlalchemy_store
 
     monkeypatch.setattr(sqlalchemy_store, "_TREE_USAGE_BATCH_ROWS", 4, raising=False)
+    # Two roots per member read, so the page's six trees span three reads.
+    monkeypatch.setattr(sqlalchemy_store, "_TREE_USAGE_BATCH_ROOTS", 2, raising=False)
     monkeypatch.setattr(
         "omnigent.server.routes.usage._resolve_session_harness",
         lambda conv: conv.labels.get("harness", "claude-native"),
