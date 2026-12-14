@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { XIcon } from "lucide-react";
 import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileTree, useFileTree } from "@/components/file-tree/vendored";
 import { FILE_TREE_THEME, WORKSPACE_FILE_TREE_CLASS } from "@/components/file-tree/fileTreeStyle";
@@ -7,27 +8,37 @@ import { factoryKeys, getFactoryMemoryEntry, listFactoryMemoryEntries } from "@/
 
 export function FactoryProjectMemory({
   projectId,
-  active,
+  selectedPath,
+  onSelectPath,
+  focusOnOpen,
+  onClose,
 }: {
   projectId: string;
-  active: boolean;
+  selectedPath: string | null;
+  onSelectPath: (path: string) => void;
+  focusOnOpen: boolean;
+  onClose: () => void;
 }) {
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const queryClient = useQueryClient();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusHeading = useRef(focusOnOpen);
   useEffect(() => {
-    if (!active) {
+    if (focusHeading.current) heading.current?.focus();
+  }, []);
+  const queryClient = useQueryClient();
+  useEffect(
+    () => () => {
       void queryClient.cancelQueries({
         queryKey: factoryKeys.memoryEntries(projectId),
         exact: true,
       });
-    }
-  }, [active, projectId, queryClient]);
+    },
+    [projectId, queryClient],
+  );
   const entries = useInfiniteQuery({
     queryKey: factoryKeys.memoryEntries(projectId),
     queryFn: ({ pageParam, signal }) => listFactoryMemoryEntries(projectId, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_page_token ?? undefined,
-    enabled: active,
     retry: false,
   });
   const entry = useQuery({
@@ -36,7 +47,6 @@ export function FactoryProjectMemory({
       selectedPath === null
         ? skipToken
         : ({ signal }) => getFactoryMemoryEntry(projectId, selectedPath, signal),
-    enabled: active,
     retry: false,
   });
   const treeEntries = useMemo(() => {
@@ -66,6 +76,8 @@ export function FactoryProjectMemory({
   }, [entries.data]);
   const paths = useMemo(() => [...treeEntries.keys()], [treeEntries]);
   // The tree keeps its initial callback while later pages can move entries into folders.
+  const selectPath = useRef(onSelectPath);
+  selectPath.current = onSelectPath;
   const currentEntries = useRef(treeEntries);
   currentEntries.current = treeEntries;
   const { model } = useFileTree({
@@ -75,26 +87,37 @@ export function FactoryProjectMemory({
     onSelectionChange: (selected) => {
       const path = selected.at(-1);
       const entryPath = path ? currentEntries.current.get(path) : undefined;
-      if (entryPath) setSelectedPath(entryPath);
+      if (entryPath) selectPath.current(entryPath);
     },
   });
   const openMemoryPath = useRef(selectedPath);
   openMemoryPath.current = selectedPath;
+  const restoreExpansion = useRef(true);
   useEffect(() => {
     // Display paths can be reassigned when a later page occupies a synthetic name.
-    for (const path of model.getSelectedPaths()) model.deselectPath(path);
-    model.resetPaths(paths);
     const selectedRow = [...treeEntries].find(([, path]) => path === openMemoryPath.current);
+    const selectedFolders = selectedRow?.[0].split("/").slice(0, -1);
+    for (const path of model.getSelectedPaths()) model.deselectPath(path);
+    model.resetPaths(paths, {
+      initialExpandedPaths: restoreExpansion.current
+        ? selectedFolders?.map((_, index) => selectedFolders.slice(0, index + 1).join("/"))
+        : undefined,
+    });
+    restoreExpansion.current = false;
     if (selectedRow) model.selectPath(selectedRow[0]);
   }, [model, paths, treeEntries]);
 
   return (
-    <section
-      aria-label="Project memory"
-      className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4"
-    >
-      <h2 className="text-lg font-medium">Memory</h2>
-      <div className="grid min-h-0 flex-1 gap-4 md:grid-cols-[minmax(12rem,1fr)_minmax(0,2fr)]">
+    <section aria-label="Project memory" className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <header className="flex min-h-16 shrink-0 items-center gap-2 border-b px-4 py-3">
+        <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
+          Memory
+        </h2>
+        <Button size="icon-sm" variant="ghost" aria-label="Close memory" onClick={onClose}>
+          <XIcon className="size-4" />
+        </Button>
+      </header>
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
         <div className="flex min-h-0 flex-1 flex-col gap-3">
           {entries.isPending && (
             <p role="status" className="text-sm text-muted-foreground">
@@ -141,7 +164,7 @@ export function FactoryProjectMemory({
             </Button>
           )}
         </div>
-        <div className="min-w-0 overflow-y-auto rounded-md border border-border p-4">
+        <div className="min-w-0 shrink-0 rounded-md border border-border p-4">
           {selectedPath === null ? (
             <p className="text-sm text-muted-foreground">Select a memory to read it.</p>
           ) : (

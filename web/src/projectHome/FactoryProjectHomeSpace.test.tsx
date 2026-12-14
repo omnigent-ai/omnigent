@@ -269,7 +269,7 @@ describe("Factory Home Space", () => {
       within(navUnlinked)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Rules", "Memory"]);
+    ).toEqual(["Board", "Summary", "Rules"]);
     expect(unlinked.requests.some((r) => r.path.startsWith("/v1/spaces"))).toBe(false);
     unmount();
 
@@ -280,13 +280,7 @@ describe("Factory Home Space", () => {
 
     const navLinked = await screen.findByRole("navigation", { name: "Project views" });
     const tabs = within(navLinked).getAllByRole("link");
-    expect(tabs.map((el) => el.textContent)).toEqual([
-      "Home",
-      "Board",
-      "Summary",
-      "Rules",
-      "Memory",
-    ]);
+    expect(tabs.map((el) => el.textContent)).toEqual(["Home", "Board", "Summary", "Rules"]);
     expect(tabs[1]).toHaveAttribute("aria-current", "page");
     // Board load does not fetch the linked space until the owner opens Home.
     expect(linked.requests.some((r) => r.path === "/v1/spaces/overview_1")).toBe(false);
@@ -315,7 +309,7 @@ describe("Factory Home Space", () => {
       within(navDisabled)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Rules", "Memory"]);
+    ).toEqual(["Board", "Summary", "Rules"]);
     unmount();
 
     ownership.owned = false;
@@ -328,7 +322,7 @@ describe("Factory Home Space", () => {
       within(navMember)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Rules", "Memory"]);
+    ).toEqual(["Board", "Summary", "Rules"]);
   });
 
   it("shows a recovery state when the linked Home space is gone", async () => {

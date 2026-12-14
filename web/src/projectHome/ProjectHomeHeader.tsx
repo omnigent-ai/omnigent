@@ -1,6 +1,7 @@
 import {
   BellIcon,
   BellOffIcon,
+  BrainIcon,
   ClockIcon,
   Columns3Icon,
   FolderIcon,
@@ -484,6 +485,18 @@ function ProjectHomeActionsMenu({
                   </>
                 )}
               </DropdownMenuItem>
+              {factory.betaAvailable === true && (
+                <DropdownMenuItem
+                  className={itemClass}
+                  onSelect={() => {
+                    opening.current = "tool";
+                    replaceSearchParams(projectToolSearch(searchParams, "memory"));
+                  }}
+                >
+                  <BrainIcon className="size-3.5" />
+                  Memory
+                </DropdownMenuItem>
+              )}
               {!unavailableTools.has("automations") && (
                 <DropdownMenuItem
                   className={itemClass}
@@ -629,14 +642,14 @@ function ProjectHomeActionsMenu({
   );
 }
 
-/** Searching a Factory project returns from Home, Summary, Rules or Memory to its ticket results. */
+/** Searching a Factory project returns from Home, Summary or Rules to its ticket results. */
 export function useProjectTicketSearchNavigation() {
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   return (query: string) => {
     if (
       query.trim() !== "" &&
-      ["home", "summary", "rules", "memory"].includes(searchParams.get("tab") ?? "")
+      ["home", "summary", "rules"].includes(searchParams.get("tab") ?? "")
     ) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");

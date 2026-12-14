@@ -111,7 +111,7 @@ it("opens the existing Lead URL from the rail, shows pressed state, and toggles 
   expect(screen.getByLabelText("Location")).toHaveTextContent("/projects/Example?folder=notes");
   expect(
     within(screen.getByRole("tablist", { name: "Project tools" })).getAllByRole("tab"),
-  ).toHaveLength(3);
+  ).toHaveLength(4);
   act(() => client.setQueryData(identitiesKey, { data: [] }));
   await waitFor(() => expect(screen.queryByRole("button", { name: "Lead chat" })).toBeNull());
 });
