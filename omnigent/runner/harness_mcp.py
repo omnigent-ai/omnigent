@@ -313,7 +313,7 @@ def _claude_mcp_admission(
             raise ValueError(f"managed-only MCP restrictions in {path}")
         collect(data, path)
     if selection is not None:
-        # The launch's inline --settings layers apply in flag order, after the files.
+        # The launch's effective inline --settings value applies after the files.
         for layer in selection.settings_layers:
             collect(layer, "an inline --settings value")
     return allow, deny

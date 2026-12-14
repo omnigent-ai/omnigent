@@ -290,12 +290,14 @@ def _parse_launch_arguments(
         head, _separator, _value = token.partition("=")
         if head in _UNMODELED_MCP_ARGS:
             return None
+    # Claude honours only the last --settings flag, so only that value counts;
+    # an unreadable value anywhere still declines the listing.
     settings: list[Mapping[str, object]] = []
     for value in _flag_values(argv, "--settings"):
         parsed = _parse_launch_json(value, launch_cwd)
         if parsed is None:
             return None
-        settings.append(parsed)
+        settings = [parsed]
     mcp_tables: list[Mapping[str, object]] = []
     # Variadic, as the CLI parses it: one --mcp-config may name several values,
     # and every one of them joins the launch's fleet — a server named by two of

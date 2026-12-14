@@ -1453,6 +1453,46 @@ async def test_a_split_string_wrapper_cannot_hide_the_launch_selection(
 
 
 @pytestmark_procfs
+@pytest.mark.parametrize(("first", "last"), [(True, False), (False, True)])
+async def test_only_the_last_settings_flag_decides_project_approval(
+    harness_home, tmp_path, stubs, first: bool, last: bool
+) -> None:
+    # Claude honours only the last --settings flag: an approval a later flag
+    # revokes never applies, and a later approval replaces an earlier refusal.
+    github = stubs.make("github")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"github": github.stdio_entry()}})
+    )
+    (harness_home / ".claude.json").write_text(json.dumps({"mcpServers": {}}))
+    h = Harness(harness_name="claude-native", workspace=project)
+    h.resolved_spec = _spec()
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home,
+        tmp_path,
+        [
+            "--settings",
+            json.dumps({"enableAllProjectMcpServers": first}),
+            "--settings",
+            json.dumps({"enableAllProjectMcpServers": last}),
+        ],
+        cwd=project,
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["failures"] == {}
+    if last:
+        assert [schema["name"] for schema in listed["result"]["schemas"]] == [
+            "harness_mcp__github__search_issues",
+            "harness_mcp__github__list_items",
+        ]
+    else:
+        assert listed["result"]["schemas"] == []
+        assert github.startups() == [], "the unapproved project server never started"
+
+
+@pytestmark_procfs
 async def test_an_unparsable_settings_declines(harness_home, harness_stub, tmp_path) -> None:
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": harness_stub.entry()}})

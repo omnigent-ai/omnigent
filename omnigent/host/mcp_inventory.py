@@ -461,8 +461,9 @@ def configured_mcp_servers() -> list[ConfiguredMcpServer]:
 class ClaudeLaunchSelection:
     """Launch arguments that change which MCP servers the session's Claude loads.
 
-    ``settings_layers`` are the parsed ``--settings`` objects in flag order; they join
-    the settings files for MCP allow/deny evaluation. ``mcp_config_tables`` are the
+    ``settings_layers`` holds the launch's effective ``--settings`` object (Claude
+    honours only the last flag); it joins the settings files for MCP allow/deny
+    evaluation. ``mcp_config_tables`` are the
     parsed ``--mcp-config`` objects, whose servers join the inventory. With
     ``strict_mcp_config`` only those servers count. ``setting_sources`` narrows the
     settings files the launch reads, as ``--setting-sources`` spells them.
