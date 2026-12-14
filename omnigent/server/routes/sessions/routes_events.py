@@ -841,8 +841,13 @@ async def _resume_codex_side_chat(
     runner_router: RunnerRouter | None,
     user_id: str | None,
     permission_store: PermissionStore | None,
+    parent: Conversation | None = None,
 ) -> Conversation:
-    """Use a live side thread or restore it through its parent."""
+    """Use a live side thread or restore it through its parent.
+
+    *parent* is the side chat's parent when the caller already read it; otherwise
+    it is read here.
+    """
     from omnigent.harnesses.claude_native.bridge import url_component
 
     if (
@@ -850,9 +855,10 @@ async def _resume_codex_side_chat(
         and conv.runner_id is not None
         and not is_session_closed(conv.labels, conv.title)
     ):
-        parent = await asyncio.to_thread(
-            conversation_store.get_conversation, conv.parent_conversation_id
-        )
+        if parent is None:
+            parent = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id
+            )
         if (
             parent is not None
             and parent.runner_id == conv.runner_id
@@ -1674,7 +1680,7 @@ def register_events_routes(
         conv: Conversation,
         *,
         agent: Agent | None = None,
-    ) -> str | None:
+    ) -> tuple[str | None, Conversation | None]:
         """Refuse an event for a harness the deployment's ``allowed_harnesses`` excludes.
 
         Runs right after authorization, before any branch can resume a side chat,
@@ -1682,8 +1688,9 @@ def register_events_routes(
         allowed routing candidate and an allowed declared harness, because runner
         initialization launches the declared one before routing runs. A Codex side
         chat is also checked against the parent whose runtime a resume relaunches.
-        Returns the session's declared harness (ignoring an ``auto`` override) so
-        later checks reuse it, or ``None`` when no allowlist is active. *agent* is
+        Returns the session's declared harness (ignoring an ``auto`` override) and the
+        side chat's parent (``None`` when not read), so later checks and the resume
+        path reuse them; both are ``None`` when no allowlist is active. *agent* is
         the session's agent row when the caller already read it, so resolving the
         session's harness reads no row again.
         """
@@ -1697,7 +1704,7 @@ def register_events_routes(
 
         allowed = resolve_allowed_harnesses(request)
         if allowed is None:
-            return None
+            return None, None
 
         async def _check(target: Conversation, target_agent: Agent | None = None) -> str | None:
             import dataclasses
@@ -1722,6 +1729,7 @@ def register_events_routes(
             return harness
 
         declared = await _check(conv, agent)
+        parent: Conversation | None = None
         if (
             _codex_side_chat_thread_id(conv) is not None
             and is_side_chat_child(conv.labels)
@@ -1732,7 +1740,7 @@ def register_events_routes(
             )
             if parent is not None:
                 await _check(parent)
-        return declared
+        return declared, parent
 
     async def _post_event_impl(
         request: Request | _RunnerEventContext | StartupInputContext,
@@ -1867,16 +1875,23 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        from omnigent.server.server_config import resolve_allowed_harnesses
+
         # Read once per request, off the loop, and shared by the checks below.
+        # Under an allowlist, admission resolves the harness through this same row.
+        admission_reads_agent = (
+            body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
+            and resolve_allowed_harnesses(request) is not None
+        )
         message_agent = (
             await asyncio.to_thread(agent_store.get, conv.agent_id)
-            if body.type == "message" and conv.agent_id is not None
+            if (body.type == "message" or admission_reads_agent) and conv.agent_id is not None
             else None
         )
-        admitted_harness = (
+        admitted_harness, admitted_parent = (
             await _admit_event_under_allowlist(request, conv, agent=message_agent)
             if body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
-            else None
+            else (None, None)
         )
         # Resolved at most once per request, off the loop, for every check below.
         native_terminal = _NativeTerminalCheck(agent=message_agent)
@@ -2285,6 +2300,7 @@ def register_events_routes(
                 runner_router=runner_router,
                 user_id=user_id,
                 permission_store=permission_store,
+                parent=admitted_parent,
             )
             if body.type == _RETRY_SESSION_TYPE:
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
@@ -4890,8 +4906,6 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
-        from omnigent.server.server_config import resolve_allowed_harnesses
-
         event_allowed = resolve_allowed_harnesses(request)
         event_policy_kwargs: dict[str, Any] = (
             {"allowed_harnesses": event_allowed} if event_allowed is not None else {}
