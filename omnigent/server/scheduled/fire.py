@@ -1278,16 +1278,11 @@ async def _run_trigger_check_once(
 ) -> bool:
     from omnigent.server.routes.sessions import _get_runner_client
 
-    # Every state write is conditional on the labels this check read, and a
-    # store without that primitive gets no check at all: its polls could not
-    # be recorded without racing a successor's.
+    # A store without conditional label writes cannot safely run checks.
     if (
         getattr(deps.conversation_store, "set_labels_if", None) is None
         or type(deps.conversation_store).set_labels_if is ConversationStore.set_labels_if
     ):
-        # The base class defines a raising default, so a subclass that never
-        # overrode it is caught here — before any runner I/O — and the
-        # NotImplementedError catch at the write itself is the backstop.
         return _inconclusive(task, "no_conditional_label_write")
 
     if not _live_check_enabled(resolver, task, now):

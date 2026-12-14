@@ -488,7 +488,9 @@ the SHA-256 of the trigger's task ID:
 - `omnigent.trigger_check.accepted.<digest>`: `<fingerprint> <run id> <start>
   <count>`, the accepted poll the window anchors on and how many accepted polls of
   the configuration have been counted. Only an accepted dispatch writes it; a
-  refused prompt never counts.
+  refused prompt never counts. An accepted prompt counts as coverage even if the
+  agent then stops early or fails, so work it left undone waits for the
+  safety-net poll, not the next normal poll.
 
 Every check state write is one conditional store transaction: it applies only while the
 since, seen and accepted labels still hold the values the check read, so a stale write

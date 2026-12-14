@@ -1139,11 +1139,8 @@ class PersistentTaskScheduler:
     async def _undecided(self, task: ScheduledTask, now: int) -> Literal["send", "wait"]:
         """What an undecided check does at ``now``: poll, or wait for the next one.
 
-        With no check cadence in force, an undecided check sends its poll — the
-        trigger's due times are already its base interval apart. With one, the
-        poll goes out only once the base interval has passed since the last
-        actual poll (or the trigger never polled); otherwise nothing is sent
-        and nothing recorded, and the next cadence tick looks again.
+        Under a check cadence, a full poll goes out only once the base interval
+        has passed since the last actual poll; before that, nothing is recorded.
         """
         cadence = await self._check_seconds(task, now)
         if not cadence:
