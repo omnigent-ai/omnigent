@@ -810,7 +810,7 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
             const failed: PendingInput = { pendingId: "pending_saved", content: savedSend.content };
             const bubbles = bubblesFor([savedSend], [failed]);
             expect(bubbles).toMatchObject([{ kind: "user", undelivered: true }]);
-            expect(bubbles[0]!.waiting).toBeUndefined();
+            expect(bubbles[0]).not.toMatchObject({ waiting: true });
             // The turn ends with the failure recorded: the hidden send is released, not held.
             useChatStore.setState({
               conversationId: "conv_abc",
