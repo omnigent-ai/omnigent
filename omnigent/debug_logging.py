@@ -980,26 +980,6 @@ DebugLogRow = dict[str, object]
 DebugLogSend = Callable[[list[DebugLogRow]], None]
 
 
-def _redacting(send: DebugLogSend) -> DebugLogSend:
-    """Wrap *send* so the sender thread redacts each collected row before sending it.
-
-    A row that can't be redacted is dropped, never sent. A batch that loses
-    every row is not sent; an empty batch still is, for a sender that holds
-    rows for a retry.
-    """
-
-    def send_redacted(batch: list[DebugLogRow]) -> None:
-        redacted: list[DebugLogRow] = []
-        for row in batch:
-            # One bad row must not cost the rest of the batch.
-            with contextlib.suppress(Exception):
-                redacted.append(_redact_row(row))
-        if redacted or not batch:
-            send(redacted)
-
-    return send_redacted
-
-
 # Queued by DebugLogHandler.close() to wake its worker; never sent.
 _CLOSE_WAKEUP: DebugLogRow = {}
 
@@ -1040,7 +1020,7 @@ class DebugLogHandler(logging.Handler):
     def __init__(self, source: str, send: DebugLogSend) -> None:
         super().__init__()
         self._source = source
-        self._send = _redacting(send)
+        self._send = self._redacting(send)
         self._closed = False
         self._terminal = False
         self._start_worker()
@@ -1148,6 +1128,28 @@ class DebugLogHandler(logging.Handler):
     _FLUSH_WAIT = _FLUSH_INTERVAL_S
     # Set per worker by close(); None outside the shutdown drain.
     _drain_deadline: float | None = None
+
+    def _redacting(self, send: DebugLogSend) -> DebugLogSend:
+        """Wrap *send* so the sender thread redacts each collected row before sending it.
+
+        A row that can't be redacted is dropped and reported, never sent. A batch
+        that loses every row still reaches a sender that holds rows for a retry,
+        as an empty batch, the way an idle tick does.
+        """
+
+        def send_redacted(batch: list[DebugLogRow]) -> None:
+            redacted: list[DebugLogRow] = []
+            for row in batch:
+                # One bad row must not cost the rest of the batch.
+                with contextlib.suppress(Exception):
+                    redacted.append(_redact_row(row))
+            dropped = len(batch) - len(redacted)
+            if dropped:
+                _diag("redact_error", "dropped %d row(s) that could not be redacted", dropped)
+            if redacted or not batch or self._has_held_rows():
+                send(redacted)
+
+        return send_redacted
 
     def _has_held_rows(self) -> bool:
         """Whether ``send`` holds rows from an earlier batch for a retry.

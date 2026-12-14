@@ -1972,7 +1972,7 @@ def test_a_row_is_redacted_on_the_sender_thread_before_it_is_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Redaction is most of a row's cost, so the thread that logs must not pay it."""
-    secret = "aB3" + "xY7" * 12
+    long_mixed_string = "aB3" + "xY7" * 12
     redacting_threads: set[str] = set()
     redact = dl.redact_log_text
 
@@ -1986,7 +1986,9 @@ def test_a_row_is_redacted_on_the_sender_thread_before_it_is_sent(
     logger = _sink_logger("test.debug_logging.redaction_thread", sink)
     try:
         logger.error(
-            "request failed: %s", secret, extra={"attributes": {"upstream_response": secret}}
+            "request failed: %s",
+            long_mixed_string,
+            extra={"attributes": {"upstream_response": long_mixed_string}},
         )
         # A stack trace that isn't text can't be redacted, so the row must not be sent.
         logger.info("malformed row", extra={"captured_stack_trace": 1})
@@ -1997,8 +1999,8 @@ def test_a_row_is_redacted_on_the_sender_thread_before_it_is_sent(
 
     assert redacting_threads == {"omnigent-debug-log"}
     first, last = delivered
-    assert secret not in json.dumps(first)
-    assert first["message"] != "request failed: " + secret
+    assert long_mixed_string not in json.dumps(first)
+    assert first["message"] != "request failed: " + long_mixed_string
     assert last["message"] == "next row"
     record = logging.LogRecord("test", logging.INFO, __file__, 1, "row", (), None)
     assert set(first) == set(dl.record_to_row(record, source="runner"))
@@ -2027,6 +2029,30 @@ def test_rows_that_cannot_be_redacted_do_not_extend_a_batch() -> None:
     assert len(first) == dl._BATCH_MAX_RECORDS
     assert len(second) == 2
     assert delivered == ["valid"]
+
+
+def test_a_batch_of_unredactable_rows_still_retries_held_rows(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Dropping every row of a batch must not cost a sender its chance to retry held rows."""
+    sink, inserted, _ = _command_secret_sink(monkeypatch, [1, 0])
+    monkeypatch.setattr(dl, "_diag_last", {})
+    send = sink._redacting(sink._post)
+    valid = logging.LogRecord("test", logging.INFO, __file__, 1, "valid", (), None)
+    malformed = logging.LogRecord("test", logging.INFO, __file__, 1, "malformed", (), None)
+    malformed.captured_stack_trace = 1
+
+    send([dl._capture_row(valid, "runner")])  # the token mint fails, so the row is held
+    assert inserted == []
+    assert sink._has_held_rows()
+    sink._mint_retry_at = 0.0  # backoff elapsed; the next mint succeeds
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.debug_logging"):
+        send([dl._capture_row(malformed, "runner")])
+
+    assert [[row["message"] for row in json.loads(payload)] for payload in inserted] == [["valid"]]
+    assert not sink._has_held_rows()
+    assert "dropped 1 row(s) that could not be redacted" in caplog.text
 
 
 def test_close_wakes_idle_worker_promptly() -> None:
