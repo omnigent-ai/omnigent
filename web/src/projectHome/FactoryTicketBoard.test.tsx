@@ -3569,7 +3569,7 @@ describe("Factory Summary navigation", () => {
         "idle",
       ),
     );
-    expect(sessionDefaultReads()).toHaveLength(readsWhileAdvancedWasOpen);
+    expect(sessionDefaultReads()).toHaveLength(readsWhileAdvancedWasOpen + 1);
     expect(rules().getByRole("spinbutton", { name: "Helpers per role at once" })).toBe(helperLimit);
     expect(helperLimit).toHaveValue(4);
     expect(rules().getByRole("combobox", { name: "Default model" })).toBe(defaultModel);
@@ -3589,7 +3589,7 @@ describe("Factory Summary navigation", () => {
     expect(sessionDefaultReads()).toHaveLength(readsBeforeHiddenInvalidation);
     fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
     await waitFor(() =>
-      expect(sessionDefaultReads().length).toBeGreaterThan(readsBeforeHiddenInvalidation),
+      expect(sessionDefaultReads()).toHaveLength(readsBeforeHiddenInvalidation + 1),
     );
     await waitFor(() =>
       expect(client.getQueryState(["factory", PROJECT_ID, "session-defaults"])?.fetchStatus).toBe(
