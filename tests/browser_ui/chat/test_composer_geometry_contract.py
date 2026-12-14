@@ -855,7 +855,7 @@ def test_chat_width_scales_while_prose_remains_readable(
             )
             if target_low <= pane_width <= target_high:
                 break
-            handle = box(workspace.get_by_label("Resize panel"))
+            handle = box(page.get_by_role("separator", name="Resize panel"))
             x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
             page.mouse.move(x, y)
             page.mouse.down()
