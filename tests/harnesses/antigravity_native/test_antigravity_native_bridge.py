@@ -820,6 +820,7 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_PASTE_SETTLE_S", 0.0)
     monkeypatch.setattr(_mod, "_PASTE_COMMIT_TIMEOUT_S", 0.3)
     monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(_mod, "_STEER_VERIFY_TIMEOUT_S", 0.1)
     monkeypatch.setattr(_mod, "_VERIFY_PROBE_TIMEOUT_S", 0.05)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", 0.0)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
@@ -965,28 +966,27 @@ def test_inject_user_message_via_tui_accepts_changed_active_footer(
     inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
 
 
-def test_inject_user_message_via_tui_mid_turn_sends_one_enter(
+def test_inject_user_message_via_tui_mid_turn_steers_with_one_alt_m(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
 ) -> None:
     """
-    A steer delivered while agy is mid-turn sends exactly one Enter, no re-send.
+    A follow-up delivered while agy is mid-turn is sent with one Alt+M, never Enter.
 
-    The footer is already ``esc to cancel`` (a turn is running), so the
-    idle->running verification is unavailable and a second Enter could queue a
-    spurious empty turn. The delivery must still pass readiness (active footer
-    accepted, not waiting for an idle footer that will not appear), paste, and
-    submit a single best-effort Enter without spinning the retry budget or
-    raising.
+    The footer is already ``esc to cancel`` (a turn is running). Enter would only
+    queue the draft until agy's current step ends; Alt+M sends it into the running
+    turn. The delivery must still pass readiness (active footer accepted, not
+    waiting for an idle footer that will not appear), paste, and submit a single
+    best-effort key without spinning the retry budget or raising.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
-    enters = {"n": 0}
+    submit_keys: list[str] = []
     tui = {"pane": "> \nesc to cancel"}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        """agy stays mid-turn, but the draft clears after Enter."""
+        """agy stays mid-turn, and the draft clears after the steer key."""
         del kwargs
         if "has-session" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -994,14 +994,50 @@ def test_inject_user_message_via_tui_mid_turn_sends_one_enter(
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
             tui["pane"] = "> steer me\nesc to cancel"
-        if cmd[-1] == "Enter":
-            enters["n"] += 1
+        if "send-keys" in cmd and cmd[-1] in ("Enter", "M-m"):
+            submit_keys.append(cmd[-1])
             tui["pane"] = "> \nesc to cancel"
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
     inject_user_message_via_tui(bridge_dir, content="steer me", timeout_s=0.5)
-    assert enters["n"] == 1, "mid-turn submit must send exactly one Enter (no re-send)"
+    assert submit_keys == ["M-m"], "mid-turn submit must send exactly one Alt+M and no Enter"
+
+
+def test_inject_user_message_via_tui_mid_turn_falls_back_to_enter_without_alt_m(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """
+    When Alt+M leaves the draft in agy's composer, one Enter queues it instead.
+
+    Models an agy build without the Alt+M binding: the steer key does nothing, so
+    the message would be silently lost; Enter's queue-until-step-end is the floor.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    submit_keys: list[str] = []
+    tui = {"pane": "> \nesc to cancel"}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """agy stays mid-turn; only Enter takes the draft out of the composer."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pane"] = "> steer me\nesc to cancel"
+        if "send-keys" in cmd and cmd[-1] in ("Enter", "M-m"):
+            submit_keys.append(cmd[-1])
+            if cmd[-1] == "Enter":
+                tui["pane"] = "> \nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content="steer me", timeout_s=0.5)
+    assert submit_keys == ["M-m", "Enter"], "an ignored Alt+M must fall back to one Enter"
 
 
 def test_inject_user_message_via_tui_ignores_transcript_echo_after_submit(

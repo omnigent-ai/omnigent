@@ -1275,6 +1275,8 @@ _PASTE_SETTLE_S = 0.2
 _SUBMIT_VERIFY_TIMEOUT_S = 5.0
 # Re-send budget for a submit Enter that the TUI folded into the paste burst.
 _MAX_SUBMIT_ATTEMPTS = 3
+# How long a mid-turn Alt+M is given to take the draft before falling back to Enter.
+_STEER_VERIFY_TIMEOUT_S = 2.0
 # Named tmux buffer used to stream the paste (avoids the ~16KB send-keys argv cap).
 _PASTE_BUFFER = "omnigent-agy-paste"
 # agy TUI footer when idle (input box mounted, ready for a turn).
@@ -1283,6 +1285,9 @@ _AGY_IDLE_MARKER = "? for shortcuts"
 # a mid-turn steer; submission itself is verified by draft disappearance, NOT by
 # this marker (footer text can change across agy builds or be truncated).
 _AGY_ACTIVE_MARKER = "esc to cancel"
+# agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
+# Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
+_AGY_STEER_KEY = "M-m"
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -1705,7 +1710,7 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     Polls ``capture-pane`` for EITHER footer marker: :data:`_AGY_IDLE_MARKER`
     (ready for a new turn) or :data:`_AGY_ACTIVE_MARKER` (a turn is running). Both
     mean the input box is mounted and can take a paste — agy accepts a mid-turn
-    paste and queues it as the next turn — so a mid-turn steer must NOT wait for
+    paste and the submit step sends it into the running turn — so a steer must NOT wait for
     the idle footer that will not appear until the active turn ends (that would
     burn the whole budget). Falls through after *timeout_s* rather than raising:
     the submit step is the real guard, and a changed footer string in a future
@@ -1724,6 +1729,27 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
+def _draft_left_composer(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    needle: str,
+    baseline_region: str,
+    extra_needles: tuple[str, ...],
+    timeout_s: float,
+) -> bool:
+    """Poll until the submitted draft is gone from agy's composer, up to *timeout_s*."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        pane = _capture_pane(socket_path, tmux_target)
+        if pane and not _draft_in_input_region(
+            pane, needle, baseline_region, extra_needles=extra_needles
+        ):
+            return True
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+    return False
+
+
 def _submit_and_verify(
     socket_path: str,
     tmux_target: str,
@@ -1734,7 +1760,7 @@ def _submit_and_verify(
     extra_needles: tuple[str, ...] = (),
 ) -> None:
     """
-    Press Enter to submit the pasted draft, verifying by composer state.
+    Submit the pasted draft (Enter idle, Alt+M mid-turn), verifying by composer state.
 
     This mirrors the stronger Claude/Kiro native bridge contract. Footer text is
     only a readiness hint: it can change across agy builds, be truncated in narrow
@@ -1747,11 +1773,12 @@ def _submit_and_verify(
     text draft never renders into an idle composer.
 
     **Mid-turn steer.** When agy already shows :data:`_AGY_ACTIVE_MARKER`, a turn
-    is running: the draft-disappearance signal is unreliable (agy queues the steer
-    as the next ``USER_INPUT`` and the composer may not clear promptly) and a
-    second Enter could queue a spurious empty turn. So a single best-effort Enter
-    is sent and the function returns without re-sending or hard-failing — the
-    forwarder is the system-of-record for whether the queued steer registered.
+    is running. Enter would only queue the draft until agy finishes its current
+    step, so :data:`_AGY_STEER_KEY` (Alt+M) sends it into the running turn instead.
+    If a seen draft is still in the composer after :data:`_STEER_VERIFY_TIMEOUT_S`
+    (an agy build without Alt+M), one Enter queues it as before. The function never
+    re-sends beyond that or hard-fails — the forwarder is the system-of-record for
+    whether the message registered as a ``USER_INPUT``.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
@@ -1763,11 +1790,19 @@ def _submit_and_verify(
         raise RuntimeError(
             "the agy terminal exited before the message could be submitted; restart the session"
         )
-    # Mid-turn steer: a turn is already running, so verifying via draft
-    # disappearance is unreliable and a re-sent Enter could queue an empty turn.
-    # Deliver one best-effort Enter and return (see the docstring).
+    # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if _AGY_ACTIVE_MARKER in _capture_pane(socket_path, tmux_target):
-        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
+        if draft_seen and not _draft_left_composer(
+            socket_path,
+            tmux_target,
+            needle=needle,
+            baseline_region=baseline_region,
+            extra_needles=extra_needles,
+            timeout_s=_STEER_VERIFY_TIMEOUT_S,
+        ):
+            # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
+            _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
     if not draft_seen:
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
@@ -1898,8 +1933,8 @@ def _paste_and_submit(
     needle = needles[0] if needles else ""
     extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
     # A mid-turn steer (agy already running a turn) is delivered best-effort: agy
-    # queues it as the next turn and may not surface the draft in the composer the
-    # same way an idle turn does, so a non-render is NOT a swallowed message here.
+    # may not surface the draft in the composer the same way an idle turn does,
+    # so a non-render is NOT a swallowed message here.
     # The render hard-fail below is for the idle/sequential case, where a paste
     # that never lands in the composer (e.g. eaten by an unhooked modal such as
     # the first-run trust gate) must fail loudly instead of vanishing.
@@ -1937,7 +1972,7 @@ def inject_user_message_via_tui(
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
 ) -> None:
     """
-    Deliver a user message into the agy TUI via a tmux bracketed paste + Enter.
+    Deliver a user message into the agy TUI via a tmux bracketed paste + submit key.
 
     The executor's delivery path for EVERY web/mobile turn (sequential and
     mid-turn steer): a turn delivered over agy's connect-RPC ``SendAgentMessage``

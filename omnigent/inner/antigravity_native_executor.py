@@ -250,7 +250,7 @@ class AntigravityNativeExecutor(Executor):
 
         Shared by :meth:`run_turn` (initiating message) and
         :meth:`enqueue_session_message` (mid-turn steering). The turn is injected
-        into the agy TUI pane over tmux (bracketed paste + Enter — see
+        into the agy TUI pane over tmux (bracketed paste + Enter, or Alt+M mid-turn — see
         :func:`omnigent.harnesses.antigravity_native.bridge.inject_user_message_via_tui`)
         rather than delivered over headless ``SendUserCascadeMessage`` RPC.
 
