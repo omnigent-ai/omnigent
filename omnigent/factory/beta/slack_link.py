@@ -47,10 +47,13 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from omnigent.factory.mentions import person_display_name
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sharing_policy import require_factory_sharing_allowed
 from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
+from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -217,6 +220,46 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
         )
 
 
+def _claim_conflict_message(
+    factory: FactoryRuntime, holder_project_id: str | None, actor: str | None
+) -> tuple[str, dict[str, Any] | None]:
+    """Name the holding project and its owner only to a caller who can open it.
+
+    Anyone else gets the generic message, since the link route doesn't check that the
+    caller can see the channel, so naming its holder would reveal who linked it.
+    """
+    fallback = (
+        "That Slack channel is linked to another project. A channel belongs to one "
+        "project, so unlink it there first."
+    )
+    if holder_project_id is None:
+        return fallback, None
+    holder = factory.project(holder_project_id, refresh_gate=False)
+    if holder is None:
+        return fallback, None
+    # Without sign-in the owner and the caller are both unnamed, and still the same person.
+    if holder.user_id == actor:
+        return (
+            f"That Slack channel is linked to your project {holder.name}. "
+            "Open its Slack settings and unlink it there first."
+        ), None
+    if not holder.user_id:
+        return fallback, None
+    level = (
+        factory.access_provider.level(holder, actor)
+        if factory.enabled_for(holder.user_id)
+        else None
+    )
+    if level is None or level < LEVEL_READ:
+        return fallback, None
+    owner_name = person_display_name(holder.user_id)
+    # The client links the project's name from these details; the text reads fine without.
+    return (
+        f"That Slack channel is linked to {holder.name}, owned by {owner_name}. "
+        f"Ask {owner_name} to unlink it first."
+    ), {"holder_project": {"id": holder.id, "name": holder.name}}
+
+
 def _claim_link(
     store: SqlAlchemyBetaFactoryStore,
     project_id: str,
@@ -225,6 +268,7 @@ def _claim_link(
     team_id: str | None,
     channel_name: str | None,
     actor: str | None,
+    factory: FactoryRuntime,
 ) -> dict[str, Any]:
     """Link the project to *channel_id*, claiming the channel; an existing link to it is
     returned as it is.
@@ -246,16 +290,13 @@ def _claim_link(
         claimed = store.put_with_claim(
             project_id, BINDING_KIND, binding_id, payload, claim_kind=CLAIM_KIND
         )
-    except BetaClaimTakenError:
+    except BetaClaimTakenError as error:
         # The holder may be a link to the same channel that this project made just now.
         existing = _link_for(store, project_id, channel_id)
         if existing is not None:
             return existing
-        raise OmnigentError(
-            "That Slack channel is linked to another project. A channel belongs to one "
-            "project, so unlink it there first.",
-            code=ErrorCode.CONFLICT,
-        ) from None
+        message, details = _claim_conflict_message(factory, error.holder_project_id, actor)
+        raise OmnigentError(message, code=ErrorCode.CONFLICT, details=details) from None
     if claimed is None:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     record(
@@ -593,6 +634,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             team_id=team_id,
             channel_name=channel_name,
             actor=caller.user_id,
+            factory=request.app.state.factory,
         )
         try:
             if placement_error is not None:
