@@ -142,6 +142,8 @@ def test_prompt_references_readable_guidance_from_checkout(
         "**Event-loop safety** — each server process serves every request",
         "work that holds the server's event loop (see Event-loop safety)",
         "the Load safety gate rule and the Event-loop safety rules",
+        "doesn't free the loop, because it holds the GIL for the whole call;",
+        "the fix is to parse or encode less, and an offload alone doesn't clear it.",
         "Never suggest a rate limit, a throttle, a longer interval or a smaller workload.",
     ):
         assert phrase in normalized

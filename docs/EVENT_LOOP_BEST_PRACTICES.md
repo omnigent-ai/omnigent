@@ -91,6 +91,15 @@ tree is not. Fixes:
 - encode once per message, not once per viewer;
 - move the work off the loop under rules 3 and 4.
 
+Moving a C-level parse or encode of a large payload off the loop does not
+free it. `json.loads`, `json.dumps` without `indent`, and `orjson` hold the
+GIL for the whole call, so with the call in a worker thread the loop still
+stalls for the full parse time. For those calls the fix is to parse or
+encode less: forward the bytes, drop a duplicate decode, request fewer
+fields, or skip a re-encode. An offload alone doesn't clear the finding.
+Offloading helps pure-Python work, such as walking parsed data or
+`json.dumps(indent=...)`, which yields the GIL every switch interval.
+
 ### 3. Work that grows with an unbounded collection, even off the loop (Required)
 
 No new per-request, per-connect, per-message or per-tick work that reads,
