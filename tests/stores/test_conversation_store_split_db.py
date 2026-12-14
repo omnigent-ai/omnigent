@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -659,6 +660,31 @@ def test_get_runner_liveness_many_keeps_other_chunks_when_one_query_fails(
     assert set(failed.value.errors) == set(ids[100:200])
     assert all(isinstance(error, ConnectionError) for error in failed.value.errors.values())
     assert isinstance(failed.value.__cause__, ConnectionError)
+
+
+def test_get_runner_liveness_many_answers_each_id_in_its_requested_spelling(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """Dashed, uppercase and prefixed ids get their single read's answer under their own key."""
+    from omnigent.stores.conversation_store import RunnerLivenessReadsFailed
+
+    conversation = store.create_conversation(runner_id="runner_a")
+    other = store.create_conversation(runner_id="runner_b")
+    hex_id = conversation.id
+    dashed = str(uuid.UUID(hex_id))
+    aliases = [hex_id, dashed, hex_id.upper(), dashed.upper(), f"conv_{hex_id}"]
+    for alias in aliases:
+        assert store.get_runner_liveness(alias) == ("runner_a", None)
+
+    assert store.get_runner_liveness_many([*aliases, other.id]) == {
+        **dict.fromkeys(aliases, ("runner_a", None)),
+        other.id: ("runner_b", None),
+    }
+    # A malformed id fails only itself, not the rest of its chunk.
+    with pytest.raises(RunnerLivenessReadsFailed) as failed:
+        store.get_runner_liveness_many([dashed, "not-a-session-id", other.id])
+    assert failed.value.found == {dashed: ("runner_a", None), other.id: ("runner_b", None)}
+    assert list(failed.value.errors) == ["not-a-session-id"]
 
 
 def test_get_runner_liveness_many_keeps_a_subclass_single_read(

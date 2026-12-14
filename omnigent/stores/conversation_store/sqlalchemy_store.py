@@ -46,6 +46,7 @@ from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
     LABEL_VALUE_MAX_LEN,
+    InvalidUuidError,
     SqlAgent,
     SqlComment,
     SqlConversation,
@@ -2074,8 +2075,19 @@ class SqlAlchemyConversationStore(ConversationStore):
             return super().get_runner_liveness_many(conversation_ids)
         found: dict[str, tuple[str | None, int | None]] = {}
         errors: dict[str, Exception] = {}
+        # Rows come back as bare hex; answer each id in the spelling it was asked in
+        # (dashed, uppercase, legacy-prefixed), as the single read does.
+        spellings: dict[str, list[str]] = {}
+        for requested in dict.fromkeys(conversation_ids):
+            try:
+                key = uuid_to_bytes(requested).hex()
+            except InvalidUuidError as exc:
+                # Fails only this id, as its own single read would, not its chunk.
+                errors[requested] = exc
+                continue
+            spellings.setdefault(key, []).append(requested)
         # One short transaction per chunk, so a large batch never holds a connection.
-        for chunk in batched(dict.fromkeys(conversation_ids), _RUNNER_LIVENESS_BATCH_SIZE):
+        for chunk in batched(spellings, _RUNNER_LIVENESS_BATCH_SIZE):
             try:
                 with self._session("get_runner_liveness_many") as session:
                     rows = session.execute(
@@ -2089,9 +2101,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     ).all()
             except Exception as exc:  # noqa: BLE001 — fails only this chunk's ids, below
-                errors.update(dict.fromkeys(chunk, exc))
+                for key in chunk:
+                    errors.update(dict.fromkeys(spellings[key], exc))
                 continue
-            found.update({row.id: (row.runner_id, row.runner_last_seen) for row in rows})
+            for row in rows:
+                liveness = (row.runner_id, row.runner_last_seen)
+                found.update(dict.fromkeys(spellings[row.id], liveness))
         if errors:
             raise RunnerLivenessReadsFailed(found, errors) from next(iter(errors.values()))
         return found

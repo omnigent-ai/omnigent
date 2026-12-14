@@ -14,6 +14,8 @@ import logging
 import threading
 import time
 import traceback
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -286,3 +288,70 @@ async def test_a_large_shared_read_answers_its_sessions_across_loop_passes(
     assert [liveness for liveness, _ in results] == [("runner_a", None)] * 250
     # 250 answers, 100 per pass: other tasks run at least twice while they go out.
     assert len({seen for _, seen in results}) >= 3
+
+
+@pytest.mark.asyncio
+async def test_relay_checks_of_id_aliases_get_their_own_reads_answers(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """A session asked for by a dashed, uppercase or prefixed id gets its single read's answer."""
+    moved = store.create_conversation(runner_id="runner_b").id
+    kept = store.create_conversation(runner_id="runner_a").id
+    session_ids = [
+        str(uuid.UUID(moved)),
+        moved.upper(),
+        f"conv_{moved}",
+        str(uuid.UUID(kept)).upper(),
+        kept,
+    ]
+    sequential = [
+        await orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids
+    ]
+    concurrent = await asyncio.gather(
+        *(orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids)
+    )
+
+    assert sequential == [True, True, True, False, False]
+    assert list(concurrent) == sequential
+
+
+class _RejectsOneSubmit(ThreadPoolExecutor):
+    """A default executor that cannot start a worker for its next submission."""
+
+    def __init__(self) -> None:
+        super().__init__(max_workers=4)
+        self.rejections = 1
+
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        if self.rejections:
+            self.rejections -= 1
+            raise RuntimeError("can't start new thread")
+        return super().submit(fn, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_an_executor_rejection_fails_each_check_like_its_own_read(
+    store: SqlAlchemyConversationStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read the executor refuses fails each check with its warning, and later reads still run."""
+    session_ids = [store.create_conversation(runner_id="runner_b").id for _ in range(3)]
+    loop = asyncio.get_running_loop()
+    executor = _RejectsOneSubmit()
+    loop.set_default_executor(executor)
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        rejected = await asyncio.gather(
+            *(orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids)
+        )
+    retried = await asyncio.gather(
+        *(orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids)
+    )
+
+    assert executor.rejections == 0
+    assert rejected == [False] * 3
+    failures = [r for r in caplog.records if "runner binding lookup failed" in r.getMessage()]
+    assert sorted(r.session_id for r in failures) == sorted(session_ids)
+    assert all(
+        r.exc_info is not None and isinstance(r.exc_info[1], RuntimeError) for r in failures
+    )
+    assert retried == [True] * 3
+    assert orchestration._liveness_reads == {}
