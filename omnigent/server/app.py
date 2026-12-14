@@ -3801,12 +3801,18 @@ def create_app(
             if _provider.owner_identity_resolver is not None
             and getattr(app.state, f"{_provider.name}_store", None) is not None
         }
-        sandbox_config = _dc_replace(
-            sandbox_config,
-            factory_project_enabled=lambda project_id: (
-                app.state.factory is not None and app.state.factory.session_events_open(project_id)
-            ),
-        )
+
+        def factory_project_enabled(project_id: str | None) -> bool:
+            factory = app.state.factory
+            if factory is None or project_id is None or not factory.may_be_enabled():
+                return False
+            project = factory.project(project_id, refresh_gate=False)
+            return project is not None and factory.project_active(project)
+
+        if app.state.factory is not None:
+            sandbox_config = _dc_replace(
+                sandbox_config, factory_project_enabled=factory_project_enabled
+            )
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
         if "daytona" in sandbox_config.launchable_providers():

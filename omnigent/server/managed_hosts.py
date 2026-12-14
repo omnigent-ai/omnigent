@@ -225,6 +225,7 @@ from fastapi import HTTPException
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
 from omnigent.debug_logging import debug_event
+from omnigent.errors import OmnigentError
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
@@ -1083,6 +1084,41 @@ class ManagedSandboxDeployment:
     daytona_snapshot_reactivation: Callable[[], bool] | None = None
     factory_allowed_providers: tuple[str, ...] | None = None
     factory_project_enabled: Callable[[str | None], bool] | None = None
+
+    def factory_provider(
+        self, provider: str | None, owner: str, project_id: str | None
+    ) -> str | None:
+        """Select an allowed Factory provider while preserving explicit and recorded choices."""
+        allowed = self.factory_allowed_providers
+        if (
+            allowed is None
+            or self.factory_project_enabled is None
+            or not self.factory_project_enabled(project_id)
+        ):
+            return provider
+        if provider is not None:
+            if provider in allowed:
+                return provider
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Sandbox provider '{provider}' isn't allowed for Factory projects "
+                    "in this deployment"
+                ),
+            )
+        for candidate in allowed:
+            entry = self.for_provider(candidate)
+            if entry is None or not entry.managed_launch_supported:
+                continue
+            try:
+                build_owner_launcher(entry, self, owner)
+            except (HTTPException, OmnigentError):
+                continue
+            return candidate
+        raise HTTPException(
+            status_code=400,
+            detail="No sandbox provider allowed for Factory projects could start for this owner",
+        )
 
     def __post_init__(self) -> None:
         # Enforce the "never empty" invariant the accessors rely on

@@ -2565,6 +2565,10 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         ("relaunch", True, ("provider-a", "provider-b"), False, None, "provider-b"),
         ("create", True, None, False, None, "provider-b"),
         ("create", True, (), False, None, None),
+        ("profile-create", True, ("provider-a",), False, None, "provider-a"),
+        ("profile-scheduled", True, ("provider-a",), False, None, "provider-a"),
+        ("policy-error", True, ("provider-a",), False, None, None),
+        ("gate-once", True, ("provider-a",), False, None, "provider-a"),
     ],
     ids=[
         "closed-refused",
@@ -2579,6 +2583,10 @@ async def test_rejected_rotation_does_not_commit_profile_affinity(
         "relaunch-retained",
         "unset",
         "empty-refused",
+        "profile-create",
+        "profile-scheduled",
+        "policy-error",
+        "gate-once",
     ],
 )
 async def test_factory_provider_launch_policy(
@@ -2589,7 +2597,12 @@ async def test_factory_provider_launch_policy(
     from omnigent.server.feature_flags import Feature, FeatureFlags
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
-    class ProviderLauncher(_Launcher):
+    profiles_on = source.startswith("profile-")
+
+    class ProviderLauncher(_ProviderLauncher):
+        provision = _Launcher.provision
+        resume = _Launcher.resume
+
         def bind_owner(self, owner):
             assert owner == _OWNER
             if self.provider == "provider-a" and closed:
@@ -2598,6 +2611,7 @@ async def test_factory_provider_launch_policy(
     def launcher(name):
         instance = ProviderLauncher(env.recording, env.hosts, owner=_OWNER)
         instance.provider = name
+        instance.manages_profiles = profiles_on
         return instance
 
     deployment = dataclasses.replace(
@@ -2606,7 +2620,8 @@ async def test_factory_provider_launch_policy(
             dataclasses.replace(
                 env.app.state.sandbox_config.default,
                 provider=name,
-                manages_profiles=False,
+                manages_profiles=profiles_on,
+                default_profile_id="build" if profiles_on else None,
                 launcher_factory=lambda name=name: launcher(name),
             )
             for name in ("provider-b", "provider-a")
@@ -2616,15 +2631,24 @@ async def test_factory_provider_launch_policy(
     gate = Mock(wraps=getattr(deployment, "factory_project_enabled", None))
     monkeypatch.setattr(deployment, "factory_project_enabled", gate, raising=False)
     env.app.state.sandbox_config = deployment
-    env.app.state.sandbox_profiles = None
-    env.app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+    env.app.state.sandbox_profiles = (
+        SandboxProfileCatalog(env.conversations, deployment, env.hosts) if profiles_on else None
+    )
+    if profiles_on:
+        bindings = Mock(wraps=env.catalog.bind_session)
+        monkeypatch.setattr(env.catalog, "bind_session", bindings)
+    env.app.state.feature_flags = FeatureFlags(
+        frozenset(
+            {Feature.FACTORY, Feature.SANDBOX_PROFILES} if profiles_on else {Feature.FACTORY}
+        )
+    )
     project_id = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project_id, "Provider project", _OWNER)
     if factory_on:
         SqlAlchemyFactorySettingsStore(db_uri).update(
             project_id, actor_user_id=_OWNER, changes={"enabled": True}
         )
-    if source == "create":
+    if source in ("create", "profile-create"):
         response = await env.create("json", project_id=project_id, sandbox_provider=provider)
         assert response.status_code == 201, response.text
         session_id = response.json()["id"]
@@ -2634,14 +2658,21 @@ async def test_factory_provider_launch_policy(
     else:
         deps, task, session_id, host_id = await _new_continue_automation(env, db_uri)
         env.conversations.set_conversation_project(session_id, project_id)
-        if source == "scheduled":
+        if source in ("scheduled", "profile-scheduled"):
             launch = await _fire_session(env, deps, task, session_id, host_id)
         else:
-            # The recorded host wins over a different requested provider.
-            host = env.hosts.upsert_on_connect(host_id, "Recorded host", _OWNER)
-            host = env.hosts.bind_sandbox(
-                host.host_id, provider="provider-b", sandbox_id="recorded-sandbox"
-            )
+            host = None
+            if source == "relaunch":
+                # The recorded host wins over a different requested provider.
+                host = env.hosts.upsert_on_connect(host_id, "Recorded host", _OWNER)
+                host = env.hosts.bind_sandbox(
+                    host.host_id, provider="provider-b", sandbox_id="recorded-sandbox"
+                )
+            if source == "policy-error":
+                gate.side_effect = RuntimeError("Policy store unavailable")
+            if source == "gate-once":
+                lead_reads = Mock(wraps=env.app.state.factory.settings.lead_exists)
+                monkeypatch.setattr(env.app.state.factory.settings, "lead_exists", lead_reads)
             env.app.state.managed_launches.begin(session_id)
             launch = env.app.state.managed_launches.get(session_id)
             await _run_managed_launch(
@@ -2655,17 +2686,29 @@ async def test_factory_provider_launch_policy(
                 host_registry=None,
                 tunnel_registry=None,
                 relaunch_host=host,
-                provider="provider-a",
+                provider="provider-a" if host is not None else provider,
             )
+    assert launch.settled.is_set()
+    if source == "gate-once":
+        assert lead_reads.call_count == 1
+    if profiles_on:
+        assert env.catalog.get_session_snapshot(session_id)["provider"] == "provider-a"
+        assert bindings.call_args_list
+        assert all(call.args[1]["provider"] == "provider-a" for call in bindings.call_args_list)
     if allowed is None:
         gate.assert_not_called()
     conversation = env.conversations.get_conversation(session_id)
     if expected is None:
-        assert launch.error == (
+        reason = (
             "Sandbox provider 'provider-b' isn't allowed for Factory projects in this deployment"
         )
+        if source == "policy-error":
+            reason = "failed to resolve Factory sandbox provider"
+        elif provider is None and source != "relaunch":
+            reason = "No sandbox provider allowed for Factory projects could start for this owner"
+        assert launch.error == reason
         assert env.recording.allocations == []
     else:
         assert launch.error is None, launch.error
         assert env.hosts.get_host(conversation.host_id).sandbox_provider == expected
-        assert env.recording.allocations == [None]
+        assert env.recording.allocations == [_PROVIDER_CONFIG if profiles_on else None]

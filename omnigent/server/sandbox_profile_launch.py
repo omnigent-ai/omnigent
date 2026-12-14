@@ -10,6 +10,7 @@ from fastapi import Request
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
@@ -65,13 +66,18 @@ async def prepare_profile(
                 code=ErrorCode.INVALID_INPUT,
             )
     elif body.host_type == "managed":
-        snapshot = await asyncio.to_thread(
-            catalog.default_selection, body.sandbox_provider, user_id=user_id
-        )
-        if snapshot is None:
-            await asyncio.to_thread(
-                catalog.require_selection, body.sandbox_provider, user_id=user_id
+        provider = body.sandbox_provider
+        deployment = getattr(request.app.state, "sandbox_config", None)
+        if deployment is not None and deployment.factory_allowed_providers is not None:
+            provider = await asyncio.to_thread(
+                deployment.factory_provider,
+                provider,
+                user_id or RESERVED_USER_LOCAL,
+                getattr(body, "project_id", None),
             )
+        snapshot = await asyncio.to_thread(catalog.default_selection, provider, user_id=user_id)
+        if snapshot is None:
+            await asyncio.to_thread(catalog.require_selection, provider, user_id=user_id)
     return snapshot
 
 
