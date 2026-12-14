@@ -4238,24 +4238,33 @@ class ClaimedRunExecutor:
                         error_code="session_triggers_off",
                     )
                     return
-                # The run's key names its event; details are read now, as the owner,
-                # once the event is checked to still be within the task's projects.
-                try:
-                    prompt = await asyncio.to_thread(
-                        session_triggers.render_event_prompt,
-                        task.prompt,
-                        lease.run.trigger_key,
-                        owner_user_id=task.user_id,
-                        status_lookup=_session_status_from_cache,
-                        task=task,
-                    )
-                except session_triggers.EventOutOfScope as exc:
+                # Each run's key names its event; details are read now, as the owner,
+                # once the event is checked to still be within the task's projects. The
+                # runs claimed together go out in one prompt.
+                runs = sorted(
+                    [lease.run, *lease.followers], key=lambda run: (run.scheduled_at, run.id)
+                )
+                prompt, left_out = await asyncio.to_thread(
+                    session_triggers.render_events_prompt,
+                    task.prompt,
+                    [run.trigger_key for run in runs],
+                    owner_user_id=task.user_id,
+                    status_lookup=_session_status_from_cache,
+                    task=task,
+                )
+                if len(left_out) == len(runs):
                     await recorder.finish(
                         "skipped",
-                        error=f"The event was not delivered: {exc}.",
+                        error=f"The event was not delivered: {left_out[-1][1]}.",
                         error_code="event_out_of_scope",
                     )
                     return
+                if left_out:
+                    await lease.leave_out(
+                        [runs[position] for position, _ in left_out],
+                        error=f"The event was not delivered: {left_out[0][1]}.",
+                        error_code="event_out_of_scope",
+                    )
                 task = replace(task, prompt=prompt)
             if task.kind == "timer":
                 await _fire_timer(
