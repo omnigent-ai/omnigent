@@ -878,6 +878,133 @@ describe("ApprovalCard — Codex MCP persistence choices", () => {
   });
 });
 
+describe("ApprovalCard — MCP multi-select", () => {
+  it("submits the selected values as an array", () => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_multi"
+        message="Choose channels"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            channels: {
+              type: "array",
+              items: { type: "string", enum: ["alpha", "beta", "gamma"] },
+              minItems: 1,
+            },
+          },
+          required: ["channels"],
+        }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Submit" });
+    expect(button).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "alpha" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "gamma" }));
+    fireEvent.click(button);
+    expect(submit).toHaveBeenCalledWith("elic_multi", "accept", { channels: ["alpha", "gamma"] });
+  });
+
+  it("sends a declared empty-string default and false / zero defaults", () => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_defaults"
+        message="Confirm values"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            note: { type: "string", default: "" },
+            count: { type: "integer", default: 0 },
+            notify: { type: "boolean", default: false },
+          },
+          required: ["note", "count", "notify"],
+        }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(submit).toHaveBeenCalledWith("elic_defaults", "accept", {
+      note: "",
+      count: 0,
+      notify: false,
+    });
+  });
+
+  it("shows titled MCP options and sends their constants", () => {
+    const submit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_titled"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            tier: {
+              type: "string",
+              oneOf: [
+                { const: "basic", title: "Basic" },
+                { const: "pro", title: "Professional" },
+              ],
+            },
+            channels: {
+              type: "array",
+              items: {
+                anyOf: [
+                  { const: "a", title: "Alpha" },
+                  { const: "b", title: "Beta" },
+                ],
+              },
+            },
+          },
+          required: ["tier", "channels"],
+        }}
+        status="pending"
+        response={null}
+        onSubmit={submit}
+      />,
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: /tier/i }), { target: { value: "pro" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Beta" }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(submit).toHaveBeenCalledWith("elic_titled", "accept", { tier: "pro", channels: ["b"] });
+  });
+
+  it("shows legacy enum labels when answer is the only field", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_legacy"
+        message="Choose"
+        phase="mcp_elicitation"
+        policyName="claude_native_mcp_elicitation"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: { answer: { type: "string", enum: ["b"], enumNames: ["Beta"] } },
+        }}
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByRole("option", { name: "Beta" })).toHaveValue("b");
+  });
+});
+
 describe("ApprovalCard — Antigravity permission prompt details", () => {
   const baseProps = {
     elicitationId: "elic_agy_perm",

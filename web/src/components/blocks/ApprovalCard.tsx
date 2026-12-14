@@ -165,6 +165,8 @@ function extractOptionLabels(schema: Record<string, unknown>): string[] {
   if (Object.keys(properties as Record<string, unknown>).length !== 1) return [];
   const answer = (properties as Record<string, unknown>).answer;
   if (!answer || typeof answer !== "object") return [];
+  // Preserve server-supplied display labels in the schema form.
+  if (Array.isArray((answer as Record<string, unknown>).enumNames)) return [];
   const enumValues = (answer as Record<string, unknown>).enum;
   if (!Array.isArray(enumValues)) return [];
   return enumValues.filter((v): v is string => typeof v === "string" && v.length > 0);
