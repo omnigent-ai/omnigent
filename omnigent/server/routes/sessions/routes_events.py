@@ -4163,10 +4163,11 @@ def register_events_routes(
                         conversation_store=conversation_store,
                         # A live runner gets a replacement's budget: relaunching one
                         # whose tunnel is throttled stops it and fails waiting messages.
-                        # A forward doesn't wait past the grace: the watcher retries it.
-                        alive_timeout_s=None
+                        alive_timeout_s=_relaunch_connect_timeout_s(acknowledged=True),
+                        # A forward is refused while the runner starts, not held past the grace.
+                        while_starting=refuse_forwarding_unavailable
                         if forwarding_source_id is not None
-                        else _relaunch_connect_timeout_s(acknowledged=True),
+                        else None,
                     )
                 else:
                     # Host tunnel absent: no one to query, so this is the
@@ -4232,11 +4233,13 @@ def register_events_routes(
                         if runner_client is not None:
                             conv = fresh_conv
                 if runner_client is None and _host_conn is not None:
-                    launch_attempt = await _launch_runner_on_host(
-                        conv,
-                        conversation_store,
-                        _host_reg,
-                        _host_conn,
+                    launch_attempt = await unless_forward_unavailable(
+                        _launch_runner_on_host(
+                            conv,
+                            conversation_store,
+                            _host_reg,
+                            _host_conn,
+                        )
                     )
                     from omnigent.server.managed_hosts import is_move_claim
 
@@ -4654,7 +4657,7 @@ def register_events_routes(
                     initializer=initializer,
                     suppress_recovery_turn=True,
                     # A forward is refused for a retry, not saved as a failed turn.
-                    readiness_only=forwarding_source_id is not None,
+                    raise_on_failure=forwarding_source_id is not None,
                     trigger="web_message",
                 )
             )

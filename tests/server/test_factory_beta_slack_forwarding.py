@@ -1124,7 +1124,7 @@ async def test_a_forward_reaches_the_lead_as_a_persons_message_would(
     """A forward sets up an idle terminal Lead, and reaches a starting one once it's up. A Lead
     that's starting, archived or can't start refuses it, audited and unsaved, for a retry."""
     from omnigent.factory.beta.store import day_of
-    from omnigent.server import child_session_recovery, managed_hosts
+    from omnigent.server import managed_hosts
     from omnigent.server.routes import sessions
     from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.conversation_store import STARTUP_LABEL
@@ -1143,8 +1143,6 @@ async def test_a_forward_reaches_the_lead_as_a_persons_message_would(
     if lead in cold:
         # Its runner is connected, but this server hasn't set the session up since restarting.
         env.conversations.set_runner_id(env.router, "lead-runner")
-        # Setting the Lead up for a forward leaves its descendants to a later message.
-        monkeypatch.setattr(child_session_recovery, "schedule_child_restoration", None)
     if lead in ("unstartable", "managed-starting", "relaunching"):
 
         async def no_runner(*_: Any, **__: Any) -> None:
