@@ -4136,15 +4136,23 @@ async def test_a_failed_check_and_refused_delivery_keep_the_accepted_window(
 
 
 async def test_enabling_after_a_refused_poll_polls_until_an_accepted_one(
-    store, monkeypatch, github_builtin, db_uri: str
+    store, monkeypatch, github_builtin, db_uri: str, caplog
 ) -> None:
     # A refused prompt while checks are off records an origin `succeeded` run:
     # that run is not acceptance evidence. With checks enabled and no check
     # labels, the first check has no trustworthy window and polls (no skip);
     # after an accepted poll with checks on — the accepted label it writes —
     # the next check anchors on that poll's start.
+    import time as wall_time
+
     from omnigent.server.routes import sessions as route_sessions
 
+    # The executor stamps run times from the wall clock; pin it to the test's
+    # clock, so the check below is inside the safety net and meets no window.
+    monkeypatch.setattr(
+        fire_mod, "time", SimpleNamespace(time=lambda: float(NOW), monotonic=wall_time.monotonic)
+    )
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.fire")
     conversation_store, conversation_id = _real_conversation(db_uri)
     runner = _WindowRunner([(ITEM_A, NOW - 480)], conversation_id, now=NOW + 120)
     _connect(monkeypatch, runner)
@@ -4193,10 +4201,17 @@ async def test_enabling_after_a_refused_poll_polls_until_an_accepted_one(
     ).labels
     assert saved == {}, "the refused poll left no acceptance evidence"
 
-    # Checks enabled: the first check has no trustworthy window and polls —
-    # an item between the refused run's stamp and the last real poll is not
-    # skipped by an empty answer.
-    assert await check(store.get(task_id), NOW + 120) is False
+    # Checks enabled: the first check has no trustworthy window, so it cannot
+    # decide — an item between the refused run's stamp and the last real poll
+    # is not skipped by an empty answer.
+    assert store.get(task_id).last_run_at == NOW
+    assert await check(store.get(task_id), NOW + 120) is None
+    reasons = [
+        record.attributes["reason"]
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "scheduled_trigger_check_inconclusive"
+    ]
+    assert reasons == ["no_window"]
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     ).labels

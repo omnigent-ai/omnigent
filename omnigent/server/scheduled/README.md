@@ -450,7 +450,10 @@ asks the session's runner for one coarse search. A complete answer with no unsee
 skips the poll; anything else sends it. Each check costs at most two `tools/list`s (the
 session's own, and the harness's only when the session's listing serves no usable search
 tool), five `tools/call`s, and one conditional label write; every reply is size-bounded,
-and a listing over the tool or byte caps is no answer. A deployment's hook registers or
+and a listing over the tool or byte caps is no answer. Through the harness, the listing
+starts each matching server (at most 8) and each call starts its server again, so one
+check can start up to 13 server processes or connections; with a 30-second cadence that
+is up to twice a minute per trigger. A deployment's hook registers or
 replaces adapters and supplies per-trigger settings: `check_enabled` (opt a trigger out),
 `check_max_skip_seconds` (the safety net, default 3600, never below the base interval),
 and `check_seconds` — a check cadence, clamped to 30 through 600, that applies only while
