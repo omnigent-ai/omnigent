@@ -2628,6 +2628,53 @@ describe("run history chart", () => {
 });
 
 describe("Factory watcher detail controls", () => {
+  it.each([
+    ["task-detail-edit", 2],
+    ["task-detail-delete", 3],
+    ["task-detail-pause-toggle", 4],
+  ] as const)(
+    "hands focus to %s when the binding resolves as unbound",
+    async (control, tabSteps) => {
+      const user = userEvent.setup();
+      let resolveBinding!: (response: Response) => void;
+      const bindingResponse = new Promise<Response>((resolve) => {
+        resolveBinding = resolve;
+      });
+      const fetchBinding = vi.spyOn(globalThis, "fetch").mockReturnValue(bindingResponse);
+      onTestFinished(() => fetchBinding.mockRestore());
+      setTask(task({ prompt: factorySlackManager.prompt }));
+      render(
+        <CapabilitiesProvider
+          info={{
+            ...SERVER_INFO_OFFLINE_FALLBACK,
+            features: { factory: true, automations_v2: true },
+          }}
+        >
+          {pageTree()}
+        </CapabilitiesProvider>,
+      );
+      const restricted = screen.getByTestId(control);
+      expect(restricted).toBeDisabled();
+      await user.keyboard("{Tab}".repeat(tabSteps));
+      expect(restricted.parentElement).toHaveFocus();
+      await act(async () => {
+        resolveBinding(new Response(JSON.stringify({ data: [], next_cursor: null })));
+      });
+      await waitFor(() => expect(screen.getByTestId(control)).toBeEnabled());
+      expect(screen.getByTestId(control)).toHaveFocus();
+      await user.keyboard("{Enter}");
+      if (control === "task-detail-edit")
+        expect(screen.getByTestId("edit-dialog-open")).toBeInTheDocument();
+      else if (control === "task-detail-delete")
+        expect(deleteMutate).toHaveBeenCalledWith("st_1", expect.anything());
+      else
+        expect(updateMutate).toHaveBeenCalledWith(
+          { id: "st_1", input: { state: "paused" } },
+          expect.anything(),
+        );
+    },
+  );
+
   it.each(
     (["active", "paused"] as const).flatMap((state) =>
       (

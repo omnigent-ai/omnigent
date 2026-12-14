@@ -932,10 +932,9 @@ function OwnerOnly({
   reason: string;
   children: ReactNode;
 }) {
-  if (!readOnly && !watcherRestricted) return children;
   return (
     <DisabledActionTooltip
-      reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : reason}
+      reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : readOnly ? reason : undefined}
       label={label}
       openOnClick={watcherRestricted}
     >
