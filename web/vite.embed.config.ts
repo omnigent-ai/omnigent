@@ -57,6 +57,9 @@ const APP_HIGHLIGHTS = new Set([
   "::highlight(md-preview-search)",
   "::highlight(md-preview-search-current)",
   "::highlight(diff-review-find-current)",
+  "::highlight(md-preview-comment)",
+  "::highlight(md-preview-comment-active)",
+  "::highlight(md-preview-comment-pending)",
 ]);
 
 function prefixSelector(selector: string): string {
