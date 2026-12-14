@@ -18,9 +18,12 @@ level it needs, so routes and tools share one set of rules.
 from __future__ import annotations
 
 import logging
+import tarfile
+import zlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import yaml
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import now_epoch
@@ -73,11 +76,7 @@ def _role_agent_and_spec(
     identity_agent_id: str | None,
     cache: dict[str, _AgentAndSpec],
 ) -> _AgentAndSpec:
-    """A role's agent and parsed spec, read once per distinct agent id.
-
-    A spec that can't be loaded leaves the role's permission fields unknown; it doesn't
-    fail the request that reads or saves the role.
-    """
+    """A role's agent and its parsed spec when readable, read once per distinct agent id."""
     key = identity_agent_id or ""
     if key not in cache:
         agent_id = _role_agent_id(factory, project, identity_agent_id)
@@ -88,7 +87,18 @@ def _role_agent_and_spec(
                 spec = factory.agent_cache.load_spec(
                     agent.id, agent.bundle_location, expand_env=agent.operator_authored
                 )
-            except (OmnigentError, ExtractionError, KeyError, ValueError, ImportError, OSError):
+            except (
+                OmnigentError,
+                ExtractionError,
+                tarfile.TarError,
+                zlib.error,
+                EOFError,
+                yaml.YAMLError,
+                KeyError,
+                ValueError,
+                ImportError,
+                OSError,
+            ):
                 _logger.warning("agent %r spec failed to load", agent.id)
         cache[key] = (agent, spec)
     return cache[key]
