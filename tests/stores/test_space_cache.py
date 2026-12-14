@@ -553,6 +553,8 @@ def test_an_insert_after_evicting_a_spaces_last_entry_stays_reachable(
     files = cache.files(CountingFiles(scope), SPACE, SHARED)
     files.read_json("data/cards/a.json")
     files.read_json("data/cards/b.json")
+    # The store changes behind the cache; the retained entry must still answer with its old value.
+    _overwrite(scope, "data/cards/b.json", {"name": "B", "pad": "x" * 100})
 
     counting = CountingFiles(scope)
     again = cache.files(counting, SPACE, SHARED)
@@ -572,6 +574,8 @@ def test_a_global_eviction_of_a_spaces_last_entry_keeps_later_entries_reachable(
     cache = _cache(max_bytes=unit + 1, per_space_bytes=10 * unit)
     cache.files(CountingFiles(scope), SPACE, SHARED).read_json("data/cards/a.json")
     cache.files(CountingFiles(scope), other, SHARED).read_json("data/cards/a.json")
+    # The store changes behind the cache; the retained entry must still answer with its old value.
+    _overwrite(scope, "data/cards/a.json", {"name": "A", "pad": "x" * 100})
 
     counting = CountingFiles(scope)
     assert cache.files(counting, other, SHARED).read_json("data/cards/a.json")["name"] == "a"
@@ -802,22 +806,43 @@ def test_an_entry_is_weighed_with_its_key_as_well_as_its_value() -> None:
     assert cache.cached_bytes() - before >= len(long_directory) * 3
 
 
-class PauseAfterRead(CountingFiles):
-    """Holds the first read after the store has returned its value, before the cache inserts it."""
+def _hold_the_next_read_after_its_bytes(
+    monkeypatch: pytest.MonkeyPatch, file_name: str
+) -> tuple[threading.Event, threading.Event]:
+    """Hold the next binary read of *file_name* once the file's bytes have been read, at the
+    filesystem boundary. Returns (taken, resume): *taken* is set while the read is held."""
+    real_open = io.open
+    taken = threading.Event()
+    resume = threading.Event()
+    armed = {"on": True}
 
-    def __init__(self, inner: SpaceFiles) -> None:
-        super().__init__(inner)
-        self.snapshot_taken = threading.Event()
-        self.resume = threading.Event()
-        self._armed = True
+    class HeldRead:
+        def __init__(self, handle: Any) -> None:
+            self._handle = handle
 
-    def read_json(self, path: str) -> dict:
-        value = self.inner.read_json(path)
-        if self._armed:
-            self._armed = False
-            self.snapshot_taken.set()
-            self.resume.wait(10)
-        return value
+        def __enter__(self) -> HeldRead:
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *exc_info: object) -> object:
+            return self._handle.__exit__(*exc_info)
+
+        def read(self, *args: Any) -> bytes:
+            data = self._handle.read(*args)
+            if armed["on"]:
+                armed["on"] = False
+                taken.set()
+                resume.wait(10)
+            return data
+
+    def opened(file: Any, mode: str = "r", *args: Any, **keywords: Any) -> Any:
+        handle = real_open(file, mode, *args, **keywords)
+        if armed["on"] and "b" in mode and os.fspath(file).endswith(file_name):
+            return HeldRead(handle)
+        return handle
+
+    monkeypatch.setattr(io, "open", opened)
+    return taken, resume
 
 
 def _outcome(read) -> object:  # type: ignore[no-untyped-def]
@@ -865,24 +890,26 @@ def test_an_entry_written_behind_the_owners_back_is_stale_until_the_max_age(
 
 
 def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afterwards(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(scope, "data/cards/one.json", {"title": "v1"})
     clock = FakeClock()
-    pausing = PauseAfterRead(scope)
-    files = _cache(max_age_seconds=60, clock=clock).files(pausing, SPACE, SHARED)
+    taken, resume = _hold_the_next_read_after_its_bytes(monkeypatch, "data/cards/one.json")
+    files = _cache(max_age_seconds=60, clock=clock).files(CountingFiles(scope), SPACE, SHARED)
     returned: list[dict] = []
     reader = threading.Thread(
         target=lambda: returned.append(files.read_json("data/cards/one.json"))
     )
     reader.start()
-    assert pausing.snapshot_taken.wait(10)
-
-    # The store changes while the old snapshot is held; the snapshot then ages past the max age.
-    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
-    clock.advance(61)
-    pausing.resume.set()
-    reader.join(10)
+    try:
+        # The file's bytes are read; the read is held before the cache inserts what it read.
+        assert taken.wait(10)
+        # The store changes while the old snapshot is held, and the snapshot ages past the max age.
+        _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
+        clock.advance(61)
+    finally:
+        resume.set()
+        reader.join(10)
 
     assert returned == [{"title": "v1"}]  # the paused read itself returns what it read
     assert files.read_json("data/cards/one.json") == {"title": "v2"}

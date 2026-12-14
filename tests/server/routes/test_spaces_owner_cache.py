@@ -776,6 +776,7 @@ async def test_a_catch_up_that_finds_ownership_moved_tracks_its_write_until_it_c
     # Both workers are blocked, so the catch-up queues; the write's own worker call runs after it.
     executor = ThreadPoolExecutor(max_workers=2)
     release_blocker = threading.Event()
+    workers_started: list[int] = []
     entered = threading.Event()
     resume_commit = threading.Event()
     armed = {"on": False}
@@ -804,10 +805,19 @@ async def test_a_catch_up_that_finds_ownership_moved_tracks_its_write_until_it_c
             )
             record = created.json()["result"]
             owner.notify_acquired(space["id"])
-            offset[0] += 46  # grace is over: the next request starts the catch-up
+            offset[0] += 92  # grace and warm-up are over: the write's catch-up is reserved
 
-            executor.submit(release_blocker.wait, 10)
-            executor.submit(release_blocker.wait, 10)
+            def hold_a_worker() -> None:
+                workers_started.append(1)
+                release_blocker.wait(10)
+
+            executor.submit(hold_a_worker)
+            executor.submit(hold_a_worker)
+            for _ in range(500):  # both workers are running the blockers
+                if len(workers_started) == 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(workers_started) == 2
             write = asyncio.create_task(
                 client.post(
                     rpc,
@@ -822,14 +832,18 @@ async def test_a_catch_up_that_finds_ownership_moved_tracks_its_write_until_it_c
                     headers=_as(ALICE),
                 )
             )
-            # The write reaches its catch-up, which queues behind the blocker.
+            # The write's catch-up is the only job queued, behind both blocked workers. The
+            # acquisition moves only once that catch-up has reserved its generation.
             for _ in range(500):
-                if not executor._work_queue.empty():
+                if executor._work_queue.qsize() == 1:
                     break
                 await asyncio.sleep(0.01)
+            assert executor._work_queue.qsize() == 1
             owner.notify_lost(space["id"])
             owner.notify_acquired(space["id"])  # a new acquisition, inside its grace period
-            offset[0] += 46  # ...which is then over
+            offset[0] += (
+                46  # the new acquisition's grace is over: only the write keeps reads uncached
+            )
             armed["on"] = True
             release_blocker.set()
             if not await asyncio.to_thread(entered.wait, 10):
@@ -876,6 +890,7 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
     # Both workers are blocked, so the catch-up queues; the write's own worker call runs after it.
     executor = ThreadPoolExecutor(max_workers=2)
     release_blocker = threading.Event()
+    workers_started: list[int] = []
     entered = threading.Event()
     resume_commit = threading.Event()
     armed = {"on": False}
@@ -904,10 +919,19 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
             )
             record = created.json()["result"]
             owner.notify_acquired(space["id"])
-            offset[0] += 46  # grace is over: the next request starts the catch-up
+            offset[0] += 92  # grace and warm-up are over: the write's catch-up is reserved
 
-            executor.submit(release_blocker.wait, 10)
-            executor.submit(release_blocker.wait, 10)
+            def hold_a_worker() -> None:
+                workers_started.append(1)
+                release_blocker.wait(10)
+
+            executor.submit(hold_a_worker)
+            executor.submit(hold_a_worker)
+            for _ in range(500):  # both workers are running the blockers
+                if len(workers_started) == 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(workers_started) == 2
             write = asyncio.create_task(
                 client.post(
                     rpc,
@@ -922,14 +946,18 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
                     headers=_as(ALICE),
                 )
             )
-            # The write reaches its catch-up, which queues behind the blocker.
+            # The write's catch-up is the only job queued, behind both blocked workers. The
+            # acquisition moves only once that catch-up has reserved its generation.
             for _ in range(500):
-                if not executor._work_queue.empty():
+                if executor._work_queue.qsize() == 1:
                     break
                 await asyncio.sleep(0.01)
+            assert executor._work_queue.qsize() == 1
             owner.notify_lost(space["id"])
             owner.notify_acquired(space["id"])  # a new acquisition, inside its grace period
-            offset[0] += 46  # ...which is then over
+            offset[0] += (
+                46  # the new acquisition's grace is over: only the write keeps reads uncached
+            )
             armed["on"] = True
             release_blocker.set()
             if not await asyncio.to_thread(entered.wait, 10):
