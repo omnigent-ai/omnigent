@@ -116,7 +116,7 @@ def _weight(key: EntryKey, value: object) -> int:
 _MAX_SCOPED_DROPS: Final = 1024
 # A scoped drop's bookkeeping beyond its scope and path: its row in the space's table and clock.
 _DROP_OVERHEAD_BYTES: Final = 200
-# Entries a cache-wide drop frees per step, outside the lock, letting other threads run between.
+# Entries a cache-wide or whole-space drop frees per step, letting other threads run between.
 _RELEASE_CHUNK: Final = 1024
 
 
@@ -219,6 +219,9 @@ class SpaceCache:
         self._drops: dict[str, dict[tuple[str, str], int]] = {}
         # The bytes each space's scoped drops weigh, counted in its share and the total too.
         self._drop_bytes: dict[str, int] = {}
+        # Whole-space drops whose older entries are still being evicted: space -> the clock
+        # when it ran. One per space holding entries, and gone once they are evicted.
+        self._space_drops: dict[str, int] = {}
         self._clock = 0
         # The cache epoch (see :meth:`set_epoch`); 0 until the owner turns the cache on.
         self._epoch_value = 0
@@ -289,6 +292,7 @@ class SpaceCache:
         if space_id not in self._filling and space_id not in self._space_entries:
             self._epochs.pop(space_id, None)
             self._clear_drops(space_id)
+            self._space_drops.pop(space_id, None)
 
     def _clear_drops(self, space_id: str) -> None:
         """Forget a space's scoped drops and give their weight back to the budgets."""
@@ -303,7 +307,10 @@ class SpaceCache:
                 self._space_bytes.pop(space_id, None)
 
     def _covered(self, key: EntryKey, filled_at: int) -> bool:
-        """Whether a scoped drop covering *key* ran after it was filled."""
+        """Whether a whole-space or scoped drop covering *key* ran after it was filled."""
+        dropped = self._space_drops.get(key[0])
+        if dropped is not None and dropped > filled_at:
+            return True
         drops = self._drops.get(key[0])
         if not drops:
             return False
@@ -383,8 +390,9 @@ class SpaceCache:
             self._bytes += size
             self._space_bytes[space] = self._space_bytes.get(space, 0) + size
 
-    def _evict(self, key: EntryKey) -> None:
-        size, _value, _epoch, _filled_at, _stamp = self._entries.pop(key)
+    def _evict(self, key: EntryKey) -> object:
+        """Remove *key*'s entry and return its value, so a caller can free it off the lock."""
+        size, value, _epoch, _filled_at, _stamp = self._entries.pop(key)
         self._bytes -= size
         space = key[0]
         order = self._space_entries.get(space)
@@ -398,6 +406,7 @@ class SpaceCache:
         else:
             self._space_bytes.pop(space, None)
         self._retire_if_idle(space)
+        return value
 
     def invalidate(self, space_id: str, scope: str, directory: str, name: str | None) -> None:
         """Drop one cached file (or, with no *name*, the directory's listing)."""
@@ -429,34 +438,77 @@ class SpaceCache:
                 return
             drops = self._drops.setdefault(space_id, {})
             weight = 0 if (scope, path) in drops else _drop_weight(scope, path)
-            if (len(drops) >= _MAX_SCOPED_DROPS and weight) or (
+            whole_space = (len(drops) >= _MAX_SCOPED_DROPS and weight) or (
                 self._space_bytes.get(space_id, 0) + weight > self._per_space_bytes
-            ):
-                # Bounded bookkeeping: past the limit, or the space's share, the whole space
-                # goes, which is the same drop.
-                self.drop_space(space_id)
+            )
+            if not whole_space:
+                self._drop_scope(space_id, scope, path, drops, weight)
                 return
-            self._clock += 1
-            drops[(scope, path)] = self._clock
-            if weight:
-                self._drop_bytes[space_id] = self._drop_bytes.get(space_id, 0) + weight
-                self._space_bytes[space_id] = self._space_bytes.get(space_id, 0) + weight
-                self._bytes += weight
-                while self._bytes > self._max_bytes and self._entries:
-                    self._evict(next(iter(self._entries)))
-            parent = path.rpartition("/")[0]
-            listing = (space_id, scope, parent, _LISTING, "")
-            if path and listing in self._entries:
-                self._evict(listing)
+            # Bounded bookkeeping: past the limit, or the space's share, the whole space goes,
+            # which is the same drop.
+            dropped_at = self._mark_space_dropped(space_id)
+        self._evict_dropped(space_id, dropped_at)
+
+    def _drop_scope(
+        self, space_id: str, scope: str, path: str, drops: dict[tuple[str, str], int], weight: int
+    ) -> None:
+        """Record a scoped drop of *path* and evict its parent's listing. Under the lock."""
+        self._clock += 1
+        drops[(scope, path)] = self._clock
+        if weight:
+            self._drop_bytes[space_id] = self._drop_bytes.get(space_id, 0) + weight
+            self._space_bytes[space_id] = self._space_bytes.get(space_id, 0) + weight
+            self._bytes += weight
+            while self._bytes > self._max_bytes and self._entries:
+                self._evict(next(iter(self._entries)))
+        parent = path.rpartition("/")[0]
+        listing = (space_id, scope, parent, _LISTING, "")
+        if path and listing in self._entries:
+            self._evict(listing)
 
     def drop_space(self, space_id: str) -> None:
-        """Forget everything cached for a space, in every scope."""
+        """Forget everything cached for a space, in every scope.
+
+        The drop is recorded under the lock in constant time, so no entry from before it is
+        served again; the entries are then evicted a bounded number at a time, each batch's
+        values freed outside the lock, so a large space does not hold up other spaces' reads.
+        """
         with self._lock:
-            self._bump(space_id)
-            self._clear_drops(space_id)
-            for key in list(self._space_entries.get(space_id, ())):
-                self._evict(key)
-            self._retire_if_idle(space_id)
+            dropped_at = self._mark_space_dropped(space_id)
+        self._evict_dropped(space_id, dropped_at)
+
+    def _mark_space_dropped(self, space_id: str) -> int:
+        """Refuse every entry of the space filled before now, and any fill in flight. Under the
+        lock; returns the drop's clock for :meth:`_evict_dropped`."""
+        self._bump(space_id)
+        self._clear_drops(space_id)  # the whole-space drop covers what they did
+        self._clock += 1
+        if space_id in self._space_entries:
+            self._space_drops[space_id] = self._clock
+        return self._clock
+
+    def _evict_dropped(self, space_id: str, dropped_at: int) -> None:
+        """Evict the space's entries filled before *dropped_at*, a chunk per lock hold.
+
+        A space's entries from before a whole-space drop are first in its order: a later fill
+        is appended, and a lookup that reaches an older entry evicts it instead of moving it.
+        """
+        while True:
+            freed: list[object] = []
+            with self._lock:
+                order = self._space_entries.get(space_id)
+                while order and len(freed) < _RELEASE_CHUNK:
+                    key = next(iter(order))
+                    if self._entries[key][3] >= dropped_at:
+                        break
+                    freed.append(self._evict(key))
+                finished = len(freed) < _RELEASE_CHUNK
+                if finished and self._space_drops.get(space_id) == dropped_at:
+                    del self._space_drops[space_id]
+            del freed  # the values are freed here, outside the lock
+            if finished:
+                return
+            time.sleep(0)  # let other threads take the lock and the interpreter between chunks
 
     def record(self, space_id: str) -> dict | None:
         """The space's cached record, as a dict, or ``None``."""
@@ -500,6 +552,7 @@ class SpaceCache:
         self._bytes = 0
         self._drops = {}
         self._drop_bytes = {}
+        self._space_drops = {}
         # Every fill runs inside :meth:`filling`, so only those spaces can hold an older epoch;
         # the counter only grows, so no new epoch equals an old one.
         self._epochs = {}

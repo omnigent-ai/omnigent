@@ -503,8 +503,8 @@ def _batch_size(commit: GroupCommit) -> int:
         return len(commit._open or [])
 
 
-@pytest.mark.parametrize("drop", ["drop_all", "set_epoch"])
-def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_lock(
+@pytest.mark.parametrize("drop", ["drop_all", "set_epoch", "drop_space"])
+def test_a_cache_wide_or_whole_space_drop_refuses_fills_in_flight_and_frees_entries_off_the_lock(
     scope: LocalSpaceFiles, drop: str
 ) -> None:
     for name in ("a", "b"):
@@ -512,8 +512,9 @@ def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_loc
     cache = _cache()
     files = cache.files(scope, SPACE, SHARED)
     other = cache.files(scope, "b" * 32, SHARED)
-    files.read_json("data/cards/a.json")
     other.read_json("data/cards/b.json")
+    other_bytes = cache.cached_bytes()
+    files.read_json("data/cards/a.json")
     lock_free_while_freed: list[bool] = []
 
     class _ProbesTheLockWhenFreed:
@@ -539,15 +540,59 @@ def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_loc
     key = (SPACE, SHARED, "data/cards", "f", "late.json")
     with cache.filling(SPACE):
         in_flight = cache.begin_fill(SPACE)
-        cache.drop_all() if drop == "drop_all" else cache.set_epoch(cache.epoch_value + 1)
-        assert cache.cached_bytes() == 0
+        if drop == "drop_all":
+            cache.drop_all()
+        elif drop == "set_epoch":
+            cache.set_epoch(cache.epoch_value + 1)
+        else:
+            cache.drop_space(SPACE)
+        # A whole-space drop keeps the other space's entry; a cache-wide one keeps nothing.
+        assert cache.cached_bytes() == (other_bytes if drop == "drop_space" else 0)
         cache.put_document(key, {"name": "stale"}, in_flight)
         assert cache.get(key) is _MISS  # the fill started before the drop is refused
         cache.put_document(key, {"name": "fresh"}, cache.begin_fill(SPACE))
     assert lock_free_while_freed == [True]  # entries were freed with the lock released
-    assert cache.cached_bytes() > 0
+    assert cache.get(key) is not _MISS
     _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A"})
+    _write_behind_the_cache(scope, "data/cards/b.json", {"name": "B"})
     assert files.read_json("data/cards/a.json") == {"name": "A"}  # nothing survived the drop
+    survived = {"name": "b"} if drop == "drop_space" else {"name": "B"}
+    assert other.read_json("data/cards/b.json") == survived
+
+
+def test_a_whole_space_drop_of_a_large_space_never_serves_an_entry_it_has_not_yet_evicted(
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Eviction runs a chunk per lock hold. Between chunks, an entry from before the drop is a
+    # miss, and one filled after the drop is served and kept.
+    from omnigent.stores.space_store import cache as cache_module
+
+    monkeypatch.setattr(cache_module, "_RELEASE_CHUNK", 2)
+    cache = _cache()
+    old_keys = [(SPACE, SHARED, "data/cards", "f", f"{index}.json") for index in range(5)]
+    for old_key in old_keys:
+        cache.put_document(old_key, {"old": True}, cache.begin_fill(SPACE))
+    fresh = (SPACE, SHARED, "data/cards", "f", "fresh.json")
+    seen_between_chunks: list[tuple[bool, bool]] = []
+    real_sleep = cache_module.time.sleep
+
+    def between_chunks(seconds: float) -> None:
+        if fresh not in cache._entries:
+            cache.put_document(fresh, {"old": False}, cache.begin_fill(SPACE))
+        remaining_old = [old_key for old_key in old_keys if old_key in cache._entries]
+        if remaining_old:  # a lookup of a not yet evicted entry evicts it instead
+            seen_between_chunks.append(
+                (cache.get(remaining_old[-1]) is _MISS, cache.get(fresh) is not _MISS)
+            )
+        real_sleep(seconds)
+
+    monkeypatch.setattr(cache_module.time, "sleep", between_chunks)
+    cache.drop_space(SPACE)
+
+    assert seen_between_chunks and all(seen == (True, True) for seen in seen_between_chunks)
+    assert not any(old_key in cache._entries for old_key in old_keys)
+    assert json.loads(cache.get(fresh)) == {"old": False}  # type: ignore[arg-type]
+    assert not cache._space_drops  # the drop's marker is gone once its entries are
 
 
 def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_deadline(
