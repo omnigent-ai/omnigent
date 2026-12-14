@@ -1,10 +1,5 @@
-// Row-level "the agent stopped after being idle" detection for list surfaces
-// (the sidebar). Reads only the liveness fields the session list and its
-// `WS /v1/sessions/updates` push stream already carry on each row, so no
-// per-row request is needed. It complements `useSessionLiveness`, which derives
-// the open session's full truth table (including the matching `runner_asleep`
-// state) from the runner-health providers; the list row only needs this one
-// predicate.
+// Detect idle-stopped sidebar rows from existing list liveness fields.
+// Open-session liveness is handled by `useSessionLiveness`.
 import type { Conversation } from "@/hooks/useConversations";
 import { IMPORT_SOURCE_LABEL_KEY, STARTING_GRACE_S } from "@/hooks/useSessionLiveness";
 

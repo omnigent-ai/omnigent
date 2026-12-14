@@ -243,14 +243,16 @@ function livenessEqual(a: SessionLiveness, b: SessionLiveness): boolean {
 export function useRenderWhenGraceEnds(
   createdGraceEndsAt: number,
   launchGraceEndsAt: number,
+  // Callers that gate other work on the same grace pass the clock sample they
+  // already took, so one render can't straddle the deadline.
+  nowMs: number = Date.now(),
 ): void {
   const [lapsed, markLapsed] = useReducer((count: number) => count + 1, 0);
   // Chosen during render, so a grace this render still honors always gets its
   // timer, even when the window lapses before the effect below runs.
-  const now = Date.now();
   const pendingEndsAt = Math.min(
-    createdGraceEndsAt > now ? createdGraceEndsAt : Infinity,
-    launchGraceEndsAt > now ? launchGraceEndsAt : Infinity,
+    createdGraceEndsAt > nowMs ? createdGraceEndsAt : Infinity,
+    launchGraceEndsAt > nowMs ? launchGraceEndsAt : Infinity,
   );
   useEffect(() => {
     if (pendingEndsAt === Infinity) return;

@@ -86,13 +86,15 @@ export function useSessionIndicatorState(
   }
   // The agent stopped after being idle. Eligible only when no other state
   // claims the row, it isn't muted (already visually set apart, unread hidden),
-  // and it has no draft: those all tell the more urgent story.
-  if (conversation.runner_online === true) markRunnerOnline(conversation.id);
+  // and it has no draft: those all tell the more urgent story. The grace
+  // expiry hook runs first and both reads share one clock sample: if
+  // eligibility read the clock just before the deadline and the timer hook
+  // just after, the row would get neither the dimming nor a pending update.
   const hasDraft = useHasSessionDraft(conversation.id);
+  const now = Date.now();
+  useRenderWhenGraceEnds(idleStoppedGraceEndsAt(conversation), 0, now);
+  if (conversation.runner_online === true) markRunnerOnline(conversation.id);
   const isIdleStopped =
-    sessionState === null && !isMuted && !hasDraft && isSessionIdleStopped(conversation);
-  // A fresh row's grace expiry changes no data, so without the shared
-  // grace-expiry timer the dimming would wait for an unrelated re-render.
-  useRenderWhenGraceEnds(idleStoppedGraceEndsAt(conversation), 0);
+    sessionState === null && !isMuted && !hasDraft && isSessionIdleStopped(conversation, now);
   return { sessionState, unread, hasUnseenMessages, isMuted, isIdleStopped };
 }
